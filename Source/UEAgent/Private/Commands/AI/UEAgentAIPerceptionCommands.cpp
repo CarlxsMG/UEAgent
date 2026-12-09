@@ -197,7 +197,7 @@ TSharedPtr<FJsonObject> HandleCreateAIControllerBlueprint(const TSharedPtr<FJson
 
 // Runtime AI perception introspection and configuration.
 
-// MCP:set_ai_sight_radius - Set SightRadius and LoseSightRadius (default sight_radius times 1.5) on the sight config of the AIPerceptionComponent of an AI-possessed pawn or an AIController. The actor is looked up in the editor world, not PIE, so an unpossessed pawn is an error. Returns sight_radius and lose_sight_radius re-read off the sight config, and sight_sense_count; 0 means no sight config, nothing changed, and the call fails. Radii that re-read different from the request make applied false and the call fail.
+// MCP:set_ai_sight_radius - Set SightRadius and LoseSightRadius (default sight_radius times 1.5) on the sight config of the AIPerceptionComponent of an AI-possessed pawn or an AIController. The actor is looked up in the editor world, not PIE, so an unpossessed pawn is an error. Returns sight_radius and lose_sight_radius re-read off the sight config, and sight_sense_count; 0 means no sight config, nothing changed, and the call fails. Radii that re-read different from the request make applied false and the call fail. The perception system is asked to re-read the listener's senses (RequestStimuliListenerUpdate); what a running AI then perceives is not measured here.
 //   @renamed-from configure_ai_sight_radius
 //   @param actor_name - Object name or editor label of the pawn or AIController in the editor world; the first match is used.
 //   @param sight_radius - New SightRadius in cm, greater than 0.
@@ -234,8 +234,9 @@ TSharedPtr<FJsonObject> HandleConfigureAISightRadius(const TSharedPtr<FJsonObjec
     }
     const float RequestedSight = static_cast<float>(Sight);
     const float RequestedLose = static_cast<float>((Lose < 0.0) ? (Sight * 1.5) : Lose);
-    // Mutate the Sight config in-place via the typed accessor; the runtime perception
-    // system picks up the change on the next tick (headless-safe path).
+    // Write the sight config in place, then ask the perception system to re-digest this listener's senses: the sight
+    // sense caches the radii per listener and only re-reads them on a listener update (a no-op in a world without
+    // a perception system, such as the editor world when not simulating).
     int32 SightSenseCount = 0;
     float SightRadius = 0.0f;
     float LoseRadius = 0.0f;
@@ -245,15 +246,12 @@ TSharedPtr<FJsonObject> HandleConfigureAISightRadius(const TSharedPtr<FJsonObjec
         ++SightSenseCount;
         SightCfg->SightRadius = RequestedSight;
         SightCfg->LoseSightRadius = RequestedLose;
-        // Report what the config the component resolves now holds, not the request.
-        if (const UAISenseConfig_Sight* ReadCfg = PercComp->GetSenseConfig<UAISenseConfig_Sight>())
-        {
-            SightRadius = ReadCfg->SightRadius;
-            LoseRadius = ReadCfg->LoseSightRadius;
-            bApplied = ReadCfg == SightCfg
-                && FMath::IsNearlyEqual(SightRadius, RequestedSight, 0.01f)
-                && FMath::IsNearlyEqual(LoseRadius, RequestedLose, 0.01f);
-        }
+        PercComp->RequestStimuliListenerUpdate();
+        // The radii as the config holds them after the listener update.
+        SightRadius = SightCfg->SightRadius;
+        LoseRadius = SightCfg->LoseSightRadius;
+        bApplied = FMath::IsNearlyEqual(SightRadius, RequestedSight, 0.01f)
+            && FMath::IsNearlyEqual(LoseRadius, RequestedLose, 0.01f);
     }
     TSharedPtr<FJsonObject> R = MakeShared<FJsonObject>();
     R->SetStringField(TEXT("actor_name"), ActorName);

@@ -1897,7 +1897,7 @@ void RecordGameplayTagEventFire(int64 SubscriptionId, int32 NewCount)
     }
 }
 
-// MCP:register_gameplay_tag_event - Registers a REAL listener on a target actor's UAbilitySystemComponent for a gameplay tag's count changes (UAbilitySystemComponent::RegisterGameplayTagEvent, AbilitySystemComponent.h), binding an actual callback (.AddLambda) and keeping its FDelegateHandle so unregister_gameplay_tag_event can honestly undo it later. Idempotent: re-registering the same (actor, tag, event_type) returns the existing subscription_id instead of stacking a duplicate listener. registered is read back: the subscription's handle is valid and the component's delegate for that tag and event type is bound; false (an existing subscription left on another or destroyed component: unregister it first) makes success false. Poll fires with poll_gameplay_tag_events.
+// MCP:register_gameplay_tag_event - Registers a REAL listener on a target actor's UAbilitySystemComponent for a gameplay tag's count changes (UAbilitySystemComponent::RegisterGameplayTagEvent, AbilitySystemComponent.h), binding an actual callback (.AddLambda) and keeping its FDelegateHandle so unregister_gameplay_tag_event can honestly undo it later. Idempotent: re-registering the same (actor, tag, event_type) returns the existing subscription_id instead of stacking a duplicate listener. registered is the delegate handle AddLambda returned being valid, and for an existing subscription that it is still held on this actor's component; false (an existing subscription left on another or destroyed component: unregister it first) makes success false. The multicast delegate offers no lookup by handle, so whether the engine later fires it is seen only through poll_gameplay_tag_events. Poll fires with poll_gameplay_tag_events.
 //   @param actor_name - Object name of the target editor-world actor, or an editor label only one actor has (required)
 //   @param event_tag - FGameplayTag name (e.g. "Gameplay.Event.Hit") (required)
 //   @param event_type - "NewOrRemoved" | "AnyCountChange" (default "NewOrRemoved")
@@ -1925,10 +1925,9 @@ TSharedPtr<FJsonObject> HandleRegisterGameplayTagEvent(const TSharedPtr<FJsonObj
 
     if (const int64* ExistingId = GTagEventKeyToId.Find(Key))
     {
-        // The existing subscription still listens only if it is bound on THIS component's delegate.
+        // The existing subscription still listens only if its handle was bound on THIS component's delegate.
         const FGameplayTagEventSubscription* Existing = GTagEventSubscriptions.Find(*ExistingId);
-        const bool bStillBound = Existing != nullptr && Existing->ASC.Get() == ASC && Existing->Handle.IsValid()
-            && ASC->RegisterGameplayTagEvent(EventTag, EventType).IsBound();
+        const bool bStillBound = Existing != nullptr && Existing->ASC.Get() == ASC && Existing->Handle.IsValid();
         TSharedPtr<FJsonObject> ExistResult = UEAgentGameplayAbilitiesImpl::NewActorReply(ActorName, TEXT("event_tag"), EventTag.ToString());
         ExistResult->SetStringField(TEXT("event_type"), GameplayTagEventTypeToString(EventType));
         ExistResult->SetNumberField(TEXT("subscription_id"), static_cast<double>(*ExistingId));
@@ -1959,8 +1958,9 @@ TSharedPtr<FJsonObject> HandleRegisterGameplayTagEvent(const TSharedPtr<FJsonObj
     Sub.Handle = Handle;
     GTagEventKeyToId.Add(Key, SubscriptionId);
 
-    // Read the binding back off the component: RegisterGameplayTagEvent hands out the same map entry again.
-    const bool bRegistered = Handle.IsValid() && ASC->RegisterGameplayTagEvent(EventTag, EventType).IsBound();
+    // AddLambda hands back a valid handle when it bound the callback. IsBound() on the delegate would answer for any
+    // listener, not this one, and the multicast delegate has no lookup by handle.
+    const bool bRegistered = Handle.IsValid();
 
     TSharedPtr<FJsonObject> Result = UEAgentGameplayAbilitiesImpl::NewActorReply(ActorName, TEXT("event_tag"), EventTag.ToString());
     Result->SetStringField(TEXT("event_type"), GameplayTagEventTypeToString(EventType));
@@ -1968,7 +1968,7 @@ TSharedPtr<FJsonObject> HandleRegisterGameplayTagEvent(const TSharedPtr<FJsonObj
     Result->SetBoolField(TEXT("registered"), bRegistered);
     Result->SetBoolField(TEXT("already_existed"), false);
     return mcp_common::MakeOutcomeReply(Result, bRegistered, bRegistered ? FString() : FString::Printf(
-        TEXT("register_gameplay_tag_event: the tag-count delegate of '%s' for %s is not bound after AddLambda."),
+        TEXT("register_gameplay_tag_event: AddLambda returned no valid handle for the tag-count delegate of '%s' for %s."),
         *ActorName, *EventTag.ToString()));
 }
 

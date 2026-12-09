@@ -644,10 +644,13 @@ TSharedPtr<FJsonObject> HandleRegisterSmartObjectActor(
 
 	// Read back what was built: the actor in the editor world under that label, the component registered on it
 	// with the definition, and the subsystem handle.
-	const bool bActorHeld = IsValid(Actor) && Actor->GetWorld() == World && Actor->GetActorLabel() == ActorLabel;
+	// The label is compared as SetActorLabel stores it (trimmed). The definition the component reads back can be a
+	// parameterized variation of Def rather than Def itself, so having one is the check; its path is reported.
+	const bool bActorHeld = IsValid(Actor) && Actor->GetWorld() == World
+		&& Actor->GetActorLabel().Equals(ActorLabel.TrimStartAndEnd(), ESearchCase::IgnoreCase);
 	const bool bHasComponent = Comp->GetOwner() == Actor && Comp->IsRegistered();
 	const USmartObjectDefinition* ReadDef = Comp->GetDefinition();
-	const bool bRegistered = bActorHeld && bHasComponent && ReadDef == Def && bHandleValid;
+	const bool bRegistered = bActorHeld && bHasComponent && ReadDef != nullptr && bHandleValid;
 
 	TSharedPtr<FJsonObject> Data = MakeShared<FJsonObject>();
 	Data->SetStringField(TEXT("actor_label"), Actor->GetActorLabel());

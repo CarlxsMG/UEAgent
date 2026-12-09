@@ -33,6 +33,7 @@
 #include "Serialization/JsonSerializer.h"
 #include "Serialization/JsonWriter.h"
 #include "UObject/UObjectIterator.h"
+#include "UObject/EnumProperty.h"          // FEnumProperty (create_runtime_virtual_texture MaterialType)
 #include "UnrealClient.h"
 #include "Engine/Canvas.h"
 #include "Stats/StatsData.h"
@@ -834,10 +835,16 @@ TSharedPtr<FJsonObject> HandleCreateRVTAsset(const TSharedPtr<FJsonObject>& Para
     {
         TileSizeProp->SetPropertyValue_InContainer(RVT, TileSizeClamped);
     }
-    if (FByteProperty* MatTypeProp = FindFProperty<FByteProperty>(RVT->GetClass(), TEXT("MaterialType")))
+    // MaterialType is an `enum class : uint8` UPROPERTY, so it reflects as an FEnumProperty (an FByteProperty only
+    // for an old TEnumAsByte declaration): write its underlying integer.
+    if (FEnumProperty* MatTypeEnumProp = FindFProperty<FEnumProperty>(RVT->GetClass(), TEXT("MaterialType")))
     {
-        const uint8 MatTypeByte = (uint8)MatType;
-        MatTypeProp->SetPropertyValue_InContainer(RVT, MatTypeByte);
+        MatTypeEnumProp->GetUnderlyingProperty()->SetIntPropertyValue(
+            MatTypeEnumProp->ContainerPtrToValuePtr<void>(RVT), static_cast<int64>(MatType));
+    }
+    else if (FByteProperty* MatTypeProp = FindFProperty<FByteProperty>(RVT->GetClass(), TEXT("MaterialType")))
+    {
+        MatTypeProp->SetPropertyValue_InContainer(RVT, static_cast<uint8>(MatType));
     }
     if (FBoolProperty* ContinuousProp = FindFProperty<FBoolProperty>(RVT->GetClass(), TEXT("bContinuousUpdate")))
     {
