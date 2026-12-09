@@ -238,6 +238,16 @@ namespace UEAgentLightingImpl
             TEXT("nothing was changed. Make the light Stationary or Movable first."), *LightName, *Fields));
     }
 
+    // The value a RectLight float setter leaves for Requested. SetBarnDoorAngle and SetBarnDoorLength clamp what they
+    // are given, so a correct write is the same setter's result on a transient, unregistered component (where the
+    // setters always write), not the request itself.
+    float RectSetterResult(void (URectLightComponent::*Setter)(float), float URectLightComponent::*Field, float Requested)
+    {
+        URectLightComponent* Probe = NewObject<URectLightComponent>(GetTransientPackage());
+        (Probe->*Setter)(Requested);
+        return Probe->*Field;
+    }
+
     // The serialized state of Object, compared before and after a multi-field edit to tell a call that changed nothing.
     // PPF_DuplicateVerbatim keeps the writer from adding a localization namespace to the package's metadata.
     TArray<uint8> SerializedState(UObject& Object)
@@ -1474,8 +1484,8 @@ TSharedPtr<FJsonObject> HandleGetLightProperties(const TSharedPtr<FJsonObject>& 
 //   @param falloff_exponent - float, manual falloff exponent when inverse-squared is off (Point/Spot).
 //   @param source_width - float, RectLight emissive width (Rect only).
 //   @param source_height - float, RectLight emissive height (Rect only).
-//   @param barn_door_angle - float degrees, RectLight barn-door opening angle (Rect only).
-//   @param barn_door_length - float, RectLight barn-door length (Rect only).
+//   @param barn_door_angle - float degrees, RectLight barn-door opening angle (Rect only). The engine clamps it; the read-back expects the clamped value and notes the clamp.
+//   @param barn_door_length - float, RectLight barn-door length (Rect only). Clamped like barn_door_angle.
 //   @param source_texture [string] - asset path to a UTexture for the RectLight surface; omit/empty leaves it unchanged (Rect only).
 //   @returns { light_name, light_subtype, settings_applied: {...}, notes: [string], applied_count, changed, success: bool, error?: string }
 TSharedPtr<FJsonObject> HandleSetLightProperties(const TSharedPtr<FJsonObject>& Params)
@@ -1687,14 +1697,27 @@ TSharedPtr<FJsonObject> HandleSetLightProperties(const TSharedPtr<FJsonObject>& 
         if (Rect) { Params->TryGetNumberField(TEXT("source_height"), Num); Rect->SetSourceHeight(static_cast<float>(Num)); CheckFloat(TEXT("source_height"), Rect->SourceHeight, Num); }
         else { Notes.Add(MakeShared<FJsonValueString>(TEXT("source_height: only applies to RectLight"))); }
     }
+    // The barn-door setters clamp: the light must hold what the setter makes of the request, and a clamp is noted.
+    auto SetClampedRectFloat = [&Rect, &Notes, &CheckFloat](const TCHAR* Key, void (URectLightComponent::*Setter)(float),
+        float URectLightComponent::*Field, double Wanted)
+    {
+        const float WantedF = static_cast<float>(Wanted);
+        const float Expected = UEAgentLightingImpl::RectSetterResult(Setter, Field, WantedF);
+        (Rect->*Setter)(WantedF);
+        CheckFloat(Key, Rect->*Field, Expected);
+        if (!FMath::IsNearlyEqual(Expected, WantedF))
+        {
+            Notes.Add(MakeShared<FJsonValueString>(FString::Printf(TEXT("%s: the engine clamps %g to %g"), Key, Wanted, Expected)));
+        }
+    };
     if (Params->HasField(TEXT("barn_door_angle")))
     {
-        if (Rect) { Params->TryGetNumberField(TEXT("barn_door_angle"), Num); Rect->SetBarnDoorAngle(static_cast<float>(Num)); CheckFloat(TEXT("barn_door_angle"), Rect->BarnDoorAngle, Num); }
+        if (Rect) { Params->TryGetNumberField(TEXT("barn_door_angle"), Num); SetClampedRectFloat(TEXT("barn_door_angle"), &URectLightComponent::SetBarnDoorAngle, &URectLightComponent::BarnDoorAngle, Num); }
         else { Notes.Add(MakeShared<FJsonValueString>(TEXT("barn_door_angle: only applies to RectLight"))); }
     }
     if (Params->HasField(TEXT("barn_door_length")))
     {
-        if (Rect) { Params->TryGetNumberField(TEXT("barn_door_length"), Num); Rect->SetBarnDoorLength(static_cast<float>(Num)); CheckFloat(TEXT("barn_door_length"), Rect->BarnDoorLength, Num); }
+        if (Rect) { Params->TryGetNumberField(TEXT("barn_door_length"), Num); SetClampedRectFloat(TEXT("barn_door_length"), &URectLightComponent::SetBarnDoorLength, &URectLightComponent::BarnDoorLength, Num); }
         else { Notes.Add(MakeShared<FJsonValueString>(TEXT("barn_door_length: only applies to RectLight"))); }
     }
     if (Params->HasField(TEXT("source_texture")))
