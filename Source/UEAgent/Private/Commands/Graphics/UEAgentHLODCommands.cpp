@@ -204,6 +204,7 @@ TSharedPtr<FJsonObject> HandleCreateHLODLayer(const TSharedPtr<FJsonObject>& Par
         {
             return DataAuthoringUtils::OtherClassAtPathReply(FullPath, Existing, UHLODLayer::StaticClass());
         }
+        // The layer asked for was loaded from the path: the request already holds.
         TSharedPtr<FJsonObject> ExistObj = HLOD_CreatedReply(AssetName, PackagePath, Existing);
         DataAuthoringUtils::AddAlreadyExistsFlags(ExistObj, TEXT("HLOD layer"));
         return mcp_common::MakeOkReply(ExistObj);
@@ -315,7 +316,7 @@ TSharedPtr<FJsonObject> HandleSetHLODLayerSettings(const TSharedPtr<FJsonObject>
     return mcp_common::MakeSavedReply(ResultObj, bSaved, TEXT("set_hlod_layer_settings"), SaveError);
 }
 
-// MCP:set_hlod_layer_parent - Sets (or clears) the parent UHLODLayer of a UHLODLayer and saves it.  The parent chain drives nested HLOD generation (a layer's HLOD becomes an input to its parent's HLOD). Send parent_layer_path="" to clear the parent to null; omit parent_layer_path to leave it untouched. Idempotent: if the parent is already the requested value, nothing is modified/saved (changed_parent=false, saved=false). Validates against self-parent and circular parent chains (the engine's guard is editor-only and does not run headless).
+// MCP:set_hlod_layer_parent - Sets (or clears) the parent UHLODLayer of a UHLODLayer and saves it.  The parent chain drives nested HLOD generation (a layer's HLOD becomes an input to its parent's HLOD). Send parent_layer_path="" to clear the parent to null; omit parent_layer_path to leave it untouched. Idempotent: if the parent is already the requested value, nothing is modified/saved (changed_parent=false, saved=false). settings_set is the parent read back; the call fails when it is not the one asked for or the save fails. Validates against self-parent and circular parent chains (the engine's guard is editor-only and does not run headless).
 //   @param hlod_layer_path - Full /Game path to the child HLOD layer asset
 //   @param parent_layer_path - Optional full /Game path to the parent HLOD layer; "" clears to null; absent leaves it untouched
 //   @returns { hlod_layer_path: string, asset_path: string, parent_layer_path: string, has_parent: bool, changed_parent: bool, settings_set: bool, saved: bool, note: string? }
@@ -374,6 +375,7 @@ TSharedPtr<FJsonObject> HandleSetHLODLayerParent(const TSharedPtr<FJsonObject>& 
     // Idempotent: if the parent is already the requested value, do not Modify/save.
     const bool bChangedParent = (Layer->GetParentLayer() != Parent);
     bool bSaved = false;
+    FString SaveError;
     if (bChangedParent)
     {
         const FScopedTransaction Transaction(FText::FromString(TEXT("MCP: Set HLOD Layer Parent")));
@@ -381,12 +383,12 @@ TSharedPtr<FJsonObject> HandleSetHLODLayerParent(const TSharedPtr<FJsonObject>& 
         Layer->SetParentLayer(Parent);
         Layer->MarkPackageDirty();
 
-        FString SaveError;
         bSaved = mcp_common::SaveAssetPackage(Layer->GetOutermost(), Layer, SaveError);
     }
 
-    // Verify by readback.
+    // Verify by readback: the layer holds the parent asked for, written now or already there.
     UHLODLayer* ReadParent = Layer->GetParentLayer();
+    const bool bParentHeld = ReadParent == Parent;
 
     TSharedPtr<FJsonObject> ResultObj = MakeShared<FJsonObject>();
     ResultObj->SetStringField(TEXT("hlod_layer_path"), AssetPath);
@@ -394,15 +396,21 @@ TSharedPtr<FJsonObject> HandleSetHLODLayerParent(const TSharedPtr<FJsonObject>& 
     ResultObj->SetStringField(TEXT("parent_layer_path"), ReadParent ? ReadParent->GetPathName() : FString());
     ResultObj->SetBoolField(TEXT("has_parent"), ReadParent != nullptr);
     ResultObj->SetBoolField(TEXT("changed_parent"), bChangedParent);
-    ResultObj->SetBoolField(TEXT("settings_set"), true);
+    ResultObj->SetBoolField(TEXT("settings_set"), bParentHeld);
     if (!bChangedParent)
     {
+        // Read above: the parent already was the one asked for, so nothing was written or saved.
         ResultObj->SetBoolField(TEXT("saved"), false);
         ResultObj->SetStringField(TEXT("note"), TEXT("the parent already has the requested value; nothing changed, nothing saved"));
         return mcp_common::MakeOkReply(ResultObj);
     }
 
-    return mcp_common::MakeSavedReply(ResultObj, bSaved, TEXT("set_hlod_layer_parent"));
+    mcp_common::AddSaveOutcome(ResultObj, bSaved, SaveError);
+    const bool bOk = bParentHeld && bSaved;
+    return mcp_common::MakeOutcomeReply(ResultObj, bOk, bOk ? FString()
+        : !bParentHeld ? FString::Printf(TEXT("set_hlod_layer_parent: '%s' reads parent '%s' after SetParentLayer, not '%s'"),
+            *AssetPath, ReadParent ? *ReadParent->GetPathName() : TEXT("none"), Parent ? *Parent->GetPathName() : TEXT("none"))
+        : mcp_common::SavedOutcomeError(TEXT("set_hlod_layer_parent")));
 }
 
 namespace UEAgentHLODImpl
@@ -510,8 +518,8 @@ TSharedPtr<FJsonObject> HandleGetHLODLayerInfo(const TSharedPtr<FJsonObject>& Pa
 // the engine doesn't make use of it.
 //
 // Non-WP worlds: the API is callable but the assignment has no engine-side
-// effect (no actor desc store). We return not_applicable=true with a clear
-// note so the caller knows the assignment won't be persisted to a WP desc.
+// effect (no actor desc store). Nothing is read or written there: the reply
+// carries not_applicable=true with a clear note, and set_hlod_layer_actors fails.
 // ---------------------------------------------------------------------------
 
 namespace
@@ -529,7 +537,7 @@ namespace
         Resp->SetNumberField(TEXT("unchanged"), 0);
         Resp->SetNumberField(TEXT("cleared"), 0);
         Resp->SetStringField(TEXT("note"),
-            TEXT("Actor <-> HLOD layer assignment only persists on World Partition worlds; current editor world is not partitioned. Set HLODLayer on the actor is still applied in-memory via AActor::SetHLODLayer but the engine will not bake it into FWorldPartitionActorDesc::HLODLayer"));
+            TEXT("Actor <-> HLOD layer assignment only persists on World Partition worlds; current editor world is not partitioned, so no actor was read or changed"));
         return true;
     }
 }
@@ -590,10 +598,10 @@ TSharedPtr<FJsonObject> HandleGetHLODLayerActors(const TSharedPtr<FJsonObject>& 
     return mcp_common::MakeOkReply(Resp);
 }
 
-// MCP:set_hlod_layer_actors - Assign a UHLODLayer to a BATCH of loaded actors in the current editor world -- or clear it from them by passing hlod_layer_path="". WORLD PARTITION ONLY: on a non-WP world it returns not_applicable=true and changes nothing. Idempotent per actor: one that already has that layer is not touched at all and comes back counted as unchanged, so the changed/unchanged/cleared split tells you exactly what really moved.
+// MCP:set_hlod_layer_actors - Assign a UHLODLayer to a BATCH of loaded actors in the current editor world -- or clear it from them by passing hlod_layer_path="". WORLD PARTITION ONLY: on a non-WP world it fails with not_applicable=true and changes nothing. Idempotent per actor: one that already has that layer is not touched at all and comes back counted as unchanged, so the changed/unchanged/cleared split tells you exactly what really moved. Each changed actor's layer is read back; a path that does not load (not_found) or an actor that does not hold the layer afterwards (not_assigned) fails the call, the others staying assigned.
 //   @param hlod_layer_path - Full /Game path of the UHLODLayer asset. Pass empty string ("") to clear.
 //   @param actor_paths - JSON array of actor paths (long package paths or object paths) to assign.
-//   @returns { hlod_layer_path, world, is_world_partition, not_applicable, note?, requested: int, changed: int, unchanged: int, cleared: int, not_found: [paths], changed_actors: [{actor_path, old_hlod_layer, new_hlod_layer}] }
+//   @returns { hlod_layer_path, world, is_world_partition, not_applicable, note?, requested: int, changed: int, unchanged: int, cleared: int, not_found: [paths], not_assigned: [paths], changed_actors: [{actor_path, old_hlod_layer, new_hlod_layer}] }
 
 TSharedPtr<FJsonObject> HandleSetHLODLayerActors(const TSharedPtr<FJsonObject>& Params)
 {
@@ -622,7 +630,8 @@ TSharedPtr<FJsonObject> HandleSetHLODLayerActors(const TSharedPtr<FJsonObject>& 
     if (!World->IsPartitionedWorld())
     {
         BuildNonWorldPartitionResponse(Resp);
-        return mcp_common::MakeOkReply(Resp);
+        return mcp_common::MakeOutcomeReply(Resp, false, FString::Printf(
+            TEXT("set_hlod_layer_actors: the editor world '%s' is not World Partition; no actor was assigned"), *World->GetName()));
     }
 
     // Empty layer_path = clear operation; otherwise resolve the asset.
@@ -643,6 +652,8 @@ TSharedPtr<FJsonObject> HandleSetHLODLayerActors(const TSharedPtr<FJsonObject>& 
     int32 ClearedCount = 0;
     TArray<TSharedPtr<FJsonValue>> NotFoundArr;
     TArray<TSharedPtr<FJsonValue>> ChangedActorsArr;
+    // Actors whose HLOD layer reads back as something else after SetHLODLayer.
+    TArray<FString> NotHeld;
 
     for (const TSharedPtr<FJsonValue>& V : *ActorPathsArr)
     {
@@ -661,6 +672,7 @@ TSharedPtr<FJsonObject> HandleSetHLODLayerActors(const TSharedPtr<FJsonObject>& 
         const UHLODLayer* OldHLOD = Actor->GetHLODLayer();
         if (OldHLOD == TargetLayer)
         {
+            // Read: the actor already has the layer asked for.
             ++UnchangedCount;
             continue;
         }
@@ -670,15 +682,21 @@ TSharedPtr<FJsonObject> HandleSetHLODLayerActors(const TSharedPtr<FJsonObject>& 
         // AActor::SetHLODLayer is the canonical public API (Actor.h). On a WP world,
         // the next actor-desc refresh will mirror this into FWorldPartitionActorDesc::HLODLayer
         // (see WorldPartitionActorDesc.cpp where the desc re-reads from the actor).
-        Actor->SetHLODLayer(TargetLayer);
         Actor->Modify();
+        Actor->SetHLODLayer(TargetLayer);
+        const UHLODLayer* NewHLOD = Actor->GetHLODLayer();
+        if (NewHLOD != TargetLayer)
+        {
+            NotHeld.Add(Actor->GetPathName());
+            continue;
+        }
         ++ChangedCount;
         if (bIsClear) { ++ClearedCount; }
 
         TSharedPtr<FJsonObject> ChangedEntry = MakeShared<FJsonObject>();
         ChangedEntry->SetStringField(TEXT("actor_path"), Actor->GetPathName());
         ChangedEntry->SetStringField(TEXT("old_hlod_layer"), OldLayerStr);
-        ChangedEntry->SetStringField(TEXT("new_hlod_layer"), TargetLayer ? TargetLayer->GetPathName() : FString());
+        ChangedEntry->SetStringField(TEXT("new_hlod_layer"), NewHLOD ? NewHLOD->GetPathName() : FString());
         ChangedActorsArr.Add(MakeShared<FJsonValueObject>(ChangedEntry));
     }
 
@@ -688,7 +706,16 @@ TSharedPtr<FJsonObject> HandleSetHLODLayerActors(const TSharedPtr<FJsonObject>& 
     Resp->SetNumberField(TEXT("cleared"), ClearedCount);
     Resp->SetArrayField(TEXT("not_found"), NotFoundArr);
     Resp->SetArrayField(TEXT("changed_actors"), ChangedActorsArr);
-    return mcp_common::MakeOkReply(Resp);
+    TArray<TSharedPtr<FJsonValue>> NotHeldArr;
+    for (const FString& Path : NotHeld)
+    {
+        NotHeldArr.Add(MakeShared<FJsonValueString>(Path));
+    }
+    Resp->SetArrayField(TEXT("not_assigned"), NotHeldArr);
+    const bool bAllHeld = NotFoundArr.Num() == 0 && NotHeld.Num() == 0;
+    return mcp_common::MakeOutcomeReply(Resp, bAllHeld, bAllHeld ? FString() : FString::Printf(
+        TEXT("set_hlod_layer_actors: %d actor path(s) did not load (not_found) and %d actor(s) read back another HLOD layer after SetHLODLayer (not_assigned); the others were assigned"),
+        NotFoundArr.Num(), NotHeld.Num()));
 }
 
 const McpCommandFamilies::FRegistrar Registration =
