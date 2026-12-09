@@ -1444,7 +1444,7 @@ TSharedPtr<FJsonObject> HandleGetLightProperties(const TSharedPtr<FJsonObject>& 
     return UEAgentLightingImpl::DescribeLight(LightName, *Found.Actor, *Found.Light);
 }
 
-// MCP:set_light_properties - Set component-level properties of one light actor, found by object name (not Outliner label) in the first world context: attenuation and source radius/length, cone angles, temperature, indirect/volumetric intensity, translucency, RectLight source size, barn doors and texture, IES profile, light function, shadow bias, cast/volumetric shadows, contact shadows and inverse-squared falloff. Over set_properties it needs no component path, returns a note for a field that does not apply to the light's type, and on a Static-mobility light refuses, writing nothing, any field whose engine setter skips static lights (IES, light function, shadow bias, cast flags, falloff, RectLight source and barn doors). Only fields present change, as one undo step that dirties the level; nothing is saved; a no-op says changed false. Intensity: set_light_intensity; color: set_light_color. Read back with get_light_properties.
+// MCP:set_light_properties - Set component-level properties of one light actor, found by object name (not Outliner label) in the first world context: attenuation and source radius/length, cone angles, temperature, indirect/volumetric intensity, translucency, RectLight source size, barn doors and texture, IES profile, light function, shadow bias, cast/volumetric shadows, contact shadows and inverse-squared falloff. Over set_properties it needs no component path, returns a note for a field that does not apply to the light's type, and on a Static-mobility light refuses, writing nothing, any field whose engine setter skips static lights (IES, light function, shadow bias, cast flags, falloff, RectLight source and barn doors). Only fields present change, as one undo step that dirties the level; nothing is saved; a no-op says changed false. Every field written is read back into settings_applied: one the light does not hold afterwards, or an asset path that does not load, fails the call (the rest stay written). Intensity: set_light_intensity; color: set_light_color. Read back with get_light_properties.
 //   @retired set_properties - object_path="<light>.LightComponent", properties={"Intensity":..,"LightColor":{"R","G","B","A"} (0-255),"AttenuationRadius":..,"Temperature":..,"bUseTemperature":true,"IESTexture":"/Game/..."}
 //   @param light_name - Name of the light actor to modify.
 //   @param attenuation_radius - float, light reach — local lights only (Point/Spot/Rect).
@@ -1477,7 +1477,7 @@ TSharedPtr<FJsonObject> HandleGetLightProperties(const TSharedPtr<FJsonObject>& 
 //   @param barn_door_angle - float degrees, RectLight barn-door opening angle (Rect only).
 //   @param barn_door_length - float, RectLight barn-door length (Rect only).
 //   @param source_texture [string] - asset path to a UTexture for the RectLight surface; omit/empty leaves it unchanged (Rect only).
-//   @returns { light_name, light_subtype, settings_applied: {...}, notes: [string], applied_count, changed }
+//   @returns { light_name, light_subtype, settings_applied: {...}, notes: [string], applied_count, changed, success: bool, error?: string }
 TSharedPtr<FJsonObject> HandleSetLightProperties(const TSharedPtr<FJsonObject>& Params)
 {
     FString LightName;
@@ -1505,6 +1505,35 @@ TSharedPtr<FJsonObject> HandleSetLightProperties(const TSharedPtr<FJsonObject>& 
     TArray<TSharedPtr<FJsonValue>> Notes;
     double Num; bool B;
 
+    // Every field written is read back into settings_applied and compared with the request; one the light does not
+    // hold afterwards (a setter that refused or changed it, an asset that did not load) fails the call.
+    TArray<FString> Mismatches;
+    auto CheckFloat = [&Applied, &Mismatches](const TCHAR* Key, float Held, double Wanted)
+    {
+        Applied->SetNumberField(Key, Held);
+        const float WantedF = static_cast<float>(Wanted);
+        if (!FMath::IsNearlyEqual(Held, WantedF, 1.0e-4f * FMath::Max(1.0f, FMath::Abs(WantedF))))
+        {
+            Mismatches.Add(FString::Printf(TEXT("%s holds %g, not %g"), Key, Held, Wanted));
+        }
+    };
+    auto CheckBool = [&Applied, &Mismatches](const TCHAR* Key, bool bHeld, bool bWanted)
+    {
+        Applied->SetBoolField(Key, bHeld);
+        if (bHeld != bWanted)
+        {
+            Mismatches.Add(FString::Printf(TEXT("%s holds %s"), Key, bHeld ? TEXT("true") : TEXT("false")));
+        }
+    };
+    auto CheckAsset = [&Applied, &Mismatches](const TCHAR* Key, const UObject* Held, const UObject* Wanted)
+    {
+        Applied->SetStringField(Key, UEAgentLightingImpl::AssetPathOrEmpty(Held));
+        if (Held != Wanted)
+        {
+            Mismatches.Add(FString::Printf(TEXT("%s holds '%s'"), Key, *UEAgentLightingImpl::AssetPathOrEmpty(Held)));
+        }
+    };
+
     // Modify() before the first write makes the call one undo step; Finish() below gives the step and the dirty
     // flag back when nothing changed.
     UEAgentLightingImpl::FLightEdit Edit(*LightComponent);
@@ -1516,11 +1545,11 @@ TSharedPtr<FJsonObject> HandleSetLightProperties(const TSharedPtr<FJsonObject>& 
     // change is visible and read-back-verifiable.
 
     // Base ULightComponent / ULightComponentBase fields (every light type).
-    if (Params->TryGetNumberField(TEXT("temperature"), Num)) { LightComponent->Temperature = static_cast<float>(Num); Applied->SetNumberField(TEXT("temperature"), LightComponent->Temperature); }
-    if (Params->TryGetBoolField(TEXT("use_temperature"), B)) { LightComponent->bUseTemperature = B ? 1 : 0; Applied->SetBoolField(TEXT("use_temperature"), LightComponent->bUseTemperature != 0); }
-    if (Params->TryGetNumberField(TEXT("indirect_lighting_intensity"), Num)) { LightComponent->IndirectLightingIntensity = static_cast<float>(Num); Applied->SetNumberField(TEXT("indirect_lighting_intensity"), LightComponent->IndirectLightingIntensity); }
-    if (Params->TryGetNumberField(TEXT("volumetric_scattering_intensity"), Num)) { LightComponent->VolumetricScatteringIntensity = static_cast<float>(Num); Applied->SetNumberField(TEXT("volumetric_scattering_intensity"), LightComponent->VolumetricScatteringIntensity); }
-    if (Params->TryGetBoolField(TEXT("affect_translucent_lighting"), B)) { LightComponent->bAffectTranslucentLighting = B ? 1 : 0; Applied->SetBoolField(TEXT("affect_translucent_lighting"), LightComponent->bAffectTranslucentLighting != 0); }
+    if (Params->TryGetNumberField(TEXT("temperature"), Num)) { LightComponent->Temperature = static_cast<float>(Num); CheckFloat(TEXT("temperature"), LightComponent->Temperature, Num); }
+    if (Params->TryGetBoolField(TEXT("use_temperature"), B)) { LightComponent->bUseTemperature = B ? 1 : 0; CheckBool(TEXT("use_temperature"), LightComponent->bUseTemperature != 0, B); }
+    if (Params->TryGetNumberField(TEXT("indirect_lighting_intensity"), Num)) { LightComponent->IndirectLightingIntensity = static_cast<float>(Num); CheckFloat(TEXT("indirect_lighting_intensity"), LightComponent->IndirectLightingIntensity, Num); }
+    if (Params->TryGetNumberField(TEXT("volumetric_scattering_intensity"), Num)) { LightComponent->VolumetricScatteringIntensity = static_cast<float>(Num); CheckFloat(TEXT("volumetric_scattering_intensity"), LightComponent->VolumetricScatteringIntensity, Num); }
+    if (Params->TryGetBoolField(TEXT("affect_translucent_lighting"), B)) { LightComponent->bAffectTranslucentLighting = B ? 1 : 0; CheckBool(TEXT("affect_translucent_lighting"), LightComponent->bAffectTranslucentLighting != 0, B); }
 
     // Base ULightComponent / ULightComponentBase fields (every light type).
     // These setters guard internally (if (... && X != NewValue)), so re-applying is a true no-op.
@@ -1531,12 +1560,12 @@ TSharedPtr<FJsonObject> HandleSetLightProperties(const TSharedPtr<FJsonObject>& 
         UObject* IES = LoadOptionalAssetParam(Params, TEXT("ies_texture"), UTextureLightProfile::StaticClass(), bHad);
         if (bHad)
         {
-            if (IES) { LightComponent->SetIESTexture(Cast<UTextureLightProfile>(IES)); Applied->SetStringField(TEXT("ies_texture"), UEAgentLightingImpl::AssetPathOrEmpty(LightComponent->IESTexture.Get())); }
-            else { Notes.Add(MakeShared<FJsonValueString>(TEXT("ies_texture: asset could not be loaded as UTextureLightProfile (left unchanged)"))); }
+            if (IES) { LightComponent->SetIESTexture(Cast<UTextureLightProfile>(IES)); CheckAsset(TEXT("ies_texture"), LightComponent->IESTexture.Get(), IES); }
+            else { Notes.Add(MakeShared<FJsonValueString>(TEXT("ies_texture: asset could not be loaded as UTextureLightProfile (left unchanged)"))); Mismatches.Add(TEXT("ies_texture did not load")); }
         }
     }
-    if (Params->TryGetBoolField(TEXT("use_ies_brightness"), B)) { LightComponent->SetUseIESBrightness(B); Applied->SetBoolField(TEXT("use_ies_brightness"), LightComponent->bUseIESBrightness != 0); }
-    if (Params->TryGetNumberField(TEXT("ies_brightness_scale"), Num)) { LightComponent->SetIESBrightnessScale(static_cast<float>(Num)); Applied->SetNumberField(TEXT("ies_brightness_scale"), LightComponent->IESBrightnessScale); }
+    if (Params->TryGetBoolField(TEXT("use_ies_brightness"), B)) { LightComponent->SetUseIESBrightness(B); CheckBool(TEXT("use_ies_brightness"), LightComponent->bUseIESBrightness != 0, B); }
+    if (Params->TryGetNumberField(TEXT("ies_brightness_scale"), Num)) { LightComponent->SetIESBrightnessScale(static_cast<float>(Num)); CheckFloat(TEXT("ies_brightness_scale"), LightComponent->IESBrightnessScale, Num); }
 
     // Light function.
     {
@@ -1544,8 +1573,8 @@ TSharedPtr<FJsonObject> HandleSetLightProperties(const TSharedPtr<FJsonObject>& 
         UObject* Mat = LoadOptionalAssetParam(Params, TEXT("light_function_material"), UMaterialInterface::StaticClass(), bHad);
         if (bHad)
         {
-            if (Mat) { LightComponent->SetLightFunctionMaterial(Cast<UMaterialInterface>(Mat)); Applied->SetStringField(TEXT("light_function_material"), UEAgentLightingImpl::AssetPathOrEmpty(LightComponent->LightFunctionMaterial.Get())); }
-            else { Notes.Add(MakeShared<FJsonValueString>(TEXT("light_function_material: asset could not be loaded as UMaterialInterface (left unchanged)"))); }
+            if (Mat) { LightComponent->SetLightFunctionMaterial(Cast<UMaterialInterface>(Mat)); CheckAsset(TEXT("light_function_material"), LightComponent->LightFunctionMaterial.Get(), Mat); }
+            else { Notes.Add(MakeShared<FJsonValueString>(TEXT("light_function_material: asset could not be loaded as UMaterialInterface (left unchanged)"))); Mismatches.Add(TEXT("light_function_material did not load")); }
         }
     }
     {
@@ -1555,15 +1584,19 @@ TSharedPtr<FJsonObject> HandleSetLightProperties(const TSharedPtr<FJsonObject>& 
             FVector NewScale((*ScaleArr)[0]->AsNumber(), (*ScaleArr)[1]->AsNumber(), (*ScaleArr)[2]->AsNumber());
             LightComponent->SetLightFunctionScale(NewScale);
             Applied->SetObjectField(TEXT("light_function_scale"), mcp_common::VectorToJsonObject(LightComponent->LightFunctionScale));
+            if (!LightComponent->LightFunctionScale.Equals(NewScale, KINDA_SMALL_NUMBER))
+            {
+                Mismatches.Add(FString::Printf(TEXT("light_function_scale holds %s"), *LightComponent->LightFunctionScale.ToString()));
+            }
         }
     }
-    if (Params->TryGetNumberField(TEXT("light_function_fade_distance"), Num)) { LightComponent->SetLightFunctionFadeDistance(static_cast<float>(Num)); Applied->SetNumberField(TEXT("light_function_fade_distance"), LightComponent->LightFunctionFadeDistance); }
-    if (Params->TryGetNumberField(TEXT("light_function_disabled_brightness"), Num)) { LightComponent->SetLightFunctionDisabledBrightness(static_cast<float>(Num)); Applied->SetNumberField(TEXT("light_function_disabled_brightness"), LightComponent->DisabledBrightness); }
+    if (Params->TryGetNumberField(TEXT("light_function_fade_distance"), Num)) { LightComponent->SetLightFunctionFadeDistance(static_cast<float>(Num)); CheckFloat(TEXT("light_function_fade_distance"), LightComponent->LightFunctionFadeDistance, Num); }
+    if (Params->TryGetNumberField(TEXT("light_function_disabled_brightness"), Num)) { LightComponent->SetLightFunctionDisabledBrightness(static_cast<float>(Num)); CheckFloat(TEXT("light_function_disabled_brightness"), LightComponent->DisabledBrightness, Num); }
 
     // Shadow.
-    if (Params->TryGetNumberField(TEXT("shadow_bias"), Num)) { LightComponent->SetShadowBias(static_cast<float>(Num)); Applied->SetNumberField(TEXT("shadow_bias"), LightComponent->ShadowBias); }
-    if (Params->TryGetBoolField(TEXT("cast_shadows"), B)) { LightComponent->SetCastShadows(B); Applied->SetBoolField(TEXT("cast_shadows"), LightComponent->CastShadows != 0); }
-    if (Params->TryGetBoolField(TEXT("cast_volumetric_shadow"), B)) { LightComponent->SetCastVolumetricShadow(B); Applied->SetBoolField(TEXT("cast_volumetric_shadow"), LightComponent->bCastVolumetricShadow != 0); }
+    if (Params->TryGetNumberField(TEXT("shadow_bias"), Num)) { LightComponent->SetShadowBias(static_cast<float>(Num)); CheckFloat(TEXT("shadow_bias"), LightComponent->ShadowBias, Num); }
+    if (Params->TryGetBoolField(TEXT("cast_shadows"), B)) { LightComponent->SetCastShadows(B); CheckBool(TEXT("cast_shadows"), LightComponent->CastShadows != 0, B); }
+    if (Params->TryGetBoolField(TEXT("cast_volumetric_shadow"), B)) { LightComponent->SetCastVolumetricShadow(B); CheckBool(TEXT("cast_volumetric_shadow"), LightComponent->bCastVolumetricShadow != 0, B); }
 
     // Contact shadow — NO setter on these two members; guard idempotency by hand (read current,
     // skip write + MarkRenderStateDirty if unchanged).
@@ -1575,7 +1608,7 @@ TSharedPtr<FJsonObject> HandleSetLightProperties(const TSharedPtr<FJsonObject>& 
             LightComponent->ContactShadowLength = NewLen;
             LightComponent->MarkRenderStateDirty();
         }
-        Applied->SetNumberField(TEXT("contact_shadow_length"), LightComponent->ContactShadowLength);
+        CheckFloat(TEXT("contact_shadow_length"), LightComponent->ContactShadowLength, Num);
     }
     if (Params->TryGetBoolField(TEXT("contact_shadow_length_in_ws"), B))
     {
@@ -1586,9 +1619,9 @@ TSharedPtr<FJsonObject> HandleSetLightProperties(const TSharedPtr<FJsonObject>& 
             LightComponent->MarkRenderStateDirty();
         }
 #if UE_VERSION_OLDER_THAN(5, 8, 0)
-        Applied->SetBoolField(TEXT("contact_shadow_length_in_ws"), LightComponent->ContactShadowLengthInWS != 0);
+        CheckBool(TEXT("contact_shadow_length_in_ws"), LightComponent->ContactShadowLengthInWS != 0, B);
 #else
-        Applied->SetBoolField(TEXT("contact_shadow_length_in_ws"), LightComponent->GetContactShadowLengthInWS());
+        CheckBool(TEXT("contact_shadow_length_in_ws"), LightComponent->GetContactShadowLengthInWS(), B);
 #endif
     }
 
@@ -1600,68 +1633,68 @@ TSharedPtr<FJsonObject> HandleSetLightProperties(const TSharedPtr<FJsonObject>& 
     // ULocalLightComponent (Point/Spot/Rect).
     if (Params->HasField(TEXT("attenuation_radius")))
     {
-        if (Local) { Params->TryGetNumberField(TEXT("attenuation_radius"), Num); Local->AttenuationRadius = static_cast<float>(Num); Applied->SetNumberField(TEXT("attenuation_radius"), Local->AttenuationRadius); }
+        if (Local) { Params->TryGetNumberField(TEXT("attenuation_radius"), Num); Local->AttenuationRadius = static_cast<float>(Num); CheckFloat(TEXT("attenuation_radius"), Local->AttenuationRadius, Num); }
         else { Notes.Add(MakeShared<FJsonValueString>(TEXT("attenuation_radius: only applies to local lights (Point/Spot/Rect)"))); }
     }
     // UPointLightComponent (Point/Spot).
     if (Params->HasField(TEXT("source_radius")))
     {
-        if (Point) { Params->TryGetNumberField(TEXT("source_radius"), Num); Point->SourceRadius = static_cast<float>(Num); Applied->SetNumberField(TEXT("source_radius"), Point->SourceRadius); }
+        if (Point) { Params->TryGetNumberField(TEXT("source_radius"), Num); Point->SourceRadius = static_cast<float>(Num); CheckFloat(TEXT("source_radius"), Point->SourceRadius, Num); }
         else { Notes.Add(MakeShared<FJsonValueString>(TEXT("source_radius: only applies to Point/Spot lights"))); }
     }
     if (Params->HasField(TEXT("soft_source_radius")))
     {
-        if (Point) { Params->TryGetNumberField(TEXT("soft_source_radius"), Num); Point->SoftSourceRadius = static_cast<float>(Num); Applied->SetNumberField(TEXT("soft_source_radius"), Point->SoftSourceRadius); }
+        if (Point) { Params->TryGetNumberField(TEXT("soft_source_radius"), Num); Point->SoftSourceRadius = static_cast<float>(Num); CheckFloat(TEXT("soft_source_radius"), Point->SoftSourceRadius, Num); }
         else { Notes.Add(MakeShared<FJsonValueString>(TEXT("soft_source_radius: only applies to Point/Spot lights"))); }
     }
     if (Params->HasField(TEXT("source_length")))
     {
-        if (Point) { Params->TryGetNumberField(TEXT("source_length"), Num); Point->SourceLength = static_cast<float>(Num); Applied->SetNumberField(TEXT("source_length"), Point->SourceLength); }
+        if (Point) { Params->TryGetNumberField(TEXT("source_length"), Num); Point->SourceLength = static_cast<float>(Num); CheckFloat(TEXT("source_length"), Point->SourceLength, Num); }
         else { Notes.Add(MakeShared<FJsonValueString>(TEXT("source_length: only applies to Point/Spot lights"))); }
     }
     // USpotLightComponent (Spot only).
     if (Params->HasField(TEXT("inner_cone_angle")))
     {
-        if (Spot) { Params->TryGetNumberField(TEXT("inner_cone_angle"), Num); Spot->InnerConeAngle = static_cast<float>(Num); Applied->SetNumberField(TEXT("inner_cone_angle"), Spot->InnerConeAngle); }
+        if (Spot) { Params->TryGetNumberField(TEXT("inner_cone_angle"), Num); Spot->InnerConeAngle = static_cast<float>(Num); CheckFloat(TEXT("inner_cone_angle"), Spot->InnerConeAngle, Num); }
         else { Notes.Add(MakeShared<FJsonValueString>(TEXT("inner_cone_angle: only applies to Spot lights"))); }
     }
     if (Params->HasField(TEXT("outer_cone_angle")))
     {
-        if (Spot) { Params->TryGetNumberField(TEXT("outer_cone_angle"), Num); Spot->OuterConeAngle = static_cast<float>(Num); Applied->SetNumberField(TEXT("outer_cone_angle"), Spot->OuterConeAngle); }
+        if (Spot) { Params->TryGetNumberField(TEXT("outer_cone_angle"), Num); Spot->OuterConeAngle = static_cast<float>(Num); CheckFloat(TEXT("outer_cone_angle"), Spot->OuterConeAngle, Num); }
         else { Notes.Add(MakeShared<FJsonValueString>(TEXT("outer_cone_angle: only applies to Spot lights"))); }
     }
 
     // UPointLightComponent (Point/Spot) inverse-squared falloff. These setters guard internally.
     if (Params->HasField(TEXT("use_inverse_squared_falloff")))
     {
-        if (Point) { Params->TryGetBoolField(TEXT("use_inverse_squared_falloff"), B); Point->SetUseInverseSquaredFalloff(B); Applied->SetBoolField(TEXT("use_inverse_squared_falloff"), Point->bUseInverseSquaredFalloff != 0); }
+        if (Point) { Params->TryGetBoolField(TEXT("use_inverse_squared_falloff"), B); Point->SetUseInverseSquaredFalloff(B); CheckBool(TEXT("use_inverse_squared_falloff"), Point->bUseInverseSquaredFalloff != 0, B); }
         else { Notes.Add(MakeShared<FJsonValueString>(TEXT("use_inverse_squared_falloff: only applies to Point/Spot lights"))); }
     }
     if (Params->HasField(TEXT("falloff_exponent")))
     {
-        if (Point) { Params->TryGetNumberField(TEXT("falloff_exponent"), Num); Point->SetLightFalloffExponent(static_cast<float>(Num)); Applied->SetNumberField(TEXT("falloff_exponent"), Point->LightFalloffExponent); }
+        if (Point) { Params->TryGetNumberField(TEXT("falloff_exponent"), Num); Point->SetLightFalloffExponent(static_cast<float>(Num)); CheckFloat(TEXT("falloff_exponent"), Point->LightFalloffExponent, Num); }
         else { Notes.Add(MakeShared<FJsonValueString>(TEXT("falloff_exponent: only applies to Point/Spot lights"))); }
     }
 
     // URectLightComponent (Rect only). All five guard internally.
     if (Params->HasField(TEXT("source_width")))
     {
-        if (Rect) { Params->TryGetNumberField(TEXT("source_width"), Num); Rect->SetSourceWidth(static_cast<float>(Num)); Applied->SetNumberField(TEXT("source_width"), Rect->SourceWidth); }
+        if (Rect) { Params->TryGetNumberField(TEXT("source_width"), Num); Rect->SetSourceWidth(static_cast<float>(Num)); CheckFloat(TEXT("source_width"), Rect->SourceWidth, Num); }
         else { Notes.Add(MakeShared<FJsonValueString>(TEXT("source_width: only applies to RectLight"))); }
     }
     if (Params->HasField(TEXT("source_height")))
     {
-        if (Rect) { Params->TryGetNumberField(TEXT("source_height"), Num); Rect->SetSourceHeight(static_cast<float>(Num)); Applied->SetNumberField(TEXT("source_height"), Rect->SourceHeight); }
+        if (Rect) { Params->TryGetNumberField(TEXT("source_height"), Num); Rect->SetSourceHeight(static_cast<float>(Num)); CheckFloat(TEXT("source_height"), Rect->SourceHeight, Num); }
         else { Notes.Add(MakeShared<FJsonValueString>(TEXT("source_height: only applies to RectLight"))); }
     }
     if (Params->HasField(TEXT("barn_door_angle")))
     {
-        if (Rect) { Params->TryGetNumberField(TEXT("barn_door_angle"), Num); Rect->SetBarnDoorAngle(static_cast<float>(Num)); Applied->SetNumberField(TEXT("barn_door_angle"), Rect->BarnDoorAngle); }
+        if (Rect) { Params->TryGetNumberField(TEXT("barn_door_angle"), Num); Rect->SetBarnDoorAngle(static_cast<float>(Num)); CheckFloat(TEXT("barn_door_angle"), Rect->BarnDoorAngle, Num); }
         else { Notes.Add(MakeShared<FJsonValueString>(TEXT("barn_door_angle: only applies to RectLight"))); }
     }
     if (Params->HasField(TEXT("barn_door_length")))
     {
-        if (Rect) { Params->TryGetNumberField(TEXT("barn_door_length"), Num); Rect->SetBarnDoorLength(static_cast<float>(Num)); Applied->SetNumberField(TEXT("barn_door_length"), Rect->BarnDoorLength); }
+        if (Rect) { Params->TryGetNumberField(TEXT("barn_door_length"), Num); Rect->SetBarnDoorLength(static_cast<float>(Num)); CheckFloat(TEXT("barn_door_length"), Rect->BarnDoorLength, Num); }
         else { Notes.Add(MakeShared<FJsonValueString>(TEXT("barn_door_length: only applies to RectLight"))); }
     }
     if (Params->HasField(TEXT("source_texture")))
@@ -1670,8 +1703,8 @@ TSharedPtr<FJsonObject> HandleSetLightProperties(const TSharedPtr<FJsonObject>& 
         {
             bool bHad = false;
             UObject* Tex = LoadOptionalAssetParam(Params, TEXT("source_texture"), UTexture::StaticClass(), bHad);
-            if (Tex) { Rect->SetSourceTexture(Cast<UTexture>(Tex)); Applied->SetStringField(TEXT("source_texture"), UEAgentLightingImpl::AssetPathOrEmpty(Rect->SourceTexture.Get())); }
-            else { Notes.Add(MakeShared<FJsonValueString>(TEXT("source_texture: asset could not be loaded as UTexture (left unchanged)"))); }
+            if (Tex) { Rect->SetSourceTexture(Cast<UTexture>(Tex)); CheckAsset(TEXT("source_texture"), Rect->SourceTexture.Get(), Tex); }
+            else { Notes.Add(MakeShared<FJsonValueString>(TEXT("source_texture: asset could not be loaded as UTexture (left unchanged)"))); Mismatches.Add(TEXT("source_texture did not load")); }
         }
         else { Notes.Add(MakeShared<FJsonValueString>(TEXT("source_texture: only applies to RectLight"))); }
     }
@@ -1693,6 +1726,15 @@ TSharedPtr<FJsonObject> HandleSetLightProperties(const TSharedPtr<FJsonObject>& 
     ResultObj->SetArrayField(TEXT("notes"), Notes);
     ResultObj->SetNumberField(TEXT("applied_count"), Applied->Values.Num());
     ResultObj->SetBoolField(TEXT("changed"), bChanged);
+    // A flat payload: its own success and error are the verdict of the read-back above.
+    const bool bHeld = Mismatches.Num() == 0;
+    ResultObj->SetBoolField(TEXT("success"), bHeld);
+    if (!bHeld)
+    {
+        ResultObj->SetStringField(TEXT("error"), FString::Printf(
+            TEXT("set_light_properties: read back after the write, %s; settings_applied carries what the light holds"),
+            *FString::Join(Mismatches, TEXT("; "))));
+    }
     return ResultObj;
 }
 

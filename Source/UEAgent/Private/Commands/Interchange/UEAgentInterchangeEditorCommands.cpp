@@ -207,9 +207,9 @@ TSharedPtr<FJsonObject> HandleInterchangeCanResetWorld(const TSharedPtr<FJsonObj
 }
 
 // ---------------------------------------------------------------------------
-// MCP:reset_interchange_actors - Run an Interchange reset (UInterchangeEditorScriptLibrary::ResetActors) on the editor-world actors listed by object path or persistent-level object name; the library skips actors that fail CanResetActor, and the reply does not say which were reset. Returns count, resolved and unresolved_paths. Check first with can_reset_interchange_actor.
+// MCP:reset_interchange_actors - Run an Interchange reset (UInterchangeEditorScriptLibrary::ResetActors) on the editor-world actors listed by object path or persistent-level object name. CanResetActor is read for each one first: those that pass are reset and listed in reset_actors, the others in not_resettable. The call fails when any actor asked for is unresolved or not resettable (the resettable ones are still reset). ResetActors returns nothing, so what it changed is not verifiable. Check first with can_reset_interchange_actor.
 //   @param actor_paths [array!] - Actors to reset, each a full object path (e.g. "/Game/Maps/MyMap.MyMap:PersistentLevel.ActorName_0") or an object name in the persistent level; labels are not matched, and empty or unknown entries land in unresolved_paths.
-//   @returns { count: number, resolved: number, unresolved_paths: [string], note: string }
+//   @returns { count: number, resolved: number, unresolved_paths: [string], reset_actors: [string], not_resettable: [string], cvar_enabled: bool, note: string }
 TSharedPtr<FJsonObject> HandleInterchangeResetActors(const TSharedPtr<FJsonObject>& Params)
 {
     const TArray<TSharedPtr<FJsonValue>>* ActorPathsArr = nullptr;
@@ -246,20 +246,48 @@ TSharedPtr<FJsonObject> HandleInterchangeResetActors(const TSharedPtr<FJsonObjec
         }
     }
 
-    // The library silently filters by CanResetActor (no-op for actors
-    // that don't qualify, see InterchangeEditorScriptLibrary.cpp).
-    // We don't pre-filter — we pass everything we resolved and let the
-    // library do the work, which is the most honest "this is what I asked
-    // for, library decided" contract. Idempotent.
-    UInterchangeEditorScriptLibrary::ResetActors(Actors);
+    // The library silently skips actors that fail CanResetActor (the CVar is off, or no Interchange
+    // asset user data), so the same check is read here first: only the actors that pass it are handed
+    // to ResetActors, and the others are named in not_resettable instead of vanishing.
+    TArray<AActor*> Resettable;
+    TArray<FString> ResetNames;
+    TArray<FString> NotResettable;
+    for (AActor* Actor : Actors)
+    {
+        if (UInterchangeEditorScriptLibrary::CanResetActor(Actor))
+        {
+            Resettable.Add(Actor);
+            ResetNames.Add(Actor->GetPathName());
+        }
+        else
+        {
+            NotResettable.Add(Actor->GetPathName());
+        }
+    }
+    if (Resettable.Num() > 0)
+    {
+        UInterchangeEditorScriptLibrary::ResetActors(Resettable);
+    }
 
     TSharedPtr<FJsonObject> Data = MakeShared<FJsonObject>();
     Data->SetNumberField(TEXT("count"), ActorPathsArr->Num());
     Data->SetNumberField(TEXT("resolved"), Actors.Num());
     Data->SetArrayField(TEXT("unresolved_paths"), UnresolvedArr);
+    Data->SetArrayField(TEXT("reset_actors"), mcp_common::StringsToJson(ResetNames));
+    Data->SetArrayField(TEXT("not_resettable"), mcp_common::StringsToJson(NotResettable));
+    Data->SetBoolField(TEXT("cvar_enabled"), IsInterchangeResetCVarEnabled());
     Data->SetStringField(TEXT("note"),
-        TEXT("ResetActors filters internally via CanResetActor; non-resettable actors are silent no-ops"));
-    return mcp_common::MakeOkReply(Data);
+        TEXT("Only actors that passed CanResetActor were handed to ResetActors; it returns nothing, so what it changed is not reported"));
+
+    // Every actor asked for must have been resolved and handed to the reset; an empty list asks for nothing.
+    const bool bAllReset = UnresolvedArr.Num() == 0 && NotResettable.Num() == 0;
+    return mcp_common::MakeVerifiedReply(Data, bAllReset,
+        bAllReset ? EMcpVerification::NotVerifiable : EMcpVerification::Failed,
+        TEXT("UInterchangeEditorScriptLibrary::CanResetActor before the call"),
+        TEXT("ResetActors returns nothing and the reset state of an actor is not readable afterwards; the gate it applies is read instead"),
+        bAllReset ? FString() : FString::Printf(
+            TEXT("reset_interchange_actors: %d of %d actor(s) were not reset (unresolved_paths, not_resettable); can_reset_interchange_actor says why"),
+            UnresolvedArr.Num() + NotResettable.Num(), ActorPathsArr->Num()));
 }
 
 // ---------------------------------------------------------------------------

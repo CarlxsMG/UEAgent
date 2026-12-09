@@ -282,6 +282,7 @@ namespace UEAgentInputCommandsImpl
         const TSharedPtr<FJsonObject>& Reply, const TCHAR* Command)
     {
         const int32 Existing = FindMappingIndex(Context, Action, Key);
+        // Read: the context already maps Key to Action, the state asked for, so nothing is written or saved.
         if (Existing != INDEX_NONE)
         {
             Reply->SetNumberField(TEXT("index"), Existing);
@@ -1846,7 +1847,7 @@ TSharedPtr<FJsonObject> HandleUnregisterInputKeyMapping(const TSharedPtr<FJsonOb
         TEXT("unregister_input_key_mapping: the engine refused to reset the mapping (%s)."), *FailureReason.ToStringSimple()));
 }
 
-// MCP:trigger_input_action - Inject a value for an Enhanced Input action into a local player's UEnhancedInputLocalPlayerSubsystem in a running PIE or game session, so the real bound handlers run with the action's own modifiers and triggers (headless key injection never reaches Enhanced Input). dispatched true does not prove a handler fired: compare get_input_action_state before and after.
+// MCP:trigger_input_action - Inject a value for an Enhanced Input action into a local player's UEnhancedInputLocalPlayerSubsystem in a running PIE or game session, so the real bound handlers run with the action's own modifiers and triggers (headless key injection never reaches Enhanced Input). dispatched true does not prove a handler fired (verification not_verifiable): compare get_input_action_state before and after. A PlayerController without a UEnhancedPlayerInput, which would drop the value, fails the call with dispatched false.
 //   @param action - Full object path of a UInputAction, or its short asset name (required).
 //   @param value_json - The value to inject, coerced to the action's ValueType: bool (Boolean), number (Axis1D), or a [x,y]/[x,y,z] array or {x,y,z} object (Axis2D/Axis3D). If omitted, Boolean actions default to true (pressed) and axis actions default to zero.
 //   @param player_index - Local player index used to resolve the PlayerController (default 0).
@@ -1944,11 +1945,18 @@ TSharedPtr<FJsonObject> HandleTriggerInputAction(const TSharedPtr<FJsonObject>& 
     // match the type, so a bool/Axis1D action ignores Y/Z automatically.
     const FInputActionValue InjectedValue(ValueType, RawVec);
 
+    // The subsystem queues an injection on the controller's UEnhancedPlayerInput and silently drops it when there is
+    // none, so that is what decides whether the value was dispatched at all.
+    const bool bDispatched = Cast<UEnhancedPlayerInput>(PC->PlayerInput) != nullptr;
+
     // Empty modifier/trigger arrays: the action's own asset-level modifiers and
     // triggers are still applied by the injection pipeline.
-    const TArray<UInputModifier*> NoModifiers;
-    const TArray<UInputTrigger*> NoTriggers;
-    Subsystem->InjectInputForAction(Action, InjectedValue, NoModifiers, NoTriggers);
+    if (bDispatched)
+    {
+        const TArray<UInputModifier*> NoModifiers;
+        const TArray<UInputTrigger*> NoTriggers;
+        Subsystem->InjectInputForAction(Action, InjectedValue, NoModifiers, NoTriggers);
+    }
 
     // Optional sustained hold: a single injection is one value sample, so a movement axis won't
     // move the pawn. When hold_seconds > 0, re-inject the same value every tick against the LIVE
@@ -1956,7 +1964,7 @@ TSharedPtr<FJsonObject> HandleTriggerInputAction(const TSharedPtr<FJsonObject>& 
     // by weak pointers each tick so a mid-hold PIE stop just unregisters the ticker safely.
     double HoldSeconds = 0.0;
     Params->TryGetNumberField(TEXT("hold_seconds"), HoldSeconds);
-    if (HoldSeconds > 0.0)
+    if (bDispatched && HoldSeconds > 0.0)
     {
         TWeakObjectPtr<ULocalPlayer> WeakLP(LP);
         TWeakObjectPtr<UInputAction> WeakAction(Action);
@@ -1994,7 +2002,7 @@ TSharedPtr<FJsonObject> HandleTriggerInputAction(const TSharedPtr<FJsonObject>& 
     TArray<TSharedPtr<FJsonValue>> ValueArr = mcp_common::VectorToJsonArray(RawVec);
 
     TSharedPtr<FJsonObject> Result = MakeShared<FJsonObject>();
-    Result->SetBoolField(TEXT("dispatched"), true);
+    Result->SetBoolField(TEXT("dispatched"), bDispatched);
     Result->SetStringField(TEXT("action_path"), Action->GetPathName());
     Result->SetStringField(TEXT("value_type"), Impl::ValueTypeLabel(ValueType, TEXT("Boolean")));
     Result->SetArrayField(TEXT("injected_value"), ValueArr);
@@ -2005,10 +2013,19 @@ TSharedPtr<FJsonObject> HandleTriggerInputAction(const TSharedPtr<FJsonObject>& 
     Result->SetStringField(TEXT("world"), WorldSelector);
     mcp_common::AddWorldEvidence(Result, PC ? PC->GetWorld() : ResolvedWorld);
     Result->SetStringField(TEXT("note"),
-        HoldSeconds > 0.0
+        !bDispatched
+        ? TEXT("Nothing was injected: the PlayerController has no UEnhancedPlayerInput to queue the value on.")
+        : HoldSeconds > 0.0
         ? TEXT("Injected via UEnhancedInputLocalPlayerSubsystem::InjectInputForAction, then SUSTAINED: the value is re-injected every tick for hold_seconds against the live PIE subsystem, then a zero value is injected to release. Fire-and-forget -- the command returned immediately and the hold runs across the next hold_seconds of PIE (a mid-hold PIE stop unregisters the ticker safely).")
         : TEXT("Injected via UEnhancedInputLocalPlayerSubsystem::InjectInputForAction. This runs the action's modifiers/triggers and fires the real bound handlers on the next input processing tick. Injection only affects an active PIE/game session; a single call delivers one value sample (for a movement axis or a Hold/press-and-release, pass hold_seconds to sustain the value across ticks, then it auto-releases)."));
-    return mcp_common::MakeOkReply(Result);
+    // The value is only queued here: the handlers run on a later input tick, which this call does not wait for.
+    return mcp_common::MakeVerifiedReply(Result, bDispatched,
+        bDispatched ? mcp_common::EMcpVerification::NotVerifiable : mcp_common::EMcpVerification::Failed,
+        TEXT("UEnhancedPlayerInput present on the PlayerController (InjectInputForAction queues on it)"),
+        TEXT("trigger_input_action: the dispatch is measured; whether a handler fired is not -- compare get_input_action_state before and after."),
+        bDispatched ? FString() : FString::Printf(
+            TEXT("trigger_input_action: PlayerController '%s' has no UEnhancedPlayerInput, so InjectInputForAction would drop the value; nothing was injected"),
+            *PC->GetName()));
 }
 
 // get_input_action_state
