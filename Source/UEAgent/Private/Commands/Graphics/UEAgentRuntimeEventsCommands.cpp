@@ -263,65 +263,70 @@ TSharedPtr<FJsonObject> HandleSubscribeToDelegate(const TSharedPtr<FJsonObject>&
     const FString ResolvedDelegate = Property->GetName();
     const FString Key = MakeSubscriptionKey(ResolvedPath, ResolvedDelegate);
     void* PropertyValuePtr = Property->ContainerPtrToValuePtr<void>(Object);
+    int64 SubscriptionId = 0;
+    bool bAlreadyExisted = false;
     if (const int64* ExistingId = GKeyToSubscriptionId.Find(Key))
     {
         FMcpDelegateSubscription* Existing = GSubscriptions.Find(*ExistingId);
         // Already existing means the registry holds it for this object AND the delegate, read now, still calls its
         // observer (something may have cleared the delegate since).
         const FMulticastScriptDelegate* Current = Property->GetMulticastDelegate(PropertyValuePtr);
-        if (Existing && Existing->TargetObject.IsValid() && Existing->TargetObject.Get() == Object
-            && Current && Current->Contains(Existing->BoundDelegate))
+        bAlreadyExisted = Existing && Existing->TargetObject.IsValid() && Existing->TargetObject.Get() == Object
+            && Current && Current->Contains(Existing->BoundDelegate);
+        if (bAlreadyExisted)
         {
-            TSharedPtr<FJsonObject> Out = MakeShared<FJsonObject>();
-            Out->SetNumberField(TEXT("subscription_id"), static_cast<double>(*ExistingId));
-            Out->SetStringField(TEXT("signature"), Signature ? Signature->GetName() : FString());
-            Out->SetStringField(TEXT("object_path"), ResolvedPath);
-            Out->SetStringField(TEXT("delegate_name"), ResolvedDelegate);
-            Out->SetBoolField(TEXT("already_existed"), true);
-            return mcp_common::MakeOkReply(Out);
+            SubscriptionId = *ExistingId;
         }
-        // Stale entry (target object destroyed or delegate cleared since) -- clean up and re-subscribe below.
-        if (Existing)
+        else
         {
-            if (Existing->Observer.IsValid())
+            // Stale entry (target object destroyed or delegate cleared since) -- clean up and re-subscribe below.
+            if (Existing)
             {
-                Existing->Observer->RemoveFromRoot();
+                if (Existing->Observer.IsValid())
+                {
+                    Existing->Observer->RemoveFromRoot();
+                }
+                GSubscriptions.Remove(*ExistingId);
             }
-            GSubscriptions.Remove(*ExistingId);
+            GKeyToSubscriptionId.Remove(Key);
         }
-        GKeyToSubscriptionId.Remove(Key);
     }
 
-    UUEAgentDelegateObserver* Observer = NewObject<UUEAgentDelegateObserver>(GetTransientPackage());
-    Observer->AddToRoot(); // no Outer keeps this alive; root it explicitly for the subscription's lifetime
-    const int64 SubscriptionId = ++GNextSubscriptionId;
-    Observer->SubscriptionId = SubscriptionId;
-
-    UFunction* DynamicObserverFunction = GetOrCreateDynamicObserverFunction(Signature);
-    FScriptDelegate Delegate;
-    Delegate.BindUFunction(Observer, DynamicObserverFunction->GetFName());
-
-    FMcpDelegateSubscription Sub;
-    Sub.ObjectPath = ResolvedPath;          // the key's parts, so unsubscribe_delegate removes this same key
-    Sub.DelegateName = ResolvedDelegate;
-    Sub.TargetObject = Object;
-    Sub.Property = Property;
-    Sub.PropertyValuePtr = PropertyValuePtr;
-    Sub.BoundDelegate = Delegate; // copy retained for the symmetric RemoveDelegate later
-    Sub.Observer = Observer;
-
-    Property->AddDelegate(MoveTemp(Delegate), Object, PropertyValuePtr);
-    // The binding read back off the delegate's invocation list: only a bound observer is registered.
-    const FMulticastScriptDelegate* Bound = Property->GetMulticastDelegate(PropertyValuePtr);
-    const bool bBound = Bound && Bound->Contains(Sub.BoundDelegate);
-    if (bBound)
+    // An existing subscription is bound by the read above; a new one by the read after AddDelegate.
+    bool bBound = bAlreadyExisted;
+    if (!bAlreadyExisted)
     {
-        GSubscriptions.Add(SubscriptionId, MoveTemp(Sub));
-        GKeyToSubscriptionId.Add(Key, SubscriptionId);
-    }
-    else
-    {
-        Observer->RemoveFromRoot();
+        UUEAgentDelegateObserver* Observer = NewObject<UUEAgentDelegateObserver>(GetTransientPackage());
+        Observer->AddToRoot(); // no Outer keeps this alive; root it explicitly for the subscription's lifetime
+        SubscriptionId = ++GNextSubscriptionId;
+        Observer->SubscriptionId = SubscriptionId;
+
+        UFunction* DynamicObserverFunction = GetOrCreateDynamicObserverFunction(Signature);
+        FScriptDelegate Delegate;
+        Delegate.BindUFunction(Observer, DynamicObserverFunction->GetFName());
+
+        FMcpDelegateSubscription Sub;
+        Sub.ObjectPath = ResolvedPath;          // the key's parts, so unsubscribe_delegate removes this same key
+        Sub.DelegateName = ResolvedDelegate;
+        Sub.TargetObject = Object;
+        Sub.Property = Property;
+        Sub.PropertyValuePtr = PropertyValuePtr;
+        Sub.BoundDelegate = Delegate; // copy retained for the symmetric RemoveDelegate later
+        Sub.Observer = Observer;
+
+        Property->AddDelegate(MoveTemp(Delegate), Object, PropertyValuePtr);
+        // The binding read back off the delegate's invocation list: only a bound observer is registered.
+        const FMulticastScriptDelegate* Bound = Property->GetMulticastDelegate(PropertyValuePtr);
+        bBound = Bound && Bound->Contains(Sub.BoundDelegate);
+        if (bBound)
+        {
+            GSubscriptions.Add(SubscriptionId, MoveTemp(Sub));
+            GKeyToSubscriptionId.Add(Key, SubscriptionId);
+        }
+        else
+        {
+            Observer->RemoveFromRoot();
+        }
     }
 
     TSharedPtr<FJsonObject> Out = MakeShared<FJsonObject>();
@@ -329,7 +334,7 @@ TSharedPtr<FJsonObject> HandleSubscribeToDelegate(const TSharedPtr<FJsonObject>&
     Out->SetStringField(TEXT("signature"), Signature ? Signature->GetName() : FString());
     Out->SetStringField(TEXT("object_path"), ResolvedPath);
     Out->SetStringField(TEXT("delegate_name"), ResolvedDelegate);
-    Out->SetBoolField(TEXT("already_existed"), false);
+    Out->SetBoolField(TEXT("already_existed"), bAlreadyExisted);
     return mcp_common::MakeOutcomeReply(Out, bBound, bBound ? FString() : FString::Printf(
         TEXT("subscribe_to_delegate: after AddDelegate, '%s' on %s does not list the observer; nothing was subscribed"),
         *ResolvedDelegate, *ResolvedPath));
@@ -392,37 +397,36 @@ TSharedPtr<FJsonObject> HandleUnsubscribeDelegate(const TSharedPtr<FJsonObject>&
     const int64 SubscriptionId = static_cast<int64>(SubIdRaw);
 
     FScopeLock Lock(&GSubscriptionsMutex);
-    FMcpDelegateSubscription* Sub = GSubscriptions.Find(SubscriptionId);
-    if (!Sub)
+    // An unknown id is a no-op: the registry already holds no such subscription, which is what was asked.
+    bool bRemoved = false;
+    if (FMcpDelegateSubscription* Sub = GSubscriptions.Find(SubscriptionId))
     {
-        // The registry holds no such subscription: nothing to remove, which is what was asked.
-        TSharedPtr<FJsonObject> Out = MakeShared<FJsonObject>();
-        Out->SetBoolField(TEXT("removed"), false);
-        return mcp_common::MakeOkReply(Out);
-    }
-
-    // The unbinding read back off the delegate's invocation list (a target that is gone calls nothing). A delegate
-    // that still lists the observer keeps the subscription, so a retry can remove it.
-    bool bUnbound = true;
-    if (Sub->TargetObject.IsValid() && Sub->Property)
-    {
-        Sub->Property->RemoveDelegate(Sub->BoundDelegate, Sub->TargetObject.Get(), Sub->PropertyValuePtr);
-        const FMulticastScriptDelegate* Current = Sub->Property->GetMulticastDelegate(Sub->PropertyValuePtr);
-        bUnbound = !Current || !Current->Contains(Sub->BoundDelegate);
-    }
-    if (bUnbound)
-    {
-        if (Sub->Observer.IsValid())
+        // The unbinding read back off the delegate's invocation list (a target that is gone calls nothing). A
+        // delegate that still lists the observer keeps the subscription, so a retry can remove it.
+        bool bUnbound = true;
+        if (Sub->TargetObject.IsValid() && Sub->Property)
         {
-            Sub->Observer->RemoveFromRoot();
+            Sub->Property->RemoveDelegate(Sub->BoundDelegate, Sub->TargetObject.Get(), Sub->PropertyValuePtr);
+            const FMulticastScriptDelegate* Current = Sub->Property->GetMulticastDelegate(Sub->PropertyValuePtr);
+            bUnbound = !Current || !Current->Contains(Sub->BoundDelegate);
         }
-        GKeyToSubscriptionId.Remove(MakeSubscriptionKey(Sub->ObjectPath, Sub->DelegateName));
-        GSubscriptions.Remove(SubscriptionId);
+        if (bUnbound)
+        {
+            if (Sub->Observer.IsValid())
+            {
+                Sub->Observer->RemoveFromRoot();
+            }
+            GKeyToSubscriptionId.Remove(MakeSubscriptionKey(Sub->ObjectPath, Sub->DelegateName));
+            GSubscriptions.Remove(SubscriptionId);
+        }
+        bRemoved = bUnbound;
     }
+    // The registry read back: the subscription is gone from it.
+    const bool bGone = !GSubscriptions.Contains(SubscriptionId);
 
     TSharedPtr<FJsonObject> Out = MakeShared<FJsonObject>();
-    Out->SetBoolField(TEXT("removed"), bUnbound);
-    return mcp_common::MakeOutcomeReply(Out, bUnbound, bUnbound ? FString() : FString::Printf(
+    Out->SetBoolField(TEXT("removed"), bRemoved);
+    return mcp_common::MakeOutcomeReply(Out, bGone, bGone ? FString() : FString::Printf(
         TEXT("unsubscribe_delegate: after RemoveDelegate the delegate still lists the observer of subscription %lld; it is kept"),
         SubscriptionId));
 }

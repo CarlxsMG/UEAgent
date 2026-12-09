@@ -671,7 +671,7 @@ TSharedPtr<FJsonObject> HandleInterchangeRegisterFactory(const TSharedPtr<FJsonO
 
 // Pipeline asset authoring: create pipeline / reflection set+get / save
 
-// MCP:create_interchange_pipeline_asset - Create an Interchange pipeline asset of a concrete pipeline class (the generic texture, mesh, material, animation, audio, scenes, groom or assets pipelines, glTF, sparse volume texture, MaterialX). Idempotent: a pipeline of that class already at package_path/asset_name is returned with already_existed:true; an object of another class there is an error. A new pipeline is created in memory and found again at its path (save_interchange_pipeline writes it).
+// MCP:create_interchange_pipeline_asset - Create an Interchange pipeline asset of a concrete pipeline class (the generic texture, mesh, material, animation, audio, scenes, groom or assets pipelines, glTF, sparse volume texture, MaterialX). Idempotent: a pipeline of that class already at package_path/asset_name is returned with already_existed:true; an object of another class there is an error. A new pipeline is created in memory; either way the pipeline is found again at its path (save_interchange_pipeline writes it).
 //   @param pipeline_class_path [string!] - Class path of the concrete (non-abstract) UInterchangePipelineBase subclass to instantiate (e.g. "/Script/InterchangePipelines.InterchangeGenericAssetsPipeline"), loaded via LoadClass.
 //   @param package_path [string] - Destination UE content folder for the new pipeline asset (e.g. "/Game/Pipelines"). Defaults to "/Game".
 //   @param asset_name [string!] - Name of the new pipeline asset (the object/package name under package_path).
@@ -700,51 +700,57 @@ TSharedPtr<FJsonObject> HandleInterchangeCreatePipelineAsset(const TSharedPtr<FJ
         return mcp_common::MakeErrorReply(
             FString::Printf(TEXT("pipeline class '%s' is abstract; pick a concrete MinimalAPI subclass"), *ClassPath));
     }
+    if (!PipelineClass->IsChildOf(UInterchangePipelineBase::StaticClass()))
+    {
+        return mcp_common::MakeErrorReply(
+            FString::Printf(TEXT("class '%s' is not a UInterchangePipelineBase subclass"), *ClassPath));
+    }
 
     // Idempotency: a pipeline of that class already at the path is the asset asked for and is returned as it is;
     // an object of another class there is not, and is refused.
-    if (UObject* Existing = LoadObject<UObject>(nullptr, *FullPath))
+    UInterchangePipelineBase* Pipeline = nullptr;
+    UObject* Existing = LoadObject<UObject>(nullptr, *FullPath);
+    if (Existing)
     {
         if (Existing->GetClass() != PipelineClass)
         {
             return DataAuthoringUtils::OtherClassAtPathReply(FullPath, Existing, PipelineClass);
         }
-        TSharedPtr<FJsonObject> Data = MakeShared<FJsonObject>();
-        Data->SetStringField(TEXT("pipeline_path"), Existing->GetPathName());
-        Data->SetStringField(TEXT("class"), Existing->GetClass()->GetName());
-        Data->SetBoolField(TEXT("already_existed"), true);
-        return mcp_common::MakeOkReply(Data);
+        Pipeline = CastChecked<UInterchangePipelineBase>(Existing);
     }
-
-    FString PackageError;
-    UPackage* Package = mcp_common::CreateAssetPackage(*(PackagePath / AssetName), FName(*AssetName), PipelineClass, PackageError);
-    if (!Package)
+    else
     {
-        return mcp_common::MakeErrorReply(PackageError);
+        FString PackageError;
+        UPackage* Package = mcp_common::CreateAssetPackage(*(PackagePath / AssetName), FName(*AssetName), PipelineClass, PackageError);
+        if (!Package)
+        {
+            return mcp_common::MakeErrorReply(PackageError);
+        }
+        Package->FullyLoad();
+
+        Pipeline = NewObject<UInterchangePipelineBase>(Package, PipelineClass, FName(*AssetName), RF_Public | RF_Standalone);
+        if (!Pipeline)
+        {
+            return mcp_common::MakeErrorReply(
+                TEXT("NewObject<UInterchangePipelineBase> returned null"));
+        }
+
+        FAssetRegistryModule::AssetCreated(Pipeline);
+        Package->MarkPackageDirty();
     }
-    Package->FullyLoad();
 
-    UInterchangePipelineBase* Pipeline = NewObject<UInterchangePipelineBase>(
-        Package, PipelineClass, FName(*AssetName), RF_Public | RF_Standalone);
-    if (!Pipeline)
-    {
-        return mcp_common::MakeErrorReply(
-            TEXT("NewObject<UInterchangePipelineBase> returned null"));
-    }
-
-    FAssetRegistryModule::AssetCreated(Pipeline);
-    Package->MarkPackageDirty();
-
-    // The new pipeline read back: it is the object the path asked for now resolves to.
-    const bool bCreated = FindObject<UInterchangePipelineBase>(nullptr, *FullPath) == Pipeline;
+    // Read back: the path asked for resolves to this pipeline.
+    const bool bAtPath = FindObject<UInterchangePipelineBase>(nullptr, *FullPath) == Pipeline;
 
     TSharedPtr<FJsonObject> Data = MakeShared<FJsonObject>();
     Data->SetStringField(TEXT("pipeline_path"), Pipeline->GetPathName());
     Data->SetStringField(TEXT("class"), Pipeline->GetClass()->GetName());
-    Data->SetBoolField(TEXT("already_existed"), false);
-    Data->SetStringField(TEXT("note"), TEXT("Pipeline asset created; call save_interchange_pipeline to persist"));
-    return mcp_common::MakeOutcomeReply(Data, bCreated, bCreated ? FString() : FString::Printf(
-        TEXT("create_interchange_pipeline_asset: the new pipeline is at '%s', not at '%s'"), *Pipeline->GetPathName(), *FullPath));
+    Data->SetBoolField(TEXT("already_existed"), Existing != nullptr);
+    Data->SetStringField(TEXT("note"), Existing != nullptr
+        ? TEXT("A pipeline of that class was already at the path; it is returned as it is")
+        : TEXT("Pipeline asset created; call save_interchange_pipeline to persist"));
+    return mcp_common::MakeOutcomeReply(Data, bAtPath, bAtPath ? FString() : FString::Printf(
+        TEXT("create_interchange_pipeline_asset: the pipeline is at '%s', and '%s' does not resolve to it"), *Pipeline->GetPathName(), *FullPath));
 }
 
 // MCP:set_interchange_pipeline_properties - Write settings of an Interchange pipeline asset -- what a pipeline does at import, such as whether it imports materials or how it names the assets -- by reflection, from a {name: value} object (a scalar, an object for a struct, an array for a TArray). It is close to set_properties on the same asset path (editable properties only, JSON values); the difference is that it records no undo step and runs one PostEditChange for the whole batch. Values change in memory only: save_interchange_pipeline writes the asset to disk. A name that does not exist, is not editable or does not convert is listed in skipped with the reason, and the others are still written; every value written is read back after PostEditChange, and one it changed is listed in not_held. The call fails when nothing was written or a value is not held. An empty properties object is refused. Idempotent. Names, types and current values: get_interchange_pipeline_properties; which pipelines an imported asset uses: set_interchange_pipelines.
