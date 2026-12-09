@@ -642,6 +642,7 @@ static TSharedPtr<FJsonObject> HandleRemoveTypedTrigger(const TSharedPtr<FJsonOb
     AActor* const Match = mcp_common::FindActorByObjectName(EditorWorld, Target);
     if (Match == nullptr)
     {
+        // An honest no-op: the editor world was searched and holds no actor of that name, so nothing is left to remove.
         Outcome->SetBoolField(TEXT("already_existed"), false);
         Outcome->SetBoolField(TEXT("deleted"), false);
         Outcome->SetStringField(TEXT("note"), TEXT("actor_name did not resolve to a loadable AActor"));

@@ -725,7 +725,7 @@ TSharedPtr<FJsonObject> HandleGetCollisionInfo(const TSharedPtr<FJsonObject>& Pa
 
 // Impulse + ISM CRUD
 
-// MCP:add_impulse_to_actor - Kick a physics body: apply an impulse (or, with vel_change, a mass-independent velocity change) to an actor's primitive component, optionally at a world location for torque via AddImpulseAtLocation, or on a named skeletal bone. An impulse moves only a body that simulates physics in a world that steps it: the editor world never steps physics, even for a component with Simulate Physics on, so there the reply says applied:false with a note. Call it with world:"pie" during Play-in-Editor on a body that simulates.
+// MCP:add_impulse_to_actor - Kick a physics body: apply an impulse (or, with vel_change, a mass-independent velocity change) to an actor's primitive component, optionally at a world location for torque via AddImpulseAtLocation, or on a named skeletal bone. An impulse moves only a body that simulates physics in a world that steps it: the editor world never steps physics, even for a component with Simulate Physics on, so there the reply says applied:false with a note and success is false. With applied:true the impulse is queued for the next physics step; the resulting velocity is not read back here (verification says not_verifiable). Call it with world:"pie" during Play-in-Editor on a body that simulates.
 //   @param actor_name - Display label or internal name of the target actor (required)
 //   @param component_name - Optional primitive component name (defaults to the actor's RootComponent)
 //   @param impulse - [x, y, z] impulse vector in world units (required)
@@ -816,14 +816,20 @@ TSharedPtr<FJsonObject> HandleAddImpulseToActor(const TSharedPtr<FJsonObject>& P
                 TEXT("Turn Simulate Physics on for the component (set_properties, BodyInstance.bSimulatePhysics = true) and call this with world:\"pie\" during Play-in-Editor."),
                 *BodyName, bPieWorld ? TEXT("pie") : TEXT("editor")));
     }
-    // The call ran and changed nothing when the body does not move: `applied` says which.
-    return mcp_common::MakeOkReply(Result);
+    // What is measured: whether the body simulates in a world that steps physics, i.e. whether the impulse can act at
+    // all. The velocity change itself is queued for the next physics step, so it cannot be read back in this call.
+    return mcp_common::MakeVerifiedReply(Result, bApplied,
+        bApplied ? mcp_common::EMcpVerification::NotVerifiable : mcp_common::EMcpVerification::Failed,
+        TEXT("UPrimitiveComponent::IsSimulatingPhysics + UWorld::IsGameWorld before the impulse"),
+        TEXT("The body simulates in a world that steps physics, so the impulse is queued; the velocity it produces is applied on the next physics step and is not read here -- read the actor's velocity or location afterwards."),
+        bApplied ? FString() : FString::Printf(TEXT("add_impulse_to_actor: nothing was applied to '%s': %s"),
+            *ActorName, *Result->GetStringField(TEXT("note"))));
 }
 
 // MCP:add_instanced_static_mesh_component - Attach an InstancedStaticMeshComponent (ISM) with an optional static mesh to a placed editor-world actor (name or label), in one undo step, to scatter copies of one mesh through it with add_instanced_static_mesh_instance. Over add_component_to_actor it only saves the separate mesh write, and it is idempotent: an existing ISM (a HISM counts) is returned with already_existed=true and its mesh left as it is (static_mesh in the reply says which). Without static_mesh_path the new ISM has no mesh; a path that does not load is an error and nothing is added. Not saved (save_level). A new ISM is read back (a registered instance component of the actor, holding the requested mesh); otherwise the call fails. The working alternative to the foliage scatter tools, which crash the editor in this build.
 //   @param actor_name - Display label or internal name of the target editor-world actor (required)
 //   @param static_mesh_path - Optional /Game/... path to a UStaticMesh asset; without it the ISM has no mesh. A path that does not load is an error and nothing is added; on an existing ISM it is not applied.
-//   @returns { actor_name: string, component_name: string, component_class: string, num_instances: int, static_mesh: string (the ISM's mesh path, empty when none), already_existed: bool }
+//   @returns { actor_name: string, component_name: string, component_class: string, num_instances: int, static_mesh: string (the ISM's mesh path, empty when none), already_existed: bool, added?: bool (a new ISM: registered and listed on the actor; false, or a mesh other than the one asked, makes success false) }
 TSharedPtr<FJsonObject> HandleAddInstancedStaticMeshComponent(const TSharedPtr<FJsonObject>& Params)
 {
     FString ActorName;
@@ -859,6 +865,7 @@ TSharedPtr<FJsonObject> HandleAddInstancedStaticMeshComponent(const TSharedPtr<F
     UInstancedStaticMeshComponent* Existing = Actor->FindComponentByClass<UInstancedStaticMeshComponent>();
     if (Existing)
     {
+        // An honest no-op: the actor was read and already carries an ISM, which is what was asked for.
         TSharedPtr<FJsonObject> Result = MakeShared<FJsonObject>();
         Result->SetStringField(TEXT("actor_name"), ActorName);
         Result->SetStringField(TEXT("component_name"), Existing->GetName());
@@ -898,6 +905,7 @@ TSharedPtr<FJsonObject> HandleAddInstancedStaticMeshComponent(const TSharedPtr<F
     Result->SetNumberField(TEXT("num_instances"), ISM->GetInstanceCount());
     Result->SetStringField(TEXT("static_mesh"), MeshPathOf(ISM));
     Result->SetBoolField(TEXT("already_existed"), false);
+    Result->SetBoolField(TEXT("added"), bOnActor);
     return mcp_common::MakeOutcomeReply(Result, bAdded, bAdded ? FString() : FString::Printf(
         TEXT("add_instanced_static_mesh_component: '%s' on '%s' reads back registered_on_actor=%s, mesh '%s' after asking for '%s'."),
         *ISM->GetName(), *ActorName, bOnActor ? TEXT("true") : TEXT("false"), *MeshPathOf(ISM), *StaticMeshPath));

@@ -465,6 +465,7 @@ TSharedPtr<FJsonObject> HandleCheckoutFiles(const TSharedPtr<FJsonObject>& Param
     Data->SetBoolField(TEXT("provider_uses_checkout"), Provider.UsesCheckout());
     if (!Provider.UsesCheckout())
     {
+        // An honest no-op read from the provider: without checkout there is nothing to acquire before editing.
         Data->SetArrayField(TEXT("checked_out"), {});
         Data->SetArrayField(TEXT("failed"), {});
         Data->SetStringField(TEXT("note"), FString::Printf(
@@ -893,7 +894,7 @@ namespace
 // ---------------------------------------------------------------------------
 // start_source_control_submit
 // ---------------------------------------------------------------------------
-// MCP:start_source_control_submit - Start submitting files to revision control with a description (a Perforce submit, a Git commit), asynchronously: the call returns once the provider has the job; poll get_source_control_submit_status for the outcome. Files must be saved: it refuses when any of them has unsaved changes in the editor, naming them, and never saves for you. New files must be added first with add_files_to_source_control. One submit at a time: while one runs, a second answers already_running true and starts nothing. Refuses while revision control is disabled, and refuses paths under a Read Only Content Root.
+// MCP:start_source_control_submit - Start submitting files to revision control with a description (a Perforce submit, a Git commit), asynchronously: the call returns once the provider has the job; poll get_source_control_submit_status for the outcome. Files must be saved: it refuses when any of them has unsaved changes in the editor, naming them, and never saves for you. New files must be added first with add_files_to_source_control. One submit at a time: while one runs, a second answers already_running true, starts nothing and fails. Refuses while revision control is disabled, and refuses paths under a Read Only Content Root.
 //   @param asset_paths - Content paths of the assets (/Game/Maps/Main or /Game/Maps/Main.Main). This or files is required.
 //   @param files - Disk paths of other files, absolute or relative to the project folder. This or asset_paths is required.
 //   @param description - The changelist description or commit message. Required.
@@ -909,7 +910,8 @@ TSharedPtr<FJsonObject> HandleStartSourceControlSubmit(const TSharedPtr<FJsonObj
         Data->SetBoolField(TEXT("already_running"), true);
         Data->SetNumberField(TEXT("file_count"), CurrentSubmit->Targets.Num());
         Data->SetStringField(TEXT("note"), TEXT("A submit is already running and nothing was started; poll get_source_control_submit_status, or cancel_source_control_submit it first."));
-        return mcp_common::MakeOkReply(Data);
+        return mcp_common::MakeOutcomeReply(Data, false,
+            TEXT("start_source_control_submit: another submit is still running, so this one was not started; see note."));
     }
 
     TArray<FScTarget> Targets;
@@ -1024,23 +1026,27 @@ TSharedPtr<FJsonObject> HandleGetSourceControlSubmitStatus(const TSharedPtr<FJso
 // ---------------------------------------------------------------------------
 // cancel_source_control_submit
 // ---------------------------------------------------------------------------
-// MCP:cancel_source_control_submit - Ask the provider to cancel the submit that start_source_control_submit started, if it is still running and the provider can cancel it (Git cannot; a submit that already reached the server may complete anyway). Idempotent: with no submit running nothing happens. canceled true means the cancel was requested; confirm with get_source_control_submit_status.
-//   @returns { canceled: bool, was_running: bool, note?: string }
+// MCP:cancel_source_control_submit - Ask the provider to cancel the submit that start_source_control_submit started, if it is still running and the provider can cancel it (Git cannot; a submit that already reached the server may complete anyway). Idempotent: with no submit running nothing happens. canceled true means the cancel was requested (its effect is declared not verifiable); confirm with get_source_control_submit_status. A provider that cannot cancel the running submit makes success false.
+//   @returns { canceled: bool, was_running: bool, note?: string, verification, verification_checks }
 //   @hints idempotent
 TSharedPtr<FJsonObject> HandleCancelSourceControlSubmit(const TSharedPtr<FJsonObject>& Params)
 {
     TSharedPtr<FJsonObject> Data = MakeShared<FJsonObject>();
     const bool bWasRunning = CurrentSubmit.IsValid() && !CurrentSubmit->bFinished;
-    bool bCanceled = false;
+    Data->SetBoolField(TEXT("was_running"), bWasRunning);
+
+    // With no submit running (the session's job read as finished or absent) there is nothing to cancel: an honest
+    // no-op. Otherwise the provider's own answer is what is measured; the cancel itself completes on its thread.
+    ISourceControlProvider& Provider = ISourceControlModule::Get().GetProvider();
+    bool bCancelable = false;
     if (bWasRunning)
     {
-        ISourceControlProvider& Provider = ISourceControlModule::Get().GetProvider();
         const FSourceControlOperationRef Operation = CurrentSubmit->Operation.ToSharedRef();
-        if (Provider.CanCancelOperation(Operation))
+        bCancelable = Provider.CanCancelOperation(Operation);
+        if (bCancelable)
         {
             Provider.CancelOperation(Operation);
             CurrentSubmit->bCancelRequested = true;
-            bCanceled = true;
         }
         else
         {
@@ -1049,9 +1055,18 @@ TSharedPtr<FJsonObject> HandleCancelSourceControlSubmit(const TSharedPtr<FJsonOb
                 *Provider.GetName().ToString()));
         }
     }
-    Data->SetBoolField(TEXT("canceled"), bCanceled);
-    Data->SetBoolField(TEXT("was_running"), bWasRunning);
-    return mcp_common::MakeOkReply(Data);
+    Data->SetBoolField(TEXT("canceled"), bCancelable);
+    const bool bOk = !bWasRunning || bCancelable;
+    const mcp_common::EMcpVerification Verification = !bWasRunning ? mcp_common::EMcpVerification::Verified
+        : bCancelable ? mcp_common::EMcpVerification::NotVerifiable : mcp_common::EMcpVerification::Failed;
+    return mcp_common::MakeVerifiedReply(Data, bOk, Verification,
+        bWasRunning ? TEXT("ISourceControlProvider::CanCancelOperation, then CancelOperation") : TEXT("the session's submit job, read as not running"),
+        bWasRunning
+            ? TEXT("A provider that accepts the request stops the submit (or completes it anyway, if it already reached the server) on its own ")
+              TEXT("thread, so whether it stopped is not known in this call -- poll get_source_control_submit_status.")
+            : TEXT("No submit is running, so there was nothing to cancel."),
+        bOk ? FString() : FString::Printf(TEXT("cancel_source_control_submit: the %s provider cannot cancel this submit; it keeps running."),
+            *Provider.GetName().ToString()));
 }
 
 // ---------------------------------------------------------------------------

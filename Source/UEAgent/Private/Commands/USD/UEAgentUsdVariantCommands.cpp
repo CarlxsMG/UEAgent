@@ -275,6 +275,7 @@ TSharedPtr<FJsonObject> HandleAddUsdVariantSet(const TSharedPtr<FJsonObject>& Pa
 
 	if (VSets.HasVariantSet(VariantSetName))
 	{
+		// An honest no-op: the prim was read and already has the set.
 		Data->SetBoolField(TEXT("created"), false);
 		Data->SetBoolField(TEXT("already_existed"), true);
 		return mcp_common::MakeOkReply(Data);
@@ -346,6 +347,7 @@ TSharedPtr<FJsonObject> HandleAddUsdVariant(const TSharedPtr<FJsonObject>& Param
 
 	if (VSet.HasAuthoredVariant(VariantName))
 	{
+		// An honest no-op: the set was read and already has the variant.
 		Data->SetBoolField(TEXT("added"), false);
 		Data->SetBoolField(TEXT("already_existed"), true);
 		return mcp_common::MakeOkReply(Data);
@@ -481,7 +483,7 @@ TSharedPtr<FJsonObject> HandleClearUsdVariantSelection(const TSharedPtr<FJsonObj
 // engine's USD wrapper has no remover, so the edit runs in the UEAgentUsdSdk module on the prim's specs
 // (SdfPrimSpec::RemoveVariantSet, SdfVariantSetSpec::RemoveVariant).
 // ---------------------------------------------------------------------------
-// MCP:remove_usd_variant_set - Delete a variant set from a prim of a cached USD stage, as the variant set editor does: on every spec of the prim in the stage's local layer stack (root, sublayers, session layer) the variant set with all its variants goes, with its name in the variant set list and its selection. Inverse of add_usd_variant_set; clear_usd_variant_selection only clears the selection. Opinions authored on a layer outside the local stack (one brought in by a reference or payload) are left as they are and counted in specs_skipped, so the set can still show (still_present). A prim that does not author the set is an honest no-op (removed=false); a missing stage or prim is an error. Irreversible, like every USD composition edit here (no undo); save with save_usd_stage. Read: list_usd_variant_sets.
+// MCP:remove_usd_variant_set - Delete a variant set from a prim of a cached USD stage, as the variant set editor does: on every spec of the prim in the stage's local layer stack (root, sublayers, session layer) the variant set with all its variants goes, with its name in the variant set list and its selection. Inverse of add_usd_variant_set; clear_usd_variant_selection only clears the selection. Opinions authored on a layer outside the local stack (one brought in by a reference or payload) are left as they are and counted in specs_skipped, so the set can still show (still_present); still_present with no spec skipped, or no spec edited, fails the call. A prim that does not author the set is an honest no-op (removed=false); a missing stage or prim is an error. Irreversible, like every USD composition edit here (no undo); save with save_usd_stage. Read: list_usd_variant_sets.
 //   @param stage_name [string!] - Stage cache key
 //   @param prim_path [string!] - SdfPath of the prim that authors the variant set
 //   @param variant_set_name [string!] - Name of the variant set to delete
@@ -510,6 +512,7 @@ TSharedPtr<FJsonObject> HandleRemoveUsdVariantSet(const TSharedPtr<FJsonObject>&
 	Data->SetStringField(TEXT("variant_set_name"), VariantSetName);
 	if (!Prim.GetVariantSets().HasVariantSet(VariantSetName))
 	{
+		// An honest no-op: the prim was read and does not author the set.
 		Data->SetBoolField(TEXT("removed"), false);
 		Data->SetNumberField(TEXT("specs_edited"), 0);
 		Data->SetNumberField(TEXT("specs_skipped"), 0);
@@ -527,15 +530,19 @@ TSharedPtr<FJsonObject> HandleRemoveUsdVariantSet(const TSharedPtr<FJsonObject>&
 	// The re-read, through the wrapper: does the composed prim still have the set?
 	const UE::FUsdPrim After = Stage.GetPrimAtPath(UE::FSdfPath(*PrimPath));
 	const bool bStillPresent = After.IsValid() && After.GetVariantSets().HasVariantSet(VariantSetName);
-	Data->SetBoolField(TEXT("removed"), Edit.SpecsEdited > 0);
 	Data->SetNumberField(TEXT("specs_edited"), Edit.SpecsEdited);
 	Data->SetNumberField(TEXT("specs_skipped"), Edit.SpecsSkipped);
 	Data->SetBoolField(TEXT("still_present"), bStillPresent);
-	return mcp_common::MakeOutcomeReply(Data, Edit.SpecsEdited > 0, Edit.SpecsEdited > 0 ? FString() :
-		FString::Printf(TEXT("variant set '%s' is authored only on layers outside the stage's local layer stack; nothing was removed"), *VariantSetName));
+	// Measured: specs were edited, and the set is gone from the composed prim unless a skipped spec still authors it.
+	const bool bRemoved = Edit.SpecsEdited > 0 && (!bStillPresent || Edit.SpecsSkipped > 0);
+	Data->SetBoolField(TEXT("removed"), bRemoved);
+	return mcp_common::MakeOutcomeReply(Data, bRemoved, bRemoved ? FString()
+		: Edit.SpecsEdited > 0
+		? FString::Printf(TEXT("variant set '%s' was removed from %d spec(s) and none was skipped, but the prim still has it"), *VariantSetName, Edit.SpecsEdited)
+		: FString::Printf(TEXT("variant set '%s' is authored only on layers outside the stage's local layer stack; nothing was removed"), *VariantSetName));
 }
 
-// MCP:remove_usd_variant - Delete one variant from a variant set of a prim of a cached USD stage: on every spec of the prim in the stage's local layer stack the variant spec goes (with the opinions authored inside it), and a selection of that variant is cleared. Inverse of add_usd_variant. Opinions on a layer outside the local stack (a reference or payload) are left as they are and counted in specs_skipped. A set the prim does not have is an error; a variant the set does not have is an honest no-op (removed=false). Irreversible, like every USD composition edit here (no undo); save with save_usd_stage. Read: list_usd_variant_sets; the whole set: remove_usd_variant_set.
+// MCP:remove_usd_variant - Delete one variant from a variant set of a prim of a cached USD stage: on every spec of the prim in the stage's local layer stack the variant spec goes (with the opinions authored inside it), and a selection of that variant is cleared. Inverse of add_usd_variant. Opinions on a layer outside the local stack (a reference or payload) are left as they are and counted in specs_skipped; still_present (the set re-read) with no spec skipped, or no spec edited, fails the call. A set the prim does not have is an error; a variant the set does not have is an honest no-op (removed=false). Irreversible, like every USD composition edit here (no undo); save with save_usd_stage. Read: list_usd_variant_sets; the whole set: remove_usd_variant_set.
 //   @param stage_name [string!] - Stage cache key
 //   @param prim_path [string!] - SdfPath of the prim that authors the variant set
 //   @param variant_set_name [string!] - Variant set that holds the variant
@@ -574,6 +581,7 @@ TSharedPtr<FJsonObject> HandleRemoveUsdVariant(const TSharedPtr<FJsonObject>& Pa
 	Data->SetStringField(TEXT("variant_name"), VariantName);
 	if (!VSet.HasAuthoredVariant(VariantName))
 	{
+		// An honest no-op: the set was read and does not have the variant.
 		Data->SetBoolField(TEXT("removed"), false);
 		Data->SetNumberField(TEXT("specs_edited"), 0);
 		Data->SetNumberField(TEXT("specs_skipped"), 0);
@@ -600,13 +608,17 @@ TSharedPtr<FJsonObject> HandleRemoveUsdVariant(const TSharedPtr<FJsonObject>& Pa
 		Names = SetAfter.GetVariantNames();
 		bStillPresent = SetAfter.HasAuthoredVariant(VariantName);
 	}
-	Data->SetBoolField(TEXT("removed"), Edit.SpecsEdited > 0);
 	Data->SetNumberField(TEXT("specs_edited"), Edit.SpecsEdited);
 	Data->SetNumberField(TEXT("specs_skipped"), Edit.SpecsSkipped);
 	Data->SetBoolField(TEXT("still_present"), bStillPresent);
 	Data->SetArrayField(TEXT("variant_names"), mcp_common::StringsToJson(Names));
-	return mcp_common::MakeOutcomeReply(Data, Edit.SpecsEdited > 0, Edit.SpecsEdited > 0 ? FString() :
-		FString::Printf(TEXT("variant '%s' is authored only on layers outside the stage's local layer stack; nothing was removed"), *VariantName));
+	// Measured: specs were edited, and the variant is gone from the set unless a skipped spec still authors it.
+	const bool bRemoved = Edit.SpecsEdited > 0 && (!bStillPresent || Edit.SpecsSkipped > 0);
+	Data->SetBoolField(TEXT("removed"), bRemoved);
+	return mcp_common::MakeOutcomeReply(Data, bRemoved, bRemoved ? FString()
+		: Edit.SpecsEdited > 0
+		? FString::Printf(TEXT("variant '%s' was removed from %d spec(s) and none was skipped, but the set still has it"), *VariantName, Edit.SpecsEdited)
+		: FString::Printf(TEXT("variant '%s' is authored only on layers outside the stage's local layer stack; nothing was removed"), *VariantName));
 }
 
 const McpCommandFamilies::FRegistrar Registration =
