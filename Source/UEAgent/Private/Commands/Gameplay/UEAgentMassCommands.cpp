@@ -525,7 +525,7 @@ TSharedPtr<FJsonObject> HandleCreateMassSpawnerActor(
 	// The spawner read back: the label the spawner tools find it by, and where its root stands (an actor without a
 	// root component has no location to hold).
 	const FVector Placed = Spawner->GetActorLocation();
-	const bool bPlaced = Spawner->GetActorLabel() == ActorLabel
+	const bool bPlaced = Spawner->GetActorLabel().Equals(ActorLabel.TrimStartAndEnd(), ESearchCase::IgnoreCase)
 		&& (!Spawner->GetRootComponent() || Placed.Equals(Location, KINDA_SMALL_NUMBER));
 
 	TSharedPtr<FJsonObject> Data = Mass_NewSpawnerData(Spawner);
