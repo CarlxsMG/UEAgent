@@ -1743,7 +1743,7 @@ TSharedPtr<FJsonObject> HandleRemoveNiagaraEmitterHandle(const TSharedPtr<FJsonO
     }
 
     const FString RemovedName = Target->GetName().ToString();
-    const FString RemovedId = Target->GetId().ToString();
+    const FGuid RemovedGuid = Target->GetId();
 
     FScopedTransaction Transaction(NSLOCTEXT("UEAgent", "RemoveNiagaraEmitterHandle", "Remove Niagara Emitter Handle"));
     System->Modify();
@@ -1753,12 +1753,24 @@ TSharedPtr<FJsonObject> HandleRemoveNiagaraEmitterHandle(const TSharedPtr<FJsonO
     FString SaveError;
     const bool bSaved = SaveModifiedNiagaraSystem(System, SaveError);
 
+    // Read back: no handle with the removed id is left, and the system holds one handle fewer.
+    const TArray<FNiagaraEmitterHandle>& HandlesAfter = System->GetEmitterHandles();
+    const bool bRemoved = HandlesAfter.Num() == BeforeCount - 1
+        && !HandlesAfter.ContainsByPredicate([&RemovedGuid](const FNiagaraEmitterHandle& H) { return H.GetId() == RemovedGuid; });
+
     TSharedPtr<FJsonObject> Data = Niagara_StartSystemReply(System);
     Data->SetStringField(TEXT("removed_emitter_name"), RemovedName);
-    Data->SetStringField(TEXT("removed_emitter_id"), RemovedId);
+    Data->SetStringField(TEXT("removed_emitter_id"), RemovedGuid.ToString());
     Data->SetNumberField(TEXT("emitters_before"), BeforeCount);
-    Data->SetNumberField(TEXT("emitters_after"), System->GetEmitterHandles().Num());
-    Data->SetBoolField(TEXT("removed"), true);
+    Data->SetNumberField(TEXT("emitters_after"), HandlesAfter.Num());
+    Data->SetBoolField(TEXT("removed"), bRemoved);
+    if (!bRemoved)
+    {
+        mcp_common::AddSaveOutcome(Data, bSaved, SaveError);
+        return mcp_common::MakeOutcomeReply(Data, false, FString::Printf(
+            TEXT("remove_niagara_emitter_handle: after RemoveEmitterHandle the system still has the handle '%s' or %d handles (was %d)"),
+            *RemovedName, HandlesAfter.Num(), BeforeCount));
+    }
     return mcp_common::MakeSavedReply(Data, bSaved, TEXT("remove_niagara_emitter_handle"), SaveError);
 }
 
@@ -3303,13 +3315,19 @@ namespace
 // NOTE: only the module's script-default inputs are applied; per-instance input
 // overrides are out of scope (reported via added_with_defaults=true).
 // ---------------------------------------------------------------------------
-// MCP:add_niagara_module_to_stack - Insert an engine module script into a Niagara emitter's particle stack.  Loads the module UNiagaraScript and inserts it into the emitter's ParticleSpawn or ParticleUpdate stack via FNiagaraStackGraphUtilities::AddScriptModuleToStack, at the end or at a chosen target_index, then recompiles and saves. Not idempotent: every call adds another module node.  NOTE: only the module's script-default inputs are applied — per-instance input overrides are out of scope (the response reports added_with_defaults=true). Stateless emitters (no editable graph) return a clean error.
+namespace
+{
+    // Defined with the per-stack module walking helpers below (the default argument lives there).
+    TArray<UNiagaraNodeFunctionCall*> Niagara_OrderedStackModules(UNiagaraNodeOutput* Output, UEdGraphNode** OutInputNode);
+}
+
+// MCP:add_niagara_module_to_stack - Insert an engine module script into a Niagara emitter's particle stack.  Loads the module UNiagaraScript and inserts it into the emitter's ParticleSpawn or ParticleUpdate stack via FNiagaraStackGraphUtilities::AddScriptModuleToStack, at the end or at a chosen target_index, then recompiles and saves. The new node is read back in the stack's ordered module chain (stack_index); a node that is not in it fails the call. Not idempotent: every call adds another module node.  NOTE: only the module's script-default inputs are applied — per-instance input overrides are out of scope (the response reports added_with_defaults=true). Stateless emitters (no editable graph) return a clean error.
 //   @param system_path - Asset path of the Niagara System.
 //   @param emitter_name - Display name of the emitter handle to modify.
 //   @param module_script_path - Asset path of the module UNiagaraScript (e.g. "/Niagara/Modules/Update/Forces/GravityForce.GravityForce")
 //   @param script_group - Optional "spawn" (ParticleSpawnScript) or "update" (ParticleUpdateScript); defaults to "update"
 //   @param target_index - Optional 0-based position in the stack; -1 (INDEX_NONE, the default) and any index past the end append. A value that is not a JSON number is an error.
-//   @returns { system_path: string, emitter_name: string, module_script_path: string, script_group: string, target_index: int, module_node_name: string, added_with_defaults: bool, success: bool, saved: bool, save_error?: string }
+//   @returns { system_path: string, emitter_name: string, module_script_path: string, script_group: string, target_index: int, module_node_name: string, stack_index: int (read back; -1 when not in the chain), added_with_defaults: bool, success: bool, saved: bool, save_error?: string }
 
 TSharedPtr<FJsonObject> HandleAddNiagaraModuleToStack(const TSharedPtr<FJsonObject>& Params)
 {
@@ -3402,7 +3420,20 @@ TSharedPtr<FJsonObject> HandleAddNiagaraModuleToStack(const TSharedPtr<FJsonObje
     Data->SetNumberField(TEXT("target_index"), TargetIndex);
     Data->SetStringField(TEXT("module_node_name"), NewModule->GetFunctionName());
     Data->SetBoolField(TEXT("added_with_defaults"), true);
-    Data->SetBoolField(TEXT("success"), true);
+
+    // Read back: the returned node sits in the group's ordered stack chain (an index past the end appends, so only
+    // membership is required).
+    const int32 StackIndex = Niagara_OrderedStackModules(Out, nullptr).IndexOfByKey(NewModule);
+    const bool bInStack = StackIndex != INDEX_NONE;
+    Data->SetNumberField(TEXT("stack_index"), StackIndex);
+    Data->SetBoolField(TEXT("success"), bInStack && bSaved);
+    if (!bInStack)
+    {
+        mcp_common::AddSaveOutcome(Data, bSaved, SaveError);
+        return mcp_common::MakeOutcomeReply(Data, false, FString::Printf(
+            TEXT("add_niagara_module_to_stack: the node AddScriptModuleToStack returned ('%s') is not in the %s stack's module chain"),
+            *NewModule->GetFunctionName(), *ScriptGroup));
+    }
     return mcp_common::MakeSavedReply(Data, bSaved, TEXT("add_niagara_module_to_stack"), SaveError);
 }
 
@@ -5727,6 +5758,7 @@ TSharedPtr<FJsonObject> HandleSetNiagaraDataInterfaceDefault(const TSharedPtr<FJ
     Result->SetStringField(TEXT("property_name"), Prop->GetName());
     Result->SetStringField(TEXT("value"), Value);
     Result->SetStringField(TEXT("value_read_back"), ReadBack);
+    // A plain copy of the value parsed above into the property: it cannot fail to land (value_read_back shows it).
     Result->SetBoolField(TEXT("set"), true);
     return mcp_common::MakeSavedReply(Result, bSaved, TEXT("set_niagara_data_interface_default"), SaveError);
 }
@@ -5831,11 +5863,34 @@ TSharedPtr<FJsonObject> HandleSetNiagaraDataInterfaceCurve(const TSharedPtr<FJso
         OutKeys.Add(MakeShared<FJsonValueObject>(KObj));
     }
 
+    // Measured: AddKey inserts sorted and two keys at one time cannot both hold, so the stored curve must have one key
+    // per input key and evaluate to each key's value at its time.
+    bool bKeysHold = Curve->GetNumKeys() == KeysArr->Num();
+    for (const TSharedPtr<FJsonValue>& KV : *KeysArr)
+    {
+        const TSharedPtr<FJsonObject>* KeyObj = nullptr;
+        double Time = 0.0, Value = 0.0;
+        if (bKeysHold && KV.IsValid() && KV->TryGetObject(KeyObj) && KeyObj
+            && (*KeyObj)->TryGetNumberField(TEXT("time"), Time) && (*KeyObj)->TryGetNumberField(TEXT("value"), Value))
+        {
+            const float Wanted = static_cast<float>(Value);
+            bKeysHold = FMath::IsNearlyEqual(Curve->Eval(static_cast<float>(Time)), Wanted,
+                KINDA_SMALL_NUMBER * FMath::Max(1.0f, FMath::Abs(Wanted)));
+        }
+    }
+
     TSharedPtr<FJsonObject> Result = Niagara_StartParameterReply(System, ParameterName);
     Result->SetStringField(TEXT("curve_property"), CurveProp->GetName());
     Result->SetNumberField(TEXT("key_count"), Curve->GetNumKeys());
     Result->SetArrayField(TEXT("keys"), OutKeys);
-    Result->SetBoolField(TEXT("set"), true);
+    Result->SetBoolField(TEXT("set"), bKeysHold);
+    if (!bKeysHold)
+    {
+        mcp_common::AddSaveOutcome(Result, bSaved, SaveError);
+        return mcp_common::MakeOutcomeReply(Result, false, FString::Printf(
+            TEXT("set_niagara_data_interface_curve: the stored %s holds %d key(s) that do not match the %d given (two keys at one time cannot both hold); see keys"),
+            *CurveProp->GetName(), Curve->GetNumKeys(), KeysArr->Num()));
+    }
     return mcp_common::MakeSavedReply(Result, bSaved, TEXT("set_niagara_data_interface_curve"), SaveError);
 }
 
@@ -5937,6 +5992,7 @@ TSharedPtr<FJsonObject> HandleSetNiagaraDataInterfaceArray(const TSharedPtr<FJso
     Result->SetStringField(TEXT("element_type"), Inner->GetClass()->GetName());
     Result->SetNumberField(TEXT("count"), Helper.Num());
     Result->SetArrayField(TEXT("values"), OutValues);
+    // Plain reflection writes into the resized array: they cannot fail to land (values is the stored array).
     Result->SetBoolField(TEXT("set"), true);
     return mcp_common::MakeSavedReply(Result, bSaved, TEXT("set_niagara_data_interface_array"), SaveError);
 }
