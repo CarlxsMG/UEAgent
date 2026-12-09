@@ -36,6 +36,8 @@
 #include "MetasoundFrontendRegistryKey.h"                       // UE 5.7 list_metasound_node_types: FNodeClassRegistryKey
 #endif
 #include "JsonObjectConverter.h"                               // UStructToJsonObject / JsonObjectToUStruct
+#include "UObject/UnrealType.h"                                 // FArrayProperty / FStructProperty / FNumericProperty: set_metasound_node_property read-back
+#include "UObject/EnumProperty.h"                               // FEnumProperty: set_metasound_node_property enum read-back
 #include "UObject/UObjectIterator.h"                            // TObjectIterator for node-type reflection
 
 /**
@@ -588,10 +590,45 @@ namespace
         else                                  { Obj->SetField      (TEXT("value"), MakeShared<FJsonValueNull>()); }
     }
 
-    // Whether Stored (a field as FJsonObjectConverter dumps it) holds what Requested asked for: a number within a
-    // float's precision, a number or bool also given as text, a string case-insensitively (an enum also as
-    // Enum::Value), an object on each field the request gives, an array element by element.
-    bool MetaSound_JsonValueMatches(const TSharedPtr<FJsonValue>& Requested, const TSharedPtr<FJsonValue>& Stored)
+    // The enum behind Property: an enum property's, or a byte property's; else null.
+    const UEnum* MetaSound_PropertyEnum(const FProperty* Property)
+    {
+        if (const FEnumProperty* EnumProperty = CastField<FEnumProperty>(Property))
+        {
+            return EnumProperty->GetEnum();
+        }
+        if (const FNumericProperty* NumericProperty = CastField<FNumericProperty>(Property))
+        {
+            return NumericProperty->GetIntPropertyEnum();
+        }
+        return nullptr;
+    }
+
+    // The field of struct property Property that FJsonObjectConverter dumps under Key (its authored name, case
+    // aside), else null.
+    const FProperty* MetaSound_StructField(const FProperty* Property, const FString& Key)
+    {
+        const FStructProperty* StructProperty = CastField<FStructProperty>(Property);
+        if (!StructProperty)
+        {
+            return nullptr;
+        }
+        for (TFieldIterator<FProperty> It(StructProperty->Struct); It; ++It)
+        {
+            if (StructProperty->Struct->GetAuthoredNameForField(*It).Equals(Key, ESearchCase::IgnoreCase))
+            {
+                return *It;
+            }
+        }
+        return nullptr;
+    }
+
+    // Whether Stored (a field as FJsonObjectConverter dumps it from Property, which may be null) holds what Requested
+    // asked for: a number within a float's precision, a number or bool also given as text, a string
+    // case-insensitively (an enum also as Enum::Value, or as the integer of the entry the dump names), an object on
+    // each field the request gives, an array element by element.
+    bool MetaSound_JsonValueMatches(const TSharedPtr<FJsonValue>& Requested, const TSharedPtr<FJsonValue>& Stored,
+        const FProperty* Property)
     {
         if (!Requested.IsValid() || !Stored.IsValid())
         {
@@ -614,6 +651,14 @@ namespace
         {
             FString Wanted;
             const FString Have = Stored->AsString();
+            // The converter writes an enum by its entry name and takes it by its integer too: an integer request is
+            // compared with the value of the entry the dump names, from the enum's own table.
+            const UEnum* Enum = MetaSound_PropertyEnum(Property);
+            if (Enum && Requested->Type == EJson::Number)
+            {
+                const int32 Index = Enum->GetIndexByNameString(Have);
+                return Index != INDEX_NONE && static_cast<double>(Enum->GetValueByIndex(Index)) == Requested->AsNumber();
+            }
             return Requested->TryGetString(Wanted)
                 && (Have.Equals(Wanted, ESearchCase::IgnoreCase) || Wanted.EndsWith(TEXT("::") + Have, ESearchCase::IgnoreCase));
         }
@@ -625,9 +670,11 @@ namespace
             {
                 return false;
             }
+            const FArrayProperty* ArrayProperty = CastField<FArrayProperty>(Property);
+            const FProperty* ElementProperty = ArrayProperty ? ArrayProperty->Inner : nullptr;
             for (int32 Index = 0; Index < HaveArray.Num(); ++Index)
             {
-                if (!MetaSound_JsonValueMatches((*WantedArray)[Index], HaveArray[Index]))
+                if (!MetaSound_JsonValueMatches((*WantedArray)[Index], HaveArray[Index], ElementProperty))
                 {
                     return false;
                 }
@@ -644,7 +691,8 @@ namespace
             }
             for (const TPair<FString, TSharedPtr<FJsonValue>>& Field : (*WantedObject)->Values)
             {
-                if (!MetaSound_JsonValueMatches(Field.Value, HaveObject->TryGetField(Field.Key)))
+                if (!MetaSound_JsonValueMatches(Field.Value, HaveObject->TryGetField(Field.Key),
+                    MetaSound_StructField(Property, Field.Key)))
                 {
                     return false;
                 }
@@ -849,7 +897,8 @@ TSharedPtr<FJsonObject> HandleMetaSoundAddInterface(const TSharedPtr<FJsonObject
     EMetaSoundBuilderResult AddResult = EMetaSoundBuilderResult::Failed;
     Builder->AddInterface(FName(*InterfaceName), AddResult);
     // Added is read back: the graph declares the interface afterwards.
-    if (AddResult != EMetaSoundBuilderResult::Succeeded || !Builder->InterfaceIsDeclared(FName(*InterfaceName)))
+    const bool bAdded = AddResult == EMetaSoundBuilderResult::Succeeded && Builder->InterfaceIsDeclared(FName(*InterfaceName));
+    if (!bAdded)
     {
         return mcp_common::MakeErrorReply(FString::Printf(
             TEXT("AddInterface failed for '%s' (the graph does not declare it); nothing was saved"), *InterfaceName));
@@ -860,7 +909,7 @@ TSharedPtr<FJsonObject> HandleMetaSoundAddInterface(const TSharedPtr<FJsonObject
 
     Data->SetStringField(TEXT("node_kind"), TEXT("interface"));
     Data->SetStringField(TEXT("interface_name"), InterfaceName);
-    Data->SetBoolField(TEXT("added"), true);
+    Data->SetBoolField(TEXT("added"), bAdded);
     return mcp_common::MakeSavedReply(Data, bSaved, TEXT("add_metasound_interface"));
 }
 
@@ -992,7 +1041,7 @@ TSharedPtr<FJsonObject> HandleMetaSoundSetInputDefault(const TSharedPtr<FJsonObj
         Data->SetStringField(TEXT("value_read_back"), Before.ToString());
         Data->SetBoolField(TEXT("saved"), false);
         Data->SetStringField(TEXT("note"), TEXT("The input already holds this value; nothing changed, nothing saved"));
-        return mcp_common::MakeOkReply(Data);
+        return mcp_common::MakeNoChangeReply(Data, TEXT("UMetaSoundBuilderBase::GetGraphInputDefault equals the literal"));
     }
 
     FScopedTransaction Transaction(NSLOCTEXT("UEAgent", "MetaSoundSetInputDefault", "MetaSound Set Input Default"));
@@ -1119,7 +1168,7 @@ TSharedPtr<FJsonObject> HandleGetMetaSoundInfo(const TSharedPtr<FJsonObject>& Pa
 //   @param int_value - Int32 default baked into the literal, a whole JSON number (optional, mutually exclusive with other defaults)
 //   @param bool_value - Bool default baked into the literal, JSON true or false (optional, mutually exclusive with other defaults)
 //   @param string_value - String default baked into the literal, a JSON string (optional, mutually exclusive with other defaults)
-//   @returns { asset_path: string, input_name: string, data_type: string, added: bool, already_exists?: bool, has_default: bool, default_set?: bool, note?: string, saved: bool, save_error: string? }
+//   @returns { asset_path: string, input_name: string, data_type: string, added: bool, already_exists?: bool, has_default: bool, default_set?: bool, note?: string, saved: bool, save_error: string?, changed?: bool }
 
 TSharedPtr<FJsonObject> HandleAddMetaSoundGraphInput(const TSharedPtr<FJsonObject>& Params)
 {
@@ -1223,7 +1272,8 @@ TSharedPtr<FJsonObject> HandleAddMetaSoundGraphInput(const TSharedPtr<FJsonObjec
             Data->SetStringField(TEXT("note"),
                 TEXT("The input already exists; its default was left unchanged (set it with set_metasound_graph_input_default)."));
         }
-        return mcp_common::MakeOkReply(Data);
+        return mcp_common::MakeNoChangeReply(Data,
+            TEXT("FMetaSoundFrontendDocumentBuilder::FindGraphInputNode finds the name and FindGraphInput has the data type"));
     }
 
     FScopedTransaction Transaction(NSLOCTEXT("UEAgent", "MetaSoundAddGraphInput", "MetaSound Add Graph Input"));
@@ -1234,8 +1284,9 @@ TSharedPtr<FJsonObject> HandleAddMetaSoundGraphInput(const TSharedPtr<FJsonObjec
         Builder->AddGraphInputNode(FName(*InputName), FName(*DataType), DefaultLiteral, AddResult, /*bIsConstructorInput*/ false);
 
     // Added is read back: the graph has an input node of that name afterwards.
-    if (AddResult != EMetaSoundBuilderResult::Succeeded || !OutputHandle.IsSet()
-        || Builder->GetConstBuilder().FindGraphInputNode(InputFName) == nullptr)
+    const bool bAdded = AddResult == EMetaSoundBuilderResult::Succeeded && OutputHandle.IsSet()
+        && Builder->GetConstBuilder().FindGraphInputNode(InputFName) != nullptr;
+    if (!bAdded)
     {
         return mcp_common::MakeErrorReply(FString::Printf(
             TEXT("AddGraphInputNode failed for '%s' (type '%s'; the graph has no such input afterwards)"), *InputName, *DataType));
@@ -1256,7 +1307,7 @@ TSharedPtr<FJsonObject> HandleAddMetaSoundGraphInput(const TSharedPtr<FJsonObjec
     TSharedPtr<FJsonObject> Data = MetaSound_NewPayload(Source);
     Data->SetStringField(TEXT("input_name"), InputName);
     Data->SetStringField(TEXT("data_type"), DataType);
-    Data->SetBoolField(TEXT("added"), true);
+    Data->SetBoolField(TEXT("added"), bAdded);
     Data->SetBoolField(TEXT("has_default"), bHasDefault);
     if (bHasDefault)
     {
@@ -1280,7 +1331,7 @@ TSharedPtr<FJsonObject> HandleAddMetaSoundGraphInput(const TSharedPtr<FJsonObjec
 //   @param metasound_path - Asset path of the MetaSound Source.
 //   @param output_name - Name of the graph output node to add.
 //   @param data_type - Frontend data type for the output node (optional, default "Audio")
-//   @returns { asset_path: string, output_name: string, data_type: string, added: bool, already_exists?: bool, saved: bool, save_error: string? }
+//   @returns { asset_path: string, output_name: string, data_type: string, added: bool, already_exists?: bool, saved: bool, save_error: string?, changed?: bool }
 
 TSharedPtr<FJsonObject> HandleAddMetaSoundGraphOutput(const TSharedPtr<FJsonObject>& Params)
 {
@@ -1321,7 +1372,8 @@ TSharedPtr<FJsonObject> HandleAddMetaSoundGraphOutput(const TSharedPtr<FJsonObje
         Data->SetBoolField(TEXT("added"), false);
         Data->SetBoolField(TEXT("already_exists"), true);
         Data->SetBoolField(TEXT("saved"), false);
-        return mcp_common::MakeOkReply(Data);
+        return mcp_common::MakeNoChangeReply(Data,
+            TEXT("FMetaSoundFrontendDocumentBuilder::FindGraphOutputNode finds the name and FindGraphOutput has the data type"));
     }
 
     FScopedTransaction Transaction(NSLOCTEXT("UEAgent", "MetaSoundAddGraphOutput", "MetaSound Add Graph Output"));
@@ -1333,8 +1385,9 @@ TSharedPtr<FJsonObject> HandleAddMetaSoundGraphOutput(const TSharedPtr<FJsonObje
         Builder->AddGraphOutputNode(FName(*OutputName), FName(*DataType), DefaultLiteral, AddResult, /*bIsConstructorOutput*/ false);
 
     // Added is read back: the graph has an output node of that name afterwards.
-    if (AddResult != EMetaSoundBuilderResult::Succeeded || !InputHandle.IsSet()
-        || Builder->GetConstBuilder().FindGraphOutputNode(OutputFName) == nullptr)
+    const bool bAdded = AddResult == EMetaSoundBuilderResult::Succeeded && InputHandle.IsSet()
+        && Builder->GetConstBuilder().FindGraphOutputNode(OutputFName) != nullptr;
+    if (!bAdded)
     {
         return mcp_common::MakeErrorReply(FString::Printf(
             TEXT("AddGraphOutputNode failed for '%s' (type '%s'; the graph has no such output afterwards)"), *OutputName, *DataType));
@@ -1346,7 +1399,7 @@ TSharedPtr<FJsonObject> HandleAddMetaSoundGraphOutput(const TSharedPtr<FJsonObje
     TSharedPtr<FJsonObject> Data = MetaSound_NewPayload(Source);
     Data->SetStringField(TEXT("output_name"), OutputName);
     Data->SetStringField(TEXT("data_type"), DataType);
-    Data->SetBoolField(TEXT("added"), true);
+    Data->SetBoolField(TEXT("added"), bAdded);
     return mcp_common::MakeSavedReply(Data, bSaved, TEXT("add_metasound_graph_output"), SaveErr);
 }
 
@@ -1450,7 +1503,8 @@ TSharedPtr<FJsonObject> HandleMetaSoundAddNodeByClassName(const TSharedPtr<FJson
     EMetaSoundBuilderResult AddResult = EMetaSoundBuilderResult::Failed;
     const FMetaSoundNodeHandle NodeHandle = Builder->AddNodeByClassName(FrontendClassName, AddResult, MajorVersion);
     // Added is read back: the graph contains the returned node afterwards.
-    if (AddResult != EMetaSoundBuilderResult::Succeeded || !NodeHandle.IsSet() || !Builder->ContainsNode(NodeHandle))
+    const bool bAdded = AddResult == EMetaSoundBuilderResult::Succeeded && NodeHandle.IsSet() && Builder->ContainsNode(NodeHandle);
+    if (!bAdded)
         return mcp_common::MakeErrorReply(
             FString::Printf(TEXT("AddNodeByClassName failed for %s/%s/%s (v%d) -- class may not be registered"),
                 *Namespace, *ClassName, *Variant, MajorVersion));
@@ -1465,7 +1519,7 @@ TSharedPtr<FJsonObject> HandleMetaSoundAddNodeByClassName(const TSharedPtr<FJson
     Data->SetStringField(TEXT("class_variant"), Variant);
     Data->SetArrayField(TEXT("inputs"), EnumerateNodeInputs(Builder, NodeHandle));
     Data->SetArrayField(TEXT("outputs"), EnumerateNodeOutputs(Builder, NodeHandle));
-    Data->SetBoolField(TEXT("added"), true);
+    Data->SetBoolField(TEXT("added"), bAdded);
     return mcp_common::MakeSavedReply(Data, bSaved, TEXT("add_metasound_node"), SaveErr);
 }
 
@@ -1642,7 +1696,7 @@ TSharedPtr<FJsonObject> HandleMetaSoundConnectNodeToGraphOutput(const TSharedPtr
 //   @retired disconnect_pin - asset_path=<MetaSound Source>, node_id="@output", pin_name=<graph_output_name>
 //   @param metasound_path - Asset path of the MetaSound Source.
 //   @param graph_output_name - Name of the target graph output to disconnect (discover via get_metasound_info).
-//   @returns { asset_path: string, graph_output_name: string, data_type: string, disconnected: bool, already_disconnected: bool, result: string, saved: bool, save_error: string? }
+//   @returns { asset_path: string, graph_output_name: string, data_type: string, disconnected: bool, already_disconnected: bool, result: string, saved: bool, save_error: string?, changed?: bool }
 
 TSharedPtr<FJsonObject> HandleMetaSoundDisconnectNodeFromGraphOutput(const TSharedPtr<FJsonObject>& Params)
 {
@@ -1676,7 +1730,7 @@ TSharedPtr<FJsonObject> HandleMetaSoundDisconnectNodeFromGraphOutput(const TShar
         Data->SetBoolField(TEXT("already_disconnected"), true);
         Data->SetStringField(TEXT("result"), TEXT("AlreadyDisconnected"));
         Data->SetBoolField(TEXT("saved"), false);
-        return mcp_common::MakeOkReply(Data);
+        return mcp_common::MakeNoChangeReply(Data, TEXT("UMetaSoundBuilderBase::NodeInputIsConnected is false for the graph output"));
     }
 
     FScopedTransaction Transaction(NSLOCTEXT("UEAgent", "MetaSoundDisconnectNodeFromGraphOutput", "MetaSound Disconnect Node From Graph Output"));
@@ -1716,7 +1770,7 @@ TSharedPtr<FJsonObject> HandleMetaSoundDisconnectNodeFromGraphOutput(const TShar
 //   @param metasound_path - Asset path of the MetaSound Source.
 //   @param from_node_output_name - Name of the graph INPUT whose output is the connection source.
 //   @param to_node_input_name - Name of the graph OUTPUT whose input is the connection target.
-//   @returns { asset_path: string, from_node_output_name: string, to_node_input_name: string, from_data_type: string, to_data_type: string, disconnected: bool, already_disconnected: bool, result: string, saved: bool, save_error: string?, note: string? }
+//   @returns { asset_path: string, from_node_output_name: string, to_node_input_name: string, from_data_type: string, to_data_type: string, disconnected: bool, already_disconnected: bool, result: string, saved: bool, save_error: string?, note: string?, changed?: bool }
 
 TSharedPtr<FJsonObject> HandleDisconnectMetaSoundNodes(const TSharedPtr<FJsonObject>& Params)
 {
@@ -1738,7 +1792,7 @@ TSharedPtr<FJsonObject> HandleDisconnectMetaSoundNodes(const TSharedPtr<FJsonObj
         Data->SetBoolField(TEXT("saved"), false);
         Data->SetStringField(TEXT("note"),
             FString::Printf(TEXT("'%s' -> '%s' was not connected; nothing to disconnect"), *Edge.FromOutputName, *Edge.ToInputName));
-        return mcp_common::MakeOkReply(Data);
+        return mcp_common::MakeNoChangeReply(Data, TEXT("UMetaSoundBuilderBase::NodesAreConnected is false for the edge"));
     }
 
     FScopedTransaction Transaction(NSLOCTEXT("UEAgent", "MetaSoundDisconnectNodes", "MetaSound Disconnect Nodes"));
@@ -1776,7 +1830,7 @@ TSharedPtr<FJsonObject> HandleDisconnectMetaSoundNodes(const TSharedPtr<FJsonObj
 //   @retired remove_graph_node - asset_path=<MetaSound Source>, node_id=<node GUID>
 //   @param metasound_path - Asset path of the MetaSound Source.
 //   @param node_id - GUID of the node to remove (from add_metasound_node).
-//   @returns { asset_path: string, node_id: string, removed: bool, already_absent: bool, saved: bool, save_error: string?, note: string? }
+//   @returns { asset_path: string, node_id: string, removed: bool, already_absent: bool, saved: bool, save_error: string?, note: string?, changed?: bool }
 
 TSharedPtr<FJsonObject> HandleRemoveMetaSoundNode(const TSharedPtr<FJsonObject>& Params)
 {
@@ -1815,7 +1869,7 @@ TSharedPtr<FJsonObject> HandleRemoveMetaSoundNode(const TSharedPtr<FJsonObject>&
         Data->SetBoolField(TEXT("saved"), false);
         Data->SetStringField(TEXT("note"),
             FString::Printf(TEXT("node %s not present in graph; nothing to remove"), *NodeId));
-        return mcp_common::MakeOkReply(Data);
+        return mcp_common::MakeNoChangeReply(Data, TEXT("UMetaSoundBuilderBase::ContainsNode is false for the node"));
     }
 
     // A graph input or output node stands for the input or output itself: removing the node alone would leave the
@@ -1864,10 +1918,10 @@ TSharedPtr<FJsonObject> HandleRemoveMetaSoundNode(const TSharedPtr<FJsonObject>&
 // UMetaSoundBuilderBase::RemoveGraphInput. Inverse of add_metasound_graph_input.
 // Queries GetGraphInputNames first for honest idempotency (already_absent). Saves.
 // ---------------------------------------------------------------------------
-// MCP:remove_metasound_graph_input - Removes a graph INPUT (and its node) from a MetaSound Source by name (inverse of add_metasound_graph_input).  Queries GetGraphInputNames first: if the input is already absent it returns already_absent without error (idempotent), otherwise it calls UMetaSoundBuilderBase::RemoveGraphInput and reads GetGraphInputNames back: an input still declared is an error. Saves the asset.
+// MCP:remove_metasound_graph_input - Removes a graph INPUT (and its node) from a MetaSound Source by name (inverse of add_metasound_graph_input).  Queries GetGraphInputNames first (a failed read is an error, nothing removed): if the input is already absent it returns already_absent without error (idempotent), otherwise it calls UMetaSoundBuilderBase::RemoveGraphInput and reads GetGraphInputNames back: an input still declared is an error. Saves the asset.
 //   @param metasound_path - Asset path of the MetaSound Source.
 //   @param input_name - Name of the graph input to remove.
-//   @returns { asset_path: string, input_name: string, removed: bool, already_absent: bool, saved: bool, save_error: string?, note: string? }
+//   @returns { asset_path: string, input_name: string, removed: bool, already_absent: bool, saved: bool, save_error: string?, note: string?, changed?: bool }
 
 TSharedPtr<FJsonObject> HandleRemoveMetaSoundGraphInput(const TSharedPtr<FJsonObject>& Params)
 {
@@ -1886,10 +1940,17 @@ TSharedPtr<FJsonObject> HandleRemoveMetaSoundGraphInput(const TSharedPtr<FJsonOb
     TSharedPtr<FJsonObject> Data = MetaSound_NewPayload(Source);
     Data->SetStringField(TEXT("input_name"), InputName);
 
-    // Honest idempotency: if the input isn't declared, report already_absent.
+    // Honest idempotency: if the input isn't declared, report already_absent. Only a names read that succeeded
+    // can prove it absent.
     const FName InputFName(*InputName);
     EMetaSoundBuilderResult NamesResult = EMetaSoundBuilderResult::Failed;
     const TArray<FName> InputNames = Builder->GetGraphInputNames(NamesResult);
+    if (NamesResult != EMetaSoundBuilderResult::Succeeded)
+    {
+        return mcp_common::MakeErrorReply(FString::Printf(
+            TEXT("GetGraphInputNames failed on '%s'; cannot tell whether graph input '%s' exists. Nothing was removed."),
+            *MetaSoundPath, *InputName));
+    }
     if (!InputNames.Contains(InputFName))
     {
         Data->SetBoolField(TEXT("removed"), false);
@@ -1897,7 +1958,7 @@ TSharedPtr<FJsonObject> HandleRemoveMetaSoundGraphInput(const TSharedPtr<FJsonOb
         Data->SetBoolField(TEXT("saved"), false);
         Data->SetStringField(TEXT("note"),
             FString::Printf(TEXT("graph input '%s' not declared; nothing to remove"), *InputName));
-        return mcp_common::MakeOkReply(Data);
+        return mcp_common::MakeNoChangeReply(Data, TEXT("UMetaSoundBuilderBase::GetGraphInputNames lacks the name"));
     }
 
     FScopedTransaction Transaction(NSLOCTEXT("UEAgent", "MetaSoundRemoveGraphInput", "MetaSound Remove Graph Input"));
@@ -1930,10 +1991,10 @@ TSharedPtr<FJsonObject> HandleRemoveMetaSoundGraphInput(const TSharedPtr<FJsonOb
 // UMetaSoundBuilderBase::RemoveGraphOutput. Inverse of add_metasound_graph_output.
 // Queries GetGraphOutputNames first for honest idempotency (already_absent). Saves.
 // ---------------------------------------------------------------------------
-// MCP:remove_metasound_graph_output - Removes a graph OUTPUT (and its node) from a MetaSound Source by name (inverse of add_metasound_graph_output).  Queries GetGraphOutputNames first: if the output is already absent it returns already_absent without error (idempotent), otherwise it calls UMetaSoundBuilderBase::RemoveGraphOutput and reads GetGraphOutputNames back: an output still declared is an error. Saves the asset.
+// MCP:remove_metasound_graph_output - Removes a graph OUTPUT (and its node) from a MetaSound Source by name (inverse of add_metasound_graph_output).  Queries GetGraphOutputNames first (a failed read is an error, nothing removed): if the output is already absent it returns already_absent without error (idempotent), otherwise it calls UMetaSoundBuilderBase::RemoveGraphOutput and reads GetGraphOutputNames back: an output still declared is an error. Saves the asset.
 //   @param metasound_path - Asset path of the MetaSound Source.
 //   @param output_name - Name of the graph output to remove.
-//   @returns { asset_path: string, output_name: string, removed: bool, already_absent: bool, saved: bool, save_error: string?, note: string? }
+//   @returns { asset_path: string, output_name: string, removed: bool, already_absent: bool, saved: bool, save_error: string?, note: string?, changed?: bool }
 
 TSharedPtr<FJsonObject> HandleRemoveMetaSoundGraphOutput(const TSharedPtr<FJsonObject>& Params)
 {
@@ -1952,10 +2013,17 @@ TSharedPtr<FJsonObject> HandleRemoveMetaSoundGraphOutput(const TSharedPtr<FJsonO
     TSharedPtr<FJsonObject> Data = MetaSound_NewPayload(Source);
     Data->SetStringField(TEXT("output_name"), OutputName);
 
-    // Honest idempotency: if the output isn't declared, report already_absent.
+    // Honest idempotency: if the output isn't declared, report already_absent. Only a names read that succeeded
+    // can prove it absent.
     const FName OutputFName(*OutputName);
     EMetaSoundBuilderResult NamesResult = EMetaSoundBuilderResult::Failed;
     const TArray<FName> OutputNames = Builder->GetGraphOutputNames(NamesResult);
+    if (NamesResult != EMetaSoundBuilderResult::Succeeded)
+    {
+        return mcp_common::MakeErrorReply(FString::Printf(
+            TEXT("GetGraphOutputNames failed on '%s'; cannot tell whether graph output '%s' exists. Nothing was removed."),
+            *MetaSoundPath, *OutputName));
+    }
     if (!OutputNames.Contains(OutputFName))
     {
         Data->SetBoolField(TEXT("removed"), false);
@@ -1963,7 +2031,7 @@ TSharedPtr<FJsonObject> HandleRemoveMetaSoundGraphOutput(const TSharedPtr<FJsonO
         Data->SetBoolField(TEXT("saved"), false);
         Data->SetStringField(TEXT("note"),
             FString::Printf(TEXT("graph output '%s' not declared; nothing to remove"), *OutputName));
-        return mcp_common::MakeOkReply(Data);
+        return mcp_common::MakeNoChangeReply(Data, TEXT("UMetaSoundBuilderBase::GetGraphOutputNames lacks the name"));
     }
 
     FScopedTransaction Transaction(NSLOCTEXT("UEAgent", "MetaSoundRemoveGraphOutput", "MetaSound Remove Graph Output"));
@@ -2376,11 +2444,11 @@ TSharedPtr<FJsonObject> HandleGetMetaSoundNodeInfo(
 //   The Configuration struct is per-subclass — for example ArrayGet's config has
 //   NumOutputs, Index pin references, etc. We round-trip via FJsonObjectConverter.
 // ---------------------------------------------------------------------------
-// MCP:set_metasound_node_property - Write one field of a MetaSound Source node's Configuration struct, node found by GUID, by reflection directly in the frontend document (not through the MetaSound builder), then save the asset. set_properties cannot reach it: frontend nodes are document data, not UObjects. No undo step. Re-applying a value returns value_changed false but still saves. set is read back: the stored field must hold value (numbers to float precision, a number or bool also as text, an object on the fields given), else success is false. Succeeds only when the asset reaches disk; a failed save leaves the value in memory only (saved false, save_error). Read: get_metasound_node_property; GUIDs: get_graph_nodes.
+// MCP:set_metasound_node_property - Write one field of a MetaSound Source node's Configuration struct, node found by GUID, by reflection directly in the frontend document (not through the MetaSound builder), then save the asset. set_properties cannot reach it: frontend nodes are document data, not UObjects. No undo step. Re-applying a value returns value_changed false but still saves. set is read back: the stored field must hold value (numbers to float precision, a number or bool also as text, an enum by entry name or integer, an object on the fields given), else success is false. Succeeds only when the asset reaches disk; a failed save leaves the value in memory only (saved false, save_error). Read: get_metasound_node_property; GUIDs: get_graph_nodes.
 //   @param metasound_path - MetaSound Source asset path, e.g. "/Game/Audio/MS_Rain"; MetaSound Patches are not accepted.
 //   @param node_id - Node GUID, as get_graph_nodes returns it in node_id; a value that is not a GUID is refused.
 //   @param property - FProperty name on the Configuration struct.
-//   @param value [any!] - New value for the field as JSON, converted by FJsonObjectConverter: a number, bool, string, array or object (for a struct field); numbers and booleans can also be passed as strings ("0.5", "true").
+//   @param value [any!] - New value for the field as JSON, converted by FJsonObjectConverter: a number, bool, string, array or object (for a struct field); numbers and booleans can also be passed as strings ("0.5", "true"); an enum field takes its entry name or its integer value.
 //   @returns { metasound_path, node_id, property, set, value_changed, new_value?, saved, save_error? }
 TSharedPtr<FJsonObject> HandleSetMetaSoundNodeProperty(
 	const TSharedPtr<FJsonObject>& Params)
@@ -2468,7 +2536,7 @@ TSharedPtr<FJsonObject> HandleSetMetaSoundNodeProperty(
 	Data->SetStringField(TEXT("node_id"),        NodeId);
 	Data->SetStringField(TEXT("property"),      PropName);
 	// Set is read back: the field as stored holds the value the request gave.
-	const bool bSet = MetaSound_JsonValueMatches(*ValuePtr, NewValue);
+	const bool bSet = MetaSound_JsonValueMatches(*ValuePtr, NewValue, Prop);
 	Data->SetBoolField  (TEXT("set"),           bSet);
 	Data->SetBoolField  (TEXT("value_changed"), bValueChanged);
 	if (NewValue.IsValid()) { Data->SetField(TEXT("new_value"), NewValue); }
@@ -2582,7 +2650,7 @@ namespace
             Data->SetBoolField(TEXT("replaced"), false);
             Data->SetBoolField(TEXT("saved"), false);
             Data->SetStringField(TEXT("note"), TEXT("the edge is already there; nothing changed and nothing was saved"));
-            return mcp_common::MakeOkReply(Data);
+            return mcp_common::MakeNoChangeReply(Data, TEXT("UMetaSoundBuilderBase::NodesAreConnected is true for the edge"));
         }
         if (FromType != ToType)
         {
@@ -2612,7 +2680,7 @@ namespace
 
         FString SaveErr;
         const bool bSaved = MetaSound_MarkDirtyAndSave(Source, SaveErr);
-        Data->SetBoolField(TEXT("connected"), true);
+        Data->SetBoolField(TEXT("connected"), bConnected);
         Data->SetBoolField(TEXT("already_connected"), false);
         Data->SetBoolField(TEXT("replaced"), bWasFed);
         return mcp_common::MakeSavedReply(Data, bSaved, Command, SaveErr);
@@ -2626,7 +2694,7 @@ namespace
 //   @param from_output_name - Name of that node's output pin (e.g. "Audio").
 //   @param to_node_id - GUID of the node whose input receives the edge.
 //   @param to_input_name - Name of that node's input pin (e.g. "In").
-//   @returns { asset_path: string, from_node_id: string, from_output_name: string, to_node_id: string, to_input_name: string, from_data_type: string, to_data_type: string, connected: bool, already_connected: bool, replaced: bool, saved: bool, save_error: string?, note: string? }
+//   @returns { asset_path: string, from_node_id: string, from_output_name: string, to_node_id: string, to_input_name: string, from_data_type: string, to_data_type: string, connected: bool, already_connected: bool, replaced: bool, saved: bool, save_error: string?, note: string?, changed?: bool }
 
 TSharedPtr<FJsonObject> HandleConnectMetaSoundNodeToNode(const TSharedPtr<FJsonObject>& Params)
 {
@@ -2683,7 +2751,7 @@ TSharedPtr<FJsonObject> HandleConnectMetaSoundNodeToNode(const TSharedPtr<FJsonO
 //   @param graph_input_name - Name of the graph input (get_metasound_info lists them).
 //   @param to_node_id - GUID of the node whose input receives the edge.
 //   @param to_input_name - Name of that node's input pin.
-//   @returns { asset_path: string, graph_input_name: string, to_node_id: string, to_input_name: string, from_data_type: string, to_data_type: string, connected: bool, already_connected: bool, replaced: bool, saved: bool, save_error: string?, note: string? }
+//   @returns { asset_path: string, graph_input_name: string, to_node_id: string, to_input_name: string, from_data_type: string, to_data_type: string, connected: bool, already_connected: bool, replaced: bool, saved: bool, save_error: string?, note: string?, changed?: bool }
 
 TSharedPtr<FJsonObject> HandleConnectMetaSoundGraphInputToNode(const TSharedPtr<FJsonObject>& Params)
 {
@@ -2728,7 +2796,7 @@ TSharedPtr<FJsonObject> HandleConnectMetaSoundGraphInputToNode(const TSharedPtr<
 //   @param metasound_path - Asset path of the MetaSound Source.
 //   @param to_node_id - GUID of the node whose input loses its edge.
 //   @param to_input_name - Name of that node's input pin.
-//   @returns { asset_path: string, to_node_id: string, to_input_name: string, from_node_id: string?, from_node_name: string?, from_output_name: string?, disconnected: bool, already_disconnected: bool, saved: bool, save_error: string? }
+//   @returns { asset_path: string, to_node_id: string, to_input_name: string, from_node_id: string?, from_node_name: string?, from_output_name: string?, disconnected: bool, already_disconnected: bool, saved: bool, save_error: string?, changed?: bool }
 
 TSharedPtr<FJsonObject> HandleDisconnectMetaSoundNodeInput(const TSharedPtr<FJsonObject>& Params)
 {
@@ -2758,7 +2826,7 @@ TSharedPtr<FJsonObject> HandleDisconnectMetaSoundNodeInput(const TSharedPtr<FJso
         Data->SetBoolField(TEXT("disconnected"), false);
         Data->SetBoolField(TEXT("already_disconnected"), true);
         Data->SetBoolField(TEXT("saved"), false);
-        return mcp_common::MakeOkReply(Data);
+        return mcp_common::MakeNoChangeReply(Data, TEXT("UMetaSoundBuilderBase::NodeInputIsConnected is false for the input"));
     }
 
     // The output that feeds the input, read from the document's edges before they change.
@@ -2791,7 +2859,9 @@ TSharedPtr<FJsonObject> HandleDisconnectMetaSoundNodeInput(const TSharedPtr<FJso
     Source->Modify();
     EMetaSoundBuilderResult DisconnectResult = EMetaSoundBuilderResult::Failed;
     Builder->DisconnectNodeInput(To, DisconnectResult);
-    if (DisconnectResult != EMetaSoundBuilderResult::Succeeded || Builder->NodeInputIsConnected(To))
+    // Disconnected is read back: the input has no edge afterwards.
+    const bool bDisconnected = DisconnectResult == EMetaSoundBuilderResult::Succeeded && !Builder->NodeInputIsConnected(To);
+    if (!bDisconnected)
     {
         Transaction.Cancel();
         return mcp_common::MakeErrorReply(FString::Printf(
@@ -2800,7 +2870,7 @@ TSharedPtr<FJsonObject> HandleDisconnectMetaSoundNodeInput(const TSharedPtr<FJso
 
     FString SaveErr;
     const bool bSaved = MetaSound_MarkDirtyAndSave(Source, SaveErr);
-    Data->SetBoolField(TEXT("disconnected"), true);
+    Data->SetBoolField(TEXT("disconnected"), bDisconnected);
     Data->SetBoolField(TEXT("already_disconnected"), false);
     return mcp_common::MakeSavedReply(Data, bSaved, TEXT("disconnect_metasound_nodes"), SaveErr);
 }
@@ -2883,7 +2953,7 @@ TSharedPtr<FJsonObject> HandleListMetaSoundConnections(const TSharedPtr<FJsonObj
 // MCP:remove_metasound_interface - Remove an interface from a MetaSound Source graph, with the graph inputs and outputs (and their nodes) it declared, in one undo step, then save the asset. Inverse of add_metasound_interface. The reply re-reads the document's interfaces (interface_count, still_declared). An interface the graph does not declare is an honest no-op (removed=false, nothing saved); a source that does not load is an error. Removing the source interface a one-shot MetaSound Source needs (UE.Source...) leaves a source the engine may refuse to play; get_metasound_info lists what is declared.
 //   @param metasound_path - Asset path of the MetaSound Source.
 //   @param interface_name - Name of the declared interface to remove, as add_metasound_interface took it.
-//   @returns { asset_path: string, interface_name: string, removed: bool, still_declared: bool, interface_count: int, saved: bool, save_error: string?, note: string? }
+//   @returns { asset_path: string, interface_name: string, removed: bool, still_declared: bool, interface_count: int, saved: bool, save_error: string?, note: string?, changed?: bool }
 
 TSharedPtr<FJsonObject> HandleMetaSoundRemoveInterface(const TSharedPtr<FJsonObject>& Params)
 {
@@ -2909,7 +2979,7 @@ TSharedPtr<FJsonObject> HandleMetaSoundRemoveInterface(const TSharedPtr<FJsonObj
         Data->SetNumberField(TEXT("interface_count"), Source->GetConstDocument().Interfaces.Num());
         Data->SetBoolField(TEXT("saved"), false);
         Data->SetStringField(TEXT("note"), TEXT("the graph does not declare that interface; nothing changed"));
-        return mcp_common::MakeOkReply(Data);
+        return mcp_common::MakeNoChangeReply(Data, TEXT("UMetaSoundBuilderBase::InterfaceIsDeclared is false for the interface"));
     }
 
     FScopedTransaction Transaction(NSLOCTEXT("UEAgent", "MetaSoundRemoveInterface", "MetaSound Remove Interface"));
@@ -2917,7 +2987,8 @@ TSharedPtr<FJsonObject> HandleMetaSoundRemoveInterface(const TSharedPtr<FJsonObj
     EMetaSoundBuilderResult RemoveResult = EMetaSoundBuilderResult::Failed;
     Builder->RemoveInterface(InterfaceFName, RemoveResult);
     const bool bStillDeclared = Builder->InterfaceIsDeclared(InterfaceFName);
-    if (RemoveResult != EMetaSoundBuilderResult::Succeeded || bStillDeclared)
+    const bool bRemoved = RemoveResult == EMetaSoundBuilderResult::Succeeded && !bStillDeclared;
+    if (!bRemoved)
     {
         Transaction.Cancel();
         return mcp_common::MakeErrorReply(FString::Printf(
@@ -2926,8 +2997,8 @@ TSharedPtr<FJsonObject> HandleMetaSoundRemoveInterface(const TSharedPtr<FJsonObj
 
     FString SaveErr;
     const bool bSaved = MetaSound_MarkDirtyAndSave(Source, SaveErr);
-    Data->SetBoolField(TEXT("removed"), true);
-    Data->SetBoolField(TEXT("still_declared"), false);
+    Data->SetBoolField(TEXT("removed"), bRemoved);
+    Data->SetBoolField(TEXT("still_declared"), bStillDeclared);
     Data->SetNumberField(TEXT("interface_count"), Source->GetConstDocument().Interfaces.Num());
     return mcp_common::MakeSavedReply(Data, bSaved, TEXT("remove_metasound_interface"), SaveErr);
 }
