@@ -1275,7 +1275,7 @@ TSharedPtr<FJsonObject> HandleMigrateAssets(
 // ---------------------------------------------------------------------------
 // 7. consolidate_assets
 // ---------------------------------------------------------------------------
-// MCP:consolidate_assets - Redirect every reference to the source assets onto the target with UEditorAssetSubsystem::ConsolidateAssets, which DELETES the sources (leaving redirectors) and saves what it changed. Only class-compatible sources are used; others are listed in skipped_incompatible and unloadable ones are dropped silently. dry_run=true only reports.
+// MCP:consolidate_assets - Redirect every reference to the source assets onto the target with UEditorAssetSubsystem::ConsolidateAssets, which DELETES the sources (leaving redirectors) and saves what it changed. Only class-compatible sources are used; others are listed in skipped_incompatible and unloadable ones are dropped silently. dry_run=true only reports, writes nothing and marks its verification not_attempted.
 //   @param target_asset_path - The asset to keep, all references point here
 //   @param source_asset_paths - Assets to consolidate into the target
 //   @param dry_run - If true, skip ConsolidateAssets entirely and only report what would happen, default false
@@ -1370,7 +1370,8 @@ TSharedPtr<FJsonObject> HandleConsolidateAssets(
 		Data->SetArrayField(TEXT("skipped_incompatible"), SkippedIncompatible);
 		Data->SetNumberField(TEXT("compatible_count"), CompatibleSources.Num());
 		Data->SetNumberField(TEXT("incompatible_count"), SkippedIncompatible.Num());
-		return mcp_common::MakeOkReply(Data);
+		return mcp_common::MakeVerifiedReply(Data, true, mcp_common::EMcpVerification::NotAttempted,
+			TEXT("dry_run"), TEXT("nothing was written"));
 	}
 
 	// Perform consolidation with only the compatible sources -- never hand incompatible-class
