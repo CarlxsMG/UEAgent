@@ -1032,10 +1032,10 @@ TSharedPtr<FJsonObject> HandlePlaySound(const TSharedPtr<FJsonObject>& Params)
     return Report;
 }
 
-// MCP:stop_sound - Stop playback on an audio component of the editor world (UAudioComponent::Stop), found by object name (case-insensitive) among EVERY audio component of every actor, so an actor's second or third audio component is reached too; a name that components of several actors carry is an error listing the owners unless actor_name (object name, not label) picks one. Components in a running PIE world are not reached. Returns was_playing and playing, and audio_component_path and audio_owner_name naming the component stopped; success is always true once the component is found. Start playback with play_sound.
+// MCP:stop_sound - Stop playback on an audio component of the editor world (UAudioComponent::Stop), found by object name (case-insensitive) among EVERY audio component of every actor, so an actor's second or third audio component is reached too; a name that components of several actors carry is an error listing the owners unless actor_name (object name, not label) picks one. Components in a running PIE world are not reached. Returns was_playing and playing, and audio_component_path and audio_owner_name naming the component stopped. success is read back: playing must be false and the audio device must hold no active sound of the component that is not already stopping (active_sounds_after, counted on the audio thread); otherwise success is false with an error. Stopping a component that was not playing is a success. Start playback with play_sound.
 //   @param audio_component_name - Object name of the audio component to stop (e.g. "AudioComponent0"), compared without case against every audio component of every actor in the editor world.
 //   @param actor_name - Optional object name (not label) of the actor that owns the component, compared without case. Needed when several actors own an audio component of that name (every AmbientSound's is AudioComponent0); an empty one, one that names no actor, or one whose actor has no such component is an error.
-//   @returns { audio_component_name: string, audio_component_path: string, audio_owner_name: string, playing: bool, was_playing: bool, success: bool }
+//   @returns { audio_component_name: string, audio_component_path: string, audio_owner_name: string, playing: bool, was_playing: bool, active_sounds_after: int, success: bool, error?: string }
 
 TSharedPtr<FJsonObject> HandleStopSound(const TSharedPtr<FJsonObject>& Params)
 {
@@ -1052,11 +1052,28 @@ TSharedPtr<FJsonObject> HandleStopSound(const TSharedPtr<FJsonObject>& Params)
     const bool bWasPlaying = AudioComp->IsPlaying();
     AudioComp->Stop();
 
+    // Read back: the component reports not playing, and its audio device (none under -NoSound, where the flag is all
+    // there is) holds no active sound of it that is not already pending stop, counted on the audio thread after the
+    // stop command queued there.
+    const bool bPlayingNow = AudioComp->IsPlaying();
+    FAudioDevice* Device = AudioComp->GetAudioDevice();
+    const int32 LiveAfter = Device
+        ? UEAgentAudioImpl::LiveActiveSoundsOfComponent(Device, AudioComp->GetAudioComponentID()).Num()
+        : 0;
+    const bool bStopped = !bPlayingNow && LiveAfter == 0;
+
     TSharedPtr<FJsonObject> Report = MakeShared<FJsonObject>();
     UEAgentAudioImpl::AddComponentIdentity(Report, AudioComp);
     Report->SetBoolField(TEXT("was_playing"), bWasPlaying);
-    Report->SetBoolField(TEXT("playing"), AudioComp->IsPlaying());
-    Report->SetBoolField(TEXT("success"), true);
+    Report->SetBoolField(TEXT("playing"), bPlayingNow);
+    Report->SetNumberField(TEXT("active_sounds_after"), LiveAfter);
+    Report->SetBoolField(TEXT("success"), bStopped);
+    if (!bStopped)
+    {
+        Report->SetStringField(TEXT("error"), FString::Printf(
+            TEXT("stop_sound: after Stop, %s still reads playing=%s with %d active sound(s) on the audio device; it did not stop"),
+            *AudioComp->GetPathName(), bPlayingNow ? TEXT("true") : TEXT("false"), LiveAfter));
+    }
     return Report;
 }
 
