@@ -219,6 +219,11 @@ def computed_success_on(body: str, name: str) -> bool:
     return False
 
 
+# A payload initialised with an error reply (`X = mcp_common::MakeErrorReply(...)`) answers
+# success:false whatever fields are added to it before `return X;`.
+ERROR_REPLY_INIT_RE = re.compile(r'\s*(?:mcp_common::)?MakeErrorReply\s*\(')
+
+
 def find_raw_payload_return(body: str, start_line: int):
     """(evidence, is_delegation) for the pattern `TSharedPtr<FJsonObject> X = ...; return X;`.
 
@@ -241,8 +246,8 @@ def find_raw_payload_return(body: str, start_line: int):
         if DELEGATE_RE.search(init):
             return ({"label": "delegated-payload", "line": line,
                      "match": f"return {name};  (payload from another command)"}, True)
-        if computed_success_on(body, name):
-            continue
+        if computed_success_on(body, name) or ERROR_REPLY_INIT_RE.match(init):
+            continue          # its success is computed, or it is an error reply with fields added
         return ({"label": "raw-payload-return", "line": line,
                  "match": f"return {name};  (the bridge wraps it in status:success)"}, False)
     return None, False
