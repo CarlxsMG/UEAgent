@@ -1963,7 +1963,7 @@ TSharedPtr<FJsonObject> HandleGetFunctionalTestStatus(const TSharedPtr<FJsonObje
     return mcp_common::MakeOkReply(FunctionalTestStatus());
 }
 
-// MCP:cancel_automation_test - Stop the test that run_automation_test or run_functional_test_in_pie left running: an automation test is stopped with its entries so far (get_automation_test_results answers verdict canceled), a functional test is finished as Failed and its session ended when the run requested it (get_functional_test_status answers verdict canceled). With nothing running it changes nothing and answers was_running false, so a repeated call is safe. canceled is read back (the framework no longer runs the test, or the functional test actor stopped running); a test still running makes success false.
+// MCP:cancel_automation_test - Stop the test that run_automation_test or run_functional_test_in_pie left running: an automation test is stopped with its entries so far (get_automation_test_results answers verdict canceled), a functional test is finished as Failed and its session ended when the run requested it (get_functional_test_status answers verdict canceled). With nothing running it changes nothing and answers was_running false, so a repeated call is safe; a test the framework runs that neither tool started (Session Frontend) cannot be stopped here and fails the call with its test_name. canceled is read back (the framework no longer runs the test, or the functional test actor stopped running); a test still running makes success false.
 //   @returns { canceled, was_running, test_name, kind: "automation"|"functional"|"" }
 //   @hints idempotent
 TSharedPtr<FJsonObject> HandleCancelAutomationTest(const TSharedPtr<FJsonObject>& Params)
@@ -2004,12 +2004,17 @@ TSharedPtr<FJsonObject> HandleCancelAutomationTest(const TSharedPtr<FJsonObject>
         return mcp_common::MakeOutcomeReply(Data, bCanceled, bCanceled ? FString() : FString::Printf(
             TEXT("cancel_automation_test: the functional test '%s' still runs after FinishTest."), *GFunctionalTestRun.TestPath));
     }
-    // Neither runner holds a test (both read above): nothing to stop.
+    // Neither of this tool's runners holds a test (both read above). The framework itself is read too: a test another
+    // runner started (the Session Frontend, -ExecCmds) is not one this call can stop, so it is reported, not hidden.
+    const FAutomationTestBase* Foreign = GIsAutomationTesting ? FAutomationTestFramework::Get().GetCurrentTest() : nullptr;
+    const bool bIdle = Foreign == nullptr;
     Data->SetBoolField(TEXT("canceled"), false);
-    Data->SetBoolField(TEXT("was_running"), false);
-    Data->SetStringField(TEXT("test_name"), FString());
-    Data->SetStringField(TEXT("kind"), FString());
-    return mcp_common::MakeOkReply(Data);
+    Data->SetBoolField(TEXT("was_running"), !bIdle);
+    Data->SetStringField(TEXT("test_name"), bIdle ? FString() : Foreign->GetTestName());
+    Data->SetStringField(TEXT("kind"), bIdle ? FString() : FString(TEXT("automation")));
+    return mcp_common::MakeOutcomeReply(Data, bIdle, bIdle ? FString() : FString::Printf(
+        TEXT("cancel_automation_test: the automation framework runs '%s', which run_automation_test did not start; this call cannot stop it."),
+        *Foreign->GetTestName()));
 }
 
 // MCP:get_output_log_lines - Read the single per-editor-session log buffer UEAgent attaches to GLog (general editor output, not PIE-only -- Serialize() captures every category/verbosity that passes through GLog, regardless of PIE state; usable for PIE Functional Test / wait_for_pie_completion orchestration too). NON-DESTRUCTIVE cursor read (since_sequence_id, same idiom as poll_gameplay_messages), structured entries. Supports all three filters (message text, verbosity level, category).

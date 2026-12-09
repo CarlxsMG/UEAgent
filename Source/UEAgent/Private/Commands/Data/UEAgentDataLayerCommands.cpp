@@ -462,7 +462,7 @@ TSharedPtr<FJsonObject> HandleSetDataLayerInitialRuntimeState(const TSharedPtr<F
     return mcp_common::MakeSavedReply(ResultObj, bSaved, TEXT("set_data_layer_initial_runtime_state"), SaveError);
 }
 
-// MCP:set_data_layer_runtime_state - Sets the LIVE runtime state ("Unloaded"|"Loaded"|"Activated") of a runtime data layer in a running World Partition game (PIE).  Requires a World Partition map; outside PIE this is an honest gate (applied:false + note pointing to set_data_layer_initial_runtime_state) rather than a failure. In PIE the instance's runtime state is read back: no instance for the asset, a refusal (a client world) or another state makes success false; the cells then stream asynchronously (effective_runtime_state).
+// MCP:set_data_layer_runtime_state - Sets the LIVE runtime state ("Unloaded"|"Loaded"|"Activated") of a runtime data layer in a running World Partition game (PIE).  Requires a World Partition map. Outside PIE nothing can be applied, so the call fails (applied:false, success false, a note pointing to set_data_layer_initial_runtime_state). In PIE the instance's runtime state is read back: no instance for the asset, a refusal (a client world) or another state makes success false; the cells then stream asynchronously (effective_runtime_state).
 //   @param data_layer_asset_path - Full /Game path to the (runtime) data layer asset.
 //   @param runtime_state - "Unloaded", "Loaded" or "Activated".
 //   @param is_recursive - Also apply to child data layers (optional, default false).
@@ -506,19 +506,21 @@ TSharedPtr<FJsonObject> HandleSetDataLayerRuntimeState(const TSharedPtr<FJsonObj
     }
 
     // HONEST gate #2: the live runtime state only exists in a running game (PIE).
-    // In the editor world (not a game world) there is nothing to stream, so we
-    // return a non-fatal gate (applied:false + success:true + note) instead of
-    // faking a state change. Authoring headless is done via the initial state.
+    // In the editor world (not a game world) there is nothing to stream, so nothing
+    // is applied and the call fails rather than faking a state change. Authoring
+    // headless is done via the initial state.
     if (!World->IsGameWorld())
     {
+        const FString GateNote =
+            TEXT("Live data layer runtime state requires a running World Partition game (PIE). Use set_data_layer_initial_runtime_state to author the initial state headless.");
         TSharedPtr<FJsonObject> GateObj = MakeShared<FJsonObject>();
         GateObj->SetStringField(TEXT("data_layer_asset_path"), AssetPath);
         GateObj->SetStringField(TEXT("runtime_state"), GetDataLayerRuntimeStateName(DesiredState));
         GateObj->SetBoolField(TEXT("applied"), false);
-        GateObj->SetBoolField(TEXT("success"), true);
-        GateObj->SetStringField(TEXT("note"),
-            TEXT("Live data layer runtime state requires a running World Partition game (PIE). Use set_data_layer_initial_runtime_state to author the initial state headless."));
-        return mcp_common::MakeOkReply(GateObj);
+        GateObj->SetBoolField(TEXT("success"), false);
+        GateObj->SetStringField(TEXT("note"), GateNote);
+        mcp_common::AddWorldEvidence(GateObj, World);
+        return mcp_common::MakeOutcomeReply(GateObj, false, TEXT("set_data_layer_runtime_state: nothing applied. ") + GateNote);
     }
 
     // Running PIE world: apply the live runtime state via the manager (asset overload), then read the instance's
