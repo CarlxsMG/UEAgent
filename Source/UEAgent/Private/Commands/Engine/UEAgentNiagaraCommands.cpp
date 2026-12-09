@@ -1710,7 +1710,7 @@ namespace
 // remove_niagara_emitter_handle
 // Removes an emitter handle by name or index from a Niagara system.
 // ---------------------------------------------------------------------------
-// MCP:remove_niagara_emitter_handle - Remove one emitter handle from a Niagara System asset in one undo step, then save the system. The handle is chosen by display name (case-insensitive) or, when emitter_name is absent or empty, by 0-based emitter_index. An unknown system, name or index, or an emitter_index that is not a JSON number, is an error and nothing changes. A failed save makes success false, with saved=false and save_error, the removal kept in memory. Returns the removed name and id and the emitter counts before and after. List handles with get_niagara_emitter_handles; to keep an emitter but stop it, use set_niagara_emitter_properties.
+// MCP:remove_niagara_emitter_handle - Remove one emitter handle from a Niagara System asset in one undo step, then save the system. The handle is chosen by display name (case-insensitive) or, when emitter_name is absent or empty, by 0-based emitter_index. An unknown system, name or index, or an emitter_index that is not a JSON number, is an error and nothing changes. A failed save makes success false, with saved=false and save_error, the removal kept in memory. Returns the removed name and id and the emitter counts before and after; removed is read back (no handle with that id left, one fewer handle), and false fails the call. List handles with get_niagara_emitter_handles; to keep an emitter but stop it, use set_niagara_emitter_properties.
 //   @param system_path - Asset path of the Niagara System.
 //   @param emitter_name - Optional display name of the emitter handle to remove
 //   @param emitter_index - Optional zero-based index; used if emitter_name not provided
@@ -1899,7 +1899,7 @@ TSharedPtr<FJsonObject> HandleGetNiagaraEmitterHandles(const TSharedPtr<FJsonObj
 // set_niagara_emitter_enabled
 // Enable or disable an emitter handle by name.
 // ---------------------------------------------------------------------------
-// MCP:set_niagara_emitter_enabled - Enable or disable one emitter handle of a Niagara System asset, found by display name (case-insensitive), in one undo step, then save the system. enabled defaults to true. A handle already in that state is a success with state_changed=false and saved=false, and nothing is written. An unknown system or emitter is an error. A failed save makes success false, with saved=false and save_error, the change kept in memory. verified compares the state read back with the request. List handles and their states with get_niagara_emitter_handles; take an emitter out for good with remove_niagara_emitter_handle.
+// MCP:set_niagara_emitter_enabled - Enable or disable one emitter handle of a Niagara System asset, found by display name (case-insensitive), in one undo step, then save the system. enabled defaults to true. A handle already in that state is a success with state_changed=false and saved=false, and nothing is written. An unknown system or emitter is an error. A failed save makes success false, with saved=false and save_error, the change kept in memory. verified compares the state read back with the request, and false fails the call. List handles and their states with get_niagara_emitter_handles; take an emitter out for good with remove_niagara_emitter_handle.
 //   @retired set_niagara_emitter_properties - enabled
 //   @param system_path - Asset path of the Niagara System.
 //   @param emitter_name - Display name of the emitter handle.
@@ -1955,6 +1955,13 @@ TSharedPtr<FJsonObject> HandleSetNiagaraEmitterEnabled(const TSharedPtr<FJsonObj
     Data->SetBoolField(TEXT("state_changed"), bChanged);
     Data->SetBoolField(TEXT("verified"), ReadBack == bEnabled);
     Data->SetBoolField(TEXT("is_enabled_read_back"), ReadBack);
+    if (ReadBack != bEnabled)
+    {
+        mcp_common::AddSaveOutcome(Data, bSaved, SaveError);
+        return mcp_common::MakeOutcomeReply(Data, false, FString::Printf(
+            TEXT("set_niagara_emitter_enabled: the handle reads enabled=%s after SetIsEnabled(%s)"),
+            ReadBack ? TEXT("true") : TEXT("false"), bEnabled ? TEXT("true") : TEXT("false")));
+    }
     return mcp_common::MakeSavedReply(Data, bSaved, TEXT("set_niagara_emitter_enabled"), SaveError);
 }
 
@@ -1963,7 +1970,7 @@ TSharedPtr<FJsonObject> HandleSetNiagaraEmitterEnabled(const TSharedPtr<FJsonObj
 // Renames an emitter handle. Uses FNiagaraEmitterHandle::SetName which requires
 // the owning system reference (to ensure name uniqueness).
 // ---------------------------------------------------------------------------
-// MCP:rename_niagara_emitter_handle - Rename an emitter handle of a Niagara System asset in one undo step, then save the system. The engine sanitizes the name and makes it unique among the emitters of the system, so read new_name and verified (false when the stored name differs from the request). A name the engine takes as the current one (the same after sanitizing, case-sensitive, ignoring a trailing number) is a success with renamed=false and saved=false, and nothing is written. An unknown system or current_name is an error. A failed save makes success false, with saved=false and save_error. List names with get_niagara_emitter_handles; copy a handle under a new name with duplicate_niagara_emitter_handle.
+// MCP:rename_niagara_emitter_handle - Rename an emitter handle of a Niagara System asset in one undo step, then save the system. The engine sanitizes the name and makes it unique among the emitters of the system, so read new_name and verified (false when the stored name differs from the request); a stored name that does not move (renamed false) fails the call. A name the engine takes as the current one (the same after sanitizing, case-sensitive, ignoring a trailing number) is a success with renamed=false and saved=false, and nothing is written. An unknown system or current_name is an error. A failed save makes success false, with saved=false and save_error. List names with get_niagara_emitter_handles; copy a handle under a new name with duplicate_niagara_emitter_handle.
 //   @param system_path - Niagara System asset path, e.g. "/Game/FX/NS_Fire"; the call fails without it.
 //   @param current_name - Current display name of the emitter handle (case-insensitive), as get_niagara_emitter_handles lists it.
 //   @param new_name - Requested display name; it may come back sanitized or with a numeric suffix.
@@ -2021,9 +2028,17 @@ TSharedPtr<FJsonObject> HandleRenameNiagaraEmitterHandle(const TSharedPtr<FJsonO
     FString SaveError;
     const bool bSaved = SaveModifiedNiagaraSystem(System, SaveError);
 
+    // verified may be false by design (the engine sanitizes and uniquifies); the stored name not moving is the failure.
+    const bool bRenamed = !ReadBackName.Equals(OldStoredName, ESearchCase::CaseSensitive);
     Data->SetStringField(TEXT("new_name"), ReadBackName);
     Data->SetBoolField(TEXT("verified"), ReadBackName == NewName);
-    Data->SetBoolField(TEXT("renamed"), !ReadBackName.Equals(OldStoredName, ESearchCase::CaseSensitive));
+    Data->SetBoolField(TEXT("renamed"), bRenamed);
+    if (!bRenamed)
+    {
+        mcp_common::AddSaveOutcome(Data, bSaved, SaveError);
+        return mcp_common::MakeOutcomeReply(Data, false, FString::Printf(
+            TEXT("rename_niagara_emitter_handle: the handle is still named '%s' after SetName('%s')"), *ReadBackName, *NewName));
+    }
     return mcp_common::MakeSavedReply(Data, bSaved, TEXT("rename_niagara_emitter_handle"), SaveError);
 }
 
@@ -2263,7 +2278,7 @@ TSharedPtr<FJsonObject> HandleGetNiagaraEffectType(const TSharedPtr<FJsonObject>
 // Assigns a UNiagaraEffectType asset to a UNiagaraSystem via SetEffectType
 // (editor-only API). Saves the system after modification.
 // ---------------------------------------------------------------------------
-// MCP:set_niagara_effect_type - Assign a Niagara Effect Type asset (the scalability and culling settings) to a Niagara System asset in one undo step, then save the system. effect_type_path is loaded as a UNiagaraEffectType; an unknown system or effect type is an error and nothing changes. A system that already uses that effect type is a success with changed=false and saved=false, and nothing is written. A failed save makes success false, with saved=false and save_error, the change kept in memory. Read it back, with the effect type's limits, with get_niagara_effect_type.
+// MCP:set_niagara_effect_type - Assign a Niagara Effect Type asset (the scalability and culling settings) to a Niagara System asset in one undo step, then save the system. effect_type_path is loaded as a UNiagaraEffectType; an unknown system or effect type is an error and nothing changes. A system that already uses that effect type is a success with changed=false and saved=false, and nothing is written. The effect type is read back after SetEffectType: another one makes success false. A failed save makes success false, with saved=false and save_error, the change kept in memory. Read it back, with the effect type's limits, with get_niagara_effect_type.
 //   @retired set_properties - object_path=<system>, properties={"EffectType":"/Game/..."}, save=true
 //   @param system_path - Asset path of the Niagara System.
 //   @param effect_type_path - Asset path of the UNiagaraEffectType to assign.
@@ -2632,7 +2647,7 @@ namespace
 // ---------------------------------------------------------------------------
 // set_niagara_simulation_stage_properties
 // ---------------------------------------------------------------------------
-// MCP:set_niagara_simulation_stage_properties - Set the enum, bool, name and FIntPoint properties of one generic simulation stage (UNiagaraSimulationStageGeneric) of a Niagara emitter, found by stage_index or stage_name, in one undo step, then request a system compile and save. Use it over set_properties, which neither finds the stage nor applies ClampMin/ClampMax, compiles or saves. Only supplied fields are written; enabled goes through SetEnabled and enum writes fire PostEditChangeProperty. Every field is converted before the first write, so a value that does not convert, a non-bool enabled or a non-number stage_index is an error and nothing changes. Values already held: changed=false, saved=false. Binding fields (num_iterations, iteration_count, element_count_x|y|z, data_interface) go to not_supported, never written; add_niagara_simulation_stage sets the iteration count. A failed save makes success false with save_error. List: get_niagara_simulation_stages.
+// MCP:set_niagara_simulation_stage_properties - Set the enum, bool, name and FIntPoint properties of one generic simulation stage (UNiagaraSimulationStageGeneric) of a Niagara emitter, found by stage_index or stage_name, in one undo step, then request a system compile and save. Use it over set_properties, which neither finds the stage nor applies ClampMin/ClampMax, compiles or saves. Only supplied fields are written; enabled goes through SetEnabled and enum writes fire PostEditChangeProperty. Every field is converted before the first write, so a value that does not convert, a non-bool enabled or a non-number stage_index is an error and nothing changes. Values already held: changed=false, saved=false. Binding fields (num_iterations, iteration_count, element_count_x|y|z, data_interface) go to not_supported, never written; add_niagara_simulation_stage sets the iteration count. The written fields and enabled are read back; one that does not hold, or a failed save, makes success false. List: get_niagara_simulation_stages.
 //   @param system_path - Asset path of the Niagara System.
 //   @param emitter_name - Name of the emitter handle owning the stage.
 //   @param stage_index - Optional 0-based index into the emitter's simulation stages (use add_niagara_simulation_stage / get_niagara_emitter_runtime_summary); takes precedence over stage_name
@@ -2929,7 +2944,7 @@ namespace
 // transaction, then requests a compile + saves. Idempotent: a missing stage
 // reports already_removed:true with the up-to-date stage count.
 // ---------------------------------------------------------------------------
-// MCP:remove_niagara_simulation_stage - Remove one simulation stage from an emitter of a Niagara System asset, found by stage_index (0-based, preferred) or stage_name (its SimulationStageName, case-insensitive), in one undo step, then request a system compile and save. One of the two is required, and a stage_index that is not a JSON number is an error. Idempotent: a stage that is not found (an index out of range falls back to stage_name) is a success with removed=false, already_removed=true and saved=false, nothing written. An unknown system or emitter is an error. A failed save makes success false, with saved=false and save_error, the removal kept in memory. List stages with get_niagara_simulation_stages; reorder them with move_niagara_simulation_stage; add one with add_niagara_simulation_stage.
+// MCP:remove_niagara_simulation_stage - Remove one simulation stage from an emitter of a Niagara System asset, found by stage_index (0-based, preferred) or stage_name (its SimulationStageName, case-insensitive), in one undo step, then request a system compile and save. One of the two is required, and a stage_index that is not a JSON number is an error. Idempotent: a stage that is not found (an index out of range falls back to stage_name) is a success with removed=false, already_removed=true and saved=false, nothing written. An unknown system or emitter is an error. The stage list is read back: a stage still in it fails the call. A failed save makes success false, with saved=false and save_error, the removal kept in memory. List stages with get_niagara_simulation_stages; reorder them with move_niagara_simulation_stage; add one with add_niagara_simulation_stage.
 //   @param system_path - Asset path of the Niagara System.
 //   @param emitter_name - Display name of the emitter handle owning the stage.
 //   @param stage_index - Optional 0-based index into the emitter's simulation stages, a JSON number; takes precedence over stage_name when both are supplied.
@@ -3007,6 +3022,13 @@ TSharedPtr<FJsonObject> HandleRemoveNiagaraSimulationStage(const TSharedPtr<FJso
     Data->SetBoolField(TEXT("removed"), !bStillThere);
     Data->SetBoolField(TEXT("already_removed"), false);
     Data->SetNumberField(TEXT("total_simulation_stages"), StagesAfter.Num());
+    if (bStillThere)
+    {
+        mcp_common::AddSaveOutcome(Data, bSaved, SaveError);
+        return mcp_common::MakeOutcomeReply(Data, false, FString::Printf(
+            TEXT("remove_niagara_simulation_stage: stage '%s' is still in the emitter's simulation stages after RemoveSimulationStage"),
+            *ResolvedName));
+    }
     return mcp_common::MakeSavedReply(Data, bSaved, TEXT("remove_niagara_simulation_stage"), SaveError);
 }
 
@@ -3018,7 +3040,7 @@ TSharedPtr<FJsonObject> HandleRemoveNiagaraSimulationStage(const TSharedPtr<FJso
 // already_at_target:true with the live before/after positions so callers can
 // confirm the asset didn't drift between calls.
 // ---------------------------------------------------------------------------
-// MCP:move_niagara_simulation_stage - Move one simulation stage of an emitter of a Niagara System asset to target_index, its 0-based place in the stage list, in one undo step, then request a system compile and save. The stage is found by stage_index (preferred) or stage_name (its SimulationStageName, case-insensitive); one is required. A stage that is not found, a target_index missing or outside the current list, a stage_index or target_index that is not a JSON number, or an unknown system or emitter is an error and nothing changes. Idempotent: a stage already at target_index is a success with moved=false, already_at_target=true and saved=false, nothing written. A failed save makes success false, with saved=false and save_error. List stages with get_niagara_simulation_stages; take one out with remove_niagara_simulation_stage.
+// MCP:move_niagara_simulation_stage - Move one simulation stage of an emitter of a Niagara System asset to target_index, its 0-based place in the stage list, in one undo step, then request a system compile and save. The stage is found by stage_index (preferred) or stage_name (its SimulationStageName, case-insensitive); one is required. A stage that is not found, a target_index missing or outside the current list, a stage_index or target_index that is not a JSON number, or an unknown system or emitter is an error and nothing changes. Idempotent: a stage already at target_index is a success with moved=false, already_at_target=true and saved=false, nothing written. The position is read back (after_index); a stage not at target_index fails the call, and so does a failed save (saved=false, save_error). List stages with get_niagara_simulation_stages; take one out with remove_niagara_simulation_stage.
 //   @param system_path - Asset path of the Niagara System.
 //   @param emitter_name - Display name of the emitter handle owning the stage.
 //   @param stage_index - Optional 0-based index into the emitter's simulation stages, a JSON number; takes precedence over stage_name when both are supplied.
@@ -3129,6 +3151,13 @@ TSharedPtr<FJsonObject> HandleMoveNiagaraSimulationStage(const TSharedPtr<FJsonO
     Data->SetNumberField(TEXT("before_index"), BeforeIndex);
     Data->SetNumberField(TEXT("after_index"), AfterIndex);
     Data->SetNumberField(TEXT("total_simulation_stages"), StagesAfter.Num());
+    if (AfterIndex != TargetIndex)
+    {
+        mcp_common::AddSaveOutcome(Data, bSaved, SaveError);
+        return mcp_common::MakeOutcomeReply(Data, false, FString::Printf(
+            TEXT("move_niagara_simulation_stage: stage '%s' reads at index %d after MoveSimulationStageToIndex, not %d"),
+            *ResolvedName, AfterIndex, TargetIndex));
+    }
     return mcp_common::MakeSavedReply(Data, bSaved, TEXT("move_niagara_simulation_stage"), SaveError);
 }
 
@@ -4666,7 +4695,7 @@ TSharedPtr<FJsonObject> HandleGetNiagaraSimulationStages(const TSharedPtr<FJsonO
 // Sets the Material UPROPERTY on a renderer (Sprite / Ribbon / Mesh all expose
 // a TObjectPtr<UMaterialInterface> Material; we look it up via reflection).
 // ---------------------------------------------------------------------------
-// MCP:set_niagara_renderer_material - Set the Material UPROPERTY on a Niagara renderer (Sprite, Ribbon, Mesh or Decal: any renderer class with a Material property).  Loads the material, sets it on the renderer's public Material field, requests a system compile and saves; a failed save makes success false, with saved=false and save_error. A renderer that already uses that material is a success with changed=false and saved=false, and nothing is written. A renderer_index that is not a JSON number, or a renderer class without a Material property (Light), is an error. Reads back to verify the material path is now bound, and returns the material it replaced.
+// MCP:set_niagara_renderer_material - Set the Material UPROPERTY on a Niagara renderer (Sprite, Ribbon, Mesh or Decal: any renderer class with a Material property).  Loads the material, sets it on the renderer's public Material field, requests a system compile and saves; a failed save makes success false, with saved=false and save_error. A renderer that already uses that material is a success with changed=false and saved=false, and nothing is written. A renderer_index that is not a JSON number, or a renderer class without a Material property (Light), is an error. Reads back to verify the material path is now bound (verified false fails the call), and returns the material it replaced.
 //   @param system_path - Asset path of the Niagara System.
 //   @param emitter_name - Name of the emitter handle.
 //   @param renderer_index - 0-based index of the renderer (use get_niagara_emitter_renderers to find the index)
@@ -4777,7 +4806,7 @@ TSharedPtr<FJsonObject> HandleSetNiagaraRendererMaterial(const TSharedPtr<FJsonO
 // ---------------------------------------------------------------------------
 // set_niagara_renderer_properties
 // ---------------------------------------------------------------------------
-// MCP:set_niagara_renderer_properties - Set properties of one renderer (Sprite, Mesh, Ribbon, Light or Decal) of a Niagara emitter, found by emitter_name and renderer_index, in one undo step, then request a system compile and save. Use it over set_properties, which neither finds the renderer nor applies ClampMin/ClampMax, compiles or saves. Only supplied fields are written; enum fields (alignment, facing_mode, sort_mode, motion_vector_setting, decal_source_mode) also fire PostEditChangeProperty. Every field is converted before the first write, so a value that does not convert (an unknown enum name, an array for a struct field) or a non-number renderer_index is an error and nothing changes. Values already held: changed=false, saved=false. Keys the renderer class lacks are listed in not_applicable. A failed save makes success false with save_error. Materials: set_niagara_renderer_material; mesh: set_niagara_mesh_renderer_mesh; read back: get_niagara_renderer_info.
+// MCP:set_niagara_renderer_properties - Set properties of one renderer (Sprite, Mesh, Ribbon, Light or Decal) of a Niagara emitter, found by emitter_name and renderer_index, in one undo step, then request a system compile and save. Use it over set_properties, which neither finds the renderer nor applies ClampMin/ClampMax, compiles or saves. Only supplied fields are written; enum fields (alignment, facing_mode, sort_mode, motion_vector_setting, decal_source_mode) also fire PostEditChangeProperty. Every field is converted before the first write, so a value that does not convert (an unknown enum name, an array for a struct field) or a non-number renderer_index is an error and nothing changes. Values already held: changed=false, saved=false. Keys the renderer class lacks are listed in not_applicable. The written fields are read back; one that does not hold, or a failed save, makes success false. Materials: set_niagara_renderer_material; mesh: set_niagara_mesh_renderer_mesh; read back: get_niagara_renderer_info.
 //   @retired set_properties - object_path=<the renderer's object_path from get_niagara_emitter_renderers>, properties={...}, save=true; the system recompiles
 //   @param system_path - Asset path of the Niagara System.
 //   @param emitter_name - Name of the emitter handle.
@@ -4942,7 +4971,7 @@ TSharedPtr<FJsonObject> HandleSetNiagaraRendererProperties(const TSharedPtr<FJso
 // the struct — the generic merge can't express this without replacing the whole array.
 // Idempotency: if Meshes[slot].Mesh already equals the requested mesh, no write/grow.
 // ---------------------------------------------------------------------------
-// MCP:set_niagara_mesh_renderer_mesh - Assign a static mesh into a Niagara Mesh renderer's Meshes[] slot.  Resolves (or grows the array to) the slot index, loads the UStaticMesh, and sets the slot's inner .Mesh via reflection on the FNiagaraMeshRendererMeshProperties element. Then requests a system compile and saves; a failed save makes success false, with saved=false and save_error. add_niagara_renderer type=Mesh leaves Meshes empty (renders nothing); this is the command that makes a Mesh renderer actually draw. A renderer_index or slot that is not a JSON number is an error and nothing changes. Idempotent: re-assigning the same mesh to the same slot does not grow the array, writes nothing and saves nothing (already_assigned=true, saved=false).
+// MCP:set_niagara_mesh_renderer_mesh - Assign a static mesh into a Niagara Mesh renderer's Meshes[] slot.  Resolves (or grows the array to) the slot index, loads the UStaticMesh, and sets the slot's inner .Mesh via reflection on the FNiagaraMeshRendererMeshProperties element. Then requests a system compile and saves; a failed save makes success false, with saved=false and save_error, and so does a slot that reads another mesh after the edit (mesh_path is that read-back). add_niagara_renderer type=Mesh leaves Meshes empty (renders nothing); this is the command that makes a Mesh renderer actually draw. A renderer_index or slot that is not a JSON number is an error and nothing changes. Idempotent: re-assigning the same mesh to the same slot does not grow the array, writes nothing and saves nothing (already_assigned=true, saved=false).
 //   @param system_path - Asset path of the Niagara System.
 //   @param emitter_name - Name of the emitter handle.
 //   @param renderer_index - 0-based index of the Mesh renderer (use get_niagara_emitter_renderers).
@@ -5065,6 +5094,14 @@ TSharedPtr<FJsonObject> HandleSetNiagaraMeshRendererMesh(const TSharedPtr<FJsonO
     Data->SetStringField(TEXT("mesh_path"), ReadBack);
     Data->SetNumberField(TEXT("mesh_count"), Helper.Num());
     Data->SetBoolField(TEXT("already_assigned"), false);
+    // Read back after PostEditChangeProperty: the slot holds the requested mesh.
+    if (ReadBack != Mesh->GetPathName())
+    {
+        mcp_common::AddSaveOutcome(Data, bSaved, SaveError);
+        return mcp_common::MakeOutcomeReply(Data, false, FString::Printf(
+            TEXT("set_niagara_mesh_renderer_mesh: slot %d reads mesh '%s' after the write, not '%s'"),
+            Slot, *ReadBack, *Mesh->GetPathName()));
+    }
     return mcp_common::MakeSavedReply(Data, bSaved, TEXT("set_niagara_mesh_renderer_mesh"), SaveError);
 }
 
@@ -5770,7 +5807,7 @@ TSharedPtr<FJsonObject> HandleSetNiagaraDataInterfaceDefault(const TSharedPtr<FJ
 // for ColorCurve, "XCurve"/"YCurve"/"ZCurve" for VectorCurve). We resolve it by
 // reflection, replace its keys, then rebuild the DI's LUT via the curve base.
 // ---------------------------------------------------------------------------
-// MCP:set_niagara_data_interface_curve - Replaces all keys of one FRichCurve property on a curve user-parameter data interface of a Niagara system with the given time/value keys (an empty array clears it), rebuilds the DI's lookup table, requests a recompile and saves the system, inside an undo transaction that records the DI; success requires the save. The DI must already exist (add_niagara_data_interface) and curve_property must name an FRichCurve on it: Curve by default, XCurve/YCurve/ZCurve (WCurve too on Vector4) on vector curve DIs, RedCurve/GreenCurve/BlueCurve/AlphaCurve on color curve DIs. Every key must be an object whose time and value are finite JSON numbers, or it is an error and nothing changes. For array DIs use set_niagara_data_interface_array.
+// MCP:set_niagara_data_interface_curve - Replaces all keys of one FRichCurve property on a curve user-parameter data interface of a Niagara system with the given time/value keys (an empty array clears it), rebuilds the DI's lookup table, requests a recompile and saves the system, inside an undo transaction that records the DI; success requires the save and a read-back of the stored keys (one per key given, each evaluating to its value; two keys at one time fail it, set false). The DI must already exist (add_niagara_data_interface) and curve_property must name an FRichCurve on it: Curve by default, XCurve/YCurve/ZCurve (WCurve too on Vector4) on vector curve DIs, RedCurve/GreenCurve/BlueCurve/AlphaCurve on color curve DIs. Every key must be an object whose time and value are finite JSON numbers, or it is an error and nothing changes. For array DIs use set_niagara_data_interface_array.
 //   @param system_path - Asset path of the Niagara System.
 //   @param parameter_name - Short name of the user-parameter curve DI (no "User." prefix)
 //   @param keys - Array of { time: number, value: number } keys to set (replaces all existing keys on the channel)
@@ -6033,7 +6070,7 @@ namespace
     }
 }
 
-// MCP:set_niagara_system_warmup_time - Set the warmup time in seconds (simulated ahead when the system activates; 0 turns warmup off) of a Niagara System asset in one undo step, then save the asset. The engine re-derives warmup_tick_count as floor(warmup_time / warmup_tick_delta) and rounds the time down to whole ticks, so a time that is not a multiple of the delta comes back shorter in new_warmup_time; with a delta of 0 no warmup runs. A time that is not a finite JSON number of 0 or more, a missing param or an unknown system is an error and nothing changes. A time that leaves the warmup settings as they are is a success with changed=false and saved=false, nothing written. A failed save makes success false with saved=false and save_error, the change kept in memory. Set the delta first with set_niagara_system_warmup_tick_delta; read back with get_niagara_system_info.
+// MCP:set_niagara_system_warmup_time - Set the warmup time in seconds (simulated ahead when the system activates; 0 turns warmup off) of a Niagara System asset in one undo step, then save the asset. The engine re-derives warmup_tick_count as floor(warmup_time / warmup_tick_delta) and rounds the time down to whole ticks, so a time that is not a multiple of the delta comes back shorter in new_warmup_time; with a delta of 0 no warmup runs. A time that is not a finite JSON number of 0 or more, a missing param or an unknown system is an error and nothing changes. A time that leaves the warmup settings as they are is a success with changed=false and saved=false, nothing written. applied is read back (the stored settings are what the time resolves to); a miss makes success false, and so does a failed save (saved=false, save_error, the change kept in memory). Set the delta first with set_niagara_system_warmup_tick_delta; read back with get_niagara_system_info.
 //   @retired set_properties - object_path=<system>, properties={"WarmupTime":..}, save=true (the engine recomputes WarmupTickCount)
 //   @param system_path - Niagara System asset path, e.g. "/Game/FX/NS_Fire"; the call fails without it.
 //   @param warmup_time - Warmup time in seconds (>= 0; 0 disables warmup); the call fails without it.
@@ -6106,7 +6143,7 @@ TSharedPtr<FJsonObject> HandleSetNiagaraSystemWarmupTime(const TSharedPtr<FJsonO
     return mcp_common::MakeSavedReply(Data, bSaved, TEXT("set_niagara_system_warmup_time"), SaveError);
 }
 
-// MCP:set_niagara_system_warmup_tick_count - Recompute the warmup tick count of a Niagara System asset, found by asset path, from its current warmup time and tick delta, in one undo step, then save the asset; it takes no count. The engine stores floor(warmup_time / warmup_tick_delta) and rounds warmup_time down to whole ticks; a delta near zero is reset to 0 with a count of 0, so no warmup runs. Settings that are already consistent are a success with changed=false and saved=false, nothing written. An unknown system is an error; a failed save makes success false with saved=false and save_error, the change kept in memory. For N ticks, set the delta with set_niagara_system_warmup_tick_delta, then N times it with set_niagara_system_warmup_time and check warmup_tick_count; read back with get_niagara_system_info.
+// MCP:set_niagara_system_warmup_tick_count - Recompute the warmup tick count of a Niagara System asset, found by asset path, from its current warmup time and tick delta, in one undo step, then save the asset; it takes no count. The engine stores floor(warmup_time / warmup_tick_delta) and rounds warmup_time down to whole ticks; a delta near zero is reset to 0 with a count of 0, so no warmup runs. Settings that are already consistent are a success with changed=false and saved=false, nothing written. An unknown system is an error; applied is read back (the stored settings are the resolved ones), and a miss or a failed save makes success false (saved=false and save_error for the save, the change kept in memory). For N ticks, set the delta with set_niagara_system_warmup_tick_delta, then N times it with set_niagara_system_warmup_time and check warmup_tick_count; read back with get_niagara_system_info.
 //   @retired set_properties - object_path=<system>, properties={"WarmupTime":..} or {"WarmupTickDelta":..}, save=true: the engine recomputes WarmupTickCount from them
 //   @param system_path - Asset path of the Niagara System.
 //   @returns { system_path: string, old_warmup_tick_count: int, new_warmup_tick_count: int, warmup_time: number, warmup_tick_delta: number, applied: bool, changed: bool, saved: bool, save_error?: string, note?: string }
@@ -6170,7 +6207,7 @@ TSharedPtr<FJsonObject> HandleSetNiagaraSystemWarmupTickCount(const TSharedPtr<F
     return mcp_common::MakeSavedReply(Data, bSaved, TEXT("set_niagara_system_warmup_tick_count"), SaveError);
 }
 
-// MCP:set_niagara_system_warmup_tick_delta - Set the warmup tick delta (seconds simulated per warmup tick) of a Niagara System asset in one undo step, then save it. The engine re-derives the tick count as floor(warmup_time / delta) and rounds warmup_time down to a whole number of ticks, so a delta that does not divide the warmup time shortens it and one larger than it zeroes the warmup; the reply does not show this, so read warmup_time and warmup_tick_count back with get_niagara_system_info. A delta that leaves the warmup settings as they are is a success with changed=false and saved=false, nothing written. A missing delta, one that is not a finite JSON number above 0, or an unknown system, is an error and nothing changes; a failed save makes success false with saved=false and save_error. Set the delta before calling set_niagara_system_warmup_time.
+// MCP:set_niagara_system_warmup_tick_delta - Set the warmup tick delta (seconds simulated per warmup tick) of a Niagara System asset in one undo step, then save it. The engine re-derives the tick count as floor(warmup_time / delta) and rounds warmup_time down to a whole number of ticks, so a delta that does not divide the warmup time shortens it and one larger than it zeroes the warmup; the reply does not show this, so read warmup_time and warmup_tick_count back with get_niagara_system_info. A delta that leaves the warmup settings as they are is a success with changed=false and saved=false, nothing written. A missing delta, one that is not a finite JSON number above 0, or an unknown system, is an error and nothing changes; applied is read back (the stored settings are what the delta resolves to), and a miss or a failed save (saved=false, save_error) makes success false. Set the delta before calling set_niagara_system_warmup_time.
 //   @retired set_properties - object_path=<system>, properties={"WarmupTickDelta":..}, save=true (the engine recomputes WarmupTickCount)
 //   @param system_path - Niagara System asset path, e.g. "/Game/FX/NS_Fire" (the object path form also works).
 //   @param warmup_tick_delta - Seconds per warmup tick, > 0, e.g. 0.0333 for 30 ticks per second; the call fails without it.
@@ -6240,7 +6277,7 @@ TSharedPtr<FJsonObject> HandleSetNiagaraSystemWarmupTickDelta(const TSharedPtr<F
     return mcp_common::MakeSavedReply(Data, bSaved, TEXT("set_niagara_system_warmup_tick_delta"), SaveError);
 }
 
-// MCP:set_niagara_system_deterministic - Set the system-wide determinism flag (bDeterminism, written by reflection) of a Niagara System asset, found by asset path, in one undo step, then save the asset. When true, every instance seeds its random numbers from the system's RandomSeed plus the component's RandomSeedOffset, so runs are repeatable; when false, each instance draws a new seed on reset. deterministic is required. A value the system already holds is a success with changed=false and saved=false, nothing written. A missing param or unknown system is an error; a failed save (for example while PIE runs) makes success false with saved=false and save_error, the change kept in memory. Read it back with get_niagara_system_info; one emitter's determinism: set_niagara_emitter_sim_target.
+// MCP:set_niagara_system_deterministic - Set the system-wide determinism flag (bDeterminism, written by reflection) of a Niagara System asset, found by asset path, in one undo step, then save the asset. When true, every instance seeds its random numbers from the system's RandomSeed plus the component's RandomSeedOffset, so runs are repeatable; when false, each instance draws a new seed on reset. deterministic is required. A value the system already holds is a success with changed=false and saved=false, nothing written. A missing param or unknown system is an error; NeedsDeterminism() is read back after the write and another value makes success false, as does a failed save (for example while PIE runs: saved=false, save_error, the change kept in memory). Read it back with get_niagara_system_info; one emitter's determinism: set_niagara_emitter_sim_target.
 //   @retired set_properties - object_path=<system>, properties={"bDeterminism":true,"RandomSeed":..}, save=true
 //   @param system_path - Asset path of the Niagara System.
 //   @param deterministic - Boolean to assign to bDeterminism
@@ -7807,7 +7844,7 @@ TSharedPtr<FJsonObject> HandleListNiagaraModules(const TSharedPtr<FJsonObject>& 
 // the Script's UsageId is the handler's identity for removal).
 // ===========================================================================
 
-// MCP:add_niagara_event_handler - Add an event handler to a Niagara emitter (the writer for event_handler_count).  Constructs an FNiagaraEventScriptProperties (allocating its UNiagaraScript with usage ParticleEventScript, mirroring add_niagara_simulation_stage) and adds it via UNiagaraEmitter::AddEventHandler. Idempotent by source_event_name: if a handler for that event already exists it is returned (already_exists=true) without adding a duplicate. A spawn_number, max_events_per_frame or min_spawn_number that is not a JSON number is an error and nothing changes. The system is saved after modification. The handler's event-script graph is created in a default state -- full event wiring must be completed in the Niagara editor (reported honestly via note); the handler properties are persisted and re-readable.
+// MCP:add_niagara_event_handler - Add an event handler to a Niagara emitter (the writer for event_handler_count).  Constructs an FNiagaraEventScriptProperties (allocating its UNiagaraScript with usage ParticleEventScript, mirroring add_niagara_simulation_stage) and adds it via UNiagaraEmitter::AddEventHandler. Idempotent by source_event_name: if a handler for that event already exists it is returned (already_exists=true) without adding a duplicate. A spawn_number, max_events_per_frame or min_spawn_number that is not a JSON number is an error and nothing changes. The system is saved after modification; the new handler is looked up on the emitter by its usage id, and its absence fails the call. The handler's event-script graph is created in a default state -- full event wiring must be completed in the Niagara editor (reported honestly via note); the handler properties are persisted and re-readable.
 //   @param system_path - Asset path of the Niagara System (e.g. "/Game/Niagara/NS_Example").
 //   @param emitter_name - Display name of the emitter handle within the system.
 //   @param source_event_name - Name of the source event this handler consumes (its identity key for idempotency).
@@ -7936,10 +7973,22 @@ TSharedPtr<FJsonObject> HandleAddNiagaraEventHandler(const TSharedPtr<FJsonObjec
     }
     Resp->SetStringField(TEXT("note"),
         TEXT("Event handler created with a default event script; complete the event-script graph (DataSetRead/Write wiring) in the Niagara editor. The handler properties are persisted and re-readable via get_niagara_event_handlers."));
+    // Read back: the emitter now holds a handler whose script carries the new usage id.
+    const bool bAdded = EmitterData->GetEventHandlers().ContainsByPredicate([&UsageId](const FNiagaraEventScriptProperties& EH)
+    {
+        return EH.Script && EH.Script->GetUsageId() == UsageId;
+    });
+    if (!bAdded)
+    {
+        mcp_common::AddSaveOutcome(Resp, bSaved, SaveError);
+        return mcp_common::MakeOutcomeReply(Resp, false, FString::Printf(
+            TEXT("add_niagara_event_handler: no event handler with usage_id %s is on the emitter after AddEventHandler"),
+            *UsageId.ToString(EGuidFormats::DigitsWithHyphens)));
+    }
     return mcp_common::MakeSavedReply(Resp, bSaved, TEXT("add_niagara_event_handler"));
 }
 
-// MCP:remove_niagara_event_handler - Remove an event handler from a Niagara emitter by its usage_id.  Calls UNiagaraEmitter::RemoveEventHandlerByUsageId. Idempotent: if no handler with that usage_id exists it reports already_removed without error. The system is saved after a removal.
+// MCP:remove_niagara_event_handler - Remove an event handler from a Niagara emitter by its usage_id.  Calls UNiagaraEmitter::RemoveEventHandlerByUsageId. Idempotent: if no handler with that usage_id exists it reports already_removed without error. The system is saved after a removal; a handler still on the emitter afterwards (removed false) fails the call.
 //   @param system_path - Asset path of the Niagara System.
 //   @param emitter_name - Display name of the emitter handle within the system.
 //   @param usage_id - The handler's usage_id (as returned by add_niagara_event_handler / get_niagara_event_handlers).
@@ -8007,6 +8056,13 @@ TSharedPtr<FJsonObject> HandleRemoveNiagaraEventHandler(const TSharedPtr<FJsonOb
         // A handler already gone is a valid no-op: nothing was written, so nothing was saved, and that is no failure.
         Resp->SetBoolField(TEXT("saved"), false);
         return mcp_common::MakeOkReply(Resp);
+    }
+    if (!bRemoved)
+    {
+        mcp_common::AddSaveOutcome(Resp, bSaved, SaveError);
+        return mcp_common::MakeOutcomeReply(Resp, false, FString::Printf(
+            TEXT("remove_niagara_event_handler: a handler with usage_id %s is still on the emitter after RemoveEventHandlerByUsageId"),
+            *TargetUsageId.ToString(EGuidFormats::DigitsWithHyphens)));
     }
     return mcp_common::MakeSavedReply(Resp, bSaved, TEXT("remove_niagara_event_handler"), SaveError);
 }
