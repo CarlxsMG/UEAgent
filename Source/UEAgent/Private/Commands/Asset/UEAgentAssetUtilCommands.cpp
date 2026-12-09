@@ -1059,6 +1059,7 @@ TSharedPtr<FJsonObject> HandleBulkRenameAssets(
             AcceptedEntry->SetBoolField(TEXT("would_rename"), true);
         }
         TSharedPtr<FJsonObject> Data = BuildData(/*bBatchAttempted=*/false, /*bBatchResult=*/false, /*RenamedCount=*/0, {});
+        // A dry run asks only for the plan and the guards' verdicts above; it changes nothing, so the plan is the outcome.
         return mcp_common::MakeOutcomeReply(Data, /*bSuccess=*/true);
     }
 
@@ -1352,13 +1353,13 @@ namespace
 // -------------------------------------------------------------------------- //
 // ingest_external_uassets
 // -------------------------------------------------------------------------- //
-// MCP:ingest_external_uassets - Copy .uasset/.uexp/.ubulk/.umap from an EXTERNAL Content tree into THIS project, preserving each file's path relative to its Content root, then register the new packages with IAssetRegistry::ScanPathsSynchronous(bForceRescan) and sweep object redirectors under the destination. Fills the gap that migrate_assets only EXPORTS and import_texture_file is image-only. HEAVY: touches project Content on disk + mutates the registry -- run with confirmation.
+// MCP:ingest_external_uassets - Copy .uasset/.uexp/.ubulk/.umap from an EXTERNAL Content tree into THIS project, preserving each file's path relative to its Content root, then register the new packages with IAssetRegistry::ScanPathsSynchronous(bForceRescan) and sweep object redirectors under the destination. Fills the gap that migrate_assets only EXPORTS and import_texture_file is image-only. Each copied .uasset/.umap is read back from the registry after the rescan: a failed copy (files_failed) or a copied package the registry does not know (unregistered_packages) makes success false, the other files staying copied; the redirector fixup is not verifiable (redirectors_fixed counts the redirectors handed to it). HEAVY: touches project Content on disk + mutates the registry -- run with confirmation.
 //   @param source_dir - External source directory (its Content ancestor defines the preserved relative path; if none, source_dir itself is the root).
 //   @param dest_root - Destination content mount path (optional, default '/Game'); e.g. '/Game/MyGame/Imported'.
 //   @param paths - Optional list of relative sub-paths (relative to the Content root) to restrict the copy to; empty/absent = whole tree.
 //   @param overwrite - Optional bool (default false). When false, destination files that already exist are skipped.
 //   @param fixup_redirectors - Optional bool (default true). Resolve + leave-fixed object redirectors under dest_root after the copy.
-//   @returns { source_dir: string, content_root: string, dest_root: string, dest_dir: string, files_copied: int, files_skipped: int, files_failed: int, scanned_paths: [string], redirectors_fixed: int, copied: [{src, dest, package_path}], message: string }
+//   @returns { source_dir: string, content_root: string, dest_root: string, dest_dir: string, files_copied: int, files_skipped: int, files_failed: int, scanned_paths: [string], redirectors_fixed: int, copied: [{src, dest, package_path}], packages_copied: int, packages_registered: int, unregistered_packages: [string], message: string, verification: object }
 TSharedPtr<FJsonObject> HandleIngestExternalUAssets(const TSharedPtr<FJsonObject>& Params)
 {
     FString SourceDir;
@@ -1424,6 +1425,7 @@ TSharedPtr<FJsonObject> HandleIngestExternalUAssets(const TSharedPtr<FJsonObject
     const int32 ContentRootLen = ContentRoot.Len();
     int32 Copied = 0, Skipped = 0, Failed = 0;
     TSet<FString> ScanPackageDirs;   // long package PATHS (folders) to rescan
+    TArray<FString> CopiedPackages;  // long package NAMES of the copied .uasset/.umap files
     TArray<TSharedPtr<FJsonValue>> CopiedArr;
 
     // Whether SrcFile is one to ingest; OutSrcNorm is it with forward slashes and OutRel its path relative to the
@@ -1488,16 +1490,23 @@ TSharedPtr<FJsonObject> HandleIngestExternalUAssets(const TSharedPtr<FJsonObject
         if (!RelDir.IsEmpty()) { DestPkgFolder = DestRoot + TEXT("/") + RelDir; }
         ScanPackageDirs.Add(DestPkgFolder);
 
+        // Package path for the asset (drop extension) so callers can address it as /Game/...; a package file (not
+        // a .uexp/.ubulk companion) must come out of the rescan as a package the registry knows.
+        FString RelNoExt = Rel;
+        const FString Ext = FPaths::GetExtension(Rel, /*bIncludeDot=*/true);
+        if (!Ext.IsEmpty()) { RelNoExt.RemoveFromEnd(Ext); }
+        const FString PackageName = DestRoot + TEXT("/") + RelNoExt;
+        if (Ext.Equals(TEXT(".uasset"), ESearchCase::IgnoreCase) || Ext.Equals(TEXT(".umap"), ESearchCase::IgnoreCase))
+        {
+            CopiedPackages.Add(PackageName);
+        }
+
         if (CopiedArr.Num() < 500)
         {
             TSharedPtr<FJsonObject> Entry = MakeShared<FJsonObject>();
             Entry->SetStringField(TEXT("src"), SrcNorm);
             Entry->SetStringField(TEXT("dest"), DestFile);
-            // Package path for the asset (drop extension) so callers can address it as /Game/...
-            FString RelNoExt = Rel;
-            const FString Ext = FPaths::GetExtension(Rel, /*bIncludeDot=*/true);
-            if (!Ext.IsEmpty()) { RelNoExt.RemoveFromEnd(Ext); }
-            Entry->SetStringField(TEXT("package_path"), DestRoot + TEXT("/") + RelNoExt);
+            Entry->SetStringField(TEXT("package_path"), PackageName);
             CopiedArr.Add(MakeShared<FJsonValueObject>(Entry));
         }
     }
@@ -1508,6 +1517,18 @@ TSharedPtr<FJsonObject> HandleIngestExternalUAssets(const TSharedPtr<FJsonObject
     if (ScanPaths.Num() > 0)
     {
         AssetRegistry.ScanPathsSynchronous(ScanPaths, /*bForceRescan=*/true);
+    }
+
+    // Read back: every copied package file is now an on-disk package the registry knows.
+    TArray<FString> UnregisteredPackages;
+    for (const FString& CopiedPackage : CopiedPackages)
+    {
+        TArray<FAssetData> PackageAssets;
+        AssetRegistry.GetAssetsByPackageName(FName(*CopiedPackage), PackageAssets, /*bIncludeOnlyOnDiskAssets=*/true);
+        if (PackageAssets.IsEmpty())
+        {
+            UnregisteredPackages.Add(CopiedPackage);
+        }
     }
 
     // Redirector sweep under dest_root (best-effort; matches fixup_redirectors' unattended path).
@@ -1547,10 +1568,28 @@ TSharedPtr<FJsonObject> HandleIngestExternalUAssets(const TSharedPtr<FJsonObject
     Result->SetNumberField(TEXT("redirectors_fixed"), RedirectorsFixed);
     Result->SetArrayField(TEXT("scanned_paths"), mcp_common::StringsToJson(ScanPaths));
     Result->SetArrayField(TEXT("copied"), CopiedArr);
+    Result->SetNumberField(TEXT("packages_copied"), CopiedPackages.Num());
+    Result->SetNumberField(TEXT("packages_registered"), CopiedPackages.Num() - UnregisteredPackages.Num());
+    Result->SetArrayField(TEXT("unregistered_packages"), mcp_common::StringsToJson(UnregisteredPackages));
     Result->SetStringField(TEXT("message"), FString::Printf(
         TEXT("Ingested %d file(s) (%d skipped, %d failed) from %s into %s; rescanned %d path(s)."),
         Copied, Skipped, Failed, *ContentRoot, *DestRoot, ScanPaths.Num()));
-    return mcp_common::MakeOkReply(Result);
+
+    const bool bIngested = Failed == 0 && UnregisteredPackages.IsEmpty();
+    mcp_common::AddVerificationEvidence(Result,
+        bIngested ? mcp_common::EMcpVerification::Verified : mcp_common::EMcpVerification::Failed,
+        TEXT("IFileManager::Copy result per file + IAssetRegistry::GetAssetsByPackageName after the rescan"),
+        FString::Printf(TEXT("%d copy failure(s); %d of %d copied package(s) not in the registry."),
+            Failed, UnregisteredPackages.Num(), CopiedPackages.Num()));
+    if (RedirectorsFixed > 0)
+    {
+        mcp_common::AddVerificationEvidence(Result, mcp_common::EMcpVerification::NotVerifiable,
+            TEXT("IAssetTools::FixupReferencers"),
+            TEXT("FixupReferencers returns nothing: redirectors_fixed counts the redirectors handed to it, not ones confirmed fixed."));
+    }
+    return mcp_common::MakeOutcomeReply(Result, bIngested, bIngested ? FString() : FString::Printf(
+        TEXT("ingest_external_uassets: %d file(s) failed to copy and %d copied package(s) are not in the asset registry after the rescan; see files_failed and unregistered_packages."),
+        Failed, UnregisteredPackages.Num()));
 }
 
 // -------------------------------------------------------------------------- //

@@ -170,6 +170,45 @@ namespace
 		if (Params->TryGetNumberField(TEXT("phase"),     Value)) { LFO->Params.Phase     = (float)Value; bAny = true; }
 		return bAny;
 	}
+
+	/** The keys of Stored (settings read back from the asset, named as the request names them) whose number or bool
+	 *  Params also gives but that read back different from it; numbers compare as the float the asset stores. */
+	TArray<FString> AudioMod_MismatchedSettings(const TSharedPtr<FJsonObject>& Params, const TSharedPtr<FJsonObject>& Stored)
+	{
+		TArray<FString> Mismatched;
+		for (const TPair<FString, TSharedPtr<FJsonValue>>& Field : Stored->Values)
+		{
+			double RequestedNumber = 0.0;
+			bool bRequestedBool = false;
+			if (Field.Value->Type == EJson::Number && Params->TryGetNumberField(Field.Key, RequestedNumber))
+			{
+				if (!FMath::IsNearlyEqual(Field.Value->AsNumber(), static_cast<double>(static_cast<float>(RequestedNumber)), 1.e-4))
+				{
+					Mismatched.Add(Field.Key);
+				}
+			}
+			else if (Field.Value->Type == EJson::Boolean && Params->TryGetBoolField(Field.Key, bRequestedBool)
+				&& Field.Value->AsBool() != bRequestedBool)
+			{
+				Mismatched.Add(Field.Key);
+			}
+		}
+		return Mismatched;
+	}
+
+	/** The reply of an asset edit checked by reading it back: Data[Measured] = bApplied, and success needs both it
+	 *  and the save, which ran either way, so the payload reports the state the asset was left in. */
+	TSharedPtr<FJsonObject> AudioMod_CheckedSavedReply(const TSharedPtr<FJsonObject>& Data, bool bApplied,
+		const TCHAR* Measured, bool bSaved, const TCHAR* Command)
+	{
+		Data->SetBoolField(Measured, bApplied);
+		if (!bApplied)
+		{
+			Data->SetBoolField(TEXT("saved"), bSaved);
+			return mcp_common::MakeOutcomeReply(Data, false, mcp_common::MeasuredOutcomeError(Command, Measured));
+		}
+		return mcp_common::MakeSavedReply(Data, bSaved, Command);
+	}
 }
 
 // ---------------------------------------------------------------------------
@@ -305,7 +344,7 @@ TSharedPtr<FJsonObject> HandleSetControlBusValue(
 // ---------------------------------------------------------------------------
 // add_bus_to_mix
 // ---------------------------------------------------------------------------
-// MCP:add_bus_to_mix - Adds a USoundControlBus to a USoundControlBusMix asset as a new stage whose target value is default_value, and saves the mix. A bus already in the mix is left unchanged (already_in_mix true, not saved); edit a stage with set_control_bus_mix_stage_value. Returns mix_path, bus_path, bus_count, added, saved.
+// MCP:add_bus_to_mix - Adds a USoundControlBus to a USoundControlBusMix asset as a new stage whose target value is default_value, and saves the mix. A bus already in the mix is left unchanged (already_in_mix true, not saved); edit a stage with set_control_bus_mix_stage_value. Returns mix_path, bus_path, bus_count, added, saved; for a new stage added is read back (one more stage, holding the bus), and false or a failed save makes success false.
 //   @param mix_path - Asset path to the USoundControlBusMix
 //   @param bus_path - Asset path to the USoundControlBus
 //   @param default_value - Target value for the new mix stage (default 1.0)
@@ -351,16 +390,19 @@ TSharedPtr<FJsonObject> HandleAddBusToMix(
 	// FSoundControlBusMixStage ctor seeds TargetValue; the inner
 	// FSoundModulationMixValue (AttackTime/ReleaseTime) defaults are fine.
 	FSoundControlBusMixStage NewStage(Bus, (float)DefaultValueD);
+	const int32 StagesBefore = Mix->MixStages.Num();
 	Mix->MixStages.Add(NewStage);
 	const bool bSaved = mcp_common::SaveAssetPackage(Mix->GetPackage(), Mix);
 
+	// Read back: one more stage, and the appended one holds the bus.
+	const bool bAdded = Mix->MixStages.Num() == StagesBefore + 1 && Mix->MixStages.Last().Bus == Bus;
 	TSharedPtr<FJsonObject> Data = MakeShared<FJsonObject>();
 	Data->SetStringField(TEXT("mix_path"), Mix->GetPathName());
 	Data->SetStringField(TEXT("bus_path"), Bus->GetPathName());
 	Data->SetNumberField(TEXT("default_value"), DefaultValueD);
 	Data->SetNumberField(TEXT("bus_count"), Mix->MixStages.Num());
-	Data->SetBoolField(TEXT("added"), true);
-	return mcp_common::MakeSavedReply(Data, bSaved, TEXT("add_bus_to_mix"));
+	Data->SetBoolField(TEXT("already_in_mix"), false);
+	return AudioMod_CheckedSavedReply(Data, bAdded, TEXT("added"), bSaved, TEXT("add_bus_to_mix"));
 }
 
 // ---------------------------------------------------------------------------
@@ -446,13 +488,13 @@ TSharedPtr<FJsonObject> HandleGetControlBusMixInfo(
 // ---------------------------------------------------------------------------
 // set_control_bus_mix_stage_value
 // ---------------------------------------------------------------------------
-// MCP:set_control_bus_mix_stage_value - Sets the stored target value, and optionally the attack and release fade times in seconds, of the stage a USoundControlBus has in a USoundControlBusMix asset, then saves the mix; success requires the save. Only that bus's first stage is edited, inside an undo transaction; a bus that is not in the mix is an error (add it with add_bus_to_mix). It edits the asset, not a live value: push a runtime value with set_control_bus_value. Read the stages with get_control_bus_mix_info.
+// MCP:set_control_bus_mix_stage_value - Sets the stored target value, and optionally the attack and release fade times in seconds, of the stage a USoundControlBus has in a USoundControlBusMix asset, then saves the mix; success requires the save and every given value read back from the stage (updated; mismatched_settings names any that differ). Only that bus's first stage is edited, inside an undo transaction; a bus that is not in the mix is an error (add it with add_bus_to_mix). It edits the asset, not a live value: push a runtime value with set_control_bus_value. Read the stages with get_control_bus_mix_info.
 //   @param mix_path - Asset path to the USoundControlBusMix
 //   @param bus_path - Asset path to the USoundControlBus whose stage is edited
 //   @param target_value - New stage target value (required float)
 //   @param attack_time - Optional attack interpolation time in seconds
 //   @param release_time - Optional release interpolation time in seconds
-//   @returns { mix_path, bus_path, target_value, attack_time, release_time, updated, saved }
+//   @returns { mix_path, bus_path, target_value, attack_time, release_time, mismatched_settings, updated, saved }
 TSharedPtr<FJsonObject> HandleSetControlBusMixStageValue(
 	const TSharedPtr<FJsonObject>& Params)
 {
@@ -515,8 +557,11 @@ TSharedPtr<FJsonObject> HandleSetControlBusMixStageValue(
 	Data->SetNumberField(TEXT("target_value"), TargetStage->Value.TargetValue);
 	Data->SetNumberField(TEXT("attack_time"), TargetStage->Value.AttackTime);
 	Data->SetNumberField(TEXT("release_time"), TargetStage->Value.ReleaseTime);
-	Data->SetBoolField(TEXT("updated"), true);
-	return mcp_common::MakeSavedReply(Data, bSaved, TEXT("set_control_bus_mix_stage_value"));
+	// The verdict compares those stored values with the ones the request gave.
+	const TArray<FString> Mismatched = AudioMod_MismatchedSettings(Params, Data);
+	Data->SetArrayField(TEXT("mismatched_settings"), mcp_common::StringsToJson(Mismatched));
+	return AudioMod_CheckedSavedReply(Data, Mismatched.IsEmpty(), TEXT("updated"), bSaved,
+		TEXT("set_control_bus_mix_stage_value"));
 }
 
 // ---------------------------------------------------------------------------
@@ -628,7 +673,7 @@ TSharedPtr<FJsonObject> HandleCreateSoundModulationPatch(
 // ---------------------------------------------------------------------------
 // add_modulation_input_to_patch
 // ---------------------------------------------------------------------------
-// MCP:add_modulation_input_to_patch - Add a control bus as an input of a sound modulation patch asset, so the patch's output follows that bus, then save the patch. Use it after create_sound_modulation_patch and create_control_bus, which make the two assets; see the inputs with get_sound_modulation_patch_info, take one out with remove_modulation_input_from_patch, and set what the patch drives with set_modulation_patch_output_parameter. Idempotent per bus: a bus whose asset name is already an input is not added again (added false, already_present true) and nothing is saved. A patch or bus path that does not load is an error and nothing changes. One undo step that removes the input again; a failed save answers success false with the change kept in memory.
+// MCP:add_modulation_input_to_patch - Add a control bus as an input of a sound modulation patch asset, so the patch's output follows that bus, then save the patch. Use it after create_sound_modulation_patch and create_control_bus, which make the two assets; see the inputs with get_sound_modulation_patch_info, take one out with remove_modulation_input_from_patch, and set what the patch drives with set_modulation_patch_output_parameter. Idempotent per bus: a bus whose asset name is already an input is not added again (added false, already_present true) and nothing is saved. A patch or bus path that does not load is an error and nothing changes. One undo step that removes the input again; added is read back (one more input, holding the bus), and false or a failed save answers success false with the change kept in memory.
 //   @hints additive idempotent
 //   @param patch_path - Asset path of the sound modulation patch, e.g. "/Game/Audio/Mod/SMP_Ducking", as create_sound_modulation_patch returns it.
 //   @param bus_path - Asset path of the control bus to add, e.g. "/Game/Audio/Mod/CB_Music", as create_control_bus returns it.
@@ -684,16 +729,18 @@ TSharedPtr<FJsonObject> HandleAddModulationInputToPatch(
 	}
 	// Recorded (Modify) BEFORE the input is added, so undo removes it again.
 	Patch->Modify();
+	const int32 InputsBefore = Patch->PatchSettings.Inputs.Num();
 	Patch->PatchSettings.Inputs.Add(NewInput);
 	const bool bSaved = AudioMod_ModifyDirtyAndSave(Patch);
 
+	// Read back: one more input, and the appended one holds the bus.
+	const bool bAdded = Patch->PatchSettings.Inputs.Num() == InputsBefore + 1 && Patch->PatchSettings.Inputs.Last().Bus == Bus;
 	TSharedPtr<FJsonObject> Data = MakeShared<FJsonObject>();
 	Data->SetStringField(TEXT("patch_path"), Patch->GetPathName());
 	Data->SetStringField(TEXT("bus_path"), Bus->GetPathName());
 	Data->SetNumberField(TEXT("input_count"), Patch->PatchSettings.Inputs.Num());
-	Data->SetBoolField(TEXT("added"), true);
 	Data->SetBoolField(TEXT("already_present"), false);
-	return mcp_common::MakeSavedReply(Data, bSaved, TEXT("add_modulation_input_to_patch"));
+	return AudioMod_CheckedSavedReply(Data, bAdded, TEXT("added"), bSaved, TEXT("add_modulation_input_to_patch"));
 }
 
 // ---------------------------------------------------------------------------
@@ -756,7 +803,7 @@ TSharedPtr<FJsonObject> HandleRemoveModulationInputFromPatch(
 // ---------------------------------------------------------------------------
 // set_modulation_patch_bypass
 // ---------------------------------------------------------------------------
-// MCP:set_modulation_patch_bypass - Set the bBypass flag of a USoundModulationPatch asset, in one undo step (undo restores the old value), and save it. A bypassed patch stays active but outputs the default value of its output parameter, so a patch made by create_sound_modulation_patch (which starts bypassed) does nothing until this sets bypass false. Typical order: add_modulation_input_to_patch, set_modulation_patch_output_parameter, then this; read the result with get_sound_modulation_patch_info. It always writes and saves, even when the flag already had that value (updated is always true); bBypass is read back after the write. A patch that does not load or a missing bypass is an error and nothing changes; a failed save (for example while PIE runs) makes success false with the change only in memory.
+// MCP:set_modulation_patch_bypass - Set the bBypass flag of a USoundModulationPatch asset, in one undo step (undo restores the old value), and save it. A bypassed patch stays active but outputs the default value of its output parameter, so a patch made by create_sound_modulation_patch (which starts bypassed) does nothing until this sets bypass false. Typical order: add_modulation_input_to_patch, set_modulation_patch_output_parameter, then this; read the result with get_sound_modulation_patch_info. It always writes and saves, even when the flag already had that value; bBypass is read back after the write, and updated (false makes success false) says it holds the requested value. A patch that does not load or a missing bypass is an error and nothing changes; a failed save (for example while PIE runs) makes success false with the change only in memory.
 //   @param patch_path - Asset path of the USoundModulationPatch, e.g. "/Game/Audio/Mod/MP_Volume", as create_sound_modulation_patch returns it.
 //   @param bypass - true bypasses the patch (it outputs its parameter's default); false makes it apply its inputs. Required.
 //   @returns { patch_path, bBypass, updated, saved }
@@ -785,14 +832,14 @@ TSharedPtr<FJsonObject> HandleSetModulationPatchBypass(
 	TSharedPtr<FJsonObject> Data = MakeShared<FJsonObject>();
 	Data->SetStringField(TEXT("patch_path"), Patch->GetPathName());
 	Data->SetBoolField(TEXT("bBypass"), Patch->PatchSettings.bBypass);
-	Data->SetBoolField(TEXT("updated"), true);
-	return mcp_common::MakeSavedReply(Data, bSaved, TEXT("set_modulation_patch_bypass"));
+	return AudioMod_CheckedSavedReply(Data, Patch->PatchSettings.bBypass == Bypass, TEXT("updated"), bSaved,
+		TEXT("set_modulation_patch_bypass"));
 }
 
 // ---------------------------------------------------------------------------
 // set_modulation_patch_output_parameter
 // ---------------------------------------------------------------------------
-// MCP:set_modulation_patch_output_parameter - Sets the output USoundModulationParameter of a USoundModulationPatch asset, or clears it when parameter_path is an empty string, in one undo step (undo restores the previous one), and saves the patch. Returns patch_path, parameter_path and parameter_class as stored (empty after a clear), updated, cleared, saved. Create a parameter with create_modulation_parameter.
+// MCP:set_modulation_patch_output_parameter - Sets the output USoundModulationParameter of a USoundModulationPatch asset, or clears it when parameter_path is an empty string, in one undo step (undo restores the previous one), and saves the patch. Returns patch_path, parameter_path and parameter_class as stored (empty after a clear), updated, cleared, saved; updated says the stored parameter is the one asked for, and false or a failed save makes success false. Create a parameter with create_modulation_parameter.
 //   @param patch_path - Asset path to the USoundModulationPatch
 //   @param parameter_path - Asset path to the USoundModulationParameter (or empty string to clear)
 //   @returns { patch_path, parameter_path, parameter_class, updated, cleared, saved }
@@ -834,9 +881,10 @@ TSharedPtr<FJsonObject> HandleSetModulationPatchOutputParameter(
 	Data->SetStringField(TEXT("parameter_class"),
 		Patch->PatchSettings.OutputParameter
 			? Patch->PatchSettings.OutputParameter->GetClass()->GetName() : FString());
-	Data->SetBoolField(TEXT("updated"), true);
 	Data->SetBoolField(TEXT("cleared"), bCleared);
-	return mcp_common::MakeSavedReply(Data, bSaved, TEXT("set_modulation_patch_output_parameter"));
+	// Read back: the patch's output parameter is the one asked for (none after a clear).
+	return AudioMod_CheckedSavedReply(Data, Patch->PatchSettings.OutputParameter == Param, TEXT("updated"), bSaved,
+		TEXT("set_modulation_patch_output_parameter"));
 }
 
 // ---------------------------------------------------------------------------
@@ -963,13 +1011,13 @@ TSharedPtr<FJsonObject> HandleCreateModulationParameter(
 // ---------------------------------------------------------------------------
 // set_modulation_parameter_settings
 // ---------------------------------------------------------------------------
-// MCP:set_modulation_parameter_settings - Change the default value and range settings of a sound modulation parameter asset (the value a modulator starts from, and whether it is clamped to 0-1), then save it. Use it after create_modulation_parameter, which makes the asset; read the settings back with get_modulation_parameter_info. Only the fields you pass change; the others keep their value, and a call with none of them still saves the asset. A path that does not load as a modulation parameter is an error, and so is clamp_to_normalized_range on Unreal Engine 5.7, which lacks that setting; nothing changes then. Idempotent: the same values give the same asset. One undo step that restores the previous settings; a failed save answers success false with the change kept in memory.
+// MCP:set_modulation_parameter_settings - Change the default value and range settings of a sound modulation parameter asset (the value a modulator starts from, and whether it is clamped to 0-1), then save it. Use it after create_modulation_parameter, which makes the asset; read the settings back with get_modulation_parameter_info. Only the fields you pass change; the others keep their value, and a call with none of them still saves the asset. A path that does not load as a modulation parameter is an error, and so is clamp_to_normalized_range on Unreal Engine 5.7, which lacks that setting; nothing changes then. Idempotent: the same values give the same asset. One undo step that restores the previous settings; every given field is read back (updated; mismatched_settings names any that differ), and a mismatch or a failed save answers success false with the change kept in memory.
 //   @retired set_properties - object_path=<modulation parameter>, properties={"Settings":{"ValueNormalized":0.5}}, save=true
 //   @param parameter_path - Asset path to the USoundModulationParameter
 //   @param value_normalized - Default value in normalized units, from 0 to 1 (e.g. 0.5); written as given, without clamping.
 //   @param clamp_to_normalized_range - true to keep the parameter's value within 0-1, false to let it go outside; Unreal Engine 5.8 only (refused on 5.7).
 //   @param value_unit - Default value in the parameter's own unit (for example decibels or hertz), shown in the editor; editor-only.
-//   @returns { parameter_path, value_normalized, clamp_to_normalized_range, value_unit, updated, saved }
+//   @returns { parameter_path, value_normalized, clamp_to_normalized_range, value_unit, mismatched_settings, updated, saved }
 TSharedPtr<FJsonObject> HandleSetModulationParameterSettings(
 	const TSharedPtr<FJsonObject>& Params)
 {
@@ -1026,8 +1074,11 @@ TSharedPtr<FJsonObject> HandleSetModulationParameterSettings(
 	TSharedPtr<FJsonObject> Data = MakeShared<FJsonObject>();
 	Data->SetStringField(TEXT("parameter_path"), Param->GetPathName());
 	AudioMod_AddParameterSettings(Data, Param);
-	Data->SetBoolField(TEXT("updated"), true);
-	return mcp_common::MakeSavedReply(Data, bSaved, TEXT("set_modulation_parameter_settings"));
+	// The verdict compares the settings as stored with the ones the request gave.
+	const TArray<FString> Mismatched = AudioMod_MismatchedSettings(Params, Data);
+	Data->SetArrayField(TEXT("mismatched_settings"), mcp_common::StringsToJson(Mismatched));
+	return AudioMod_CheckedSavedReply(Data, Mismatched.IsEmpty(), TEXT("updated"), bSaved,
+		TEXT("set_modulation_parameter_settings"));
 }
 
 // ---------------------------------------------------------------------------
@@ -1186,7 +1237,7 @@ TSharedPtr<FJsonObject> HandleCreateModulationGenerator(
 // ---------------------------------------------------------------------------
 // set_modulation_generator_settings
 // ---------------------------------------------------------------------------
-// MCP:set_modulation_generator_settings - Writes the settings that match the class of a USoundModulationGenerator asset (LFO, ADEnvelope or EnvelopeFollower), in one undo step (undo restores the previous settings), and saves it; params of another class are ignored, and other generator classes and an audio_bus_path that does not load are refused with nothing changed. The LFO shape (waveform) is set with create_modulation_generator. Returns generator_path, generator_class, settings as stored, updated, saved.
+// MCP:set_modulation_generator_settings - Writes the settings that match the class of a USoundModulationGenerator asset (LFO, ADEnvelope or EnvelopeFollower), in one undo step (undo restores the previous settings), and saves it; params of another class are ignored, and other generator classes and an audio_bus_path that does not load are refused with nothing changed. The LFO shape (waveform) is set with create_modulation_generator. Returns generator_path, generator_class, settings as stored, updated, saved; every given setting of the class is read back (mismatched_settings names any that differ), and a mismatch or a failed save makes success false.
 //   @retired set_properties - object_path=<generator>, properties={"Params":{"Frequency":1,"Amplitude":1,"Offset":0,"Phase":0}} (an LFO; ADEnvelope takes AttackTime and DecayTime, EnvelopeFollower AttackTime, ReleaseTime, Gain and AudioBus), clamp=true, save=true
 //   @param generator_path - Asset path to the USoundModulationGenerator
 //   @param frequency - LFO only: oscillation frequency in Hz (optional float)
@@ -1198,7 +1249,7 @@ TSharedPtr<FJsonObject> HandleCreateModulationGenerator(
 //   @param release_time - EnvelopeFollower only: release interpolation time in seconds (optional float)
 //   @param gain - EnvelopeFollower only: input gain applied before envelope detection (optional float)
 //   @param audio_bus_path - EnvelopeFollower only: asset path to the UAudioBus the follower listens to (optional string)
-//   @returns { generator_path, generator_class, settings: {...}, updated, saved }
+//   @returns { generator_path, generator_class, settings: {...}, mismatched_settings, updated, saved }
 TSharedPtr<FJsonObject> HandleSetModulationGeneratorSettings(
 	const TSharedPtr<FJsonObject>& Params)
 {
@@ -1260,6 +1311,12 @@ TSharedPtr<FJsonObject> HandleSetModulationGeneratorSettings(
 		}
 	}
 	const TSharedPtr<FJsonObject> SettingsObj = AudioMod_GeneratorSettingsJson(Gen, /*bWithShape=*/false);
+	// The verdict compares the settings as stored with the ones the request gave for this class.
+	TArray<FString> Mismatched = AudioMod_MismatchedSettings(Params, SettingsObj);
+	if (FollowedBus && EF->Params.AudioBus != FollowedBus)
+	{
+		Mismatched.Add(TEXT("audio_bus_path"));
+	}
 
 	const bool bSaved = AudioMod_ModifyDirtyAndSave(Gen);
 
@@ -1267,8 +1324,9 @@ TSharedPtr<FJsonObject> HandleSetModulationGeneratorSettings(
 	Data->SetStringField(TEXT("generator_path"), Gen->GetPathName());
 	Data->SetStringField(TEXT("generator_class"), ClassName);
 	Data->SetObjectField(TEXT("settings"), SettingsObj);
-	Data->SetBoolField(TEXT("updated"), true);
-	return mcp_common::MakeSavedReply(Data, bSaved, TEXT("set_modulation_generator_settings"));
+	Data->SetArrayField(TEXT("mismatched_settings"), mcp_common::StringsToJson(Mismatched));
+	return AudioMod_CheckedSavedReply(Data, Mismatched.IsEmpty(), TEXT("updated"), bSaved,
+		TEXT("set_modulation_generator_settings"));
 }
 
 // ---------------------------------------------------------------------------

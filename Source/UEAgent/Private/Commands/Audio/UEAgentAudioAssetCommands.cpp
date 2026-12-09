@@ -694,7 +694,7 @@ TSharedPtr<FJsonObject> HandleAddSubmixEffectToChain(const TSharedPtr<FJsonObjec
     return mcp_common::MakeSavedReply(ResultObj, bSaved, TEXT("add_submix_effect_to_chain"), SaveError);
 }
 
-// MCP:remove_submix_effect_from_chain - Remove the entry at effect_index from a USoundSubmix's effect chain, in one undo step, notify the submix of the edit (as the Details panel does, so a running audio device rebuilds the chain) and save the submix. Inverse of add_submix_effect_to_chain; the later entries move up one index. The preset itself is not deleted: a preset add_submix_effect_to_chain made inside the submix package stays in it unreferenced, one appended by path stays where it was. An index out of range or a submix that does not load is an error and nothing changes; a failed save makes success false with save_error. Read the chain first with get_submix_effect_chain; a soundfield submix's effects: remove_soundfield_effect.
+// MCP:remove_submix_effect_from_chain - Remove the entry at effect_index from a USoundSubmix's effect chain, in one undo step, notify the submix of the edit (as the Details panel does, so a running audio device rebuilds the chain) and save the submix. Inverse of add_submix_effect_to_chain; the later entries move up one index. The preset itself is not deleted: a preset add_submix_effect_to_chain made inside the submix package stays in it unreferenced, one appended by path stays where it was. An index out of range or a submix that does not load is an error and nothing changes; removed is read back (the chain one entry shorter), and false or a failed save makes success false with save_error. Read the chain first with get_submix_effect_chain; a soundfield submix's effects: remove_soundfield_effect.
 //   @param submix_path - Full content path of the target USoundSubmix
 //   @param effect_index [int] - 0-based position in the chain, as get_submix_effect_chain lists it
 //   @returns { submix_path: string, effect_index: int, removed_effect: string, removed_effect_class: string, removed: bool, chain_length: int, chain: [string], saved: bool, save_error?: string }
@@ -717,6 +717,7 @@ TSharedPtr<FJsonObject> HandleRemoveSubmixEffectFromChain(const TSharedPtr<FJson
     const FString RemovedName = Removed ? Removed->GetPathName() : FString();
     const FString RemovedClass = Removed ? Removed->GetClass()->GetName() : FString();
 
+    const int32 LengthBefore = Submix->SubmixEffectChain.Num();
     const FScopedTransaction Transaction(NSLOCTEXT("UEAgent", "RemoveSubmixEffect", "MCP: Remove Submix Effect"));
     Submix->Modify();
     Submix->SubmixEffectChain.RemoveAt(EffectIndex);
@@ -740,9 +741,17 @@ TSharedPtr<FJsonObject> HandleRemoveSubmixEffectFromChain(const TSharedPtr<FJson
     ResultObj->SetNumberField(TEXT("effect_index"), EffectIndex);
     ResultObj->SetStringField(TEXT("removed_effect"), RemovedName);
     ResultObj->SetStringField(TEXT("removed_effect_class"), RemovedClass);
-    ResultObj->SetBoolField(TEXT("removed"), true);
+    // Read back after the post-edit notification: the chain is one entry shorter.
+    const bool bRemoved = Submix->SubmixEffectChain.Num() == LengthBefore - 1;
+    ResultObj->SetBoolField(TEXT("removed"), bRemoved);
     ResultObj->SetNumberField(TEXT("chain_length"), Submix->SubmixEffectChain.Num());
     ResultObj->SetArrayField(TEXT("chain"), mcp_common::StringsToJson(Chain));
+    if (!bRemoved)
+    {
+        mcp_common::AddSaveOutcome(ResultObj, bSaved, SaveError);
+        return mcp_common::MakeOutcomeReply(ResultObj, false,
+            mcp_common::MeasuredOutcomeError(TEXT("remove_submix_effect_from_chain"), TEXT("removed")));
+    }
     return mcp_common::MakeSavedReply(ResultObj, bSaved, TEXT("remove_submix_effect_from_chain"), SaveError);
 }
 

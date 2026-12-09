@@ -48,13 +48,15 @@ namespace
         return Resp;
     }
 
-    /** The payload of a removal: the entry named under NameField, removed, and already_absent as its opposite. */
-    TSharedPtr<FJsonObject> Skeleton_RemovalPayload(const USkeleton* Skeleton, const TCHAR* NameField, const FString& Name, bool bRemoved)
+    /** The payload of a removal: the entry named under NameField, removed (read back) and already_absent (the
+     *  entry was not there to begin with). */
+    TSharedPtr<FJsonObject> Skeleton_RemovalPayload(const USkeleton* Skeleton, const TCHAR* NameField, const FString& Name,
+        bool bRemoved, bool bAlreadyAbsent)
     {
         TSharedPtr<FJsonObject> Resp = Skeleton_NewPayload(Skeleton);
         Resp->SetStringField(NameField, Name);
         Resp->SetBoolField(TEXT("removed"), bRemoved);
-        Resp->SetBoolField(TEXT("already_absent"), !bRemoved);
+        Resp->SetBoolField(TEXT("already_absent"), bAlreadyAbsent);
         return Resp;
     }
 
@@ -63,6 +65,25 @@ namespace
     {
         Skeleton->MarkPackageDirty();
         return mcp_common::SaveAssetPackage(Skeleton->GetOutermost(), Skeleton, OutError);
+    }
+
+    /**
+     * The reply of an edit checked by reading the skeleton back: Resp[Measured] = bApplied, the skeleton is saved,
+     * and success needs both. The save runs even when the read-back disagrees, so the payload reports the state
+     * the asset was left in.
+     */
+    TSharedPtr<FJsonObject> Skeleton_SaveCheckedReply(USkeleton* Skeleton, const TSharedPtr<FJsonObject>& Resp,
+        bool bApplied, const TCHAR* Command, const TCHAR* Measured)
+    {
+        Resp->SetBoolField(Measured, bApplied);
+        FString SaveErr;
+        const bool bSaved = Skeleton_MarkDirtyAndSave(Skeleton, SaveErr);
+        if (!bApplied)
+        {
+            mcp_common::AddSaveOutcome(Resp, bSaved, SaveErr);
+            return mcp_common::MakeOutcomeReply(Resp, false, mcp_common::MeasuredOutcomeError(Command, Measured));
+        }
+        return mcp_common::MakeSavedReply(Resp, bSaved, Command, SaveErr);
     }
 }
 
@@ -361,7 +382,7 @@ TSharedPtr<FJsonObject> HandleAddSkeletonSocket(const TSharedPtr<FJsonObject>& P
 // ---------------------------------------------------------------------------
 // remove_virtual_bone
 // ---------------------------------------------------------------------------
-// MCP:remove_virtual_bone - Remove a virtual bone from a USkeleton asset, named directly or found by its source and target bones, then save. Idempotent: no match returns removed false and already_absent true without saving. Returns the remaining virtual_bone_names; a failed save returns success false.
+// MCP:remove_virtual_bone - Remove a virtual bone from a USkeleton asset, named directly or found by its source and target bones, then save. Idempotent: no match returns removed false and already_absent true without saving. Returns the remaining virtual_bone_names; removed is read back from them, and a virtual bone still there or a failed save returns success false.
 //   @param skeleton_path - USkeleton asset path, e.g. "/Game/Characters/SK_Hero_Skeleton".
 //   @param virtual_bone_name - Full virtual bone name with its "VB " prefix, e.g. "VB pelvis_hand_r"; when given, source_bone and target_bone are ignored.
 //   @param source_bone - Source bone name; used with target_bone to resolve the virtual bone when virtual_bone_name is omitted.
@@ -419,7 +440,7 @@ TSharedPtr<FJsonObject> HandleRemoveVirtualBone(const TSharedPtr<FJsonObject>& P
     }
 
     // Both outcomes report the virtual bone and the virtual bones the skeleton has left.
-    auto BuildPayload = [&](bool bRemoved) -> TSharedPtr<FJsonObject>
+    auto BuildPayload = [&](bool bRemoved, bool bAlreadyAbsent) -> TSharedPtr<FJsonObject>
     {
         TArray<TSharedPtr<FJsonValue>> Names;
         for (const FVirtualBone& VB : Skeleton->GetVirtualBones())
@@ -427,7 +448,7 @@ TSharedPtr<FJsonObject> HandleRemoveVirtualBone(const TSharedPtr<FJsonObject>& P
             Names.Add(MakeShared<FJsonValueString>(VB.VirtualBoneName.ToString()));
         }
         TSharedPtr<FJsonObject> Resp = Skeleton_RemovalPayload(Skeleton, TEXT("virtual_bone_name"),
-            TargetName.IsNone() ? VBName : TargetName.ToString(), bRemoved);
+            TargetName.IsNone() ? VBName : TargetName.ToString(), bRemoved, bAlreadyAbsent);
         Resp->SetNumberField(TEXT("virtual_bone_count"), Skeleton->GetVirtualBones().Num());
         Resp->SetArrayField(TEXT("virtual_bone_names"), Names);
         return Resp;
@@ -436,7 +457,7 @@ TSharedPtr<FJsonObject> HandleRemoveVirtualBone(const TSharedPtr<FJsonObject>& P
     if (!bFound)
     {
         // Idempotent: nothing to remove.
-        TSharedPtr<FJsonObject> Resp = BuildPayload(/*bRemoved=*/false);
+        TSharedPtr<FJsonObject> Resp = BuildPayload(/*bRemoved=*/false, /*bAlreadyAbsent=*/true);
         Resp->SetBoolField(TEXT("saved"), false);
         return mcp_common::MakeOkReply(Resp);
     }
@@ -445,15 +466,17 @@ TSharedPtr<FJsonObject> HandleRemoveVirtualBone(const TSharedPtr<FJsonObject>& P
     // USkeleton::RemoveVirtualBones(const TArray<FName>&) is ENGINE_API and self-guards.
     Skeleton->RemoveVirtualBones({ TargetName });
 
-    FString SaveErr;
-    const bool bSaved = Skeleton_MarkDirtyAndSave(Skeleton, SaveErr);
-    return mcp_common::MakeSavedReply(BuildPayload(/*bRemoved=*/true), bSaved, TEXT("remove_virtual_bone"), SaveErr);
+    // Read back: no virtual bone of that name is left on the skeleton.
+    const bool bRemoved = !Skeleton->GetVirtualBones().ContainsByPredicate(
+        [&TargetName](const FVirtualBone& VB) { return VB.VirtualBoneName == TargetName; });
+    TSharedPtr<FJsonObject> Resp = BuildPayload(bRemoved, /*bAlreadyAbsent=*/false);
+    return Skeleton_SaveCheckedReply(Skeleton, Resp, bRemoved, TEXT("remove_virtual_bone"), TEXT("removed"));
 }
 
 // ---------------------------------------------------------------------------
 // remove_anim_slot_group
 // ---------------------------------------------------------------------------
-// MCP:remove_anim_slot_group - Remove an animation slot group from a skeleton (idempotent; guarded against missing group).
+// MCP:remove_anim_slot_group - Remove an animation slot group from a skeleton (idempotent; guarded against missing group) and save it. removed is read back; a group still found or a failed save makes success false.
 //   @param skeleton_path - Path to the USkeleton asset.
 //   @param group_name - Name of the slot group to remove.
 //   @returns { asset_path: string, group_name: string, removed: bool, already_absent: bool, slot_group_count: int, slot_group_names: [string], saved: bool }
@@ -467,14 +490,14 @@ TSharedPtr<FJsonObject> HandleRemoveAnimSlotGroup(const TSharedPtr<FJsonObject>&
     if (TSharedPtr<FJsonObject> Error = AnimAssetUtils::LoadFlexibleOrError(SkeletonPath, TEXT("skeleton"), Skeleton)) { return Error; }
 
     // Both outcomes report the group and the slot groups the skeleton has left.
-    auto BuildPayload = [&](bool bRemoved) -> TSharedPtr<FJsonObject>
+    auto BuildPayload = [&](bool bRemoved, bool bAlreadyAbsent) -> TSharedPtr<FJsonObject>
     {
         TArray<TSharedPtr<FJsonValue>> Names;
         for (const FAnimSlotGroup& Grp : Skeleton->GetSlotGroups())
         {
             Names.Add(MakeShared<FJsonValueString>(Grp.GroupName.ToString()));
         }
-        TSharedPtr<FJsonObject> Resp = Skeleton_RemovalPayload(Skeleton, TEXT("group_name"), GroupName, bRemoved);
+        TSharedPtr<FJsonObject> Resp = Skeleton_RemovalPayload(Skeleton, TEXT("group_name"), GroupName, bRemoved, bAlreadyAbsent);
         Resp->SetNumberField(TEXT("slot_group_count"), Skeleton->GetSlotGroups().Num());
         Resp->SetArrayField(TEXT("slot_group_names"), Names);
         return Resp;
@@ -486,7 +509,7 @@ TSharedPtr<FJsonObject> HandleRemoveAnimSlotGroup(const TSharedPtr<FJsonObject>&
     // absent. FindAnimSlotGroup returns nullptr when absent -> must NOT call Remove.
     if (Skeleton->FindAnimSlotGroup(Group) == nullptr)
     {
-        TSharedPtr<FJsonObject> Resp = BuildPayload(/*bRemoved=*/false);
+        TSharedPtr<FJsonObject> Resp = BuildPayload(/*bRemoved=*/false, /*bAlreadyAbsent=*/true);
         Resp->SetBoolField(TEXT("saved"), false);
         return mcp_common::MakeOkReply(Resp);
     }
@@ -494,15 +517,16 @@ TSharedPtr<FJsonObject> HandleRemoveAnimSlotGroup(const TSharedPtr<FJsonObject>&
     Skeleton->Modify();
     Skeleton->RemoveSlotGroup(Group);
 
-    FString SaveErr;
-    const bool bSaved = Skeleton_MarkDirtyAndSave(Skeleton, SaveErr);
-    return mcp_common::MakeSavedReply(BuildPayload(/*bRemoved=*/true), bSaved, TEXT("remove_anim_slot_group"), SaveErr);
+    // Read back: the skeleton no longer finds the group.
+    const bool bRemoved = Skeleton->FindAnimSlotGroup(Group) == nullptr;
+    TSharedPtr<FJsonObject> Resp = BuildPayload(bRemoved, /*bAlreadyAbsent=*/false);
+    return Skeleton_SaveCheckedReply(Skeleton, Resp, bRemoved, TEXT("remove_anim_slot_group"), TEXT("removed"));
 }
 
 // ---------------------------------------------------------------------------
 // remove_skeleton_socket
 // ---------------------------------------------------------------------------
-// MCP:remove_skeleton_socket - Remove a socket from the socket list of a USkeleton asset and save it. Idempotent: a missing socket returns removed false and already_absent true without saving. Returns socket_count and the remaining socket_names; sockets that exist only on a skeletal mesh are untouched (use remove_skeletal_mesh_socket).
+// MCP:remove_skeleton_socket - Remove a socket from the socket list of a USkeleton asset and save it. Idempotent: a missing socket returns removed false and already_absent true without saving. removed is read back; a socket still listed or a failed save makes success false. Returns socket_count and the remaining socket_names; sockets that exist only on a skeletal mesh are untouched (use remove_skeletal_mesh_socket).
 //   @param skeleton_path - USkeleton asset path, e.g. "/Game/Characters/SK_Hero_Skeleton".
 //   @param socket_name - Name of the socket to remove (case-insensitive).
 //   @returns { asset_path: string, socket_name: string, removed: bool, already_absent: bool, socket_count: int, socket_names: [string], saved: bool }
@@ -516,7 +540,7 @@ TSharedPtr<FJsonObject> HandleRemoveSkeletonSocket(const TSharedPtr<FJsonObject>
     if (TSharedPtr<FJsonObject> Error = AnimAssetUtils::LoadFlexibleOrError(SkeletonPath, TEXT("skeleton"), Skeleton)) { return Error; }
 
     // Both outcomes report the socket and the sockets the skeleton has left.
-    auto BuildPayload = [&](bool bRemoved) -> TSharedPtr<FJsonObject>
+    auto BuildPayload = [&](bool bRemoved, bool bAlreadyAbsent) -> TSharedPtr<FJsonObject>
     {
         TArray<TSharedPtr<FJsonValue>> Names;
         for (const USkeletalMeshSocket* Sock : Skeleton->Sockets)
@@ -526,7 +550,7 @@ TSharedPtr<FJsonObject> HandleRemoveSkeletonSocket(const TSharedPtr<FJsonObject>
                 Names.Add(MakeShared<FJsonValueString>(Sock->SocketName.ToString()));
             }
         }
-        TSharedPtr<FJsonObject> Resp = Skeleton_RemovalPayload(Skeleton, TEXT("socket_name"), SocketName, bRemoved);
+        TSharedPtr<FJsonObject> Resp = Skeleton_RemovalPayload(Skeleton, TEXT("socket_name"), SocketName, bRemoved, bAlreadyAbsent);
         Resp->SetNumberField(TEXT("socket_count"), Skeleton->Sockets.Num());
         Resp->SetArrayField(TEXT("socket_names"), Names);
         return Resp;
@@ -538,7 +562,7 @@ TSharedPtr<FJsonObject> HandleRemoveSkeletonSocket(const TSharedPtr<FJsonObject>
     if (!Socket || Idx == INDEX_NONE)
     {
         // Idempotent: nothing to remove.
-        TSharedPtr<FJsonObject> Resp = BuildPayload(/*bRemoved=*/false);
+        TSharedPtr<FJsonObject> Resp = BuildPayload(/*bRemoved=*/false, /*bAlreadyAbsent=*/true);
         Resp->SetBoolField(TEXT("saved"), false);
         return mcp_common::MakeOkReply(Resp);
     }
@@ -546,9 +570,10 @@ TSharedPtr<FJsonObject> HandleRemoveSkeletonSocket(const TSharedPtr<FJsonObject>
     Skeleton->Modify();
     Skeleton->Sockets.RemoveAt(Idx);
 
-    FString SaveErr;
-    const bool bSaved = Skeleton_MarkDirtyAndSave(Skeleton, SaveErr);
-    return mcp_common::MakeSavedReply(BuildPayload(/*bRemoved=*/true), bSaved, TEXT("remove_skeleton_socket"), SaveErr);
+    // Read back: the socket object is off the skeleton's socket list.
+    const bool bRemoved = !Skeleton->Sockets.Contains(Socket);
+    TSharedPtr<FJsonObject> Resp = BuildPayload(bRemoved, /*bAlreadyAbsent=*/false);
+    return Skeleton_SaveCheckedReply(Skeleton, Resp, bRemoved, TEXT("remove_skeleton_socket"), TEXT("removed"));
 }
 
 // ===========================================================================
@@ -616,12 +641,12 @@ namespace
 // ---------------------------------------------------------------------------
 // add_bone
 // ---------------------------------------------------------------------------
-// MCP:add_bone - Add a bone named bone_name to the reference skeleton of a USkeleton asset under parent_name (omitted or empty: an extra root bone), with local_transform relative to the parent (a zero or missing scale becomes 1), then save the skeleton. Idempotent by name: an existing bone is returned (added false, already_existed true) without checking its parent or saving. An unknown parent is an error, and so is a failed save. Only the skeleton changes: skeletal meshes using it get no new bone, and there is no undo entry. No commit_bone_changes is needed; set_bone_parent and set_bone_transform edit bones, add_virtual_bone adds virtual ones.
+// MCP:add_bone - Add a bone named bone_name to the reference skeleton of a USkeleton asset under parent_name (omitted or empty: an extra root bone), with local_transform relative to the parent (a zero or missing scale becomes 1), then save the skeleton. Idempotent by name: an existing bone is returned (added false, already_existed true) without checking its parent or saving. An unknown parent is an error. added is read back (the bone is found under that parent); false, or a failed save (saved false, save_error), makes success false. Only the skeleton changes: skeletal meshes using it get no new bone, and there is no undo entry. No commit_bone_changes is needed; set_bone_parent and set_bone_transform edit bones, add_virtual_bone adds virtual ones.
 //   @param skeleton_path - Path to the USkeleton asset
 //   @param bone_name - Name for the new bone; when a bone of that name already exists nothing changes (added false)
 //   @param parent_name - Parent bone name, or empty/null for a new root bone
 //   @param local_transform - Optional {location:[x,y,z], rotation:[p,y,r], scale:[x,y,z]}, defaults to identity
-//   @returns { asset_path, bone_name, bone_index, parent_index, bone_count, added, already_existed, saved, op: "add_bone" }
+//   @returns { asset_path, bone_name, bone_index, parent_index, bone_count, added, already_existed, saved, save_error?, op: "add_bone" }
 TSharedPtr<FJsonObject> HandleAddBone(const TSharedPtr<FJsonObject>& Params)
 {
     FString SkeletonPath, BoneName;
@@ -677,19 +702,23 @@ TSharedPtr<FJsonObject> HandleAddBone(const TSharedPtr<FJsonObject>& Params)
         // dtor -> RebuildRefSkeleton + HandleReferenceSkeletonChange broadcast.
     }
 
-    FString SaveErr;
-    const bool bSaved = Skeleton_MarkDirtyAndSave(Skeleton, SaveErr);
-
-    // Re-open modifier to report the post-add state cleanly.
-    FReferenceSkeletonModifier Mod2(Skeleton);
-    const int32 AddedIdx = Mod2.FindBoneIndex(BoneFName);
-    const int32 PostParentIdx = (AddedIdx != INDEX_NONE)
-        ? Mod2.GetRefBoneInfo()[AddedIdx].ParentIndex
-        : INDEX_NONE;
-    TSharedPtr<FJsonObject> Resp = MakeBoneResponse(Skeleton, Mod2, BoneFName, AddedIdx, PostParentIdx, TEXT("add_bone"));
-    Resp->SetBoolField(TEXT("added"), AddedIdx != INDEX_NONE);
+    TSharedPtr<FJsonObject> Resp;
+    bool bAdded = false;
+    {
+        // Re-open modifier to report the post-add state cleanly; it closes before the save.
+        FReferenceSkeletonModifier Mod2(Skeleton);
+        const int32 AddedIdx = Mod2.FindBoneIndex(BoneFName);
+        const int32 PostParentIdx = (AddedIdx != INDEX_NONE)
+            ? Mod2.GetRefBoneInfo()[AddedIdx].ParentIndex
+            : INDEX_NONE;
+        // Read back: the bone is in the reference skeleton, under the parent asked for (none for a root).
+        bAdded = AddedIdx != INDEX_NONE && (PostParentIdx == INDEX_NONE
+            ? ParentNameStr.IsEmpty()
+            : Mod2.GetRefBoneInfo()[PostParentIdx].Name == ParentFName);
+        Resp = MakeBoneResponse(Skeleton, Mod2, BoneFName, AddedIdx, PostParentIdx, TEXT("add_bone"));
+    }
     Resp->SetBoolField(TEXT("already_existed"), false);
-    return mcp_common::MakeSavedReply(Resp, bSaved, TEXT("add_bone"), SaveErr);
+    return Skeleton_SaveCheckedReply(Skeleton, Resp, bAdded, TEXT("add_bone"), TEXT("added"));
 }
 
 // ---------------------------------------------------------------------------
@@ -713,9 +742,9 @@ TSharedPtr<FJsonObject> HandleRemoveBone(const TSharedPtr<FJsonObject>& Params)
     if (TSharedPtr<FJsonObject> Error = AnimAssetUtils::LoadFlexibleOrError(SkeletonPath, TEXT("skeleton"), Skeleton)) { return Error; }
 
     // Both outcomes report the bone and the bone count the skeleton has left.
-    auto BuildPayload = [&](bool bRemoved) -> TSharedPtr<FJsonObject>
+    auto BuildPayload = [&](bool bRemoved, bool bAlreadyAbsent) -> TSharedPtr<FJsonObject>
     {
-        TSharedPtr<FJsonObject> Resp = Skeleton_RemovalPayload(Skeleton, TEXT("bone_name"), BoneName, bRemoved);
+        TSharedPtr<FJsonObject> Resp = Skeleton_RemovalPayload(Skeleton, TEXT("bone_name"), BoneName, bRemoved, bAlreadyAbsent);
         Resp->SetBoolField(TEXT("remove_children"), bRemoveChildren);
         Resp->SetNumberField(TEXT("bone_count"), Skeleton->GetReferenceSkeleton().GetNum());
         Resp->SetStringField(TEXT("op"), TEXT("remove_bone"));
@@ -725,8 +754,7 @@ TSharedPtr<FJsonObject> HandleRemoveBone(const TSharedPtr<FJsonObject>& Params)
     // A refusal: the bone is there but is not removed, so removed and already_absent are both false.
     auto Refuse = [&](const FString& Why) -> TSharedPtr<FJsonObject>
     {
-        TSharedPtr<FJsonObject> Resp = BuildPayload(/*bRemoved=*/false);
-        Resp->SetBoolField(TEXT("already_absent"), false);
+        TSharedPtr<FJsonObject> Resp = BuildPayload(/*bRemoved=*/false, /*bAlreadyAbsent=*/false);
         Resp->SetNumberField(TEXT("bones_removed"), 0);
         Resp->SetBoolField(TEXT("saved"), false);
         return mcp_common::MakeOutcomeReply(Resp, false, FString::Printf(TEXT("remove_bone: %s"), *Why));
@@ -745,7 +773,7 @@ TSharedPtr<FJsonObject> HandleRemoveBone(const TSharedPtr<FJsonObject>& Params)
             return Refuse(FString::Printf(TEXT("'%s' is a virtual bone, which this tool does not remove; use remove_virtual_bone. Nothing was changed."), *BoneName));
         }
         // Idempotent: nothing to remove.
-        return mcp_common::MakeOkReply(BuildPayload(/*bRemoved=*/false));
+        return mcp_common::MakeOkReply(BuildPayload(/*bRemoved=*/false, /*bAlreadyAbsent=*/true));
     }
 
     // The engine will not remove the only root bone (FReferenceSkeleton::Remove logs an error and returns), so that
@@ -783,7 +811,7 @@ TSharedPtr<FJsonObject> HandleRemoveBone(const TSharedPtr<FJsonObject>& Params)
 
     FString SaveErr;
     const bool bSaved = Skeleton_MarkDirtyAndSave(Skeleton, SaveErr);
-    TSharedPtr<FJsonObject> Resp = BuildPayload(/*bRemoved=*/true);
+    TSharedPtr<FJsonObject> Resp = BuildPayload(/*bRemoved=*/true, /*bAlreadyAbsent=*/false);
     Resp->SetNumberField(TEXT("bones_removed"), BonesRemoved);
     return mcp_common::MakeSavedReply(Resp, bSaved, TEXT("remove_bone"), SaveErr);
 }
@@ -847,7 +875,7 @@ TSharedPtr<FJsonObject> HandleRenameBone(const TSharedPtr<FJsonObject>& Params)
 // ---------------------------------------------------------------------------
 // set_bone_transform
 // ---------------------------------------------------------------------------
-// MCP:set_bone_transform - Overwrite the local, parent-relative reference-pose transform of an existing bone in a USkeleton asset loaded by path, through FReferenceSkeletonModifier, then save the skeleton. local_transform is written whole: an omitted location or rotation becomes zero and an omitted or zero scale becomes 1, so to change one component read the others with get_bone_transform first. The modifier notifies the skeleton listeners itself, so commit_bone_changes is not needed. Every call writes and saves, even with the same transform. An unknown bone is an error, so not_found is never true in a reply; a failed save makes success false with save_error and keeps the change in memory. Only the skeleton changes: skeletal meshes using it keep their own reference pose. Other bone edits: set_bone_parent, rename_bone, add_bone.
+// MCP:set_bone_transform - Overwrite the local, parent-relative reference-pose transform of an existing bone in a USkeleton asset loaded by path, through FReferenceSkeletonModifier, then save the skeleton. local_transform is written whole: an omitted location or rotation becomes zero and an omitted or zero scale becomes 1, so to change one component read the others with get_bone_transform first. The modifier notifies the skeleton listeners itself, so commit_bone_changes is not needed. Every call writes and saves, even with the same transform. An unknown bone is an error, so not_found is never true in a reply. updated is read back from the bone's raw reference pose; a pose that differs from the one written, or a failed save (save_error, the change kept in memory), makes success false. Only the skeleton changes: skeletal meshes using it keep their own reference pose. Other bone edits: set_bone_parent, rename_bone, add_bone.
 //   @param skeleton_path - Asset path of the USkeleton, e.g. "/Game/Characters/SK_Hero_Skeleton".
 //   @param bone_name - Name of an existing bone of that skeleton, e.g. "spine_01".
 //   @param local_transform - Object {location:[x,y,z], rotation:[pitch,yaw,roll] or {pitch,yaw,roll}, scale:[x,y,z]} relative to the parent bone; the whole transform is written, so an omitted location or rotation becomes zero and an omitted or zero scale becomes 1.
@@ -886,17 +914,19 @@ TSharedPtr<FJsonObject> HandleSetBoneTransform(const TSharedPtr<FJsonObject>& Pa
         Mod.UpdateRefPoseTransform(BoneIdx, LocalTransform);
     }
 
-    FString SaveErr;
-    const bool bSaved = Skeleton_MarkDirtyAndSave(Skeleton, SaveErr);
+    // Read back the raw reference pose the modifier writes (the array get_bone_transform reads) after the rebuild.
+    const FReferenceSkeleton& RefAfter = Skeleton->GetReferenceSkeleton();
+    const int32 RawIdx = RefAfter.FindRawBoneIndex(BoneFName);
+    const bool bUpdated = RefAfter.GetRawRefBonePose().IsValidIndex(RawIdx)
+        && RefAfter.GetRawRefBonePose()[RawIdx].Equals(LocalTransform, 1.e-4f);
 
     TSharedPtr<FJsonObject> Resp = Skeleton_NewPayload(Skeleton);
     Resp->SetStringField(TEXT("bone_name"), BoneName);
     Resp->SetNumberField(TEXT("bone_index"), BoneIdx);
-    Resp->SetBoolField(TEXT("updated"), true);
     Resp->SetBoolField(TEXT("not_found"), false);
-    Resp->SetNumberField(TEXT("bone_count"), Skeleton->GetReferenceSkeleton().GetNum());
+    Resp->SetNumberField(TEXT("bone_count"), RefAfter.GetNum());
     Resp->SetStringField(TEXT("op"), TEXT("set_bone_transform"));
-    return mcp_common::MakeSavedReply(Resp, bSaved, TEXT("set_bone_transform"), SaveErr);
+    return Skeleton_SaveCheckedReply(Skeleton, Resp, bUpdated, TEXT("set_bone_transform"), TEXT("updated"));
 }
 
 // ---------------------------------------------------------------------------
@@ -958,7 +988,7 @@ TSharedPtr<FJsonObject> HandleSetBoneParent(const TSharedPtr<FJsonObject>& Param
 // ---------------------------------------------------------------------------
 // set_blend_profile_bone
 // ---------------------------------------------------------------------------
-// MCP:set_blend_profile_bone - Set the blend scale of one bone (not its children) in a blend profile of a USkeleton asset, creating the profile when it does not exist yet (there is no separate create tool), in one undo step, then save the skeleton. Blend profiles let blends and montages weight bones differently; delete a whole profile with remove_blend_profile. Idempotent: the same scale again rewrites the same value and saves. Writing the profile's default scale (1 for a new weight profile) removes the bone's entry, as the editor does; stored_scale reads the value back. A skeleton that does not load, a bone_name that is not in the skeleton, or a missing profile with create_if_missing false is an error and nothing changes; a failed save makes success false, with saved false and save_error. Work on a project copy (create_editable_skeleton), not engine content.
+// MCP:set_blend_profile_bone - Set the blend scale of one bone (not its children) in a blend profile of a USkeleton asset, creating the profile when it does not exist yet (there is no separate create tool), in one undo step, then save the skeleton. Blend profiles let blends and montages weight bones differently; delete a whole profile with remove_blend_profile. Idempotent: the same scale again rewrites the same value and saves. Writing the profile's default scale (1 for a new weight profile) removes the bone's entry, as the editor does; stored_scale reads the value back, and updated is false (success false) when it differs from scale. A skeleton that does not load, a bone_name that is not in the skeleton, or a missing profile with create_if_missing false is an error and nothing changes; a failed save makes success false, with saved false and save_error. Work on a project copy (create_editable_skeleton), not engine content.
 //   @param skeleton_path - Asset path of the USkeleton, e.g. "/Game/Characters/SK_Hero_Skeleton", as get_skeleton_info (skeleton_path) or create_editable_skeleton (asset_path) returns it.
 //   @param profile_name - Name of the blend profile on that skeleton, e.g. "UpperBody"; created when absent and create_if_missing is true.
 //   @param bone_name - Exact name of a bone in the skeleton's reference skeleton, e.g. "spine_01".
@@ -1008,18 +1038,18 @@ TSharedPtr<FJsonObject> HandleSetBlendProfileBone(const TSharedPtr<FJsonObject>&
     // us write a scale to a bone that has no entry yet without manual bookkeeping.
     Profile->SetBoneBlendScale(BoneFName, Scale, /*bRecurse=*/false, /*bCreate=*/true);
 
-    FString SaveErr;
-    const bool bSaved = Skeleton_MarkDirtyAndSave(Skeleton, SaveErr);
+    // Read back: the profile now gives the bone the requested scale (the default scale, when the entry was dropped).
+    const float StoredScale = Profile->GetBoneBlendScale(BoneFName);
+    const bool bUpdated = FMath::IsNearlyEqual(StoredScale, Scale);
 
     TSharedPtr<FJsonObject> Resp = Skeleton_NewPayload(Skeleton);
     Resp->SetStringField(TEXT("profile_name"), ProfileName);
     Resp->SetStringField(TEXT("bone_name"), BoneName);
     Resp->SetNumberField(TEXT("scale"), Scale);
-    Resp->SetBoolField(TEXT("updated"), true);
     Resp->SetBoolField(TEXT("created_profile"), bCreatedProfile);
-    Resp->SetNumberField(TEXT("stored_scale"), Profile->GetBoneBlendScale(BoneFName));
+    Resp->SetNumberField(TEXT("stored_scale"), StoredScale);
     Resp->SetStringField(TEXT("op"), TEXT("set_blend_profile_bone"));
-    return mcp_common::MakeSavedReply(Resp, bSaved, TEXT("set_blend_profile_bone"), SaveErr);
+    return Skeleton_SaveCheckedReply(Skeleton, Resp, bUpdated, TEXT("set_blend_profile_bone"), TEXT("updated"));
 }
 
 // ---------------------------------------------------------------------------
@@ -1077,7 +1107,7 @@ TSharedPtr<FJsonObject> HandleCommitBoneChanges(const TSharedPtr<FJsonObject>& P
 // ---------------------------------------------------------------------------
 // remove_anim_curve_name
 // ---------------------------------------------------------------------------
-// MCP:remove_anim_curve_name - Unregister a curve name from the curve metadata of a USkeleton asset (USkeleton::RemoveCurveMetaData), in one undo step, then save the skeleton. Inverse of add_anim_curve_name. It removes only the skeleton's registration: keyed curves of that name on animation sequences stay, and those are removed with remove_anim_curve (or renamed with rename_anim_curve). Idempotent: a name that is not registered changes and saves nothing and returns removed false and already_absent true. present is read back after the removal and curve_names lists what remains. A skeleton that does not load is an error; a failed save makes success false, with saved false and save_error.
+// MCP:remove_anim_curve_name - Unregister a curve name from the curve metadata of a USkeleton asset (USkeleton::RemoveCurveMetaData), in one undo step, then save the skeleton. Inverse of add_anim_curve_name. It removes only the skeleton's registration: keyed curves of that name on animation sequences stay, and those are removed with remove_anim_curve (or renamed with rename_anim_curve). Idempotent: a name that is not registered changes and saves nothing and returns removed false and already_absent true. present is read back after the removal and curve_names lists what remains. A skeleton that does not load is an error; a name still present, or a failed save (saved false, save_error), makes success false.
 //   @param skeleton_path - Asset path of the USkeleton, e.g. "/Game/Characters/SK_Hero_Skeleton", as get_skeleton_info (skeleton_path) returns it.
 //   @param curve_name - The registered curve name to remove, exact as listed in curve_names, e.g. "Curve_Example".
 //   @returns { asset_path, curve_name, removed, already_absent, present, curve_count, curve_names, saved }
@@ -1116,7 +1146,7 @@ TSharedPtr<FJsonObject> HandleRemoveAnimCurveName(const TSharedPtr<FJsonObject>&
     if (!bPresentBefore)
     {
         // Idempotent: nothing to remove.
-        TSharedPtr<FJsonObject> Resp = Skeleton_RemovalPayload(Skeleton, TEXT("curve_name"), CurveName, /*bRemoved=*/false);
+        TSharedPtr<FJsonObject> Resp = Skeleton_RemovalPayload(Skeleton, TEXT("curve_name"), CurveName, /*bRemoved=*/false, /*bAlreadyAbsent=*/true);
         Resp->SetBoolField(TEXT("present"), false);
         Resp->SetNumberField(TEXT("curve_count"), PreNames.Num());
         Resp->SetArrayField(TEXT("curve_names"), BuildNames());
@@ -1130,30 +1160,26 @@ TSharedPtr<FJsonObject> HandleRemoveAnimCurveName(const TSharedPtr<FJsonObject>&
     // is NOT gated, so the mirror is asymmetric. The symbol does not exist in a
     // non-editor build, so the call must be guarded. Honest gate outside the editor.
     // Returns true if the entry existed and was removed.
-    const bool bRemoved = Skeleton->RemoveCurveMetaData(CurveFName);
+    const bool bEngineRemoved = Skeleton->RemoveCurveMetaData(CurveFName);
 
-    // Verify absent by re-enumerating (symmetric with add_anim_curve_name).
+    // Verify absent by re-enumerating (symmetric with add_anim_curve_name): removed needs the engine's yes AND the
+    // name gone from the curve metadata.
     TArray<FName> PostNames;
     Skeleton->GetCurveMetaDataNames(PostNames);
     const bool bPresentAfter = PostNames.Contains(CurveFName);
+    const bool bRemoved = bEngineRemoved && !bPresentAfter;
 
-    FString SaveErr;
-    const bool bSaved = Skeleton_MarkDirtyAndSave(Skeleton, SaveErr);
-
-    TSharedPtr<FJsonObject> Resp = Skeleton_NewPayload(Skeleton);
-    Resp->SetStringField(TEXT("curve_name"), CurveName);
-    Resp->SetBoolField(TEXT("removed"), bRemoved);
-    Resp->SetBoolField(TEXT("already_absent"), false);
+    TSharedPtr<FJsonObject> Resp = Skeleton_RemovalPayload(Skeleton, TEXT("curve_name"), CurveName, bRemoved, /*bAlreadyAbsent=*/false);
     Resp->SetBoolField(TEXT("present"), bPresentAfter);
     Resp->SetNumberField(TEXT("curve_count"), PostNames.Num());
     Resp->SetArrayField(TEXT("curve_names"), BuildNames());
-    return mcp_common::MakeSavedReply(Resp, bSaved, TEXT("remove_anim_curve_name"), SaveErr);
+    return Skeleton_SaveCheckedReply(Skeleton, Resp, bRemoved, TEXT("remove_anim_curve_name"), TEXT("removed"));
 }
 
 // ---------------------------------------------------------------------------
 // remove_blend_profile
 // ---------------------------------------------------------------------------
-// MCP:remove_blend_profile - Remove a WHOLE UBlendProfile from a skeleton (idempotent). Inverse of set_blend_profile_bone, which is what implicitly CREATES a profile -- there is no separate create_blend_profile to undo.
+// MCP:remove_blend_profile - Remove a WHOLE UBlendProfile from a skeleton (idempotent). Inverse of set_blend_profile_bone, which is what implicitly CREATES a profile -- there is no separate create_blend_profile to undo. removed is read back; a profile still on the skeleton or a failed save makes success false.
 //   @param skeleton_path - Path to the USkeleton asset
 //   @param profile_name - Name of the UBlendProfile to remove
 //   @returns { asset_path, profile_name, removed, already_absent, profile_count, profile_names, saved }
@@ -1173,7 +1199,7 @@ TSharedPtr<FJsonObject> HandleRemoveBlendProfile(const TSharedPtr<FJsonObject>& 
     // uses), drop it from the array, and mark it garbage.
 
     // Both outcomes report the profile and the blend profiles the skeleton has left.
-    auto BuildPayload = [&](bool bRemoved) -> TSharedPtr<FJsonObject>
+    auto BuildPayload = [&](bool bRemoved, bool bAlreadyAbsent) -> TSharedPtr<FJsonObject>
     {
         TArray<TSharedPtr<FJsonValue>> Names;
         for (const UBlendProfile* BP : Skeleton->BlendProfiles)
@@ -1183,7 +1209,7 @@ TSharedPtr<FJsonObject> HandleRemoveBlendProfile(const TSharedPtr<FJsonObject>& 
                 Names.Add(MakeShared<FJsonValueString>(BP->GetName()));
             }
         }
-        TSharedPtr<FJsonObject> Resp = Skeleton_RemovalPayload(Skeleton, TEXT("profile_name"), ProfileName, bRemoved);
+        TSharedPtr<FJsonObject> Resp = Skeleton_RemovalPayload(Skeleton, TEXT("profile_name"), ProfileName, bRemoved, bAlreadyAbsent);
         Resp->SetNumberField(TEXT("profile_count"), Skeleton->BlendProfiles.Num());
         Resp->SetArrayField(TEXT("profile_names"), Names);
         return Resp;
@@ -1195,7 +1221,7 @@ TSharedPtr<FJsonObject> HandleRemoveBlendProfile(const TSharedPtr<FJsonObject>& 
     if (!Profile)
     {
         // Idempotent: nothing to remove.
-        TSharedPtr<FJsonObject> Resp = BuildPayload(/*bRemoved=*/false);
+        TSharedPtr<FJsonObject> Resp = BuildPayload(/*bRemoved=*/false, /*bAlreadyAbsent=*/true);
         Resp->SetBoolField(TEXT("saved"), false);
         return mcp_common::MakeOkReply(Resp);
     }
@@ -1206,9 +1232,10 @@ TSharedPtr<FJsonObject> HandleRemoveBlendProfile(const TSharedPtr<FJsonObject>& 
     // drop the last reference so it is not resaved into the package.
     Profile->MarkAsGarbage();
 
-    FString SaveErr;
-    const bool bSaved = Skeleton_MarkDirtyAndSave(Skeleton, SaveErr);
-    return mcp_common::MakeSavedReply(BuildPayload(/*bRemoved=*/true), bSaved, TEXT("remove_blend_profile"), SaveErr);
+    // Read back: the profile is off the skeleton's list and its name no longer resolves.
+    const bool bRemoved = !Skeleton->BlendProfiles.Contains(Profile) && Skeleton->GetBlendProfile(ProfileFName) == nullptr;
+    TSharedPtr<FJsonObject> Resp = BuildPayload(bRemoved, /*bAlreadyAbsent=*/false);
+    return Skeleton_SaveCheckedReply(Skeleton, Resp, bRemoved, TEXT("remove_blend_profile"), TEXT("removed"));
 }
 
 // ---------------------------------------------------------------------------
