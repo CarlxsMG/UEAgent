@@ -184,9 +184,9 @@ namespace
 }
 
 // ---------------------------------------------------------------------------
-// MCP:create_soundfield_submix - Create a USoundfieldSubmix asset at submix_path and save it, with its default encoding format and an empty effect chain; a new one succeeds only when it reaches disk. An existing one there is returned unchanged and not re-saved (already_existed true, saved false). Returns soundfield_encoding_format, effect_chain_length and saved; inspect it with get_soundfield_submix_info.
+// MCP:create_soundfield_submix - Create a USoundfieldSubmix asset at submix_path and save it, with its default encoding format and an empty effect chain; a new one succeeds only when submix_path resolves to it (created) and it reaches disk. An existing one there is returned unchanged and not re-saved (already_existed true, saved false). Returns soundfield_encoding_format, effect_chain_length and saved; inspect it with get_soundfield_submix_info.
 //   @param submix_path - Full asset path like "/Game/Audio/MySFSubmix" (required).
-//   @returns { submix_path, asset_path, soundfield_encoding_format, encoding_settings_class, created, already_existed, saved }
+//   @returns { submix_path, asset_path, soundfield_encoding_format, encoding_settings_class, created, already_existed, saved, save_error? }
 // ---------------------------------------------------------------------------
 // 1. create_soundfield_submix — CreatePackage + NewObject<USoundfieldSubmix> + SaveAssetPackage.
 TSharedPtr<FJsonObject> HandleCreateSoundfieldSubmix(const TSharedPtr<FJsonObject>& Params)
@@ -206,7 +206,7 @@ TSharedPtr<FJsonObject> HandleCreateSoundfieldSubmix(const TSharedPtr<FJsonObjec
         ResultObj->SetBoolField(TEXT("already_existed"), true);
         ResultObj->SetBoolField(TEXT("saved"), false);
         ResultObj->SetNumberField(TEXT("effect_chain_length"), Existing->SoundfieldEffectChain.Num());
-        return mcp_common::MakeOkReply(ResultObj);
+        return mcp_common::MakeNoChangeReply(ResultObj, TEXT("mcp_common::ResolveAsset loads a USoundfieldSubmix at the path"));
     }
 
     // Create package + asset
@@ -231,15 +231,23 @@ TSharedPtr<FJsonObject> HandleCreateSoundfieldSubmix(const TSharedPtr<FJsonObjec
     // Save
     FString SaveError;
     const bool bSaved = mcp_common::SaveAssetPackage(NewSubmix->GetOutermost(), NewSubmix, SaveError);
+    // Re-read: the path now resolves to the new submix.
+    const bool bCreated = mcp_common::ResolveAsset<USoundfieldSubmix>(SubmixPath) == NewSubmix;
 
     TSharedPtr<FJsonObject> ResultObj = MakeShared<FJsonObject>();
     ResultObj->SetStringField(TEXT("submix_path"), NewSubmix->GetPathName());
     ResultObj->SetStringField(TEXT("soundfield_encoding_format"), NewSubmix->SoundfieldEncodingFormat.ToString());
     ResultObj->SetStringField(TEXT("encoding_settings_class"),
         NewSubmix->EncodingSettings ? NewSubmix->EncodingSettings->GetClass()->GetName() : TEXT(""));
-    ResultObj->SetBoolField(TEXT("created"), true);
+    ResultObj->SetBoolField(TEXT("created"), bCreated);
     ResultObj->SetBoolField(TEXT("already_existed"), false);
     ResultObj->SetNumberField(TEXT("effect_chain_length"), NewSubmix->SoundfieldEffectChain.Num());
+    if (!bCreated)
+    {
+        mcp_common::AddSaveOutcome(ResultObj, bSaved, SaveError);
+        return mcp_common::MakeOutcomeReply(ResultObj, false,
+            mcp_common::MeasuredOutcomeError(TEXT("create_soundfield_submix"), TEXT("created")));
+    }
     return mcp_common::MakeSavedReply(ResultObj, bSaved, TEXT("create_soundfield_submix"), SaveError);
 }
 
@@ -305,7 +313,7 @@ TSharedPtr<FJsonObject> HandleAddSoundfieldEffectToSubmix(const TSharedPtr<FJson
         ResultObj->SetBoolField(TEXT("already_present"), true);
         ResultObj->SetBoolField(TEXT("saved"), false);
         ResultObj->SetNumberField(TEXT("chain_length"), Submix->SoundfieldEffectChain.Num());
-        return mcp_common::MakeOkReply(ResultObj);
+        return mcp_common::MakeNoChangeReply(ResultObj, TEXT("USoundfieldSubmix::SoundfieldEffectChain holds an effect of that class"));
     }
 
     // Create the effect asset inside the submix's package so it lives with the submix.
