@@ -174,7 +174,7 @@ namespace
 // ---------------------------------------------------------------------------
 // MCP:activate_external_subsystem - Externally activate a Blueprint-authored USubsystem via FSubsystemCollectionBase::ActivateExternalSubsystem: every live collection of its family (engine, editor, game instance, world or local player) creates and initializes an instance, unless the class's ShouldCreateSubsystem declines. Refuses to toggle native / abstract / base classes. The engine call reports nothing, so the instances the collections hold are counted before and after it: activated is true when at least one is held afterwards, already_active when one was held before (a repeat call adds nothing), and success is false when none is held. Inverse: deactivate_external_subsystem.
 //   @param class_name - Short class name or /Script/ path of a Blueprint-derived USubsystem
-//   @returns { class_name: string, lifetime: string, instances_before: int, instances_after: int, activated: bool, already_active: bool } -- for a subsystem of another family than those five, activated is null with a note and no counts.
+//   @returns { class_name: string, lifetime: string, instances_before: int, instances_after: int, activated: bool, already_active: bool } -- for a subsystem of another family than those five, activated is null with a note, no counts and verification not_verifiable.
 
 TSharedPtr<FJsonObject> HandleActivateExternalSubsystem(
 	const TSharedPtr<FJsonObject>& Params)
@@ -199,7 +199,9 @@ TSharedPtr<FJsonObject> HandleActivateExternalSubsystem(
 		// A subsystem family whose collections cannot be asked: the call ran, its effect is not known.
 		Data->SetField(TEXT("activated"), MakeShared<FJsonValueNull>());
 		Data->SetStringField(TEXT("note"), TEXT("This subsystem's family (not Engine, Editor, GameInstance, World or LocalPlayer) cannot be read back, so whether it was activated is unknown."));
-		return mcp_common::MakeOkReply(Data);
+		return mcp_common::MakeVerifiedReply(Data, true, mcp_common::EMcpVerification::NotVerifiable,
+			TEXT("count of the instances held by the subsystem collections, before and after"),
+			TEXT("An instance of this class lives in a collection of another family, which cannot be asked whether it holds it: the activation is not measured."));
 	}
 	Data->SetNumberField(TEXT("instances_before"), HeldBefore);
 	Data->SetNumberField(TEXT("instances_after"), HeldAfter);
@@ -214,7 +216,7 @@ TSharedPtr<FJsonObject> HandleActivateExternalSubsystem(
 // ---------------------------------------------------------------------------
 // MCP:deactivate_external_subsystem - Tear down a Blueprint-authored subsystem (a non-native, non-abstract USubsystem class) in every live subsystem collection of its family (engine, editor, game instance, world or local player), through the engine's external-subsystem switch: its Deinitialize runs and its runtime state is lost. Runtime only: nothing is saved and there is no undo, and a world or game instance created later builds it again. The inverse is activate_external_subsystem; check what is live with list_subsystem_instances (with class_name it answers active true or false), and find candidate classes with list_derived_classes. Native engine subsystems, the subsystem base classes and abstract classes are refused, since tearing them down can crash the editor; a class that is not found or is not a subsystem is an error. Idempotent: a repeat call, or one for a subsystem that is not active, changes nothing and answers deactivated false with a note. The engine call reports nothing, so the instances the collections hold are counted before and after it: deactivated is true when some were held and none are left, and success is false if any is still held.
 //   @param class_name - Blueprint subsystem class, by its Blueprint asset path (e.g. "/Game/Systems/BP_ScoreSubsystem"), generated class path, or loaded generated class name (e.g. "BP_ScoreSubsystem_C"); a native /Script/ class resolves but is refused.
-//   @returns { class_name: string, lifetime: string, instances_before: int, instances_after: int, deactivated: bool, note? } -- for a subsystem of another family than those five, deactivated is null with a note and no counts.
+//   @returns { class_name: string, lifetime: string, instances_before: int, instances_after: int, deactivated: bool, note? } -- for a subsystem of another family than those five, deactivated is null with a note, no counts and verification not_verifiable.
 
 TSharedPtr<FJsonObject> HandleDeactivateExternalSubsystem(
 	const TSharedPtr<FJsonObject>& Params)
@@ -239,13 +241,16 @@ TSharedPtr<FJsonObject> HandleDeactivateExternalSubsystem(
 		// A subsystem family whose collections cannot be asked: the call ran, its effect is not known.
 		Data->SetField(TEXT("deactivated"), MakeShared<FJsonValueNull>());
 		Data->SetStringField(TEXT("note"), TEXT("This subsystem's family (not Engine, Editor, GameInstance, World or LocalPlayer) cannot be read back, so whether it was torn down is unknown."));
-		return mcp_common::MakeOkReply(Data);
+		return mcp_common::MakeVerifiedReply(Data, true, mcp_common::EMcpVerification::NotVerifiable,
+			TEXT("count of the instances held by the subsystem collections, before and after"),
+			TEXT("An instance of this class lives in a collection of another family, which cannot be asked whether it holds it: the teardown is not measured."));
 	}
 	Data->SetNumberField(TEXT("instances_before"), HeldBefore);
 	Data->SetNumberField(TEXT("instances_after"), HeldAfter);
 	Data->SetBoolField(TEXT("deactivated"), HeldBefore > 0 && HeldAfter == 0);
 	if (HeldBefore == 0)
 	{
+		// Counted, not assumed: no collection held an instance before the call, which is the state asked for.
 		Data->SetStringField(TEXT("note"), TEXT("No collection held an instance of this class, so there was nothing to tear down (idempotent no-op)."));
 		return mcp_common::MakeOkReply(Data);
 	}
