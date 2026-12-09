@@ -570,10 +570,10 @@ TSharedPtr<FJsonObject> HandleSetComponentProperty(const TSharedPtr<FJsonObject>
     return Report;
 }
 
-// MCP:rerun_construction_scripts - Run AActor::RerunConstructionScripts() on a level actor: destroys every construction-script-generated component and rebuilds it, exactly as dragging the actor in the editor would. This is the ONLY way to reach that function from MCP -- it is ENGINE_API and public but NOT a UFUNCTION, so reflection, call_function and execute_python cannot see it. Use it to find out what a property edit really survives, or to re-apply a Blueprint's construction logic after editing the instance. Reports the before/after component sets instead of a bare success.
+// MCP:rerun_construction_scripts - Run AActor::RerunConstructionScripts() on a level actor: destroys every construction-script-generated component and rebuilds it, exactly as dragging the actor in the editor would. This is the ONLY way to reach that function from MCP -- it is ENGINE_API and public but NOT a UFUNCTION, so reflection, call_function and execute_python cannot see it. Use it to find out what a property edit really survives, or to re-apply a Blueprint's construction logic after editing the instance. Reports the before/after component sets and how many construction-script components were replaced; verification is Verified only when one was (none replaced = NotVerifiable: the rerun may have no-oped, e.g. on a non-Blueprint actor).
 //   @param actor_name - Object name (or editor label) of the actor to reconstruct
 //   @param world - Optional world selector: absent/'editor' (default) reconstructs the actor in the editor world; 'server' | 'client' | 'pie:N' | 'pie' (ambiguous) target the LIVE Play-In-Editor actor instead; 'game' is an alias of 'pie'. There is no other side effect.
-//   @returns { actor_name: string, resolved_actor_name: string, actor_label: string, actor_class: string, world: string, has_non_trivial_user_construction_script: bool, actor_survived: bool, components_before: int, components_after: int, component_names_before: [string], component_names_after: [string], destroyed_component_names: [string], created_component_names: [string], verification: object, verification_checks: [object], world_name: string|null, world_package: string|null, world_type: string|null, net_mode: string|null, pie_instance: number }
+//   @returns { actor_name: string, resolved_actor_name: string, actor_label: string, actor_class: string, world: string, has_non_trivial_user_construction_script: bool, actor_survived: bool, components_before: int, components_after: int, component_names_before: [string], component_names_after: [string], destroyed_component_names: [string], created_component_names: [string], constructed_components_before: int, constructed_components_replaced: int, verification: object, verification_checks: [object], world_name: string|null, world_package: string|null, world_type: string|null, net_mode: string|null, pie_instance: number }
 TSharedPtr<FJsonObject> HandleRerunConstructionScripts(const TSharedPtr<FJsonObject>& Params)
 {
     FString ActorName;
@@ -607,6 +607,15 @@ TSharedPtr<FJsonObject> HandleRerunConstructionScripts(const TSharedPtr<FJsonObj
     const bool bHasNonTrivialUCS = Actor->HasNonTrivialUserConstructionScript();
     TArray<FString> NamesBefore;
     UEAgentConfigImpl::UCSCollectComponentNames(Actor, NamesBefore);
+    // Identity only: these pointers are compared after the rerun, never dereferenced.
+    TArray<UActorComponent*> ConstructedBefore;
+    for (UActorComponent* const Candidate : Actor->GetComponents())
+    {
+        if (Candidate && Candidate->IsCreatedByConstructionScript())
+        {
+            ConstructedBefore.Add(Candidate);
+        }
+    }
 
     Data->SetStringField(TEXT("resolved_actor_name"), ActorObjectName);
     Data->SetStringField(TEXT("actor_label"), ActorLabel);
@@ -645,15 +654,27 @@ TSharedPtr<FJsonObject> HandleRerunConstructionScripts(const TSharedPtr<FJsonObj
     Data->SetArrayField(TEXT("destroyed_component_names"), mcp_common::StringsToJson(Destroyed));
     Data->SetArrayField(TEXT("created_component_names"), mcp_common::StringsToJson(Created));
 
-    // Honest note: RerunConstructionScripts has no return value and silently no-ops on a
-    // non-Blueprint actor (UBlueprint::GetBlueprintHierarchyFromClass fails), on an actor
-    // mid-construction, and while reruns are suspended. What we CAN prove is that the actor
-    // is still there and what its component set looks like now -- so that is what we report.
+    // A rerun destroys every construction-script component and builds a new one in its
+    // place, usually under the same name -- so the name diff cannot show it; object identity
+    // can. Old components are not collected inside this call, so no address is reused.
+    const TSet<UActorComponent*>& ComponentsAfter = Actor->GetComponents();
+    int32 ReplacedCount = 0;
+    for (UActorComponent* const Old : ConstructedBefore)
+    {
+        if (!ComponentsAfter.Contains(Old)) { ++ReplacedCount; }
+    }
+    Data->SetNumberField(TEXT("constructed_components_before"), ConstructedBefore.Num());
+    Data->SetNumberField(TEXT("constructed_components_replaced"), ReplacedCount);
+
+    // RerunConstructionScripts has no return value and silently no-ops on a non-Blueprint
+    // actor, on an actor mid-construction and while reruns are suspended. A replaced
+    // construction-script component proves it ran; with none replaced it is not provable.
     const FString Detail = FString::Printf(
-        TEXT("actor re-resolved; components %d -> %d (%d destroyed, %d created)"),
-        NamesBefore.Num(), NamesAfter.Num(), Destroyed.Num(), Created.Num());
-    return mcp_common::MakeVerifiedReply(Data, true, mcp_common::EMcpVerification::Verified,
-        TEXT("re-resolve actor by name after RerunConstructionScripts"), Detail);
+        TEXT("actor re-resolved; components %d -> %d (%d destroyed, %d created); %d of %d construction-script components replaced"),
+        NamesBefore.Num(), NamesAfter.Num(), Destroyed.Num(), Created.Num(), ReplacedCount, ConstructedBefore.Num());
+    return mcp_common::MakeVerifiedReply(Data, true,
+        ReplacedCount > 0 ? mcp_common::EMcpVerification::Verified : mcp_common::EMcpVerification::NotVerifiable,
+        TEXT("compare construction-script component identities before and after RerunConstructionScripts"), Detail);
 }
 
 // MCP:diff_project_config - Diff THIS project's Config/Default*.ini against ANOTHER project's, aligned by section+key (pure file read via FConfigFile::Read; no world, no editor state). Surfaces settings that differ or failed to migrate: custom collision channels (GameTraceChannel/ObjectChannel under [/Script/Engine.CollisionProfile]), input mappings, enabled plugins ([Plugins]/[/Script/...]), and every other key. Perspective is THIS -> OTHER: 'added' = present in OTHER but not THIS; 'removed' = present in THIS but not OTHER; 'changed' = present in both with different value(s). Multi-value keys (array-of-struct like +Channels/+ActionMappings) are compared as sorted value lists so hash-ordering never yields a false diff.
