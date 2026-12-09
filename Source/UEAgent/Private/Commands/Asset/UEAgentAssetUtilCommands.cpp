@@ -997,36 +997,36 @@ TSharedPtr<FJsonObject> HandleBulkRenameAssets(
     auto BuildData = [&](bool bBatchAttempted, bool bBatchResult, int32 RenamedCount,
                          const TArray<TSharedPtr<FJsonObject>>& DirtyReferencers) -> TSharedPtr<FJsonObject>
     {
-        TSharedPtr<FJsonObject> Data = MakeShared<FJsonObject>();
-        Data->SetBoolField(TEXT("dry_run"), bDryRun);
-        Data->SetArrayField(TEXT("readonly_roots"), ReadOnlyRootsJson);
-        Data->SetBoolField(TEXT("readonly_roots_explicit"), bReadOnlyRootsExplicit);
-        Data->SetNumberField(TEXT("planned_count"), AcceptedEntries.Num());
-        Data->SetNumberField(TEXT("renamed_count"), RenamedCount);
-        Data->SetNumberField(TEXT("failed_count"), FailedCount);
-        Data->SetNumberField(TEXT("skipped_count"), SkippedCount);
+        TSharedPtr<FJsonObject> Report = MakeShared<FJsonObject>();
+        Report->SetBoolField(TEXT("dry_run"), bDryRun);
+        Report->SetArrayField(TEXT("readonly_roots"), ReadOnlyRootsJson);
+        Report->SetBoolField(TEXT("readonly_roots_explicit"), bReadOnlyRootsExplicit);
+        Report->SetNumberField(TEXT("planned_count"), AcceptedEntries.Num());
+        Report->SetNumberField(TEXT("renamed_count"), RenamedCount);
+        Report->SetNumberField(TEXT("failed_count"), FailedCount);
+        Report->SetNumberField(TEXT("skipped_count"), SkippedCount);
         if (bBatchAttempted)
         {
-            Data->SetBoolField(TEXT("batch_api_result"), bBatchResult);
+            Report->SetBoolField(TEXT("batch_api_result"), bBatchResult);
         }
         else
         {
             // Honest: RenameAssets was never called, so there IS no batch bool.
-            Data->SetField(TEXT("batch_api_result"), MakeShared<FJsonValueNull>());
+            Report->SetField(TEXT("batch_api_result"), MakeShared<FJsonValueNull>());
         }
-        Data->SetBoolField(TEXT("would_block_on_modal"), bWouldBlockOnModal);
-        Data->SetArrayField(TEXT("cdo_references"), CdoRefsJson);
-        Data->SetBoolField(TEXT("soft_scan_is_approximate"), true);
+        Report->SetBoolField(TEXT("would_block_on_modal"), bWouldBlockOnModal);
+        Report->SetArrayField(TEXT("cdo_references"), CdoRefsJson);
+        Report->SetBoolField(TEXT("soft_scan_is_approximate"), true);
 
         TArray<TSharedPtr<FJsonValue>> DirtyJson;
         for (const TSharedPtr<FJsonObject>& Obj : DirtyReferencers) { DirtyJson.Add(MakeShared<FJsonValueObject>(Obj)); }
-        Data->SetArrayField(TEXT("referencer_packages_dirty"), DirtyJson);
+        Report->SetArrayField(TEXT("referencer_packages_dirty"), DirtyJson);
 
         TArray<TSharedPtr<FJsonValue>> ResultValues;
         ResultValues.Reserve(ResultEntries.Num());
         for (const TSharedPtr<FJsonObject>& Obj : ResultEntries) { ResultValues.Add(MakeShared<FJsonValueObject>(Obj)); }
-        Data->SetArrayField(TEXT("results"), ResultValues);
-        return Data;
+        Report->SetArrayField(TEXT("results"), ResultValues);
+        return Report;
     };
 
     if (bWouldBlockOnModal && !bAllowCdoReferenced)
@@ -1060,7 +1060,8 @@ TSharedPtr<FJsonObject> HandleBulkRenameAssets(
         }
         TSharedPtr<FJsonObject> Data = BuildData(/*bBatchAttempted=*/false, /*bBatchResult=*/false, /*RenamedCount=*/0, {});
         // A dry run asks only for the plan and the guards' verdicts above; it changes nothing, so the plan is the outcome.
-        return mcp_common::MakeOutcomeReply(Data, /*bSuccess=*/true);
+        return mcp_common::MakeVerifiedReply(Data, true, mcp_common::EMcpVerification::NotAttempted,
+            TEXT("dry_run"), TEXT("nothing was renamed"));
     }
 
     if (RenameDataArray.Num() == 0)
