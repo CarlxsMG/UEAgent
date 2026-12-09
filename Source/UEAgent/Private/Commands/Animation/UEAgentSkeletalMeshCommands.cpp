@@ -1257,7 +1257,9 @@ TSharedPtr<FJsonObject> HandleCreateSkeletalMeshMorphTarget(
 		Data->SetStringField(TEXT("skeletal_mesh_path"), MeshPath);
 		Data->SetBoolField(TEXT("created"), false);
 		Data->SetBoolField(TEXT("already_exists"), true);
-		return mcp_common::MakeOkReply(Data);
+		// The no-op's verdict is the lookup above: the mesh already resolves the name to a morph.
+		return mcp_common::MakeVerifiedReply(Data, true, mcp_common::EMcpVerification::Verified,
+			TEXT("USkeletalMesh::FindMorphTarget"), TEXT("a morph of that name is already on the mesh; nothing was created"));
 	}
 
 	// Create new morph target with the requested name so FindMorphTarget can locate it.
