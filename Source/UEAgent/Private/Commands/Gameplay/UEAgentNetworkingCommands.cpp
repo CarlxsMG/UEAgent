@@ -442,7 +442,7 @@ TSharedPtr<FJsonObject> HandleGetNetworkInfo(const TSharedPtr<FJsonObject>& Para
 // start/get/cancel_package_build, and not on FSerializedUATProcess: this is not a UAT invocation and must not
 // be serialized behind a concurrent package build.
 
-// MCP:launch_dedicated_server - Relaunches the CURRENT editor binary with "-server -log": a real, non-rendering, network-listening game instance (GIsServer=true/GIsClient=false/GIsEditor=false -- confirmed via UE 5.8 source: StaticDedicatedServerCheck/SetIsRunningAsDedicatedServer in LaunchEngineLoop.cpp, FApp::CanEverRender()==false whenever IsRunningDedicatedServer()). This is honestly NOT a Server.Target.cs shipping build (still the full editor binary, WITH_EDITOR=1) -- it closes only the TESTABLE half of the dedicated-server gap; real server packaging is out of scope. Async, like start_package_build: returns immediately once the process is launched, poll get_dedicated_server_status for output/exit; the server never exits on its own, so call stop_dedicated_server to terminate it. Refuses to launch a second server while one is already running (honest, not silently queued/clobbered): server_started false, already_running true. A process that has already exited when the call returns makes success false; that the server finished booting is not verifiable here.
+// MCP:launch_dedicated_server - Relaunches the CURRENT editor binary with "-server -log": a real, non-rendering, network-listening game instance (GIsServer=true/GIsClient=false/GIsEditor=false -- confirmed via UE 5.8 source: StaticDedicatedServerCheck/SetIsRunningAsDedicatedServer in LaunchEngineLoop.cpp, FApp::CanEverRender()==false whenever IsRunningDedicatedServer()). This is honestly NOT a Server.Target.cs shipping build (still the full editor binary, WITH_EDITOR=1) -- it closes only the TESTABLE half of the dedicated-server gap; real server packaging is out of scope. Async, like start_package_build: returns immediately once the process is launched, poll get_dedicated_server_status for output/exit; the server never exits on its own, so call stop_dedicated_server to terminate it. Refuses to launch a second server while one is already running (not silently queued/clobbered): success false, server_started false, already_running true. A process that has already exited when the call returns makes success false; that the server finished booting is not verifiable here.
 //   @param extra_args - Optional raw extra command-line arguments appended verbatim after "-server -log" (e.g. "-port=8888").
 //   @returns { server_started: bool, already_running: bool, command_line: string, note: string }
 //   @hints code-exec
@@ -453,14 +453,15 @@ TSharedPtr<FJsonObject> HandleLaunchDedicatedServer(const TSharedPtr<FJsonObject
         FScopeLock Lock(&CurrentServerJob->StateLock);
         if (!CurrentServerJob->bFinished)
         {
-            // The job's own state reads a server still running: nothing is launched, and that is the answer.
+            // The job's own state reads a server still running: the launch is refused and nothing is started.
             TSharedPtr<FJsonObject> Data = MakeShared<FJsonObject>();
             Data->SetBoolField(TEXT("server_started"), false);
             Data->SetBoolField(TEXT("already_running"), true);
             Data->SetStringField(TEXT("command_line"), CurrentServerJob->CommandLine);
             Data->SetStringField(TEXT("note"),
                 TEXT("A dedicated server is already running; poll get_dedicated_server_status or stop_dedicated_server it first."));
-            return mcp_common::MakeOkReply(Data);
+            return mcp_common::MakeOutcomeReply(Data, false,
+                TEXT("launch_dedicated_server: a dedicated server is already running (command_line holds its arguments); stop it with stop_dedicated_server first."));
         }
     }
 
