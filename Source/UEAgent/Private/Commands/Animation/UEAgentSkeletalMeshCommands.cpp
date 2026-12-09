@@ -2255,13 +2255,13 @@ TSharedPtr<FJsonObject> HandleRenameSkeletalMeshSocket(
 
 	auto NewReply = [&](bool bRenamed, bool bAlreadyRenamed)
 	{
-		TSharedPtr<FJsonObject> Data = SkMesh_NewPayload(MeshPath);
-		Data->SetStringField(TEXT("old_name"), OldName);
-		Data->SetStringField(TEXT("new_name"), NewName);
-		Data->SetBoolField(TEXT("renamed"), bRenamed);
-		Data->SetBoolField(TEXT("already_renamed"), bAlreadyRenamed);
-		Data->SetNumberField(TEXT("socket_count"), Mesh->NumSockets());
-		return Data;
+		TSharedPtr<FJsonObject> Payload = SkMesh_NewPayload(MeshPath);
+		Payload->SetStringField(TEXT("old_name"), OldName);
+		Payload->SetStringField(TEXT("new_name"), NewName);
+		Payload->SetBoolField(TEXT("renamed"), bRenamed);
+		Payload->SetBoolField(TEXT("already_renamed"), bAlreadyRenamed);
+		Payload->SetNumberField(TEXT("socket_count"), Mesh->NumSockets());
+		return Payload;
 	};
 
 	// A repeat call: the rename it asks for is already the state, so nothing changes and nothing is saved.
@@ -2272,7 +2272,8 @@ TSharedPtr<FJsonObject> HandleRenameSkeletalMeshSocket(
 		Data->SetBoolField(TEXT("renamed_on_skeleton"), false);
 		Data->SetArrayField(TEXT("saved_assets"), TArray<TSharedPtr<FJsonValue>>());
 		Data->SetBoolField(TEXT("saved"), false);
-		return mcp_common::MakeOkReply(Data);
+		return mcp_common::MakeNoChangeReply(Data,
+			TEXT("USkeletalMesh::FindSocket finds new_name and not old_name on the mesh or its skeleton"));
 	}
 
 	// Honest dedup: if new_name already exists as a socket, fail loud.
@@ -2355,7 +2356,7 @@ TSharedPtr<FJsonObject> HandleRemoveSkeletalMeshSocket(
 		Data->SetArrayField(TEXT("saved_assets"), TArray<TSharedPtr<FJsonValue>>());
 		Data->SetBoolField(TEXT("saved"), false);
 		Data->SetNumberField(TEXT("socket_count"), SocketsBefore);
-		return mcp_common::MakeOkReply(Data);
+		return mcp_common::MakeNoChangeReply(Data, TEXT("USkeletalMesh::FindSocket finds no socket of that name on the mesh or its skeleton"));
 	}
 
 	// The assets the removal writes, refused before anything changes when one of them cannot be saved.
