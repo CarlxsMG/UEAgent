@@ -584,9 +584,9 @@ TSharedPtr<FJsonObject> HandleDeleteRenderJob(const TSharedPtr<FJsonObject>& Par
 // ---------------------------------------------------------------------------
 // cancel_render_job
 // ---------------------------------------------------------------------------
-// MCP:cancel_render_job - Cancels the in-progress movie render, if one is running (honest headless gate).  Movie renders run inside a Play-In-Editor session (UMoviePipelinePIEExecutor), so in a headless / non-interactive editor there is normally no active executor. When an active render exists it is canceled via UMoviePipelineExecutorBase::CancelAllJobs; otherwise this reports was_rendering:false honestly (an expected headless state, not an error).
+// MCP:cancel_render_job - Cancels the in-progress movie render, if one is running (honest headless gate).  Movie renders run inside a Play-In-Editor session (UMoviePipelinePIEExecutor), so in a headless / non-interactive editor there is normally no active executor. When an active render exists it is canceled via UMoviePipelineExecutorBase::CancelAllJobs; otherwise this reports was_rendering:false honestly (an expected headless state, not an error). The PIE session shuts down asynchronously, so canceled re-reads whether the executor has already stopped and still_rendering says it has not yet; the stop itself is declared not_verifiable in data.verification.
 //   @param job_name - Optional job name (informational only; cancellation stops the active executor's whole render).
-//   @returns { canceled: bool, was_rendering: bool, note: string }
+//   @returns { canceled: bool, was_rendering: bool, still_rendering?: bool, note: string, verification }
 
 TSharedPtr<FJsonObject> HandleCancelRenderJob(const TSharedPtr<FJsonObject>& Params)
 {
@@ -603,17 +603,26 @@ TSharedPtr<FJsonObject> HandleCancelRenderJob(const TSharedPtr<FJsonObject>& Par
     if (Executor && Executor->IsRendering())
     {
         Executor->CancelAllJobs();
-        Data->SetBoolField(TEXT("canceled"), true);
+        // CancelAllJobs only requests the shutdown; the PIE session ends on a later frame.
+        const bool bStillRendering = Executor->IsRendering();
+        Data->SetBoolField(TEXT("canceled"), !bStillRendering);
         Data->SetBoolField(TEXT("was_rendering"), true);
-        Data->SetStringField(TEXT("note"), TEXT("Active render canceled via CancelAllJobs()."));
+        Data->SetBoolField(TEXT("still_rendering"), bStillRendering);
+        Data->SetStringField(TEXT("note"), bStillRendering
+            ? TEXT("Cancel requested via CancelAllJobs(); the render stops when its PIE session shuts down on a later frame.")
+            : TEXT("Active render canceled via CancelAllJobs(); the executor no longer reads as rendering."));
+        // The cancel request was issued to a rendering executor; whether it has finished stopping is
+        // the verification status, since nothing on this frame can fail it.
+        return mcp_common::MakeVerifiedReply(Data, true,
+            bStillRendering ? mcp_common::EMcpVerification::NotVerifiable : mcp_common::EMcpVerification::Verified,
+            TEXT("UMoviePipelineExecutorBase::IsRendering after CancelAllJobs"),
+            bStillRendering ? FString(TEXT("The executor still reads as rendering: its PIE shutdown is asynchronous and cannot be awaited here.")) : FString());
     }
-    else
-    {
-        // Expected headless state: nothing is rendering. This is NOT an error.
-        Data->SetBoolField(TEXT("canceled"), false);
-        Data->SetBoolField(TEXT("was_rendering"), false);
-        Data->SetStringField(TEXT("note"), TEXT("No active movie render to cancel (rendering runs in PIE and requires an interactive editor). Nothing was executing."));
-    }
+
+    // Expected headless state: nothing is rendering, which was read above. This is NOT an error.
+    Data->SetBoolField(TEXT("canceled"), false);
+    Data->SetBoolField(TEXT("was_rendering"), false);
+    Data->SetStringField(TEXT("note"), TEXT("No active movie render to cancel (rendering runs in PIE and requires an interactive editor). Nothing was executing."));
     return mcp_common::MakeOkReply(Data);
 }
 
