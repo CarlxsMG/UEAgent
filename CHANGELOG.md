@@ -114,6 +114,11 @@ rest now read an engine getter. All four baseline lists are empty, so a new tool
   that differs from `new_name` in its trailing number; **`set_keyframe_interpolation`** reads the key back through a
   fresh lookup; **`delete_chooser_table`**, **`create_widget_blueprint`** and **`create_sound_cue`** read existence
   without `DoesAssetExist`, which answers false during Play-in-Editor.
+- **`spawn_actor`** refuses a `static_mesh` that loads nothing before spawning, where it left a meshless actor behind
+  a failed call; **`end_transaction`** and **`cancel_transaction`** no longer fail when the agent's transaction was
+  opened inside one already open (new `outer_transaction` note); StateTree node property setters read back through
+  the shared `PropertyHoldsJson`; **`remove_widget_property_binding`** matches a binding by widget and property, as
+  `add_widget_property_binding` does.
 - **`run_smoke_tests`** reports the engine's silent skip on cooked-data platforms, during Play-in-Editor, in program
   builds and in commandlets as not run, where it answered `all_passed` true with nothing run.
 - **`set_metasound_node_property`** accepts an enum field given as its integer: the read-back holds the entry name.

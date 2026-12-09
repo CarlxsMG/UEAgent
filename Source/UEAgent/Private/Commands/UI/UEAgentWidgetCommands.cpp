@@ -6618,7 +6618,10 @@ TSharedPtr<FJsonObject> HandleRemoveWidgetPropertyBinding(const TSharedPtr<FJson
     }
 
     // Read back: no binding for widget_name + property_name is left in the Blueprint.
-    const bool bAbsent = !WidgetBP->Bindings.Contains(Probe);
+    const bool bAbsent = !WidgetBP->Bindings.ContainsByPredicate([&Probe](const FDelegateEditorBinding& Binding)
+    {
+        return Binding.ObjectName == Probe.ObjectName && Binding.PropertyName == Probe.PropertyName;
+    });
 
     TSharedPtr<FJsonObject> Resp = StartReply_Widget(WidgetBPPath, TEXT("widget_name"), WidgetName);
     Resp->SetStringField(TEXT("property_name"), PropertyName);

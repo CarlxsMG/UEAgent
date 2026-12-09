@@ -2134,25 +2134,6 @@ namespace
 	}
 
 	/**
-	 * Whether the property Prop of the struct at Memory holds Value: Value is converted with FJsonObjectConverter into a
-	 * scratch copy of the held value, as ApplyJsonValueToProperty converts it, and compared element by element with
-	 * FProperty::Identical.
-	 */
-	bool StateTree_PropertyHoldsJson(FProperty* Prop, const void* Memory, const TSharedPtr<FJsonValue>& Value)
-	{
-		void* Expected = Prop->AllocateAndInitializeValue();
-		Prop->CopyCompleteValue(Expected, Prop->ContainerPtrToValuePtr<void>(Memory));
-		bool bHolds = FJsonObjectConverter::JsonValueToUProperty(Value, Prop, Expected, 0, 0);
-		for (int32 Element = 0; bHolds && Element < Prop->ArrayDim; ++Element)
-		{
-			bHolds = Prop->Identical(Prop->ContainerPtrToValuePtr<void>(Memory, Element),
-				static_cast<const uint8*>(Expected) + Element * Prop->GetElementSize(), PPF_None);
-		}
-		Prop->DestroyAndFreeValue(Expected);
-		return bHolds;
-	}
-
-	/**
 	 * Owner->Modify(), write Value into the property PropName of Node's struct, read it back, and save the tree. Returns
 	 * the reply: an error when the property is missing or the write fails; otherwise property, set (the value read
 	 * back is Value), value_changed, saved and new_value in Data, with success needing both the read-back and the save.
@@ -2177,7 +2158,7 @@ namespace
 					*PropName, *Prop->GetCPPType()));
 		}
 		// Read back: the node's property holds the value asked for.
-		const bool bHeld = StateTree_PropertyHoldsJson(Prop, Mem, Value);
+		const bool bHeld = mcp_common::PropertyHoldsJson(Prop, Mem, PropName, Value);
 		const TSharedPtr<FJsonValue> NewValue = PropertyToJsonValue(Prop, Mem);
 		const bool bValueChanged = !(OldValue.IsValid() && NewValue.IsValid()
 			&& JsonValueToSerializedString(OldValue) == JsonValueToSerializedString(NewValue));

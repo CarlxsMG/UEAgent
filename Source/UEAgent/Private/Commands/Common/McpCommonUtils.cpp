@@ -3376,8 +3376,9 @@ namespace mcp_common
                     }
                     continue;
                 }
+                // A key the class has no property for is skipped, as the converter that wrote the subobject skips it.
                 FProperty* FieldProperty = Held->GetClass()->FindPropertyByName(*Field.Key);
-                if (FieldProperty == nullptr || !PropertyHoldsJson(FieldProperty, Held, Field.Key, Field.Value))
+                if (FieldProperty != nullptr && !PropertyHoldsJson(FieldProperty, Held, Field.Key, Field.Value))
                 {
                     return false;
                 }

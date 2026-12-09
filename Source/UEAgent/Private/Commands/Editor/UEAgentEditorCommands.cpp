@@ -94,6 +94,11 @@ namespace UEAgentEditorCommands
 // The transaction begin_transaction opened, or -1 when none is open.
 static int32 ActiveTransactionIndex = -1;
 
+// Whether another transaction (an editor tool's, a scoped one around the call) was already open when
+// begin_transaction opened its own, which then nests inside it: UTransactor::IsActive() stays true after the agent's
+// closes, so it cannot tell whether the agent's is closed.
+static bool bTransactionNestedInOuter = false;
+
 namespace
 {
     // Forward declarations -- definitions live further down in this translation
@@ -728,7 +733,7 @@ TSharedPtr<FJsonObject> HandleFindActorsByName(const TSharedPtr<FJsonObject>& Pa
 //   @param location - Optional world location, ARRAY form only: [x, y, z]; the origin when omitted. Any other value (an object, another length) is an error and nothing is spawned.
 //   @param rotation - Optional world rotation as the array [pitch, yaw, roll] -- note index 2 is ROLL, not yaw -- or, unambiguously, the object {"pitch":..,"yaw":..,"roll":..}, which is the recommended form. Defaults to zero. Directional, spot and rect lights shine along its forward axis.
 //   @param scale - Optional world scale, ARRAY form only: [x, y, z]. Defaults to 1,1,1; any other value (an object, another length) is an error and nothing is spawned.
-//   @param static_mesh - Optional UStaticMesh asset path, only honoured for type=StaticMeshActor (e.g. /Engine/BasicShapes/Cube).
+//   @param static_mesh - Optional UStaticMesh asset path, only honoured for type=StaticMeshActor (e.g. /Engine/BasicShapes/Cube). A path that loads no static mesh is an error, and nothing is spawned.
 //   @param intensity - Optional, light types only: the light component's Intensity in the light's units (Directional: lux; Sky: a multiplier); engine default when omitted. Sent for a non-light type it is refused and nothing is spawned.
 //   @param color - Optional, light types only: [r, g, b] linear color, usually 0..1; engine default (white) when omitted. Sent for a non-light type it is refused and nothing is spawned.
 //   @param properties [object] - Optional {"Prop": value, "Component.Prop": value} written after the spawn with set_properties' writer: engine property names, a struct as a JSON object of the fields to change.
@@ -866,20 +871,23 @@ TSharedPtr<FJsonObject> HandleSpawnActor(const TSharedPtr<FJsonObject>& Params)
         SpawnParams.NameMode = FActorSpawnParameters::ESpawnActorNameMode::Required_ErrorAndReturnNull;
     }
 
-    AActor* Spawned = World->SpawnActor(SpawnClass, &SpawnAt, &SpawnFacing, SpawnParams);
-
-    // A static mesh actor can get its mesh right away.
-    AStaticMeshActor* MeshHost = Cast<AStaticMeshActor>(Spawned);
+    // A static mesh actor gets its mesh right away. A static_mesh that does not load is refused before anything
+    // spawns: a failed call must not leave a meshless actor behind for a corrected retry to duplicate.
     FString MeshAsset;
-    const bool bMeshAsked = MeshHost != nullptr && Params->TryGetStringField(TEXT("static_mesh"), MeshAsset);
+    const bool bMeshAsked = SpawnClass->IsChildOf(AStaticMeshActor::StaticClass())
+        && Params->TryGetStringField(TEXT("static_mesh"), MeshAsset);
     UStaticMesh* WantedMesh = bMeshAsked ? UEAgentEditorCommandsImpl::LoadMeshForSpawn(MeshAsset) : nullptr;
-    if (WantedMesh)
+    if (bMeshAsked && WantedMesh == nullptr)
+    {
+        return mcp_common::MakeErrorReply(FString::Printf(
+            TEXT("spawn_actor: no static mesh loads from '%s'; nothing was spawned"), *MeshAsset));
+    }
+
+    AActor* Spawned = World->SpawnActor(SpawnClass, &SpawnAt, &SpawnFacing, SpawnParams);
+    AStaticMeshActor* MeshHost = Cast<AStaticMeshActor>(Spawned);
+    if (MeshHost != nullptr && WantedMesh != nullptr)
     {
         MeshHost->GetStaticMeshComponent()->SetStaticMesh(WantedMesh);
-    }
-    else if (bMeshAsked)
-    {
-        UE_LOG(LogTemp, Warning, TEXT("spawn_actor: no static mesh loads from '%s'; spawned without one"), *MeshAsset);
     }
 
     if (Spawned == nullptr)
@@ -937,9 +945,9 @@ TSharedPtr<FJsonObject> HandleSpawnActor(const TSharedPtr<FJsonObject>& Params)
     {
         Mismatches.Add(FString::Printf(TEXT("the actor is named %s, not %s"), *Spawned->GetName(), *NewName));
     }
-    if (bMeshAsked && (WantedMesh == nullptr || MeshHost->GetStaticMeshComponent()->GetStaticMesh() != WantedMesh))
+    if (bMeshAsked && (MeshHost == nullptr || MeshHost->GetStaticMeshComponent()->GetStaticMesh() != WantedMesh))
     {
-        Mismatches.Add(FString::Printf(TEXT("its static mesh is not '%s'%s"), *MeshAsset, WantedMesh ? TEXT("") : TEXT(" (no static mesh loads from that path)")));
+        Mismatches.Add(FString::Printf(TEXT("its static mesh is not '%s'"), *MeshAsset));
     }
     if (bHasIntensity && !(IntensityNow.IsSet() && FMath::IsNearlyEqual(IntensityNow.GetValue(), static_cast<float>(LightIntensity),
         1e-4f * FMath::Max(1.0f, FMath::Abs(static_cast<float>(LightIntensity))))))
@@ -3417,6 +3425,7 @@ TSharedPtr<FJsonObject> HandleBeginTransaction(const TSharedPtr<FJsonObject>& Pa
     // A recorded index the transactor no longer holds open (a reset of the undo history purged it) is stale: a new
     // transaction replaces it.
     mcp_common::ForgetAssetsMadeInOpenTransaction();
+    bTransactionNestedInOuter = Trans->IsActive();
     const int32 NewIndex = Trans->Begin(TEXT("MCP"), FText::FromString(Description));
     if (PrimaryObject)
     {
@@ -3441,8 +3450,8 @@ TSharedPtr<FJsonObject> HandleBeginTransaction(const TSharedPtr<FJsonObject>& Pa
     return ResultObj;
 }
 
-// MCP:end_transaction - Close the transaction opened by begin_transaction and COMMIT it, so everything done inside becomes one entry on the editor's undo stack (undo_count grows by one). Pair it with every begin_transaction -- leaving one open makes later edits silently join it. Use cancel_transaction instead when you want the batch thrown away rather than kept. A transaction that holds objects of the running Play-in-Editor session (a widget made with create_widget) is closed without an undo entry, recorded false: the edits stay, and keeping it would close the editor when PIE stops. So is one that recorded an asset made inside it, because undoing the making of an asset leaves it broken in memory, and one that recorded no change. success is read back: a transaction still open afterwards (one opened inside it never closed) makes it false.
-//   @returns { success: bool, transaction_index: int (the one that was closed), recorded: bool (false: no undo entry, see note), undo_count: int after the commit, note?: string, error?: string }
+// MCP:end_transaction - Close the transaction opened by begin_transaction and COMMIT it, so everything done inside becomes one entry on the editor's undo stack (undo_count grows by one). Pair it with every begin_transaction -- leaving one open makes later edits silently join it. Use cancel_transaction instead when you want the batch thrown away rather than kept. A transaction that holds objects of the running Play-in-Editor session (a widget made with create_widget) is closed without an undo entry, recorded false: the edits stay, and keeping it would close the editor when PIE stops. So is one that recorded an asset made inside it, because undoing the making of an asset leaves it broken in memory, and one that recorded no change. success is read back: a transaction still open afterwards (one opened inside it never closed) makes it false, unless begin_transaction opened it inside one that was already open (outer_transaction says so).
+//   @returns { success: bool, transaction_index: int (the one that was closed), recorded: bool (false: no undo entry, see note), undo_count: int after the commit, outer_transaction?: string, note?: string, error?: string }
 TSharedPtr<FJsonObject> HandleEndTransaction(const TSharedPtr<FJsonObject>& Params)
 {
     UTransactor* Trans = GetEditorTransactor();
@@ -3505,8 +3514,14 @@ TSharedPtr<FJsonObject> HandleEndTransaction(const TSharedPtr<FJsonObject>& Para
                 "kept no undo entry for it."));
         }
     }
-    // Read back: the transactor holds no open transaction any more.
-    const bool bClosed = !Trans->IsActive();
+    // Read back: the transactor holds no open transaction any more. Nested in an outer one, IsActive() stays true
+    // whatever happened to the agent's, so the outer one is taken as the only one left and the reply says so.
+    const bool bClosed = bTransactionNestedInOuter || !Trans->IsActive();
+    if (bTransactionNestedInOuter)
+    {
+        ResultObj->SetStringField(TEXT("outer_transaction"), TEXT("This transaction was opened inside another one, "
+            "which is still open; the editor records both as one undo step when that one closes."));
+    }
     ResultObj->SetBoolField(TEXT("success"), bClosed);
     ResultObj->SetBoolField(TEXT("recorded"), bRecorded && bClosed);
     ResultObj->SetNumberField(TEXT("transaction_index"), ClosedIdx);
@@ -3580,8 +3595,9 @@ TSharedPtr<FJsonObject> HandleCancelTransaction(const TSharedPtr<FJsonObject>& P
     }
 
     // Read back: the transactor holds no open transaction any more. Whether each object reverted is what the undo
-    // applied (rolled_back); re-read an object to see its state.
-    const bool bClosed = !Trans->IsActive();
+    // applied (rolled_back); re-read an object to see its state. Nested in an outer transaction, IsActive() stays
+    // true whatever happened to this one (see bTransactionNestedInOuter).
+    const bool bClosed = bTransactionNestedInOuter || !Trans->IsActive();
     ResultObj->SetBoolField(TEXT("success"), bClosed);
     ResultObj->SetNumberField(TEXT("transaction_index"), ClosedIdx);
     ResultObj->SetBoolField(TEXT("rolled_back"), bRolledBack);

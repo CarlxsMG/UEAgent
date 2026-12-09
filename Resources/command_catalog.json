@@ -26329,9 +26329,9 @@
         },
         {
           "name": "end_transaction",
-          "description": "Close the transaction opened by begin_transaction and COMMIT it, so everything done inside becomes one entry on the editor's undo stack (undo_count grows by one). Pair it with every begin_transaction -- leaving one open makes later edits silently join it. Use cancel_transaction instead when you want the batch thrown away rather than kept. A transaction that holds objects of the running Play-in-Editor session (a widget made with create_widget) is closed without an undo entry, recorded false: the edits stay, and keeping it would close the editor when PIE stops. So is one that recorded an asset made inside it, because undoing the making of an asset leaves it broken in memory, and one that recorded no change. success is read back: a transaction still open afterwards (one opened inside it never closed) makes it false.",
+          "description": "Close the transaction opened by begin_transaction and COMMIT it, so everything done inside becomes one entry on the editor's undo stack (undo_count grows by one). Pair it with every begin_transaction -- leaving one open makes later edits silently join it. Use cancel_transaction instead when you want the batch thrown away rather than kept. A transaction that holds objects of the running Play-in-Editor session (a widget made with create_widget) is closed without an undo entry, recorded false: the edits stay, and keeping it would close the editor when PIE stops. So is one that recorded an asset made inside it, because undoing the making of an asset leaves it broken in memory, and one that recorded no change. success is read back: a transaction still open afterwards (one opened inside it never closed) makes it false, unless begin_transaction opened it inside one that was already open (outer_transaction says so).",
           "params": [],
-          "returns": "{ success: bool, transaction_index: int (the one that was closed), recorded: bool (false: no undo entry, see note), undo_count: int after the commit, note?: string, error?: string }",
+          "returns": "{ success: bool, transaction_index: int (the one that was closed), recorded: bool (false: no undo entry, see note), undo_count: int after the commit, outer_transaction?: string, note?: string, error?: string }",
           "annotations": {
             "readOnlyHint": false,
             "destructiveHint": true,
@@ -28956,7 +28956,7 @@
               "jsonType": "string",
               "required": false,
               "nameLike": true,
-              "description": "Optional UStaticMesh asset path, only honoured for type=StaticMeshActor (e.g. /Engine/BasicShapes/Cube)."
+              "description": "Optional UStaticMesh asset path, only honoured for type=StaticMeshActor (e.g. /Engine/BasicShapes/Cube). A path that loads no static mesh is an error, and nothing is spawned."
             },
             {
               "name": "intensity",
