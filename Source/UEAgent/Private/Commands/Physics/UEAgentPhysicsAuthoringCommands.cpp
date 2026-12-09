@@ -644,7 +644,7 @@ TSharedPtr<FJsonObject> HandleSetPhysicalMaterialProperties(const TSharedPtr<FJs
         // Every given field reads back as asked and the snapshot did not move: the material already had them.
         Result->SetBoolField(TEXT("saved"), false);
         Result->SetStringField(TEXT("note"), TEXT("The material already had these values; nothing was saved."));
-        return mcp_common::MakeOkReply(Result);
+        return mcp_common::MakeNoChangeReply(Result, TEXT("every given field reads back as asked and the material's fields read the same as before the write"));
     }
     return mcp_common::MakeSavedReply(Result, bSaved, TEXT("set_physical_material_properties"), SaveError);
 }

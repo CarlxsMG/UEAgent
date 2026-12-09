@@ -181,7 +181,7 @@ TSharedPtr<FJsonObject> HandleCreateCurveTable(const TSharedPtr<FJsonObject>& Pa
         {
             TSharedPtr<FJsonObject> ExistObj = Impl::CreatedTableReply(Name, PackagePath, *Existing);
             DataAuthoringUtils::AddAlreadyExistsFlags(ExistObj, TEXT("CurveTable"));
-            return mcp_common::MakeOkReply(ExistObj);
+            return mcp_common::MakeNoChangeReply(ExistObj, TEXT("UEditorAssetLibrary::DoesAssetExist, then a plain UCurveTable loaded from the path"));
         }
         return DataAuthoringUtils::OtherClassAtPathReply(FullPath, Existing, UCurveTable::StaticClass());
     }
@@ -402,7 +402,7 @@ TSharedPtr<FJsonObject> HandleRemoveCurveTableKey(const TSharedPtr<FJsonObject>&
         NoRow->SetNumberField(TEXT("key_count"), 0);
         Impl::AddRowCountAndMode(NoRow, *Table);
         NoRow->SetBoolField(TEXT("saved"), false);
-        return mcp_common::MakeOkReply(NoRow);
+        return mcp_common::MakeNoChangeReply(NoRow, TEXT("UCurveTable::FindRichCurve found no row_name row"));
     }
 
     FKeyHandle Handle;
@@ -438,7 +438,7 @@ TSharedPtr<FJsonObject> HandleRemoveCurveTableKey(const TSharedPtr<FJsonObject>&
     {
         // Nothing to remove: the table is untouched and nothing is saved.
         ResultObj->SetBoolField(TEXT("saved"), false);
-        return mcp_common::MakeOkReply(ResultObj);
+        return mcp_common::MakeNoChangeReply(ResultObj, TEXT("FRichCurve::IsKeyHandleValid is false for the requested key"));
     }
 
     mcp_common::AddSaveOutcome(ResultObj, bSaved, SaveError);
@@ -521,7 +521,7 @@ TSharedPtr<FJsonObject> HandleCreateCompositeCurveTable(const TSharedPtr<FJsonOb
         {
             ExistObj->SetArrayField(TEXT("missing_parents"), mcp_common::StringsToJson(MissingParents));
         }
-        return mcp_common::MakeOkReply(ExistObj);
+        return mcp_common::MakeNoChangeReply(ExistObj, TEXT("UEditorAssetLibrary::DoesAssetExist, then a UCompositeCurveTable loaded from the path"));
     }
 
     if (!Composite)
@@ -676,7 +676,7 @@ TSharedPtr<FJsonObject> HandleDeleteCurveTableRow(const TSharedPtr<FJsonObject>&
         // Nothing to delete: the table is untouched and nothing is saved.
         ResultObj->SetBoolField(TEXT("saved"), false);
         ResultObj->SetStringField(TEXT("note"), TEXT("row_name is not a row of the table; nothing removed, nothing saved"));
-        return mcp_common::MakeOkReply(ResultObj);
+        return mcp_common::MakeNoChangeReply(ResultObj, TEXT("UCurveTable::FindCurveUnchecked found no row_name row"));
     }
     mcp_common::AddSaveOutcome(ResultObj, bSaved, SaveError);
     return mcp_common::MakeOutcomeReply(ResultObj, bRemoved && bSaved, !bRemoved
@@ -684,7 +684,7 @@ TSharedPtr<FJsonObject> HandleDeleteCurveTableRow(const TSharedPtr<FJsonObject>&
         : mcp_common::SavedOutcomeError(TEXT("remove_curve_table_row")));
 }
 
-// MCP:rename_curve_table_row - Rename one row (curve) of a UCurveTable loaded by asset path, in one undo step, then save it and read back both names. UCurveTable::RenameRow would silently do nothing when row_name is missing, new_row_name is already a row, or the names are equal (row names compare case-insensitively, so a case-only rename is one of these); the call checks first and answers those as a success with renamed=false, saved=false and a note, nothing touched -- source_existed and target_existed say which -- so a repeat call is an idempotent no-op. A table that does not load is an error. Success needs renamed (read back: the new name resolves, the old one does not) and the save. A failed save -- PIE running, a read-only root or file -- gives success false, saved=false and save_error, with the rename done in memory. List rows: get_curve_table_info; drop one: remove_curve_table_row; DataTable keys: rename_data_table_row.
+// MCP:rename_curve_table_row - Rename one row (curve) of a UCurveTable loaded by asset path, in one undo step, then save it and read back both names. UCurveTable::RenameRow would silently do nothing when row_name is missing, new_row_name is already a row, or the names are equal (row names compare case-insensitively, so a case-only rename is one of these); the call checks first, nothing touched then. A table that already has new_row_name and no separate row_name (a repeat call, or equal names) is a success with renamed=false, saved=false and a note, so a repeat call is an idempotent no-op; a missing row_name, or a new_row_name another row holds, fails -- source_existed and target_existed say which. A table that does not load is an error. Success needs renamed (read back: the new name resolves, the old one does not) and the save. A failed save -- PIE running, a read-only root or file -- gives success false, saved=false and save_error, with the rename done in memory. List rows: get_curve_table_info; drop one: remove_curve_table_row; DataTable keys: rename_data_table_row.
 //   @param curve_table_path - Full asset path to the UCurveTable.
 //   @param row_name - Current name of the row to rename.
 //   @param new_row_name - New name for the row.
@@ -746,8 +746,17 @@ TSharedPtr<FJsonObject> HandleRenameCurveTableRow(const TSharedPtr<FJsonObject>&
     {
         // RenameRow would no-op: the table is untouched and nothing is saved.
         ResultObj->SetBoolField(TEXT("saved"), false);
-        ResultObj->SetStringField(TEXT("note"), TEXT("row_name is missing, new_row_name is taken, or they are the same; nothing renamed, nothing saved"));
-        return mcp_common::MakeOkReply(ResultObj);
+        // A table that has new_row_name and no separate row_name already holds the rename (a repeat call, or the
+        // same name twice). A missing row_name with no new_row_name, or a new_row_name another row holds, cannot be.
+        const bool bAlreadyNamed = bTargetExisted && (!bSourceExisted || OldFName == NewFName);
+        if (bAlreadyNamed)
+        {
+            ResultObj->SetStringField(TEXT("note"), TEXT("The table already has new_row_name and no separate row_name; nothing renamed, nothing saved"));
+            return mcp_common::MakeNoChangeReply(ResultObj, TEXT("UCurveTable::FindCurveUnchecked found new_row_name and no separate row_name"));
+        }
+        return mcp_common::MakeOutcomeReply(ResultObj, false, bSourceExisted
+            ? FString::Printf(TEXT("rename_curve_table_row: new_row_name '%s' is already a row of the table; nothing renamed, nothing saved"), *NewRowName)
+            : FString::Printf(TEXT("rename_curve_table_row: '%s' is not a row of the table; nothing renamed, nothing saved"), *RowName));
     }
     mcp_common::AddSaveOutcome(ResultObj, bSaved, SaveError);
     return mcp_common::MakeOutcomeReply(ResultObj, bRenamed && bSaved, !bRenamed

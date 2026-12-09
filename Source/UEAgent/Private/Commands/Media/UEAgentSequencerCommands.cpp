@@ -477,13 +477,14 @@ namespace UEAgentSequencerImpl
 
     // The reply of a setter whose request leaves what it edits as it was: success with changed false, saved false
     // and Note. Nothing was written or saved, and the call leaves no undo step: the setters check this before
-    // Modify(), or drop the step through FProbedEdit when only the edit itself can tell.
-    TSharedPtr<FJsonObject> NoChangeReply(const TSharedPtr<FJsonObject>& Response, const TCHAR* Note)
+    // Modify(), or drop the step through FProbedEdit when only the edit itself can tell. ReadMethod names the read
+    // that found the state already as requested; the reply records it as its verification evidence.
+    TSharedPtr<FJsonObject> NoChangeReply(const TSharedPtr<FJsonObject>& Response, const TCHAR* ReadMethod, const TCHAR* Note)
     {
         Response->SetBoolField(TEXT("changed"), false);
         Response->SetBoolField(TEXT("saved"), false);
         Response->SetStringField(TEXT("note"), Note);
-        return mcp_common::MakeOkReply(Response);
+        return mcp_common::MakeNoChangeReply(Response, ReadMethod);
     }
 
     // The reply of an edit whose write does not read back as asked: failure with saved false, since the call stops
@@ -724,7 +725,7 @@ TSharedPtr<FJsonObject> HandleBindActorToSequence(const TSharedPtr<FJsonObject>&
     }
     else if (!bCreatedBinding)
     {
-        return UEAgentSequencerImpl::NoChangeReply(Response, TEXT("The sequence already possesses that actor; nothing changed and nothing was saved."));
+        return UEAgentSequencerImpl::NoChangeReply(Response, TEXT("UMovieSceneSequence::FindPossessableObjectId found the actor's binding"), TEXT("The sequence already possesses that actor; nothing changed and nothing was saved."));
     }
 
     FString SaveError;
@@ -1056,7 +1057,7 @@ TSharedPtr<FJsonObject> ResolveSectionFromParams(const TSharedPtr<FJsonObject>& 
 // Defined with the subsequence commands further down: a /Game path or a bare asset name.
 ULevelSequence* LoadSequenceByPathOrName(const FString& PathOrName);
 
-// MCP:set_attach_section_rules - Set the attach and detach transform rules of one 3D-attach section on an object-binding track of a Level Sequence (sections add_attach_track creates), in one undo step, then save the sequence. The six rules (location, rotation and scale, on attach and on detach) say how the attachee keeps its transform when the attachment begins or ends. Only the rules you pass change; all are parsed before anything is written, so an invalid name, or no rule at all, is an error with nothing changed. applied_count counts the rules passed and all six are read back. Rules that are already set that way change and save nothing (changed false, saved false). The section is resolved like get_section_info. Inspect: get_section_info; create: add_attach_track.
+// MCP:set_attach_section_rules - Set the attach and detach transform rules of one 3D-attach section on an object-binding track of a Level Sequence (sections add_attach_track creates), in one undo step, then save the sequence. The six rules (location, rotation and scale, on attach and on detach) say how the attachee keeps its transform when the attachment begins or ends. Only the rules you pass change; all are parsed before anything is written, so an invalid name, or no rule at all, is an error with nothing changed. applied_count counts the rules passed and all six are read back. Rules that are already set that way change and save nothing (changed false, saved false). Rules that do not read back as asked fail, unsaved. The section is resolved like get_section_info. Inspect: get_section_info; create: add_attach_track.
 //   @param sequence_name - Name of the target Level Sequence (or sequence_path).
 //   @param sequence_path - Asset path of the target Level Sequence (alias for sequence_name).
 //   @param binding_guid - GUID of the attachee binding that owns the attach track. Omit it (and binding_name_or_guid) for a section of a ROOT track -- shot, camera cut, audio, event, sub-sequence, fade: track_type or track_index then pick among the root tracks in get_sequence_tracks order, camera cut last.
@@ -1130,14 +1131,20 @@ TSharedPtr<FJsonObject> HandleSetAttachSectionRules(const TSharedPtr<FJsonObject
 
     TSharedPtr<FJsonObject> Response = LevelSequenceUtils::NewPathPayload(Sequence);
     Response->SetNumberField(TEXT("applied_count"), AppliedCount);
-    const bool bChanged = AttachLocation != AttachSec->AttachmentLocationRule || AttachRotation != AttachSec->AttachmentRotationRule
-        || AttachScale != AttachSec->AttachmentScaleRule || DetachLocation != AttachSec->DetachmentLocationRule
-        || DetachRotation != AttachSec->DetachmentRotationRule || DetachScale != AttachSec->DetachmentScaleRule;
-    if (!bChanged)
+    // Whether the section holds the six rules the call leaves it with: read before the write (a call that would
+    // change nothing) and after it (the write read back).
+    const auto HoldsRules = [&]()
+    {
+        return AttachLocation == AttachSec->AttachmentLocationRule && AttachRotation == AttachSec->AttachmentRotationRule
+            && AttachScale == AttachSec->AttachmentScaleRule && DetachLocation == AttachSec->DetachmentLocationRule
+            && DetachRotation == AttachSec->DetachmentRotationRule && DetachScale == AttachSec->DetachmentScaleRule;
+    };
+    const bool bAlreadyHeld = HoldsRules();
+    if (bAlreadyHeld)
     {
         Response->SetObjectField(TEXT("attach_rules"), AttachRulesJson(AttachSec));
-        Response->SetBoolField(TEXT("applied"), true);
-        return UEAgentSequencerImpl::NoChangeReply(Response, TEXT("The section already has those rules; nothing changed and nothing was saved."));
+        Response->SetBoolField(TEXT("applied"), bAlreadyHeld);
+        return UEAgentSequencerImpl::NoChangeReply(Response, TEXT("UMovieScene3DAttachSection attach and detach rules equal the requested ones"), TEXT("The section already has those rules; nothing changed and nothing was saved."));
     }
 
     const FScopedTransaction Transaction(LOCTEXT("SetAttachSectionRules", "MCP: Set Attach Section Rules"));
@@ -1149,13 +1156,17 @@ TSharedPtr<FJsonObject> HandleSetAttachSectionRules(const TSharedPtr<FJsonObject
     AttachSec->DetachmentRotationRule = DetachRotation;
     AttachSec->DetachmentScaleRule = DetachScale;
 
+    const bool bApplied = HoldsRules();
+    Response->SetObjectField(TEXT("attach_rules"), AttachRulesJson(AttachSec));
+    Response->SetBoolField(TEXT("applied"), bApplied);
+    Response->SetBoolField(TEXT("changed"), bApplied);
+    if (!bApplied)
+    {
+        return UEAgentSequencerImpl::UnappliedReply(Response, mcp_common::MeasuredOutcomeError(TEXT("set_attach_section_rules"), TEXT("applied")));
+    }
+
     FString SaveError;
     const bool bSaved = SaveSequencePackage(Sequence, SaveError);
-
-    // The rules are plain fields written above, and attach_rules reads them back.
-    Response->SetObjectField(TEXT("attach_rules"), AttachRulesJson(AttachSec));
-    Response->SetBoolField(TEXT("applied"), true);
-    Response->SetBoolField(TEXT("changed"), true);
     return mcp_common::MakeSavedReply(Response, bSaved, TEXT("set_attach_section_rules"), SaveError);
 }
 
@@ -1333,7 +1344,7 @@ TSharedPtr<FJsonObject> HandleSetSectionRange(const TSharedPtr<FJsonObject>& Par
     Response->SetBoolField(TEXT("range_set"), bRangeSet);
     if (!bChanged)
     {
-        return UEAgentSequencerImpl::NoChangeReply(Response, TEXT("The section already has that range; nothing changed and nothing was saved."));
+        return UEAgentSequencerImpl::NoChangeReply(Response, TEXT("UMovieSceneSection::GetRange equals the requested range"), TEXT("The section already has that range; nothing changed and nothing was saved."));
     }
     Response->SetBoolField(TEXT("changed"), bRangeSet);
     if (!bRangeSet)
@@ -1350,7 +1361,7 @@ TSharedPtr<FJsonObject> HandleSetSectionRange(const TSharedPtr<FJsonObject>& Par
 // Camera cuts
 // ---------------------------------------------------------------------------
 
-// MCP:add_camera_cut_track - Add the camera cut track of a Level Sequence found by asset name under /Game (first case-insensitive match), the root track whose sections pick the camera the sequence shows, in one undo step, then save the sequence. A movie scene holds at most one: when it already has one, nothing is added, written or saved (track_added false, changed false, saved false), so a repeat call is idempotent, and a camera cut track of another class there is an error. A new track has no section. A missing sequence is an error; a failed save makes success false with saved=false and save_error. Cuts: add_camera_cut; a camera with its cut: create_cine_camera_in_sequence. Inverse: remove_sequence_track track_name=CameraCut.
+// MCP:add_camera_cut_track - Add the camera cut track of a Level Sequence found by asset name under /Game (first case-insensitive match), the root track whose sections pick the camera the sequence shows, in one undo step, then save the sequence. A movie scene holds at most one: when it already has one, nothing is added, written or saved (track_added false, changed false, saved false), so a repeat call is idempotent, and a camera cut track of another class there is an error. A new track has no section. A track that does not read back as the sequence's camera cut track fails, unsaved. A missing sequence is an error; a failed save makes success false with saved=false and save_error. Cuts: add_camera_cut; a camera with its cut: create_cine_camera_in_sequence. Inverse: remove_sequence_track track_name=CameraCut.
 //   @param sequence_name - Name of the target Level Sequence.
 //   @returns { sequence_name: string, track_class: string, track_added: bool, section_count: int, changed: bool, saved: bool, save_error?: string, note?: string }
 
@@ -1377,7 +1388,7 @@ TSharedPtr<FJsonObject> HandleAddCameraCutTrack(const TSharedPtr<FJsonObject>& P
         Response->SetStringField(TEXT("track_class"), Existing->GetClass()->GetName());
         Response->SetBoolField(TEXT("track_added"), false);
         Response->SetNumberField(TEXT("section_count"), Existing->GetAllSections().Num());
-        return UEAgentSequencerImpl::NoChangeReply(Response, TEXT("The sequence already has a camera cut track; nothing changed and nothing was saved."));
+        return UEAgentSequencerImpl::NoChangeReply(Response, TEXT("UMovieScene::GetCameraCutTrack returned a camera cut track"), TEXT("The sequence already has a camera cut track; nothing changed and nothing was saved."));
     }
 
     const FScopedTransaction Transaction(LOCTEXT("AddCameraCutTrack", "MCP: Add Camera Cut Track"));
@@ -1389,14 +1400,19 @@ TSharedPtr<FJsonObject> HandleAddCameraCutTrack(const TSharedPtr<FJsonObject>& P
         return mcp_common::MakeErrorReply(TEXT("Failed to add camera cut track"));
     }
 
+    // The add read back: the movie scene's camera cut track is now the one AddCameraCutTrack returned.
+    const bool bTrackAdded = MovieScene->GetCameraCutTrack() == Track;
+    Response->SetStringField(TEXT("track_class"), Track->GetClass()->GetName());
+    Response->SetBoolField(TEXT("track_added"), bTrackAdded);
+    Response->SetNumberField(TEXT("section_count"), Track->GetAllSections().Num());
+    Response->SetBoolField(TEXT("changed"), bTrackAdded);
+    if (!bTrackAdded)
+    {
+        return UEAgentSequencerImpl::UnappliedReply(Response, mcp_common::MeasuredOutcomeError(TEXT("add_camera_cut_track"), TEXT("track_added")));
+    }
+
     FString SaveError;
     const bool bSaved = SaveSequencePackage(Sequence, SaveError);
-
-    Response->SetStringField(TEXT("track_class"), Track->GetClass()->GetName());
-    Response->SetBoolField(TEXT("track_added"), true);
-    Response->SetNumberField(TEXT("section_count"), Track->GetAllSections().Num());
-    // Reached only with no camera cut track before the call and the one AddCameraCutTrack returned: the add is the change.
-    Response->SetBoolField(TEXT("changed"), true);
     return mcp_common::MakeSavedReply(Response, bSaved, TEXT("add_camera_cut_track"), SaveError);
 }
 
@@ -1664,7 +1680,7 @@ TSharedPtr<FJsonObject> HandleSetSequencePlaybackRange(const TSharedPtr<FJsonObj
     }
     if (!bChanged)
     {
-        return UEAgentSequencerImpl::NoChangeReply(Response, TEXT("The sequence already has that playback range; nothing changed and nothing was saved."));
+        return UEAgentSequencerImpl::NoChangeReply(Response, TEXT("UMovieScene::GetPlaybackRange equals the requested range"), TEXT("The sequence already has that playback range; nothing changed and nothing was saved."));
     }
 
     Response->SetBoolField(TEXT("changed"), bRangeSet);
@@ -1729,7 +1745,7 @@ TSharedPtr<FJsonObject> HandleAddMarkedFrame(const TSharedPtr<FJsonObject>& Para
             Response->SetBoolField(TEXT("is_inclusive"), Existing.bIsInclusiveTime);
             Response->SetBoolField(TEXT("already_existed"), true);
             Response->SetNumberField(TEXT("marked_frame_count"), MovieScene->GetMarkedFrames().Num());
-            return UEAgentSequencerImpl::NoChangeReply(Response, TEXT("The frame already has a mark with that label and those flags; nothing changed and nothing was saved."));
+            return UEAgentSequencerImpl::NoChangeReply(Response, TEXT("UMovieScene::GetMarkedFrames holds a mark at the frame with that label and those flags"), TEXT("The frame already has a mark with that label and those flags; nothing changed and nothing was saved."));
         }
     }
 
@@ -1964,7 +1980,7 @@ TSharedPtr<FJsonObject> HandleSetMarkedFramesLocked(const TSharedPtr<FJsonObject
     if (MovieScene->AreMarkedFramesLocked() == bLocked)
     {
         Response->SetBoolField(TEXT("marked_frames_locked"), bLocked);
-        return UEAgentSequencerImpl::NoChangeReply(Response, TEXT("The marked frames already have that lock state; nothing changed and nothing was saved."));
+        return UEAgentSequencerImpl::NoChangeReply(Response, TEXT("UMovieScene::AreMarkedFramesLocked equals locked"), TEXT("The marked frames already have that lock state; nothing changed and nothing was saved."));
     }
 
     // SetMarkedFramesLocked / AreMarkedFramesLocked are both MOVIESCENE_API.
@@ -2007,7 +2023,7 @@ TSharedPtr<FJsonObject> HandleSetPlaybackRangeLocked(const TSharedPtr<FJsonObjec
     if (MovieScene->IsPlaybackRangeLocked() == bLocked)
     {
         Response->SetBoolField(TEXT("locked"), bLocked);
-        return UEAgentSequencerImpl::NoChangeReply(Response, TEXT("The playback range already has that lock state; nothing changed and nothing was saved."));
+        return UEAgentSequencerImpl::NoChangeReply(Response, TEXT("UMovieScene::IsPlaybackRangeLocked equals locked"), TEXT("The playback range already has that lock state; nothing changed and nothing was saved."));
     }
 
     // SetPlaybackRangeLocked / IsPlaybackRangeLocked are both MOVIESCENE_API (MovieScene.h).
@@ -2088,7 +2104,7 @@ TSharedPtr<FJsonObject> HandleAddFadeTrackToSequence(const TSharedPtr<FJsonObjec
             Response->SetBoolField(TEXT("section_added"), false);
             Response->SetNumberField(TEXT("section_count"), Sections.Num());
             Response->SetStringField(TEXT("section_class"), Sections[0]->GetClass()->GetName());
-            return UEAgentSequencerImpl::NoChangeReply(Response, TEXT("The sequence already has a fade track with a section; nothing changed and nothing was saved."));
+            return UEAgentSequencerImpl::NoChangeReply(Response, TEXT("UMovieScene::FindTrack<UMovieSceneFadeTrack> returned a track with a section"), TEXT("The sequence already has a fade track with a section; nothing changed and nothing was saved."));
         }
     }
 
@@ -3603,7 +3619,7 @@ static bool StringToBlendType(const FString& Str, EMovieSceneBlendType& OutType)
     return false;
 }
 
-// MCP:set_section_easing - Set the ease-in and ease-out durations of one section on an object-binding track of a Level Sequence, in one undo step, then save the sequence. The section is section_index on the binding's first track of track_type, or on its track_index-th track when track_type is omitted or unrecognised; without binding_guid, among the root tracks. With use_manual (default true) each duration given turns manual easing on for its side and sets the manual duration; false turns it off and writes the auto one. An omitted or negative value keeps that side; values are rounded raw frames. A call that leaves the easing as it was, one without durations too, changes and saves nothing (changed false, saved false). The effective durations are read back. A bad GUID, a binding without tracks or a bad index is an error. Read back: get_section_info.
+// MCP:set_section_easing - Set the ease-in and ease-out durations of one section on an object-binding track of a Level Sequence, in one undo step, then save the sequence. The section is section_index on the binding's first track of track_type, or on its track_index-th track when track_type is omitted or unrecognised; without binding_guid, among the root tracks. With use_manual (default true) each duration given turns manual easing on for its side and sets the manual duration; false turns it off and writes the auto one. An omitted or negative value keeps that side; values are rounded raw frames. A call that leaves the easing as it was, one without durations too, changes and saves nothing (changed false, saved false). The effective durations are read back. Easing that does not read back as asked fails, unsaved. A bad GUID, a binding without tracks or a bad index is an error. Read back: get_section_info.
 //   @retired set_section_properties - ease_in_frames, ease_out_frames
 //   @param sequence_path - Full /Game path OR bare asset name of the target Level Sequence.
 //   @param sequence_name - Alias for sequence_path.
@@ -3647,10 +3663,16 @@ TSharedPtr<FJsonObject> HandleSetSectionEasing(const TSharedPtr<FJsonObject>& Pa
         NewEasing.bManualEaseOut = bUseManual;
         (bUseManual ? NewEasing.ManualEaseOutDuration : NewEasing.AutoEaseOutDuration) = FMath::RoundToInt(EaseOutD);
     }
-    const FMovieSceneEasingSettings& Old = Section->Easing;
-    const bool bChanged = NewEasing.bManualEaseIn != Old.bManualEaseIn || NewEasing.bManualEaseOut != Old.bManualEaseOut
-        || NewEasing.ManualEaseInDuration != Old.ManualEaseInDuration || NewEasing.ManualEaseOutDuration != Old.ManualEaseOutDuration
-        || NewEasing.AutoEaseInDuration != Old.AutoEaseInDuration || NewEasing.AutoEaseOutDuration != Old.AutoEaseOutDuration;
+    // Whether the section holds that easing: read before the write (a call that would change nothing) and after it
+    // (the write read back).
+    const auto HoldsEasing = [Section, &NewEasing]()
+    {
+        const FMovieSceneEasingSettings& Cur = Section->Easing;
+        return NewEasing.bManualEaseIn == Cur.bManualEaseIn && NewEasing.bManualEaseOut == Cur.bManualEaseOut
+            && NewEasing.ManualEaseInDuration == Cur.ManualEaseInDuration && NewEasing.ManualEaseOutDuration == Cur.ManualEaseOutDuration
+            && NewEasing.AutoEaseInDuration == Cur.AutoEaseInDuration && NewEasing.AutoEaseOutDuration == Cur.AutoEaseOutDuration;
+    };
+    const bool bChanged = !HoldsEasing();
 
     TSharedPtr<FJsonObject> Response = LevelSequenceUtils::NewPathPayload(Sequence);
     Response->SetNumberField(TEXT("section_index"), SectionIndex);
@@ -3669,15 +3691,20 @@ TSharedPtr<FJsonObject> HandleSetSectionEasing(const TSharedPtr<FJsonObject>& Pa
     Response->SetNumberField(TEXT("ease_out_frames"), Section->Easing.GetEaseOutDuration());
     Response->SetBoolField(TEXT("manual_ease_in"), Section->Easing.bManualEaseIn);
     Response->SetBoolField(TEXT("manual_ease_out"), Section->Easing.bManualEaseOut);
-    Response->SetBoolField(TEXT("set"), true);
+    const bool bSet = HoldsEasing();
+    Response->SetBoolField(TEXT("set"), bSet);
     if (!bChanged)
     {
-        return UEAgentSequencerImpl::NoChangeReply(Response, TEXT("The section already has that easing; nothing changed and nothing was saved."));
+        return UEAgentSequencerImpl::NoChangeReply(Response, TEXT("UMovieSceneSection::Easing equals the requested easing"), TEXT("The section already has that easing; nothing changed and nothing was saved."));
+    }
+    Response->SetBoolField(TEXT("changed"), bSet);
+    if (!bSet)
+    {
+        return UEAgentSequencerImpl::UnappliedReply(Response, mcp_common::MeasuredOutcomeError(TEXT("set_section_easing"), TEXT("set")));
     }
 
     FString SaveError;
     const bool bSaved = SaveSequencePackage(Sequence, SaveError);
-    Response->SetBoolField(TEXT("changed"), true);
     return mcp_common::MakeSavedReply(Response, bSaved, TEXT("set_section_easing"), SaveError);
 }
 
@@ -3710,11 +3737,12 @@ TSharedPtr<FJsonObject> HandleSetSectionCompletionMode(const TSharedPtr<FJsonObj
     }
 
     TSharedPtr<FJsonObject> Response = LevelSequenceUtils::NewPathPayload(Sequence);
-    if (Section->GetCompletionMode() == NewMode)
+    const bool bAlreadySet = Section->GetCompletionMode() == NewMode;
+    if (bAlreadySet)
     {
         Response->SetStringField(TEXT("completion_mode"), CompletionModeToString(NewMode));
-        Response->SetBoolField(TEXT("set"), true);
-        return UEAgentSequencerImpl::NoChangeReply(Response, TEXT("The section already has that completion mode; nothing changed and nothing was saved."));
+        Response->SetBoolField(TEXT("set"), bAlreadySet);
+        return UEAgentSequencerImpl::NoChangeReply(Response, TEXT("UMovieSceneSection::GetCompletionMode equals completion_mode"), TEXT("The section already has that completion mode; nothing changed and nothing was saved."));
     }
 
     const FScopedTransaction Transaction(LOCTEXT("SetSectionCompletionMode", "MCP: Set Section Completion Mode"));
@@ -3786,13 +3814,14 @@ TSharedPtr<FJsonObject> HandleSetSectionBlendType(const TSharedPtr<FJsonObject>&
     }
 
     const FOptionalMovieSceneBlendType OldBlend = Section->GetBlendType();
-    if (OldBlend.IsValid() && OldBlend.BlendType == NewBlend)
+    const bool bAlreadySet = OldBlend.IsValid() && OldBlend.BlendType == NewBlend;
+    if (bAlreadySet)
     {
         TSharedPtr<FJsonObject> Response = LevelSequenceUtils::NewPathPayload(Sequence);
         Response->SetStringField(TEXT("blend_type"), BlendTypeToString(NewBlend));
-        Response->SetBoolField(TEXT("blend_type_valid"), true);
-        Response->SetBoolField(TEXT("set"), true);
-        return UEAgentSequencerImpl::NoChangeReply(Response, TEXT("The section already has that blend type; nothing changed and nothing was saved."));
+        Response->SetBoolField(TEXT("blend_type_valid"), OldBlend.bIsValid);
+        Response->SetBoolField(TEXT("set"), bAlreadySet);
+        return UEAgentSequencerImpl::NoChangeReply(Response, TEXT("UMovieSceneSection::GetBlendType equals blend_type"), TEXT("The section already has that blend type; nothing changed and nothing was saved."));
     }
 
     const FScopedTransaction Transaction(LOCTEXT("SetSectionBlendType", "MCP: Set Section Blend Type"));
@@ -3900,13 +3929,14 @@ TSharedPtr<FJsonObject> HandleSetSectionActive(const TSharedPtr<FJsonObject>& Pa
     int32 SectionIndex = 0;
     Params->TryGetNumberField(TEXT("section_index"), SectionIndex);
 
-    if (Section->IsActive() == bActive)
+    const bool bAlreadySet = Section->IsActive() == bActive;
+    if (bAlreadySet)
     {
         TSharedPtr<FJsonObject> Response = LevelSequenceUtils::NewPathPayload(Sequence);
         Response->SetNumberField(TEXT("section_index"), SectionIndex);
         Response->SetBoolField(TEXT("is_active"), bActive);
-        Response->SetBoolField(TEXT("set"), true);
-        return UEAgentSequencerImpl::NoChangeReply(Response, TEXT("The section already has that active state; nothing changed and nothing was saved."));
+        Response->SetBoolField(TEXT("set"), bAlreadySet);
+        return UEAgentSequencerImpl::NoChangeReply(Response, TEXT("UMovieSceneSection::IsActive equals active"), TEXT("The section already has that active state; nothing changed and nothing was saved."));
     }
 
     // SetIsActive silently does nothing on a read-only section (locked, or in a read-only movie scene), so a
@@ -3964,11 +3994,12 @@ TSharedPtr<FJsonObject> HandleSetSectionLocked(const TSharedPtr<FJsonObject>& Pa
 
     TSharedPtr<FJsonObject> Response = LevelSequenceUtils::NewPathPayload(Sequence);
     Response->SetNumberField(TEXT("section_index"), SectionIndex);
-    if (Section->IsLocked() == bLocked)
+    const bool bAlreadySet = Section->IsLocked() == bLocked;
+    if (bAlreadySet)
     {
         Response->SetBoolField(TEXT("is_locked"), bLocked);
-        Response->SetBoolField(TEXT("set"), true);
-        return UEAgentSequencerImpl::NoChangeReply(Response, TEXT("The section already has that lock state; nothing changed and nothing was saved."));
+        Response->SetBoolField(TEXT("set"), bAlreadySet);
+        return UEAgentSequencerImpl::NoChangeReply(Response, TEXT("UMovieSceneSection::IsLocked equals locked"), TEXT("The section already has that lock state; nothing changed and nothing was saved."));
     }
 
     const FScopedTransaction Transaction(LOCTEXT("SetSectionLocked", "MCP: Set Section Locked"));
@@ -4174,7 +4205,7 @@ TSharedPtr<FJsonObject> HandleAddSubcomponentPossessable(const TSharedPtr<FJsonO
     return mcp_common::MakeSavedReply(Response, bSaved, TEXT("add_subcomponent_possessable"), SaveError);
 }
 
-// MCP:set_spawn_ownership - Set the spawn ownership (ESpawnOwnership) of a spawnable custom binding in a Level Sequence given as a /Game path or a bare asset name: whether the spawned actor's lifetime is managed by the sequence that spawned it (InnerSequence), by the outermost sequence (RootSequence) or externally once spawned (External). MasterSequence is accepted for RootSequence, and the ESpawnOwnership:: prefix is allowed. Done in one undo step, then the sequence is saved; ownership is read back, and a binding that already has it changes and saves nothing (changed false, saved false). A binding that is not a spawnable custom binding (a possessable, an unknown GUID), an invalid ownership or a missing sequence is an error; a failed save makes success false with saved=false and save_error. Find GUIDs and current ownership with get_sequence_bindings (kind=spawnable); add a spawnable with add_spawnable_to_sequence.
+// MCP:set_spawn_ownership - Set the spawn ownership (ESpawnOwnership) of a spawnable custom binding in a Level Sequence given as a /Game path or a bare asset name: whether the spawned actor's lifetime is managed by the sequence that spawned it (InnerSequence), by the outermost sequence (RootSequence) or externally once spawned (External). MasterSequence is accepted for RootSequence, and the ESpawnOwnership:: prefix is allowed. Done in one undo step, then the sequence is saved; ownership is read back, and a binding that already has it changes and saves nothing (changed false, saved false). A binding that is not a spawnable custom binding (a possessable, an unknown GUID), an invalid ownership or a missing sequence is an error; an ownership that does not read back as asked fails, unsaved, and a failed save makes success false with saved=false and save_error. Find GUIDs and current ownership with get_sequence_bindings (kind=spawnable); add a spawnable with add_spawnable_to_sequence.
 //   @param sequence_name - Level Sequence as a /Game path, e.g. "/Game/Cine/LS_Intro", or a bare asset name, e.g. "LS_Intro", whose first match under /Game is used ignoring case; a path that does not load falls back to its asset name.
 //   @param sequence_path - Alias for sequence_name, read only when sequence_name is absent or empty; it takes the same /Game path or bare asset name.
 //   @param binding_guid - GUID of the spawnable binding (from add_spawnable_to_sequence / get_sequence_bindings).
@@ -4268,12 +4299,17 @@ TSharedPtr<FJsonObject> HandleSetSpawnOwnership(const TSharedPtr<FJsonObject>& P
     Response->SetStringField(TEXT("ownership"), ReadBack);
     if (!bChanged)
     {
-        return UEAgentSequencerImpl::NoChangeReply(Response, TEXT("The binding already has that spawn ownership; nothing changed and nothing was saved."));
+        return UEAgentSequencerImpl::NoChangeReply(Response, TEXT("UMovieSceneSpawnableBindingBase::SpawnOwnership equals ownership"), TEXT("The binding already has that spawn ownership; nothing changed and nothing was saved."));
+    }
+    const bool bSet = SB->SpawnOwnership == NewOwnership;
+    Response->SetBoolField(TEXT("changed"), bSet);
+    if (!bSet)
+    {
+        return UEAgentSequencerImpl::UnappliedReply(Response, mcp_common::MeasuredOutcomeError(TEXT("set_spawn_ownership"), TEXT("changed")));
     }
 
     FString SaveError;
     const bool bSaved = SaveSequencePackage(Sequence, SaveError);
-    Response->SetBoolField(TEXT("changed"), true);
     return mcp_common::MakeSavedReply(Response, bSaved, TEXT("set_spawn_ownership"), SaveError);
 }
 
@@ -4424,8 +4460,8 @@ TSharedPtr<FJsonObject> HandleSetSectionPrePostRollout(const TSharedPtr<FJsonObj
     {
         Response->SetNumberField(TEXT("pre_roll_frames"), NewPreRoll);
         Response->SetNumberField(TEXT("post_roll_frames"), NewPostRoll);
-        Response->SetBoolField(TEXT("set"), true);
-        return UEAgentSequencerImpl::NoChangeReply(Response, TEXT("The section already has those roll frames; nothing changed and nothing was saved."));
+        Response->SetBoolField(TEXT("set"), !bChanged);
+        return UEAgentSequencerImpl::NoChangeReply(Response, TEXT("UMovieSceneSection::GetPreRollFrames and GetPostRollFrames equal the requested frames"), TEXT("The section already has those roll frames; nothing changed and nothing was saved."));
     }
 
     Section->Modify();
@@ -4588,7 +4624,7 @@ TSharedPtr<FJsonObject> HandleSetSequenceDisplayRate(const TSharedPtr<FJsonObjec
     Response->SetBoolField(TEXT("verified"), FMath::IsNearlyEqual(ReadBackFps, Fps, 0.01));
     if (!bChanged)
     {
-        return UEAgentSequencerImpl::NoChangeReply(Response, TEXT("The sequence already has that display rate; nothing changed and nothing was saved."));
+        return UEAgentSequencerImpl::NoChangeReply(Response, TEXT("UMovieScene::GetDisplayRate equals the requested rate"), TEXT("The sequence already has that display rate; nothing changed and nothing was saved."));
     }
 
     // The rate read back is the snapped one written (verified compares it with the fps as sent).
@@ -4755,8 +4791,8 @@ TSharedPtr<FJsonObject> HandleSetPropertyTrackKeyframeCount(const TSharedPtr<FJs
     {
         Response->SetNumberField(TEXT("keys_written"), 0);
         // Read above: the channels already hold those keys.
-        Response->SetBoolField(TEXT("applied"), true);
-        return UEAgentSequencerImpl::NoChangeReply(Response, TEXT("The channels already hold those keys and values; nothing changed and nothing was saved."));
+        Response->SetBoolField(TEXT("applied"), !bChanged);
+        return UEAgentSequencerImpl::NoChangeReply(Response, TEXT("every channel's key times and values equal the requested keys"), TEXT("The channels already hold those keys and values; nothing changed and nothing was saved."));
     }
 
     const FScopedTransaction Transaction(LOCTEXT("SetPropertyTrackKeyframeCount", "MCP: Set Property Track Keyframe Count"));
@@ -4945,8 +4981,8 @@ TSharedPtr<FJsonObject> HandleDuplicateKeyframe(const TSharedPtr<FJsonObject>& P
     {
         Response->SetNumberField(TEXT("keys_written"), 0);
         // Read above: the destination already holds the source key.
-        Response->SetBoolField(TEXT("applied"), true);
-        return UEAgentSequencerImpl::NoChangeReply(Response, TEXT("The destination already holds that key; nothing changed and nothing was saved."));
+        Response->SetBoolField(TEXT("applied"), bUnchanged);
+        return UEAgentSequencerImpl::NoChangeReply(Response, TEXT("the channel holds a key at the destination frame equal to the source key"), TEXT("The destination already holds that key; nothing changed and nothing was saved."));
     }
 
     const FScopedTransaction Transaction(LOCTEXT("DuplicateKeyframe", "MCP: Duplicate Keyframe"));
@@ -5008,7 +5044,7 @@ TSharedPtr<FJsonObject> HandleDuplicateKeyframe(const TSharedPtr<FJsonObject>& P
 // Modify() + SaveSequencePackage().
 // ========================================================================== //
 
-// MCP:remove_sequence_track - Delete one track of a Level Sequence, with its sections, in one undo step, then save the sequence. The track is the first whose track name or class short name matches track_name (case-insensitive), narrowed by track_class when given. Without binding_guid it is searched among the root tracks, the camera cut track included (track_name "MovieSceneCameraCutTrack", "CameraCut" or "Camera Cuts"); with binding_guid, among that binding's tracks -- the property, transform, skeletal-animation, attach and material tracks add_property_track, add_transform_track_to_binding, add_skeletal_animation_track, add_attach_track and add_component_material_track put there -- also matched by the editor display name. The binding itself stays (remove_sequence_binding removes it). No match, a bad GUID or a binding the sequence does not have is an error and nothing changes. Read the tracks first: get_sequence_tracks; one section only: remove_section.
+// MCP:remove_sequence_track - Delete one track of a Level Sequence, with its sections, in one undo step, then save the sequence. The track is the first whose track name or class short name matches track_name (case-insensitive), narrowed by track_class when given. Without binding_guid it is searched among the root tracks, the camera cut track included (track_name "MovieSceneCameraCutTrack", "CameraCut" or "Camera Cuts"); with binding_guid, among that binding's tracks -- the property, transform, skeletal-animation, attach and material tracks add_property_track, add_transform_track_to_binding, add_skeletal_animation_track, add_attach_track and add_component_material_track put there -- also matched by the editor display name. The binding itself stays (remove_sequence_binding removes it). No match, a bad GUID or a binding the sequence does not have is an error and nothing changes. The track is read back where it was found: one still listed there fails, unsaved. Read the tracks first: get_sequence_tracks; one section only: remove_section.
 //   @param sequence_path - Asset path of the Level Sequence.
 //   @param sequence_name - Alias for sequence_path.
 //   @param track_name - Track name OR class short name of the track to remove (get_sequence_tracks gives both); with binding_guid the display name matches too.
@@ -5035,9 +5071,9 @@ TSharedPtr<FJsonObject> HandleRemoveSequenceTrack(const TSharedPtr<FJsonObject>&
     // The candidates: the root tracks, or the tracks of the binding binding_guid names.
     const bool bBindingScope = !GuidStr.IsEmpty();
     TArray<UMovieSceneTrack*> Candidates;
+    FGuid BindingGuid;
     if (bBindingScope)
     {
-        FGuid BindingGuid;
         if (TSharedPtr<FJsonObject> Invalid = UEAgentSequencerImpl::ParseGuid(GuidStr, TEXT("binding_guid"), BindingGuid)) { return Invalid; }
         const FMovieSceneBinding* Binding = MovieScene->FindBinding(BindingGuid);
         if (!Binding)
@@ -5114,23 +5150,21 @@ TSharedPtr<FJsonObject> HandleRemoveSequenceTrack(const TSharedPtr<FJsonObject>&
     const FScopedTransaction Transaction(LOCTEXT("RemoveSequenceTrack", "MCP: Remove Sequence Track"));
     MovieScene->Modify();
     Matched->Modify();
-    bool bRemoved = false;
     if (bCameraCut)
     {
         MovieScene->RemoveCameraCutTrack();
-        bRemoved = MovieScene->GetCameraCutTrack() == nullptr;
     }
-    else
-    {
-        bRemoved = MovieScene->RemoveTrack(*Matched);
-    }
-    if (!bRemoved)
+    else if (!MovieScene->RemoveTrack(*Matched))
     {
         return mcp_common::MakeErrorReply(
             FString::Printf(TEXT("MovieScene::RemoveTrack returned false for '%s'"), *MatchedName));
     }
-    FString SaveError;
-    const bool bSaved = SaveSequencePackage(Sequence, SaveError);
+
+    // The removal read back where the track was found: the camera cut slot, the binding's tracks or the root tracks.
+    const FMovieSceneBinding* BindingAfter = bBindingScope ? MovieScene->FindBinding(BindingGuid) : nullptr;
+    const bool bRemoved = bCameraCut ? MovieScene->GetCameraCutTrack() == nullptr
+        : bBindingScope ? (!BindingAfter || !BindingAfter->GetTracks().Contains(Matched))
+        : !MovieScene->GetTracks().Contains(Matched);
 
     TSharedPtr<FJsonObject> Response = LevelSequenceUtils::NewPathPayload(Sequence);
     Response->SetStringField(TEXT("track_name"), MatchedName);
@@ -5140,8 +5174,14 @@ TSharedPtr<FJsonObject> HandleRemoveSequenceTrack(const TSharedPtr<FJsonObject>&
         Response->SetStringField(TEXT("binding_guid"), GuidStr);
     }
     Response->SetNumberField(TEXT("sections_removed"), SectionCountBefore);
-    // Reached only when RemoveTrack (or, for the camera cut track, its re-read) reported the track gone.
-    Response->SetBoolField(TEXT("removed"), true);
+    Response->SetBoolField(TEXT("removed"), bRemoved);
+    if (!bRemoved)
+    {
+        return UEAgentSequencerImpl::UnappliedReply(Response, mcp_common::MeasuredOutcomeError(TEXT("remove_sequence_track"), TEXT("removed")));
+    }
+
+    FString SaveError;
+    const bool bSaved = SaveSequencePackage(Sequence, SaveError);
     return mcp_common::MakeSavedReply(Response, bSaved, TEXT("remove_sequence_track"), SaveError);
 }
 
@@ -5332,7 +5372,7 @@ TSharedPtr<FJsonObject> HandleAddSlomoTrack(const TSharedPtr<FJsonObject>& Param
                 Response->SetNumberField(TEXT("section_count"), Sections.Num());
                 Response->SetStringField(TEXT("section_class"), Sections[0]->GetClass()->GetName());
                 Response->SetNumberField(TEXT("dilation"), Dilation);
-                return UEAgentSequencerImpl::NoChangeReply(Response, TEXT("The slomo track already holds that dilation key at that frame; nothing changed and nothing was saved."));
+                return UEAgentSequencerImpl::NoChangeReply(Response, TEXT("the slomo section's float channel holds the dilation key at the frame"), TEXT("The slomo track already holds that dilation key at that frame; nothing changed and nothing was saved."));
             }
         }
     }
@@ -5947,7 +5987,7 @@ namespace
     }
 }
 
-// MCP:set_keyframe_interpolation - Set the interpolation mode, tangent mode and tangents of one existing key on a float channel of a root (master) track of a Level Sequence found by asset name under /Game, in one undo step, then save the sequence. The track is the first root track whose class name contains track_class, for example Slomo or Fade; its first section is edited, channel_index picks the float channel and frame must be the key's exact tick frame. Only the fields you pass change, and an unknown mode is an error before anything changes. A key that already has those values changes and saves nothing (changed false, saved false). The key is read back. Keys of a binding's tracks: set_binding_channel_keyframe_interpolation.
+// MCP:set_keyframe_interpolation - Set the interpolation mode, tangent mode and tangents of one existing key on a float channel of a root (master) track of a Level Sequence found by asset name under /Game, in one undo step, then save the sequence. The track is the first root track whose class name contains track_class, for example Slomo or Fade; its first section is edited, channel_index picks the float channel and frame must be the key's exact tick frame. Only the fields you pass change, and an unknown mode is an error before anything changes. A key that already has those values changes and saves nothing (changed false, saved false). The key is read back: one that does not hold the edit fails, unsaved. Keys of a binding's tracks: set_binding_channel_keyframe_interpolation.
 //   @param sequence_name - Name of the target Level Sequence
 //   @param track_class - Class-name fragment of the master track whose float channel to edit (e.g. "Slomo", "Fade")
 //   @param frame - Frame number of the existing key to modify
@@ -6043,12 +6083,18 @@ TSharedPtr<FJsonObject> HandleSetKeyframeInterpolation(const TSharedPtr<FJsonObj
     Response->SetNumberField(TEXT("leave_tangent"), FinalLeave);
     if (!bChanged)
     {
-        return UEAgentSequencerImpl::NoChangeReply(Response, TEXT("The key already has that interpolation and those tangents; nothing changed and nothing was saved."));
+        return UEAgentSequencerImpl::NoChangeReply(Response, TEXT("the key read from the float channel equals the edited copy"), TEXT("The key already has that interpolation and those tangents; nothing changed and nothing was saved."));
+    }
+    // Key refers into the channel's own storage, so this compares what the channel now holds with the edit.
+    const bool bApplied = Key == Edited;
+    Response->SetBoolField(TEXT("changed"), bApplied);
+    if (!bApplied)
+    {
+        return UEAgentSequencerImpl::UnappliedReply(Response, mcp_common::MeasuredOutcomeError(TEXT("set_keyframe_interpolation"), TEXT("changed")));
     }
 
     FString SaveError;
     const bool bSaved = SaveSequencePackage(Sequence, SaveError);
-    Response->SetBoolField(TEXT("changed"), true);
     return mcp_common::MakeSavedReply(Response, bSaved, TEXT("set_keyframe_interpolation"), SaveError);
 }
 
@@ -6236,7 +6282,7 @@ static void WriteTimeWarpReadback(const TSharedPtr<FJsonObject>& Response, const
     }
 }
 
-// MCP:set_sub_section_parameters - Set the playback parameters of one subsequence or cinematic shot section (a UMovieSceneSubSection on a root track) of a Level Sequence, in one undo step, then save the sequence. track_type shot picks the first cinematic shot track, anything else the first subsequence track, and section_index the section. Only the fields you pass change: the frame offsets in tick frames, rounded, the hierarchical bias, can_loop and a constant time scale; a near-zero time_scale is refused before anything changes. Every field is read back, time_scale null for a non-constant time warp. A request that leaves the parameters as they were changes and saves nothing (changed false, saved false). Add sections with add_subsequence_track or add_shot_section.
+// MCP:set_sub_section_parameters - Set the playback parameters of one subsequence or cinematic shot section (a UMovieSceneSubSection on a root track) of a Level Sequence, in one undo step, then save the sequence. track_type shot picks the first cinematic shot track, anything else the first subsequence track, and section_index the section. Only the fields you pass change: the frame offsets in tick frames, rounded, the hierarchical bias, can_loop and a constant time scale; a near-zero time_scale is refused before anything changes. Every field is read back, time_scale null for a non-constant time warp. A request that leaves the parameters as they were changes and saves nothing (changed false, saved false); parameters that do not read back as asked fail, unsaved. Add sections with add_subsequence_track or add_shot_section.
 //   @param sequence_path - Full /Game path OR bare asset name of the OUTER Level Sequence that owns the sub/shot track.
 //   @param sequence_name - Alias for sequence_path.
 //   @param track_type - Optional master-track filter: "subsequence" (default) or "shot" (cinematic shot track).
@@ -6311,9 +6357,15 @@ TSharedPtr<FJsonObject> HandleSetSubSectionParameters(const TSharedPtr<FJsonObje
         NewP.TimeScale.Set(TimeScale);
     }
 
-    const bool bChanged = NewP.bCanLoop != P.bCanLoop || NewP.StartFrameOffset != P.StartFrameOffset
-        || NewP.EndFrameOffset != P.EndFrameOffset || NewP.FirstLoopStartFrameOffset != P.FirstLoopStartFrameOffset
-        || NewP.HierarchicalBias != P.HierarchicalBias || NewP.TimeScale != P.TimeScale;
+    // Whether the section holds those parameters: read before the write (a call that would change nothing) and
+    // after it (the write read back).
+    const auto HoldsParams = [&P, &NewP]()
+    {
+        return NewP.bCanLoop == P.bCanLoop && NewP.StartFrameOffset == P.StartFrameOffset
+            && NewP.EndFrameOffset == P.EndFrameOffset && NewP.FirstLoopStartFrameOffset == P.FirstLoopStartFrameOffset
+            && NewP.HierarchicalBias == P.HierarchicalBias && !(NewP.TimeScale != P.TimeScale);
+    };
+    const bool bChanged = !HoldsParams();
     if (bChanged)
     {
         const FScopedTransaction Transaction(LOCTEXT("SetSubSectionParameters", "MCP: Set Sub Section Parameters"));
@@ -6329,13 +6381,6 @@ TSharedPtr<FJsonObject> HandleSetSubSectionParameters(const TSharedPtr<FJsonObje
         }
     }
 
-    bool bSaved = false;
-    FString SaveError;
-    if (bChanged)
-    {
-        bSaved = SaveSequencePackage(Sequence, SaveError);
-    }
-
     TSharedPtr<FJsonObject> Response = LevelSequenceUtils::NewPathPayload(Sequence);
     Response->SetStringField(TEXT("section_class"), SubSection->GetClass()->GetName());
     Response->SetNumberField(TEXT("section_index"), SectionIndex);
@@ -6345,12 +6390,20 @@ TSharedPtr<FJsonObject> HandleSetSubSectionParameters(const TSharedPtr<FJsonObje
     Response->SetNumberField(TEXT("hierarchical_bias"), P.HierarchicalBias);
     Response->SetBoolField(TEXT("can_loop"), P.bCanLoop);
     WriteTimeWarpReadback(Response, TEXT("time_scale"), P.TimeScale);
-    Response->SetBoolField(TEXT("set"), true);
+    const bool bSet = HoldsParams();
+    Response->SetBoolField(TEXT("set"), bSet);
     if (!bChanged)
     {
-        return UEAgentSequencerImpl::NoChangeReply(Response, TEXT("The section already has those parameters; nothing changed and nothing was saved."));
+        return UEAgentSequencerImpl::NoChangeReply(Response, TEXT("UMovieSceneSubSection::Parameters equal the requested parameters"), TEXT("The section already has those parameters; nothing changed and nothing was saved."));
     }
-    Response->SetBoolField(TEXT("changed"), true);
+    Response->SetBoolField(TEXT("changed"), bSet);
+    if (!bSet)
+    {
+        return UEAgentSequencerImpl::UnappliedReply(Response, mcp_common::MeasuredOutcomeError(TEXT("set_sub_section_parameters"), TEXT("set")));
+    }
+
+    FString SaveError;
+    const bool bSaved = SaveSequencePackage(Sequence, SaveError);
     return mcp_common::MakeSavedReply(Response, bSaved, TEXT("set_sub_section_parameters"), SaveError);
 }
 
@@ -6579,7 +6632,7 @@ TSharedPtr<FJsonObject> HandleSetAudioSectionProperties(const TSharedPtr<FJsonOb
     }
     if (!bChanged)
     {
-        return UEAgentSequencerImpl::NoChangeReply(Response, TEXT("The section already has those properties; nothing changed and nothing was saved."));
+        return UEAgentSequencerImpl::NoChangeReply(Response, TEXT("the audio section's serialized state is unchanged by the edit"), TEXT("The section already has those properties; nothing changed and nothing was saved."));
     }
     return mcp_common::MakeSavedReply(Response, bSaved, TEXT("set_audio_section_properties"), SaveError);
 }
@@ -6688,7 +6741,7 @@ TSharedPtr<FJsonObject> HandleSetTransformSectionMask(const TSharedPtr<FJsonObje
     Response->SetBoolField(TEXT("set"), bSet);
     if (!bChanged)
     {
-        return UEAgentSequencerImpl::NoChangeReply(Response, TEXT("The section already has that channel mask; nothing changed and nothing was saved."));
+        return UEAgentSequencerImpl::NoChangeReply(Response, TEXT("UMovieScene3DTransformSection::GetMask equals the requested channels"), TEXT("The section already has that channel mask; nothing changed and nothing was saved."));
     }
     Response->SetBoolField(TEXT("changed"), bSet);
     if (!bSet)
@@ -6732,11 +6785,12 @@ TSharedPtr<FJsonObject> HandleSetTransformSectionQuaternionInterp(const TSharedP
 
     TSharedPtr<FJsonObject> Response = LevelSequenceUtils::NewPathPayload(Sequence);
     Response->SetNumberField(TEXT("section_index"), SectionIndex);
-    if (Xform->GetUseQuaternionInterpolation() == bUseQuat)
+    const bool bAlreadySet = Xform->GetUseQuaternionInterpolation() == bUseQuat;
+    if (bAlreadySet)
     {
         Response->SetBoolField(TEXT("use_quaternion_interpolation"), bUseQuat);
-        Response->SetBoolField(TEXT("set"), true);
-        return UEAgentSequencerImpl::NoChangeReply(Response, TEXT("The section already has that quaternion interpolation state; nothing changed and nothing was saved."));
+        Response->SetBoolField(TEXT("set"), bAlreadySet);
+        return UEAgentSequencerImpl::NoChangeReply(Response, TEXT("UMovieScene3DTransformSection::GetUseQuaternionInterpolation equals use_quaternion"), TEXT("The section already has that quaternion interpolation state; nothing changed and nothing was saved."));
     }
 
     const FScopedTransaction Transaction(LOCTEXT("SetTransformSectionQuatInterp", "MCP: Set Transform Section Quaternion Interp"));
@@ -6758,7 +6812,7 @@ TSharedPtr<FJsonObject> HandleSetTransformSectionQuaternionInterp(const TSharedP
     return mcp_common::MakeSavedReply(Response, bSaved, TEXT("set_transform_section_quaternion_interpolation"), SaveError);
 }
 
-// MCP:set_skeletal_animation_section_parameters - Set the playback parameters (FMovieSceneSkeletalAnimationParams) of one skeletal-animation section on an object-binding track of a Level Sequence, in one undo step, then save the sequence. Only the fields you pass are written and the rest keep their values; a call that changes none of them changes and saves nothing (changed false, saved false). The section is section_index on the binding's first track of track_type ("skeletalanimation" picks the skeletal-animation track), or on its track_index-th track when track_type is omitted or unrecognised; a section of another class, a bad GUID or an index out of range is an error. A near-zero play_rate is refused before anything changes; frame offsets are rounded tick-resolution frames. Every field is read back, play_rate null for a non-constant time warp. Add the section with add_skeletal_animation_track; easing: set_section_properties; inspect: get_section_info.
+// MCP:set_skeletal_animation_section_parameters - Set the playback parameters (FMovieSceneSkeletalAnimationParams) of one skeletal-animation section on an object-binding track of a Level Sequence, in one undo step, then save the sequence. Only the fields you pass are written and the rest keep their values; a call that changes none of them changes and saves nothing (changed false, saved false). The section is section_index on the binding's first track of track_type ("skeletalanimation" picks the skeletal-animation track), or on its track_index-th track when track_type is omitted or unrecognised; a section of another class, a bad GUID or an index out of range is an error. A near-zero play_rate is refused before anything changes; frame offsets are rounded tick-resolution frames. Every field is read back, play_rate null for a non-constant time warp. Fields that do not read back as asked fail, unsaved. Add the section with add_skeletal_animation_track; easing: set_section_properties; inspect: get_section_info.
 //   @param sequence_path - Full /Game path OR bare asset name of the target Level Sequence.
 //   @param sequence_name - Alias for sequence_path.
 //   @param binding_guid - GUID of the binding whose skeletal-animation section to edit. Omit it (and binding_name_or_guid) for a section of a ROOT track -- shot, camera cut, audio, event, sub-sequence, fade: track_type or track_index then pick among the root tracks in get_sequence_tracks order, camera cut last.
@@ -6826,13 +6880,17 @@ TSharedPtr<FJsonObject> HandleSetSkeletalAnimationSectionParams(const TSharedPtr
         NewPlayRate.Set(PlayRate);
     }
 
-    // FName compares without case; the slot name is compared with it, since writing another case changes it.
-    const bool bChanged = bNewReverse != (P.bReverse != 0) || bNewSkipAnimNotifiers != P.bSkipAnimNotifiers
-        || bNewForceCustomMode != P.bForceCustomMode || !NewSlotName.IsEqual(P.SlotName, ENameCase::CaseSensitive)
-        || NewStartFrameOffset != P.StartFrameOffset || NewEndFrameOffset != P.EndFrameOffset || NewPlayRate != P.PlayRate;
+    // Whether the section holds those parameters: read before the write (a call that would change nothing) and
+    // after it (the write read back). FName compares without case; the slot name is compared with it, since
+    // writing another case changes it.
+    const auto HoldsParams = [&]()
+    {
+        return bNewReverse == (P.bReverse != 0) && bNewSkipAnimNotifiers == P.bSkipAnimNotifiers
+            && bNewForceCustomMode == P.bForceCustomMode && NewSlotName.IsEqual(P.SlotName, ENameCase::CaseSensitive)
+            && NewStartFrameOffset == P.StartFrameOffset && NewEndFrameOffset == P.EndFrameOffset && !(NewPlayRate != P.PlayRate);
+    };
+    const bool bChanged = !HoldsParams();
 
-    bool bSaved = false;
-    FString SaveError;
     if (bChanged)
     {
         const FScopedTransaction Transaction(LOCTEXT("SetSkeletalAnimSectionParams", "MCP: Set Skeletal Animation Section Params"));
@@ -6847,7 +6905,6 @@ TSharedPtr<FJsonObject> HandleSetSkeletalAnimationSectionParams(const TSharedPtr
         {
             P.PlayRate.Set(PlayRate);
         }
-        bSaved = SaveSequencePackage(Sequence, SaveError);
     }
 
     TSharedPtr<FJsonObject> Response = LevelSequenceUtils::NewPathPayload(Sequence);
@@ -6859,12 +6916,20 @@ TSharedPtr<FJsonObject> HandleSetSkeletalAnimationSectionParams(const TSharedPtr
     Response->SetBoolField(TEXT("skip_anim_notifiers"), P.bSkipAnimNotifiers);
     Response->SetBoolField(TEXT("force_custom_mode"), P.bForceCustomMode);
     WriteTimeWarpReadback(Response, TEXT("play_rate"), P.PlayRate);
-    Response->SetBoolField(TEXT("set"), true);
+    const bool bSet = HoldsParams();
+    Response->SetBoolField(TEXT("set"), bSet);
     if (!bChanged)
     {
-        return UEAgentSequencerImpl::NoChangeReply(Response, TEXT("The section already has those parameters; nothing changed and nothing was saved."));
+        return UEAgentSequencerImpl::NoChangeReply(Response, TEXT("UMovieSceneSkeletalAnimationSection::Params equal the requested parameters"), TEXT("The section already has those parameters; nothing changed and nothing was saved."));
     }
-    Response->SetBoolField(TEXT("changed"), true);
+    Response->SetBoolField(TEXT("changed"), bSet);
+    if (!bSet)
+    {
+        return UEAgentSequencerImpl::UnappliedReply(Response, mcp_common::MeasuredOutcomeError(TEXT("set_skeletal_animation_section_parameters"), TEXT("set")));
+    }
+
+    FString SaveError;
+    const bool bSaved = SaveSequencePackage(Sequence, SaveError);
     return mcp_common::MakeSavedReply(Response, bSaved, TEXT("set_skeletal_animation_section_parameters"), SaveError);
 }
 
@@ -6905,11 +6970,12 @@ TSharedPtr<FJsonObject> HandleSetSectionRowIndex(const TSharedPtr<FJsonObject>& 
     TSharedPtr<FJsonObject> Response = LevelSequenceUtils::NewPathPayload(Sequence);
     Response->SetNumberField(TEXT("section_index"), SectionIndex);
     Response->SetBoolField(TEXT("supports_multiple_rows"), bSupportsMultipleRows);
-    if (Section->GetRowIndex() == RowIndex)
+    const bool bAlreadySet = Section->GetRowIndex() == RowIndex;
+    if (bAlreadySet)
     {
         Response->SetNumberField(TEXT("row_index"), RowIndex);
-        Response->SetBoolField(TEXT("set"), true);
-        return UEAgentSequencerImpl::NoChangeReply(Response, TEXT("The section already has that row index; nothing changed and nothing was saved."));
+        Response->SetBoolField(TEXT("set"), bAlreadySet);
+        return UEAgentSequencerImpl::NoChangeReply(Response, TEXT("UMovieSceneSection::GetRowIndex equals row_index"), TEXT("The section already has that row index; nothing changed and nothing was saved."));
     }
 
     const FScopedTransaction Transaction(LOCTEXT("SetSectionRowIndex", "MCP: Set Section Row Index"));
@@ -6991,7 +7057,7 @@ TSharedPtr<FJsonObject> HandleSetSectionColor(const TSharedPtr<FJsonObject>& Par
     Response->SetBoolField(TEXT("set"), bSet);
     if (!bChanged)
     {
-        return UEAgentSequencerImpl::NoChangeReply(Response, TEXT("The section already has that color tint; nothing changed and nothing was saved."));
+        return UEAgentSequencerImpl::NoChangeReply(Response, TEXT("UMovieSceneSection::GetColorTint equals the requested tint"), TEXT("The section already has that color tint; nothing changed and nothing was saved."));
     }
     Response->SetBoolField(TEXT("changed"), bSet);
     if (!bSet)
@@ -7154,7 +7220,7 @@ TSharedPtr<FJsonObject> HandleMoveKeyframe(const TSharedPtr<FJsonObject>& Params
         Response->SetNumberField(TEXT("new_frame"), NewFrame.Value);
         Response->SetNumberField(TEXT("key_index"), NewKeyIndex);
         Response->SetBoolField(TEXT("moved"), false);
-        return UEAgentSequencerImpl::NoChangeReply(Response, TEXT("The key is already at new_frame; nothing changed and nothing was saved."));
+        return UEAgentSequencerImpl::NoChangeReply(Response, TEXT("the channel holds the key at new_frame and no other key there"), TEXT("The key is already at new_frame; nothing changed and nothing was saved."));
     }
 
     const FScopedTransaction Transaction(LOCTEXT("MoveKeyframe", "MCP: Move Keyframe"));
@@ -7270,7 +7336,7 @@ static bool SeqApplyKeyEdit(ValueType& Key, const TSharedPtr<FJsonObject>& Param
     return SeqApplyInterpEdit(Params, Key, OutError);
 }
 
-// MCP:set_binding_channel_keyframe_interpolation - Set the value, interpolation mode, tangent mode and tangents of one key of a double (transform) or float (property) channel of one section on an object-binding track of a Level Sequence, in one undo step, then save the sequence. The key is found by index, or by frame within tolerance; channel_type and channel_index pick the channel, the section is resolved like get_section_info, and bool channels are refused. Only the fields you pass change, and the edit is checked on a copy first: an unknown mode is an error before anything changes, and a key that would stay as it is changes and saves nothing (changed false, saved false). The key is read back. Root float tracks: set_keyframe_interpolation; list keys: get_channel_keyframes.
+// MCP:set_binding_channel_keyframe_interpolation - Set the value, interpolation mode, tangent mode and tangents of one key of a double (transform) or float (property) channel of one section on an object-binding track of a Level Sequence, in one undo step, then save the sequence. The key is found by index, or by frame within tolerance; channel_type and channel_index pick the channel, the section is resolved like get_section_info, and bool channels are refused. Only the fields you pass change, and the edit is checked on a copy first: an unknown mode is an error before anything changes, and a key that would stay as it is changes and saves nothing (changed false, saved false). The key is read back: one that does not hold the edit fails, unsaved. Root float tracks: set_keyframe_interpolation; list keys: get_channel_keyframes.
 //   @param sequence_path - Full /Game path OR bare asset name of the target Level Sequence.
 //   @param sequence_name - Alias for sequence_path.
 //   @param binding_guid - GUID of the binding whose section to edit. Omit it (and binding_name_or_guid) for a section of a ROOT track -- shot, camera cut, audio, event, sub-sequence, fade: track_type or track_index then pick among the root tracks in get_sequence_tracks order, camera cut last.
@@ -7319,26 +7385,28 @@ TSharedPtr<FJsonObject> HandleSetBindingChannelKeyframeInterp(const TSharedPtr<F
         LeaveOut = Key.Tangent.LeaveTangent;
     };
 
-    // A read-only pass first: it resolves the channel and the key and applies the edit to a copy of the key, so an
-    // invalid mode is refused before anything is touched, and a copy equal to the key is a call that changes nothing.
-    bool bChanged = false;
+    // A read-only pass: it resolves the channel and the key and applies the edit to a copy of the key, so an invalid
+    // mode is refused before anything is touched. Run before the edit, a copy equal to the key is a call that changes
+    // nothing; run after it, the same lookup reads the edit back (the edit only assigns, so it lands as a no-op).
+    bool bKeyDiffers = false;
     const auto ProbeKey = [&](auto& Data, int32 KeyIndex) -> TSharedPtr<FJsonObject>
     {
         auto Edited = Data.GetValues()[KeyIndex];
         if (!SeqApplyKeyEdit(Edited, Params, Error)) { return mcp_common::MakeErrorReply(Error + TEXT("; nothing was changed")); }
-        bChanged = !(Edited == Data.GetValues()[KeyIndex]);
+        bKeyDiffers = !(Edited == Data.GetValues()[KeyIndex]);
         KeyFrame = Data.GetTimes()[KeyIndex].Value;
         KeyIndexOut = KeyIndex;
         ReadKey(Data.GetValues()[KeyIndex]);
         return nullptr;
     };
-    const TSharedPtr<FJsonObject> Unresolved = (Kind == ESeqChannelKind::Double)
-        ? SeqEditKey<FMovieSceneDoubleChannel>(Params, Section, ChannelIndex, TEXT("Double"), ProbeKey)
-        : SeqEditKey<FMovieSceneFloatChannel>(Params, Section, ChannelIndex, TEXT("Float"), ProbeKey);
-    if (Unresolved.IsValid())
+    const auto Probe = [&]()
     {
-        return Unresolved;
-    }
+        return (Kind == ESeqChannelKind::Double)
+            ? SeqEditKey<FMovieSceneDoubleChannel>(Params, Section, ChannelIndex, TEXT("Double"), ProbeKey)
+            : SeqEditKey<FMovieSceneFloatChannel>(Params, Section, ChannelIndex, TEXT("Float"), ProbeKey);
+    };
+    if (TSharedPtr<FJsonObject> Unresolved = Probe()) { return Unresolved; }
+    const bool bChanged = bKeyDiffers;
 
     if (bChanged)
     {
@@ -7349,7 +7417,6 @@ TSharedPtr<FJsonObject> HandleSetBindingChannelKeyframeInterp(const TSharedPtr<F
         {
             auto& Key = Data.GetValues()[KeyIndex];
             if (!SeqApplyKeyEdit(Key, Params, Error)) { return mcp_common::MakeErrorReply(Error); }
-            ReadKey(Key);
             return nullptr;
         };
         const TSharedPtr<FJsonObject> Failure = (Kind == ESeqChannelKind::Double)
@@ -7359,7 +7426,10 @@ TSharedPtr<FJsonObject> HandleSetBindingChannelKeyframeInterp(const TSharedPtr<F
         {
             return Failure;
         }
+        // The key read back through the same lookup, which also refreshes the values the reply reports.
+        if (TSharedPtr<FJsonObject> Unresolved = Probe()) { return Unresolved; }
     }
+    const bool bSet = !bKeyDiffers;
 
     TSharedPtr<FJsonObject> Response = LevelSequenceUtils::NewPathPayload(Sequence);
     Response->SetNumberField(TEXT("channel_index"), ChannelIndex);
@@ -7371,15 +7441,19 @@ TSharedPtr<FJsonObject> HandleSetBindingChannelKeyframeInterp(const TSharedPtr<F
     Response->SetStringField(TEXT("tangent_mode"), TangentOut);
     Response->SetNumberField(TEXT("arrive_tangent"), ArriveOut);
     Response->SetNumberField(TEXT("leave_tangent"), LeaveOut);
-    Response->SetBoolField(TEXT("set"), true);
+    Response->SetBoolField(TEXT("set"), bSet);
     if (!bChanged)
     {
-        return UEAgentSequencerImpl::NoChangeReply(Response, TEXT("The key already has those values; nothing changed and nothing was saved."));
+        return UEAgentSequencerImpl::NoChangeReply(Response, TEXT("the key read from the channel equals the edited copy"), TEXT("The key already has those values; nothing changed and nothing was saved."));
+    }
+    Response->SetBoolField(TEXT("changed"), bSet);
+    if (!bSet)
+    {
+        return UEAgentSequencerImpl::UnappliedReply(Response, mcp_common::MeasuredOutcomeError(TEXT("set_binding_channel_keyframe_interpolation"), TEXT("set")));
     }
 
     FString SaveError;
     const bool bSaved = SaveSequencePackage(Sequence, SaveError);
-    Response->SetBoolField(TEXT("changed"), true);
     return mcp_common::MakeSavedReply(Response, bSaved, TEXT("set_binding_channel_keyframe_interpolation"), SaveError);
 }
 

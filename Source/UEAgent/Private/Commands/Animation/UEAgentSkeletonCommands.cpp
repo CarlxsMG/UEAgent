@@ -112,12 +112,12 @@ TSharedPtr<FJsonObject> HandleCreateEditableSkeleton(const TSharedPtr<FJsonObjec
     // (same shape as a fresh create, created=false).
     auto BuildPayload = [&](USkeleton* Skeleton, bool bCreated) -> TSharedPtr<FJsonObject>
     {
-        TSharedPtr<FJsonObject> Resp = Skeleton_NewPayload(Skeleton);
-        Resp->SetStringField(TEXT("name"), Name);
-        Resp->SetStringField(TEXT("source"), SourceSkeleton);
-        Resp->SetNumberField(TEXT("bone_count"), Skeleton->GetReferenceSkeleton().GetNum());
-        Resp->SetBoolField(TEXT("created"), bCreated);
-        return Resp;
+        TSharedPtr<FJsonObject> Payload = Skeleton_NewPayload(Skeleton);
+        Payload->SetStringField(TEXT("name"), Name);
+        Payload->SetStringField(TEXT("source"), SourceSkeleton);
+        Payload->SetNumberField(TEXT("bone_count"), Skeleton->GetReferenceSkeleton().GetNum());
+        Payload->SetBoolField(TEXT("created"), bCreated);
+        return Payload;
     };
 
     if (UEditorAssetLibrary::DoesAssetExist(FullPath))
@@ -128,7 +128,7 @@ TSharedPtr<FJsonObject> HandleCreateEditableSkeleton(const TSharedPtr<FJsonObjec
                 TEXT("an asset that does not load as a USkeleton already exists at %s; nothing was created"), *FullPath));
         TSharedPtr<FJsonObject> Resp = BuildPayload(Existing, false);
         Resp->SetBoolField(TEXT("saved"), false);
-        return mcp_common::MakeOkReply(Resp);
+        return mcp_common::MakeNoChangeReply(Resp, TEXT("UEditorAssetLibrary::DoesAssetExist, then a USkeleton loaded from the path"));
     }
 
     if (!UEditorAssetLibrary::DoesAssetExist(SourceSkeleton))
@@ -219,12 +219,12 @@ TSharedPtr<FJsonObject> HandleAddVirtualBone(const TSharedPtr<FJsonObject>& Para
     // Both outcomes report the virtual bone between SourceBone and TargetBone.
     auto BuildPayload = [&](FName VirtualBoneName) -> TSharedPtr<FJsonObject>
     {
-        TSharedPtr<FJsonObject> Resp = Skeleton_NewPayload(Skeleton);
-        Resp->SetStringField(TEXT("virtual_bone_name"), VirtualBoneName.ToString());
-        Resp->SetStringField(TEXT("source_bone"), SourceBone.ToString());
-        Resp->SetStringField(TEXT("target_bone"), TargetBone.ToString());
-        Resp->SetNumberField(TEXT("virtual_bone_count"), Skeleton->GetVirtualBones().Num());
-        return Resp;
+        TSharedPtr<FJsonObject> Payload = Skeleton_NewPayload(Skeleton);
+        Payload->SetStringField(TEXT("virtual_bone_name"), VirtualBoneName.ToString());
+        Payload->SetStringField(TEXT("source_bone"), SourceBone.ToString());
+        Payload->SetStringField(TEXT("target_bone"), TargetBone.ToString());
+        Payload->SetNumberField(TEXT("virtual_bone_count"), Skeleton->GetVirtualBones().Num());
+        return Payload;
     };
 
     // Idempotent: check if virtual bone already exists between these bones.
@@ -236,7 +236,7 @@ TSharedPtr<FJsonObject> HandleAddVirtualBone(const TSharedPtr<FJsonObject>& Para
             TSharedPtr<FJsonObject> Resp = BuildPayload(VB.VirtualBoneName);
             Resp->SetBoolField(TEXT("saved"), false);
             Resp->SetBoolField(TEXT("already_exists"), true);
-            return mcp_common::MakeOkReply(Resp);
+            return mcp_common::MakeNoChangeReply(Resp, TEXT("USkeleton::GetVirtualBones holds a bone joining source_bone to target_bone"));
         }
     }
 
@@ -744,11 +744,11 @@ TSharedPtr<FJsonObject> HandleRemoveBone(const TSharedPtr<FJsonObject>& Params)
     // Both outcomes report the bone and the bone count the skeleton has left.
     auto BuildPayload = [&](bool bRemoved, bool bAlreadyAbsent) -> TSharedPtr<FJsonObject>
     {
-        TSharedPtr<FJsonObject> Resp = Skeleton_RemovalPayload(Skeleton, TEXT("bone_name"), BoneName, bRemoved, bAlreadyAbsent);
-        Resp->SetBoolField(TEXT("remove_children"), bRemoveChildren);
-        Resp->SetNumberField(TEXT("bone_count"), Skeleton->GetReferenceSkeleton().GetNum());
-        Resp->SetStringField(TEXT("op"), TEXT("remove_bone"));
-        return Resp;
+        TSharedPtr<FJsonObject> Payload = Skeleton_RemovalPayload(Skeleton, TEXT("bone_name"), BoneName, bRemoved, bAlreadyAbsent);
+        Payload->SetBoolField(TEXT("remove_children"), bRemoveChildren);
+        Payload->SetNumberField(TEXT("bone_count"), Skeleton->GetReferenceSkeleton().GetNum());
+        Payload->SetStringField(TEXT("op"), TEXT("remove_bone"));
+        return Payload;
     };
 
     // A refusal: the bone is there but is not removed, so removed and already_absent are both false.
@@ -773,7 +773,7 @@ TSharedPtr<FJsonObject> HandleRemoveBone(const TSharedPtr<FJsonObject>& Params)
             return Refuse(FString::Printf(TEXT("'%s' is a virtual bone, which this tool does not remove; use remove_virtual_bone. Nothing was changed."), *BoneName));
         }
         // Idempotent: nothing to remove.
-        return mcp_common::MakeOkReply(BuildPayload(/*bRemoved=*/false, /*bAlreadyAbsent=*/true));
+        return mcp_common::MakeNoChangeReply(BuildPayload(/*bRemoved=*/false, /*bAlreadyAbsent=*/true), TEXT("FReferenceSkeleton::FindRawBoneIndex and FindBoneIndex found no such bone"));
     }
 
     // The engine will not remove the only root bone (FReferenceSkeleton::Remove logs an error and returns), so that

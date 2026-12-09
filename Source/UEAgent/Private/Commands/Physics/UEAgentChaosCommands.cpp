@@ -846,7 +846,7 @@ TSharedPtr<FJsonObject> HandleAddGeometryCollectionSource(const TSharedPtr<FJson
 // ---------------------------------------------------------------------------
 // 7. remove_geometry_collection_source
 // ---------------------------------------------------------------------------
-// MCP:remove_geometry_collection_source - Remove a StaticMesh source reference from an existing geometry collection (inverse of add_geometry_collection_source; drops the GeometrySource entry only, does NOT re-fracture the core geometry)
+// MCP:remove_geometry_collection_source - Remove a StaticMesh source reference from an existing geometry collection (inverse of add_geometry_collection_source; drops the GeometrySource entry only, does NOT re-fracture the core geometry), in one undo step, then save it. An index out of range or a source_mesh_path no entry holds changes and saves nothing (already_absent true, saved false); a removal that does not read back as one entry fewer fails, unsaved.
 //   @param geometry_collection_path - Full asset path to the UGeometryCollection
 //   @param index - Optional 0-based index into the GeometrySource array (exactly one of index / source_mesh_path)
 //   @param source_mesh_path - Optional asset path of the source mesh to match against SourceGeometryObject (exactly one of index / source_mesh_path)
@@ -859,9 +859,6 @@ TSharedPtr<FJsonObject> HandleRemoveGeometryCollectionSource(const TSharedPtr<FJ
     {
         return Error;
     }
-
-    const FScopedTransaction Transaction(LOCTEXT("RemoveGeometryCollectionSource", "MCP: Remove Geometry Collection Source"));
-    GC->Modify();
 
     // Selection: EXACTLY one of {index, source_mesh_path}.
     int32 IndexParam = 0;
@@ -897,33 +894,50 @@ TSharedPtr<FJsonObject> HandleRemoveGeometryCollectionSource(const TSharedPtr<FJ
         }
     }
 
-    // No-op honest: index out of range / no match -> report already_absent, no save.
-    if (RemoveIdx == INDEX_NONE)
+    // No-op honest: index out of range / no match -> report already_absent; nothing is modified or saved.
+    const bool bAlreadyAbsent = RemoveIdx == INDEX_NONE;
+    if (bAlreadyAbsent)
     {
         TSharedPtr<FJsonObject> AbsentResult = Chaos_StartReply(GCPath);
         AbsentResult->SetBoolField(TEXT("removed"), false);
-        AbsentResult->SetBoolField(TEXT("already_absent"), true);
+        AbsentResult->SetBoolField(TEXT("already_absent"), bAlreadyAbsent);
         AbsentResult->SetNumberField(TEXT("num_sources"), GC->GeometrySource.Num());
-        AbsentResult->SetBoolField(TEXT("success"), true);
-        return mcp_common::MakeOkReply(AbsentResult);
+        AbsentResult->SetBoolField(TEXT("success"), bAlreadyAbsent);
+        AbsentResult->SetBoolField(TEXT("saved"), false);
+        return mcp_common::MakeNoChangeReply(AbsentResult, bHasIndex
+            ? TEXT("UGeometryCollection::GeometrySource has no entry at index")
+            : TEXT("no UGeometryCollection::GeometrySource entry has source_mesh_path as its SourceGeometryObject"));
     }
 
+    const FScopedTransaction Transaction(LOCTEXT("RemoveGeometryCollectionSource", "MCP: Remove Geometry Collection Source"));
+    GC->Modify();
+
     // Capture the removed object before dropping the entry.
+    const int32 NumSourcesBefore = GC->GeometrySource.Num();
     const FString RemovedSourceObject = GC->GeometrySource[RemoveIdx].SourceGeometryObject.ToString();
     GC->GeometrySource.RemoveAt(RemoveIdx);
 
     // Regenerate StateGuid + reindex to reflect the dropped source (no re-fracture, no re-sim).
     GC->InvalidateCollection();
 
-    // Save the modified asset.
-    const bool bSaved = mcp_common::SaveAssetPackage(GC->GetOutermost(), GC);
+    // The source list read back after the invalidation: exactly one entry fewer.
+    const bool bRemoved = GC->GeometrySource.Num() == NumSourcesBefore - 1;
 
     TSharedPtr<FJsonObject> Result = Chaos_StartReply(GCPath);
     Result->SetNumberField(TEXT("removed_index"), RemoveIdx);
     Result->SetStringField(TEXT("removed_source_object"), RemovedSourceObject);
-    Result->SetBoolField(TEXT("removed"), true);
+    Result->SetBoolField(TEXT("removed"), bRemoved);
     Result->SetBoolField(TEXT("already_absent"), false);
     Result->SetNumberField(TEXT("num_sources"), GC->GeometrySource.Num());
+    if (!bRemoved)
+    {
+        Result->SetBoolField(TEXT("success"), false);
+        Result->SetBoolField(TEXT("saved"), false);
+        return mcp_common::MakeOutcomeReply(Result, false, mcp_common::MeasuredOutcomeError(TEXT("remove_geometry_collection_source"), TEXT("removed")));
+    }
+
+    // Save the modified asset.
+    const bool bSaved = mcp_common::SaveAssetPackage(GC->GetOutermost(), GC);
     // The reply's verdict is the save's (MakeSavedReply), so the payload carries the same one.
     Result->SetBoolField(TEXT("success"), bSaved);
     return mcp_common::MakeSavedReply(Result, bSaved, TEXT("remove_geometry_collection_source"));
