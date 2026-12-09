@@ -887,32 +887,33 @@ TSharedPtr<FJsonObject> HandleRemoveProceduralMeshComponent(const TSharedPtr<FJs
 			FString::Printf(TEXT("Actor not found: %s"), *ActorLabel));
 	}
 	UProceduralMeshComponent* PMC = Actor->FindComponentByClass<UProceduralMeshComponent>();
-	if (!PMC)
-	{
-		TSharedPtr<FJsonObject> Resp = MakeShared<FJsonObject>();
-		Resp->SetStringField(TEXT("actor_name"), Actor->GetName());
-		Resp->SetBoolField(TEXT("removed"), false);
-		Resp->SetStringField(TEXT("note"), TEXT("Actor has no UProceduralMeshComponent"));
-		return mcp_common::MakeOkReply(Resp);
-	}
-	const bool bWasRoot = (Actor->GetRootComponent() == PMC);
-	const FString ComponentName = PMC->GetName();
-	// DestroyComponent returns void, so the outcome is read back from the actor: the component must be off its
-	// component list and marked for destruction.
-	PMC->DestroyComponent();
-	const TInlineComponentArray<UProceduralMeshComponent*> Remaining(Actor);
-	const bool bRemoved = !Remaining.Contains(PMC) && PMC->IsBeingDestroyed();
 	TSharedPtr<FJsonObject> Resp = MakeShared<FJsonObject>();
 	Resp->SetStringField(TEXT("actor_name"), Actor->GetName());
-	Resp->SetBoolField(TEXT("removed"), bRemoved);
-	Resp->SetStringField(TEXT("component_name"), ComponentName);
-	Resp->SetBoolField(TEXT("was_root"), bWasRoot);
-	if (bRemoved && bWasRoot)
+	bool bRemoved = false;
+	if (PMC)
 	{
-		Resp->SetStringField(TEXT("note"),
-			TEXT("Component was the actor's root; the actor is left without a transform until another root is assigned"));
+		const bool bWasRoot = (Actor->GetRootComponent() == PMC);
+		Resp->SetStringField(TEXT("component_name"), PMC->GetName());
+		Resp->SetBoolField(TEXT("was_root"), bWasRoot);
+		// DestroyComponent returns void, so the outcome is read back from the actor: the component must be off its
+		// component list and marked for destruction.
+		PMC->DestroyComponent();
+		const TInlineComponentArray<UProceduralMeshComponent*> Remaining(Actor);
+		bRemoved = !Remaining.Contains(PMC) && PMC->IsBeingDestroyed();
+		if (bRemoved && bWasRoot)
+		{
+			Resp->SetStringField(TEXT("note"),
+				TEXT("Component was the actor's root; the actor is left without a transform until another root is assigned"));
+		}
 	}
-	return mcp_common::MakeOutcomeReply(Resp, bRemoved, bRemoved ? FString()
+	else
+	{
+		Resp->SetStringField(TEXT("note"), TEXT("Actor has no UProceduralMeshComponent"));
+	}
+	Resp->SetBoolField(TEXT("removed"), bRemoved);
+	// The actor read with no component to remove already is as requested; one that had it must have lost it.
+	const bool bGone = PMC == nullptr || bRemoved;
+	return mcp_common::MakeOutcomeReply(Resp, bGone, bGone ? FString()
 		: mcp_common::MeasuredOutcomeError(TEXT("remove_procedural_mesh_component"), TEXT("removed")));
 }
 
