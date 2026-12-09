@@ -8,7 +8,8 @@
 #include "Misc/AutomationEvent.h" // FAutomationEvent / EAutomationEventType (entry serialization)
 #include "Misc/Paths.h"
 #include "Misc/App.h"             // FApp::CanEverRender() (null-RHI / headless gate)
-#include "CoreGlobals.h"          // GIsAutomationTesting / IsRunningCommandlet()
+#include "CoreGlobals.h"          // GIsAutomationTesting / IsRunningCommandlet() / GIsSlowTask / GIsPlayInEditorWorld
+#include "HAL/PlatformProperties.h" // FPlatformProperties::RequiresCookedData / IsProgram (run_smoke_tests gate)
 #include "Dom/JsonObject.h"
 #include "Dom/JsonValue.h"
 
@@ -650,8 +651,11 @@ namespace
         {
             Result->SetStringField(TEXT("hint"), Hint);
         }
-        // Reached only when the interpreter's own verdict (bPythonSuccess) is true and the guard refused nothing.
-        return mcp_common::MakeOkReply(Result);
+        // Reached only when the interpreter's own verdict (bPythonSuccess) is true and the guard refused nothing. What an
+        // arbitrary script changed has no single state to read back, so the reply says so instead of claiming it.
+        return mcp_common::MakeVerifiedReply(Result, bPythonSuccess, mcp_common::EMcpVerification::NotVerifiable,
+            TEXT("IPythonScriptPlugin::ExecPythonCommandEx"),
+            TEXT("the script's effects are its own and cannot be read back here; python_success is the interpreter's verdict, and engine_log holds what the engine logged during the call"));
     }
 }
 
@@ -1056,7 +1060,7 @@ namespace
 //   @param mode - Execution mode: ExecuteFile, ExecuteStatement, or EvaluateStatement (default ExecuteFile). Any other value runs as ExecuteFile; execution_mode in the reply says which ran.
 //   @param engine_log_level - Minimum severity of ENGINE log to return in `engine_log`: Error, Warning (default), Display, Log/All.
 //   @param engine_log_max - Max lines in `engine_log` (default 50, 0 disables, hard cap 4096).
-//   @returns { command, python_success, execution_mode, command_result, output, log_output, log_line_count, engine_log, engine_log_count, engine_log_truncated, log_cursor_before, pie_refused?, hint? }
+//   @returns { command, python_success, execution_mode, command_result, output, log_output, log_line_count, engine_log, engine_log_count, engine_log_truncated, log_cursor_before, pie_refused?, hint?, verification?: { status: "not_verifiable", ... } } -- verification is on a run that succeeded: the script's effects are not read back
 //   @hints code-exec
 TSharedPtr<FJsonObject> HandleExecutePython(const TSharedPtr<FJsonObject>& Params)
 {
@@ -1123,7 +1127,7 @@ TSharedPtr<FJsonObject> HandleExecutePython(const TSharedPtr<FJsonObject>& Param
 //   @param file_path - Absolute path to a .py file accessible from the editor host.
 //   @param engine_log_level - Minimum severity of ENGINE log to return in `engine_log`: Error, Warning (default), Display, Log/All.
 //   @param engine_log_max - Max lines in `engine_log` (default 50, 0 disables, hard cap 4096).
-//   @returns { file_path, python_success, command_result, output, log_output, log_line_count, engine_log, engine_log_count, engine_log_truncated, log_cursor_before, pie_refused?, hint? }
+//   @returns { file_path, python_success, command_result, output, log_output, log_line_count, engine_log, engine_log_count, engine_log_truncated, log_cursor_before, pie_refused?, hint?, verification?: { status: "not_verifiable", ... } } -- verification is on a run that succeeded: the script's effects are not read back
 //   @hints code-exec
 TSharedPtr<FJsonObject> HandleExecutePythonFile(const TSharedPtr<FJsonObject>& Params)
 {
@@ -1342,8 +1346,40 @@ TSharedPtr<FJsonObject> HandleRunAutomationTest(const TSharedPtr<FJsonObject>& P
     return mcp_common::MakeErrorReply(TEXT("RunAutomationTestCommon returned no result (internal error)"));
 }
 
-// MCP:run_smoke_tests - Runs every registered automation test with the smoke filter, synchronously in the editor, and returns only the aggregate: ran, all_passed and a note. Under a commandlet or during a slow task the engine skips them, so ran and all_passed come back false and success is false. Which tests ran, and how many, is not exposed (verification not_verifiable); with none registered all_passed is true. Refused while run_automation_test or run_functional_test_in_pie has a test running. For one test with its log entries use run_automation_test.
-//   @returns { ran, all_passed, note, verification?: object, verification_checks?: [object] }
+/**
+ * Why FAutomationTestFramework::RunSmokeTests would skip every test right now, or empty when it would run them. It
+ * returns true without running anything when the platform needs cooked data, a slow task is in progress, a
+ * Play-in-Editor world is the current one, the process is a program, or it runs as a commandlet; the same tests here,
+ * in that order, so a skip is never reported as a pass. The framework's force-smoke-tests override is not read, so a
+ * forced run is refused here too: a false failure, never a false pass.
+ */
+static const TCHAR* SmokeTestSkipReason()
+{
+    if (FPlatformProperties::RequiresCookedData())
+    {
+        return TEXT("smoke tests are skipped by the engine on a platform that requires cooked data (RunSmokeTests early-outs); not run");
+    }
+    if (GIsSlowTask)
+    {
+        return TEXT("smoke tests are skipped by the engine while a slow task is in progress (RunSmokeTests early-outs); not run");
+    }
+    if (GIsPlayInEditorWorld)
+    {
+        return TEXT("smoke tests are skipped by the engine while a Play-in-Editor world is the current world (RunSmokeTests early-outs); not run");
+    }
+    if (FPlatformProperties::IsProgram())
+    {
+        return TEXT("smoke tests are skipped by the engine in a program build (RunSmokeTests early-outs); not run");
+    }
+    if (IsRunningCommandlet())
+    {
+        return TEXT("smoke tests are skipped by the engine when running as a commandlet (RunSmokeTests early-outs); not run");
+    }
+    return TEXT("");
+}
+
+// MCP:run_smoke_tests - Runs every registered automation test with the smoke filter, synchronously in the editor, and returns only the aggregate: ran, all_passed and a note. The engine skips them on a platform that requires cooked data, during a slow task, while a Play-in-Editor world is current, in a program build and under a commandlet: then ran and all_passed come back false, note gives the reason and success is false. Which tests ran, and how many, is not exposed (verification not_verifiable); with none registered all_passed is true. Refused while run_automation_test or run_functional_test_in_pie has a test running. For one test with its log entries use run_automation_test.
+//   @returns { ran, all_passed, note, verification?: object, verification_checks?: [object] } -- note says why the engine skipped the tests when ran is false
 TSharedPtr<FJsonObject> HandleRunSmokeTests(const TSharedPtr<FJsonObject>& Params)
 {
     if (TSharedPtr<FJsonObject> Busy = RefuseWhileTestRuns(TEXT("run_smoke_tests")))
@@ -1352,18 +1388,16 @@ TSharedPtr<FJsonObject> HandleRunSmokeTests(const TSharedPtr<FJsonObject>& Param
     }
     TSharedPtr<FJsonObject> Result = MakeShared<FJsonObject>();
 
-    // Honest gate: RunSmokeTests() SKIPS execution (and still returns true) when running as a commandlet or while a
-    // slow task is in progress. Detect that up front and fail with the skip instead of a false-green "all_passed"
-    // with nothing actually run.
-    if (IsRunningCommandlet() || GIsSlowTask)
+    // Honest gate: RunSmokeTests() SKIPS execution and still returns true in the states SmokeTestSkipReason names.
+    // Detect that up front and fail with the skip instead of a false-green "all_passed" with nothing actually run.
+    const FString SkipReason = SmokeTestSkipReason();
+    if (!SkipReason.IsEmpty())
     {
         Result->SetBoolField(TEXT("ran"), false);
         Result->SetBoolField(TEXT("all_passed"), false);
-        Result->SetStringField(TEXT("note"), IsRunningCommandlet()
-            ? TEXT("smoke tests are skipped by the engine when running as a commandlet (RunSmokeTests early-outs); not run")
-            : TEXT("smoke tests are skipped by the engine while a slow task is in progress (RunSmokeTests early-outs); not run"));
+        Result->SetStringField(TEXT("note"), SkipReason);
         return mcp_common::MakeOutcomeReply(Result, false,
-            TEXT("run_smoke_tests: the engine would skip the smoke tests in this state (see note); nothing ran."));
+            FString::Printf(TEXT("run_smoke_tests: %s."), *SkipReason));
     }
 
     FAutomationTestFramework& Framework = FAutomationTestFramework::Get();
