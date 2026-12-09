@@ -3353,6 +3353,38 @@ namespace mcp_common
         {
             return false;
         }
+
+        // A JSON object written to an object property builds a subobject, a new one with its own name on every
+        // conversion (FJsonObjectConverter), and the write strips the request's _ClassName: a second conversion would
+        // never compare equal. The held subobject is checked field by field against the request instead.
+        const FObjectPropertyBase* ObjectProperty = CastField<FObjectPropertyBase>(Property);
+        if (ObjectProperty != nullptr && Property->ArrayDim == 1 && Value.IsValid() && Value->Type == EJson::Object)
+        {
+            const UObject* Held = ObjectProperty->GetObjectPropertyValue(Property->ContainerPtrToValuePtr<void>(Container));
+            if (Held == nullptr)
+            {
+                return false;
+            }
+            for (const TPair<FString, TSharedPtr<FJsonValue>>& Field : Value->AsObject()->Values)
+            {
+                if (Field.Key == TEXT("_ClassName"))
+                {
+                    const FString ClassName = Field.Value.IsValid() ? Field.Value->AsString() : FString();
+                    if (!ClassName.Equals(Held->GetClass()->GetPathName()) && !ClassName.Equals(Held->GetClass()->GetName()))
+                    {
+                        return false;
+                    }
+                    continue;
+                }
+                FProperty* FieldProperty = Held->GetClass()->FindPropertyByName(*Field.Key);
+                if (FieldProperty == nullptr || !PropertyHoldsJson(FieldProperty, Held, Field.Key, Field.Value))
+                {
+                    return false;
+                }
+            }
+            return true;
+        }
+
         void* Expected = Property->AllocateAndInitializeValue();
         Property->CopyCompleteValue(Expected, Property->ContainerPtrToValuePtr<void>(Container));
         FString ConvertError;

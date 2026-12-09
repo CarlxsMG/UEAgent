@@ -2037,6 +2037,13 @@ TSharedPtr<FJsonObject> HandleRenameNiagaraEmitterHandle(const TSharedPtr<FJsonO
         Data->SetBoolField(TEXT("renamed"), false);
         Data->SetBoolField(TEXT("saved"), false);
         Data->SetStringField(TEXT("note"), TEXT("The engine takes that name as the current one; nothing changed, nothing saved"));
+        // The engine leaves the name as it is, but when it differs from new_name in its trailing number the request
+        // does not hold: say so rather than verify it.
+        if (StoredName != NewName)
+        {
+            return mcp_common::MakeVerifiedReply(Data, true, mcp_common::EMcpVerification::Failed, TEXT("FNiagaraEmitterHandle::GetName"),
+                FString::Printf(TEXT("the engine keeps '%s', which differs from new_name only in its trailing number"), *StoredName));
+        }
         return mcp_common::MakeNoChangeReply(Data,
             TEXT("FNiagaraEmitterHandle::GetName equals the sanitized name (case-sensitive, trailing number ignored)"));
     }
@@ -6107,7 +6114,7 @@ TSharedPtr<FJsonObject> HandleSetNiagaraDataInterfaceArray(const TSharedPtr<FJso
         {
             const double Requested = (*ValuesArr)[i]->AsNumber();
             bSet &= bIsFloat
-                ? FMath::IsNearlyEqual(V, Requested, FMath::Max(UE_KINDA_SMALL_NUMBER, FMath::Abs(Requested) * 1e-6))
+                ? FMath::IsNearlyEqual(V, Requested, FMath::Max(static_cast<double>(UE_KINDA_SMALL_NUMBER), FMath::Abs(Requested) * 1e-6))
                 : V == static_cast<double>(static_cast<int64>(Requested));
         }
     }

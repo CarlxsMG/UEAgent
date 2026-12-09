@@ -107,11 +107,19 @@ rest now read an engine getter. All four baseline lists are empty, so a new tool
   function added since the last compile.
 - **`set_light_properties`** expects the engine's clamp of `barn_door_angle` and `barn_door_length` (the setter's
   result on a transient component) and notes the clamp, where an out-of-range request failed a correct write.
+- **Reply shape:** `compile_material`, `set_component_property`, `set_static_mesh_properties` and `attach_actor` now
+  answer the standard envelope, with their fields under `data` (they returned a flat object before).
+- **`create_anim_blueprint`** fails when the Blueprint already exists for another skeleton than the `skeleton_path`
+  given; **`rename_niagara_emitter_handle`** reports a failed check, not a verified no-op, when the engine keeps a name
+  that differs from `new_name` in its trailing number; **`set_keyframe_interpolation`** reads the key back through a
+  fresh lookup; **`delete_chooser_table`**, **`create_widget_blueprint`** and **`create_sound_cue`** read existence
+  without `DoesAssetExist`, which answers false during Play-in-Editor.
 - **`run_smoke_tests`** reports the engine's silent skip on cooked-data platforms, during Play-in-Editor, in program
   builds and in commandlets as not run, where it answered `all_passed` true with nothing run.
 - **`set_metasound_node_property`** accepts an enum field given as its integer: the read-back holds the entry name.
 - **`set_component_property`** and **`restore_actor_state`** compare through one shared `mcp_common::PropertyHoldsJson`
-  with deep comparison, so an instanced subobject the conversion builds anew no longer fails a correct write.
+  with deep comparison, and a subobject given as a JSON object is compared field by field against the one held, so a
+  correct write no longer fails because each conversion builds a new subobject.
 - **`add_bus_to_mix`** answers `added` false for a bus already in the mix; **`remove_geometry_collection_source`** no
   longer dirties the asset or leaves an undo step when the source is already absent;
   **`create_locomotion_anim_blueprint`** answers an error, not null, when a step gives no reply;

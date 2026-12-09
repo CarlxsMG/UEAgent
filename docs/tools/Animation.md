@@ -679,7 +679,7 @@ Copy a set of AnimGraph nodes (with internal FAnimNode settings + intra-selectio
 
 *Additive.*
 
-Create an Animation Blueprint (parent UAnimInstance) for a skeleton at package_path/name with the editor factory, compile it and save it; an existing Animation Blueprint at that path is returned unchanged (already_existed=true). A new blueprint whose compiled class does not derive from UAnimInstance fails the call. Refused while PIE runs unless force=true. Returns asset_path, generated_class and target_skeleton_set.
+Create an Animation Blueprint (parent UAnimInstance) for a skeleton at package_path/name with the editor factory, compile it and save it; an existing Animation Blueprint at that path is returned unchanged (already_existed=true), and fails the call when skeleton_path is given and it targets another skeleton. A new blueprint whose compiled class does not derive from UAnimInstance fails the call. Refused while PIE runs unless force=true. Returns asset_path, generated_class and target_skeleton_set.
 
 | Parameter | Type | Required | Description |
 |---|---|---|---|

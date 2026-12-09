@@ -6085,8 +6085,10 @@ TSharedPtr<FJsonObject> HandleSetKeyframeInterpolation(const TSharedPtr<FJsonObj
     {
         return UEAgentSequencerImpl::NoChangeReply(Response, TEXT("the key read from the float channel equals the edited copy"), TEXT("The key already has that interpolation and those tangents; nothing changed and nothing was saved."));
     }
-    // Key refers into the channel's own storage, so this compares what the channel now holds with the edit.
-    const bool bApplied = Key == Edited;
+    // Read back through a fresh lookup of the key at that frame, not through the reference the edit was written with.
+    TMovieSceneChannelData<FMovieSceneFloatValue> After = Channel->GetData();
+    const int32 AfterIndex = After.FindKey(FFrameNumber(FrameNum), 0);
+    const bool bApplied = AfterIndex != INDEX_NONE && After.GetValues()[AfterIndex] == Edited;
     Response->SetBoolField(TEXT("changed"), bApplied);
     if (!bApplied)
     {

@@ -532,7 +532,7 @@ namespace
 // ---------------------------------------------------------------------------
 // create_anim_blueprint
 // ---------------------------------------------------------------------------
-// MCP:create_anim_blueprint - Create an Animation Blueprint (parent UAnimInstance) for a skeleton at package_path/name with the editor factory, compile it and save it; an existing Animation Blueprint at that path is returned unchanged (already_existed=true). A new blueprint whose compiled class does not derive from UAnimInstance fails the call. Refused while PIE runs unless force=true. Returns asset_path, generated_class and target_skeleton_set.
+// MCP:create_anim_blueprint - Create an Animation Blueprint (parent UAnimInstance) for a skeleton at package_path/name with the editor factory, compile it and save it; an existing Animation Blueprint at that path is returned unchanged (already_existed=true), and fails the call when skeleton_path is given and it targets another skeleton. A new blueprint whose compiled class does not derive from UAnimInstance fails the call. Refused while PIE runs unless force=true. Returns asset_path, generated_class and target_skeleton_set.
 //   @param package_path - UE content folder, e.g. /Game/MyGame
 //   @param name - Asset name for the new Animation Blueprint
 //   @param skeleton_path - Optional skeleton path; defaults to /Engine/EngineMeshes/SkeletalCube_Skeleton
@@ -579,8 +579,16 @@ TSharedPtr<FJsonObject> HandleCreateAnimBlueprint(const TSharedPtr<FJsonObject>&
         UAnimBlueprint* Existing = mcp_common::LoadAssetOrSoftPath<UAnimBlueprint>(FullPath);
         if (Existing)
         {
+            // The existing blueprint answers the request only when it targets the skeleton asked for; with no
+            // skeleton_path, the default skeleton is not a request.
+            if (Params->HasField(TEXT("skeleton_path")) && Existing->TargetSkeleton != Skeleton)
+            {
+                return mcp_common::MakeOutcomeReply(AssetReply(Existing, false), false, FString::Printf(
+                    TEXT("create_anim_blueprint: %s already exists for skeleton %s, not %s; nothing was changed"), *FullPath,
+                    Existing->TargetSkeleton ? *Existing->TargetSkeleton->GetPathName() : TEXT("None"), *Skeleton->GetPathName()));
+            }
             return mcp_common::MakeNoChangeReply(AssetReply(Existing, false),
-                TEXT("UEditorAssetLibrary::DoesAssetExist found an Animation Blueprint at the path"));
+                TEXT("UEditorAssetLibrary::DoesAssetExist found an Animation Blueprint at the path, with the requested skeleton when one is given"));
         }
     }
 
