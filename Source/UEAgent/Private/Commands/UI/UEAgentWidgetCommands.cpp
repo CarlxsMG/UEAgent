@@ -6434,7 +6434,7 @@ TSharedPtr<FJsonObject> HandleListWidgetPropertyBindings(const TSharedPtr<FJsonO
     return mcp_common::MakeOkReply(Resp);
 }
 
-// MCP:add_widget_property_binding - Bind a widget PROPERTY to a function of the Widget Blueprint -- the Designer's "Bind" dropdown, headless. The property then recomputes every frame from that function instead of holding a fixed value (a health bar's Percent, a label's Text, a panel's Visibility). TWO RULES, both enforced by the ENGINE'S OWN validator (FDelegateEditorBinding::IsBindingValid, the same code the UMG compiler runs -- this tool does not second-guess it): the property is bindable only if its widget declares a companion delegate named "<Property>Delegate" (Text -> TextDelegate), and the function must have a COMPATIBLE SIGNATURE (same return type, NO parameters) and be PURE (BlueprintPure or const), because it is called while painting. A refusal names which of the two failed and, when the property is not bindable at all, lists the ones that are. Create the function first with add_blueprint_function + set its return type; one property can hold only ONE binding, so re-binding the same property REPLACES it (reported in replaced_existing). bound and valid are read back after the compile: success needs both (and the save when save=true); an invalid binding stays authored, with validation_messages saying why.
+// MCP:add_widget_property_binding - Bind a widget PROPERTY to a function of the Widget Blueprint -- the Designer's "Bind" dropdown, headless. The property then recomputes every frame from that function instead of holding a fixed value (a health bar's Percent, a label's Text, a panel's Visibility). TWO RULES, both enforced by the ENGINE'S OWN validator (FDelegateEditorBinding::IsBindingValid, the same code the UMG compiler runs -- this tool does not second-guess it): the property is bindable only if its widget declares a companion delegate named "<Property>Delegate" (Text -> TextDelegate), and the function must have a COMPATIBLE SIGNATURE (same return type, NO parameters) and be PURE (BlueprintPure or const), because it is called while painting. A refusal names which of the two failed and, when the property is not bindable at all, lists the ones that are. Create the function first with add_blueprint_function + set its return type; one property can hold only ONE binding, so re-binding the same property REPLACES it (reported in replaced_existing). bound and valid are read back after the compile (with save=false nothing is compiled and valid is checked against the skeleton class): success needs both (and the save when save=true); an invalid binding stays authored, with validation_messages saying why.
 //   @param widget_bp_path - /Game path of the Widget Blueprint asset
 //   @param widget_name - Name of the widget in the tree whose property gets bound (must be a direct variable of the UserWidget)
 //   @param property_name - Property to bind, e.g. "Text" on a TextBlock, "Percent" on a ProgressBar, "Visibility" on any widget. Must have a companion "<property_name>Delegate" on the widget's class.
@@ -6532,18 +6532,21 @@ TSharedPtr<FJsonObject> HandleAddWidgetPropertyBinding(const TSharedPtr<FJsonObj
     const bool bSaved = SaveWidgetBlueprint(WidgetBP, SaveErr, bSave,
         TEXT("save=false: the binding is authored IN MEMORY but not compiled, so it is not live yet."));
 
-    // Read back after the compile: the Blueprint holds the binding for widget_name + property_name, pointing at
-    // function_name, and the engine's validator accepts it against the class as it now stands (the class the save
-    // just compiled, where a function added since the last compile now exists).
+    // Read back: the Blueprint holds the binding for widget_name + property_name, pointing at function_name, and the
+    // engine's validator accepts it against the class as it now stands. With save, that is the class the save just
+    // compiled; with save=false nothing was compiled, so it is the skeleton class MarkBlueprintAsStructurallyModified
+    // regenerated (the generated class may predate a function added since the last compile).
     const FDelegateEditorBinding* Stored = WidgetBP->Bindings.FindByKey(NewBinding);
     const bool bBound = Stored != nullptr && Stored->FunctionName == NewBinding.FunctionName
         && Stored->Kind == EBindingKind::Function;
     bool bValid = false;
     TArray<TSharedPtr<FJsonValue>> Messages;
-    if (UClass* CompiledClass = WidgetBP->GeneratedClass)
+    UClass* ValidationClass = bSave ? WidgetBP->GeneratedClass
+        : (WidgetBP->SkeletonGeneratedClass ? WidgetBP->SkeletonGeneratedClass : WidgetBP->GeneratedClass);
+    if (ValidationClass)
     {
         FCompilerResultsLog Log;
-        bValid = NewBinding.IsBindingValid(CompiledClass, WidgetBP, Log);
+        bValid = NewBinding.IsBindingValid(ValidationClass, WidgetBP, Log);
         Messages = CompilerLogToJson_Widget(Log);
     }
     else
