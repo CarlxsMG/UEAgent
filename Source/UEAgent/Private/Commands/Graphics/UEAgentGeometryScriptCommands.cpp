@@ -2623,7 +2623,7 @@ TSharedPtr<FJsonObject> HandleSetNumUVChannels(
         ResultObj->SetNumberField(TEXT("num_uv_channels"), NumChannels);
         ResultObj->SetNumberField(TEXT("previous_num_uv_channels"), Previous);
         ResultObj->SetBoolField(TEXT("changed"), false);
-        return mcp_common::MakeOkReply(ResultObj);
+        return mcp_common::MakeNoChangeReply(ResultObj, TEXT("UGeometryScriptLibrary_MeshQueryFunctions::GetNumUVSets equals the requested count"));
     }
 
     const FScopedTransaction Transaction(LOCTEXT("SetNumUVChannels", "MCP: Set Num UV Channels"));

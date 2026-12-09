@@ -207,7 +207,7 @@ TSharedPtr<FJsonObject> HandleCreateHLODLayer(const TSharedPtr<FJsonObject>& Par
         // The layer asked for was loaded from the path: the request already holds.
         TSharedPtr<FJsonObject> ExistObj = HLOD_CreatedReply(AssetName, PackagePath, Existing);
         DataAuthoringUtils::AddAlreadyExistsFlags(ExistObj, TEXT("HLOD layer"));
-        return mcp_common::MakeOkReply(ExistObj);
+        return mcp_common::MakeNoChangeReply(ExistObj, TEXT("StaticLoadObject loads a UHLODLayer of exactly that class at the path"));
     }
 
     // Create a real /Game package + UHLODLayer inside it, then save. The asset is a
@@ -402,7 +402,7 @@ TSharedPtr<FJsonObject> HandleSetHLODLayerParent(const TSharedPtr<FJsonObject>& 
         // Read above: the parent already was the one asked for, so nothing was written or saved.
         ResultObj->SetBoolField(TEXT("saved"), false);
         ResultObj->SetStringField(TEXT("note"), TEXT("the parent already has the requested value; nothing changed, nothing saved"));
-        return mcp_common::MakeOkReply(ResultObj);
+        return mcp_common::MakeNoChangeReply(ResultObj, TEXT("UHLODLayer::GetParentLayer is the requested parent"));
     }
 
     mcp_common::AddSaveOutcome(ResultObj, bSaved, SaveError);

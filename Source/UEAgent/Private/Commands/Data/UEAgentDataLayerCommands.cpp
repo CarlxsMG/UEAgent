@@ -161,7 +161,7 @@ TSharedPtr<FJsonObject> HandleCreateDataLayerAsset(const TSharedPtr<FJsonObject>
         {
             TSharedPtr<FJsonObject> ExistObj = DataLayer_CreatedReply(AssetName, PackagePath, Existing);
             DataAuthoringUtils::AddAlreadyExistsFlags(ExistObj, TEXT("Data layer asset"));
-            return mcp_common::MakeOkReply(ExistObj);
+            return mcp_common::MakeNoChangeReply(ExistObj, TEXT("DataAuthoringUtils::LoadDataLayerAsset loads a UDataLayerAsset of exactly that class at the path"));
         }
         return DataAuthoringUtils::OtherClassAtPathReply(FullPath, Existing, UDataLayerAsset::StaticClass());
     }

@@ -3260,7 +3260,7 @@ TSharedPtr<FJsonObject> HandleRemoveGameplayEffectComponent(const TSharedPtr<FJs
             Resp->SetNumberField(TEXT("component_count"), Before.Num());
             Resp->SetBoolField(TEXT("removed"), false);
             Resp->SetBoolField(TEXT("saved"), false);
-            return mcp_common::MakeOkReply(Resp);
+            return mcp_common::MakeNoChangeReply(Resp, TEXT("UGameplayEffect::GEComponents holds no component of that class"));
         }
     }
 
@@ -3307,7 +3307,8 @@ TSharedPtr<FJsonObject> HandleRemoveGameplayEffectComponent(const TSharedPtr<FJs
     // The re-read array is the verdict: one entry fewer, and the removed component no longer among them.
     const bool bRemoved = After.Num() == Before.Num() - 1 && (!RemovedComponent || !After.Contains(RemovedComponent));
     Result->SetBoolField(TEXT("removed"), bRemoved);
-    Result->SetBoolField(TEXT("saved"), true);
+    // Read back: a package that reached disk is no longer dirty.
+    Result->SetBoolField(TEXT("saved"), !Blueprint->GetOutermost()->IsDirty());
     return mcp_common::MakeOutcomeReply(Result, bRemoved, bRemoved ? FString()
         : mcp_common::MeasuredOutcomeError(TEXT("remove_gameplay_effect_component"), TEXT("removed")));
 }
