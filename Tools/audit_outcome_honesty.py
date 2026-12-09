@@ -45,6 +45,10 @@ same-file helper count as part of the handler, one level deep: the one a signal-
 handler forwards to (`return Helper(...)`, flagged `via-helper:`), and the ones that
 build the object it replies with (`Fill(Data, ...)`, `Data = Build(...)`, flagged
 `via-reply-helper:`), whose honest and declared evidence is added to the handler's.
+A handler that forwards to an optional module's backend interface
+(`IUEAgentXBackend* Backend = ...; return Backend->Do(Params)`) is classified by the
+method of the class that implements that interface, wherever it lives under Source/
+(flagged `via-backend:`).
 
 WHAT THIS DOES NOT COVER
 ------------------------
@@ -281,6 +285,9 @@ def _brace_body(text: str, brace: int) -> str:
     return text[brace:limit]
 
 
+_QUALIFIERS_RE = re.compile(r'(?:(?:const|override|final|noexcept)\b\s*)+')
+
+
 def find_helper_body(text: str, name: str):
     """(body, start_line) of the DEFINITION of `name` in `text`, or None.
 
@@ -300,6 +307,9 @@ def find_helper_body(text: str, name: str):
         k = j + 1
         while k < len(text) and text[k] in " \t\r\n":
             k += 1
+        q = _QUALIFIERS_RE.match(text, k)    # `) const override {` is a definition too
+        if q:
+            k = q.end()
         if k < len(text) and text[k] == "{":
             return _brace_body(text, k), text[:k].count("\n") + 1
     return None
@@ -397,6 +407,44 @@ def follow_forwarders(text: str, body: str, klass: str, ev: list, flags: list,
     return klass, ev, flags
 
 
+# A handler that hands its call to an optional module's backend interface:
+# `IUEAgentXBackend* Backend = IUEAgentXBackend::Get(); return Backend ? Backend->Do(Params) : Off();`
+BACKEND_DECL_RE = re.compile(r'\b(IUEAgent\w*Backend)\s*\*\s*(\w+)\s*=')
+SOURCE_DIR = PROJECT / "Source"
+
+
+def follow_backend(body: str, klass: str, ev: list, flags: list, param_names: set[str],
+                   impl_cache: dict[str, tuple[str, str] | None]):
+    """Re-classify a handler that forwards to an optional module's backend interface.
+
+    The module (e.g. Source/UEAgentGameFeatures) implements `IUEAgentXBackend` in a
+    class of its own; the method it overrides is the handler's real body. Only called
+    when the handler's own body emitted no outcome signal. Marked
+    `via-backend:<file>::<method>`; the evidence lines are in that file.
+    """
+    for interface, var in BACKEND_DECL_RE.findall(body):
+        if interface not in impl_cache:
+            impl_cache[interface] = None
+            pattern = re.compile(r'\bpublic\s+' + re.escape(interface) + r'\b')
+            for path in sorted(SOURCE_DIR.rglob("*.cpp")):
+                text = path.read_text(encoding="utf-8", errors="replace")
+                if pattern.search(text):
+                    impl_cache[interface] = (path.relative_to(PROJECT).as_posix(), text)
+                    break
+        impl = impl_cache[interface]
+        if impl is None:
+            continue
+        rel, text = impl
+        for method in dict.fromkeys(re.findall(r'\b' + re.escape(var) + r'\s*->\s*(\w+)\s*\(', body)):
+            found = find_helper_body(text, method)
+            if not found:
+                continue
+            k2, ev2, flags2 = classify(*found, param_names)
+            if k2 != "no_outcome_signal":
+                return k2, ev2, flags + [f"via-backend:{rel}::{method}"] + [f for f in flags2 if f not in flags]
+    return klass, ev, flags
+
+
 # The object a handler replies with: the first argument of a reply maker.
 REPLY_ARG_RE = re.compile(r'\bMake(?:Ok|Saved|Outcome|Verified)Reply\s*\(\s*(\w+)\s*[,)]')
 
@@ -483,6 +531,7 @@ def run_audit():
     records: dict[str, dict] = {}
     seen: set[str] = set()
     text_of: dict[pathlib.Path, str] = {}
+    backend_impls: dict[str, tuple[str, str] | None] = {}
     for path in sorted(CMDS_DIR.rglob("*.cpp")):
         bodies, dispatch = arm.parse_file(path)
         # Raw file text (comments included: honest prose counts as a signal), needed
@@ -506,6 +555,9 @@ def run_audit():
             if klass == "no_outcome_signal":
                 klass, ev, flags = follow_forwarders(
                     text_of[path], body, klass, ev, flags, cmd2params.get(cmd, set()))
+            if klass == "no_outcome_signal":
+                klass, ev, flags = follow_backend(
+                    body, klass, ev, flags, cmd2params.get(cmd, set()), backend_impls)
             klass, ev, flags = follow_reply_helpers(
                 text_of[path], body, klass, ev, flags, cmd2params.get(cmd, set()))
             records[cmd] = {

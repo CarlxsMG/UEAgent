@@ -184,9 +184,9 @@ namespace
                 ResultObj->SetBoolField(TEXT("already_active"), true);
                 AddStateFields(*GFS, URL, ResultObj);
                 ResultObj->SetStringField(TEXT("note"), TEXT("Plugin already active; no-op."));
-                mcp_common::AddVerificationEvidence(ResultObj, mcp_common::EMcpVerification::Verified,
+                // The state was read and is already the one asked for: a verified no-op.
+                return mcp_common::MakeVerifiedReply(ResultObj, true, mcp_common::EMcpVerification::Verified,
                     TEXT("UGameFeaturesSubsystem::IsGameFeaturePluginActive"), TEXT("the plugin is already active"));
-                return mcp_common::MakeOkReply(ResultObj);
             }
 
             // The completion delegate runs inside the call when the state machine settles at once (a refused
@@ -227,9 +227,9 @@ namespace
                 ResultObj->SetBoolField(TEXT("already_inactive"), true);
                 AddStateFields(*GFS, URL, ResultObj);
                 ResultObj->SetStringField(TEXT("note"), TEXT("Plugin not active; no-op."));
-                mcp_common::AddVerificationEvidence(ResultObj, mcp_common::EMcpVerification::Verified,
+                // The state was read and is already the one asked for: a verified no-op.
+                return mcp_common::MakeVerifiedReply(ResultObj, true, mcp_common::EMcpVerification::Verified,
                     TEXT("UGameFeaturesSubsystem::IsGameFeaturePluginActive"), TEXT("the plugin is not active"));
-                return mcp_common::MakeOkReply(ResultObj);
             }
 
             // Same completion record as Activate: inside the call when the state machine settles at once.
@@ -275,9 +275,9 @@ namespace
                 ResultObj->SetBoolField(TEXT("already_unloaded"), true);
                 AddStateFields(*GFS, URL, ResultObj);
                 ResultObj->SetStringField(TEXT("note"), TEXT("Plugin not loaded; no-op."));
-                mcp_common::AddVerificationEvidence(ResultObj, mcp_common::EMcpVerification::Verified,
+                // The state was read and is already the one asked for: a verified no-op.
+                return mcp_common::MakeVerifiedReply(ResultObj, true, mcp_common::EMcpVerification::Verified,
                     TEXT("UGameFeaturesSubsystem::IsGameFeaturePluginLoaded"), TEXT("the plugin is not loaded"));
-                return mcp_common::MakeOkReply(ResultObj);
             }
 
             // The completion delegate runs inside the call when the state machine settles at once (a refused
