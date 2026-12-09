@@ -29,6 +29,8 @@
 #include "GameFramework/Volume.h"
 #include "ActorFactories/ActorFactory.h"
 #include "Builders/CubeBuilder.h"
+#include "Model.h"                    // UModel: create_water_body_exclusion_volume reads its brush back
+#include "Engine/Polys.h"             // UPolys
 // MCP:set_water_zone_settings reads AWaterZone::RenderTargetResolution by reflection --
 // its getter (AWaterZone::GetRenderTargetResolution) is NOT exported with UE_API, so
 // calling it from this module would not link. FStructProperty lives here.
@@ -309,9 +311,9 @@ namespace
 		Data->SetBoolField(TEXT("has_waves"), Comp->HasWaves());
 		Data->SetNumberField(TEXT("num_waves"), Waves->GetGerstnerWaves().Num());
 		Data->SetNumberField(TEXT("max_wave_height"), Comp->GetMaxWaveHeight());
-		// "applied" = the waves object was set on the body (the authoring action
+		// "applied" = the body reads back this waves object (the authoring action
 		// succeeded), independent of whether the generator yielded any waves.
-		Data->SetBoolField(TEXT("applied"), Comp->GetWaterWaves() != nullptr);
+		Data->SetBoolField(TEXT("applied"), Comp->GetWaterWaves() == Waves);
 
 		// Sum of per-wave Steepness. GerstnerWaveEvaluation.cpp confirms
 		// Q_i*k_i == Steepness_i for this parametrization, so Sigma(steepness) <= 1 is
@@ -330,7 +332,7 @@ namespace
 // ---------------------------------------------------------------------------
 // create_water_zone
 // ---------------------------------------------------------------------------
-// MCP:create_water_zone - Spawn a new AWaterZone actor in the editor world at location, unrotated, and label it. Not idempotent: every call adds another zone, even with a label already in use. Nothing is saved. Returns actor_label, actor_name and has_water_mesh; link bodies via water_zone_label of create_lake_water_body and its siblings.
+// MCP:create_water_zone - Spawn a new AWaterZone actor in the editor world at location, unrotated, and label it. Not idempotent: every call adds another zone, even with a label already in use. Nothing is saved. The zone is read back: one not in the editor world with the label fails the call. Returns actor_label, actor_name and has_water_mesh; link bodies via water_zone_label of create_lake_water_body and its siblings.
 //   @retired spawn_actor - type="WaterZone", name, location
 //   @param actor_label - Label to assign to the new AWaterZone actor
 //   @param location - World location [X, Y, Z] in cm; anything but a 3-number array means the origin.
@@ -353,11 +355,20 @@ TSharedPtr<FJsonObject> HandleCreateWaterZone(
 	}
 	Zone->SetActorLabel(ActorLabel);
 
+	// Read back: the zone is live in the editor world and carries the label (the engine trims it and keeps the
+	// default one for an invalid label).
+	const FString WantedLabel = ActorLabel.TrimStartAndEnd();
+	const FString LabelNow = Zone->GetActorLabel();
+	const bool bCreated = IsValid(Zone) && !Zone->IsActorBeingDestroyed() && Zone->GetWorld() == World
+		&& LabelNow == WantedLabel;
+
 	TSharedPtr<FJsonObject> Data = MakeShared<FJsonObject>();
-	Data->SetStringField(TEXT("actor_label"), Zone->GetActorLabel());
+	Data->SetStringField(TEXT("actor_label"), LabelNow);
 	Data->SetStringField(TEXT("actor_name"), Zone->GetName());
 	Data->SetBoolField(TEXT("has_water_mesh"), Zone->GetWaterMeshComponent() != nullptr);
-	return mcp_common::MakeOkReply(Data);
+	return mcp_common::MakeOutcomeReply(Data, bCreated, bCreated ? FString() : FString::Printf(
+		TEXT("create_water_zone: spawned '%s' reads back label '%s' (in the editor world=%s) after asking for '%s'."),
+		*Zone->GetName(), *LabelNow, Zone->GetWorld() == World ? TEXT("true") : TEXT("false"), *WantedLabel));
 }
 
 // ---------------------------------------------------------------------------
@@ -780,7 +791,7 @@ TSharedPtr<FJsonObject> HandleGetWaterBodyInfo(
 	return mcp_common::MakeOkReply(Data);
 }
 
-// MCP:set_water_body_material - Set the surface water material on a water body's UWaterBodyComponent (body found by actor label in the editor world, material loaded by asset path) and rebuild its material instances. The change is one undo step and dirties the level; nothing is saved. The material it already has changes nothing, adds no undo step and still answers set=true; set confirms the component now holds the requested material, and material is that material's short name, not its path. An unknown label, a body without a water body component, or a path that does not load as a UMaterialInterface is an error. Read it back with get_water_body_info; other body settings: set_water_body_properties; waves: set_water_body_gerstner_waves.
+// MCP:set_water_body_material - Set the surface water material on a water body's UWaterBodyComponent (body found by actor label in the editor world, material loaded by asset path) and rebuild its material instances. The change is one undo step and dirties the level; nothing is saved. The material it already has changes nothing, adds no undo step and still answers set=true; set confirms the component now holds the requested material (false fails the call), and material is that material's short name, not its path. An unknown label, a body without a water body component, or a path that does not load as a UMaterialInterface is an error. Read it back with get_water_body_info; other body settings: set_water_body_properties; waves: set_water_body_gerstner_waves.
 //   @param water_body_label - Actor label of the AWaterBody in the editor world (case-insensitive; the object name does not match).
 //   @param material_path - Asset path of the UMaterialInterface (a material or material instance), e.g. "/Game/Water/M_Water" (the object path form also works).
 //   @returns { water_body_label: string, material: string, set: bool }
@@ -812,11 +823,15 @@ TSharedPtr<FJsonObject> HandleSetWaterBodyMaterial(
 		Comp->SetWaterMaterial(Mat);
 	}
 
+	const UMaterialInterface* MaterialNow = Comp->GetWaterMaterial();
+	const bool bSet = MaterialNow == Mat;
 	TSharedPtr<FJsonObject> Data = MakeShared<FJsonObject>();
 	Data->SetStringField(TEXT("water_body_label"), BodyLabel);
-	Data->SetStringField(TEXT("material"), Comp->GetWaterMaterial() ? Comp->GetWaterMaterial()->GetName() : FString(TEXT("None")));
-	Data->SetBoolField(TEXT("set"), Comp->GetWaterMaterial() == Mat);
-	return mcp_common::MakeOkReply(Data);
+	Data->SetStringField(TEXT("material"), MaterialNow ? MaterialNow->GetName() : FString(TEXT("None")));
+	Data->SetBoolField(TEXT("set"), bSet);
+	return mcp_common::MakeOutcomeReply(Data, bSet, bSet ? FString() : FString::Printf(
+		TEXT("set_water_body_material: '%s' reads back material %s after asking for %s."),
+		*BodyLabel, MaterialNow ? *MaterialNow->GetPathName() : TEXT("None"), *Mat->GetPathName()));
 }
 
 // MCP:set_water_zone_settings - Set a water zone's planar extent and/or its water-info render-target resolution, then RE-READ both from the actor (extent, world bounds, texel density) instead of echoing the request back. For a read without changing anything use get_water_zone_info; place a zone with spawn_actor (type="WaterZone"). Only the values passed are written, and one the zone already holds is skipped, so a repeat call changes nothing. One undo step; the level is marked dirty, not saved (save_level). applied is derived from the read-back: false, with an error, when the extent read back differs (GetZoneExtent multiplies by the actor scale; see actor_scale) or the resolution does. water_info_texel_size_uu (extent / resolution) tells whether shorelines can resolve. A label no AWaterZone has is an error.
@@ -1317,7 +1332,7 @@ TSharedPtr<FJsonObject> HandleSetRiverWidthsDepths(
 // Gerstner waves authoring + wave info read-back + exclusion volumes
 // ---------------------------------------------------------------------------
 
-// MCP:set_water_body_gerstner_waves - Build a Gerstner wave set (UGerstnerWaterWaves + simple parametric generator) and apply it to a wave-supporting water body (Lake/Ocean; rivers are rejected). The generator ramps per-wave Steepness from large_wave_steepness to small_wave_steepness; the no-self-intersection (no fold, no black-crest) criterion is total_steepness (returned) <= 1 — lower the two steepness params and/or num_waves if it exceeds 1.
+// MCP:set_water_body_gerstner_waves - Build a Gerstner wave set (UGerstnerWaterWaves + simple parametric generator) and apply it to a wave-supporting water body (Lake/Ocean; rivers are rejected). The generator ramps per-wave Steepness from large_wave_steepness to small_wave_steepness; the no-self-intersection (no fold, no black-crest) criterion is total_steepness (returned) <= 1 — lower the two steepness params and/or num_waves if it exceeds 1. applied is read back (the body holds the new waves object); false fails the call.
 //   @param water_body_label - Label of the AWaterBody actor (must support waves: Lake or Ocean)
 //   @param num_waves - Optional wave count for the generator (>= 1; default 16)
 //   @param min_wavelength - Optional minimum wavelength in uu
@@ -1360,13 +1375,17 @@ TSharedPtr<FJsonObject> HandleSetWaterBodyGerstnerWaves(
 
 	ApplyGerstnerWaves(Body, Waves, Generator);
 
+	// Read back: the body's component now resolves to the new waves object.
+	const bool bApplied = Comp->GetWaterWaves() == Waves;
 	TSharedPtr<FJsonObject> Data = MakeShared<FJsonObject>();
 	Data->SetStringField(TEXT("water_body_label"), Body->GetActorLabel());
 	FillWaveState(Data, Comp, Waves);
-	return mcp_common::MakeOkReply(Data);
+	return mcp_common::MakeOutcomeReply(Data, bApplied, bApplied ? FString() : FString::Printf(
+		TEXT("set_water_body_gerstner_waves: '%s' does not read back the new Gerstner waves object after SetWaterWaves."),
+		*Body->GetActorLabel()));
 }
 
-// MCP:create_water_body_exclusion_volume - Spawn an AWaterBodyExclusionVolume (a brush volume that excludes water bodies), build its cube brush, set the exclusion mode, and optionally bind specific water bodies by label.
+// MCP:create_water_body_exclusion_volume - Spawn an AWaterBodyExclusionVolume (a brush volume that excludes water bodies), build its cube brush, set the exclusion mode, and optionally bind specific water bodies by label (a label that resolves to no water body is skipped). Read back: brush_built is whether the brush holds polys and water_body_count the bound bodies found in its list; a volume outside the editor world, without its label or polys, or missing a resolved body fails the call.
 //   @param actor_label - Label to assign to the new exclusion volume actor
 //   @param location - Optional [X, Y, Z] world location (defaults to origin)
 //   @param size - Optional cube brush size in uu (defaults to 200)
@@ -1393,7 +1412,6 @@ TSharedPtr<FJsonObject> HandleCreateWaterBodyExclusionVolume(
 
 	// A freshly spawned brush volume has no geometry (zero bounds, no collision).
 	// Build a default cube brush the same way the editor's volume factory does.
-	bool bBrushBuilt = false;
 	if (UCubeBuilder* Builder = NewObject<UCubeBuilder>())
 	{
 		double Size = 0.0;
@@ -1404,7 +1422,6 @@ TSharedPtr<FJsonObject> HandleCreateWaterBodyExclusionVolume(
 			Builder->Z = static_cast<float>(Size);
 		}
 		UActorFactory::CreateBrushForVolumeActor(Volume, Builder);
-		bBrushBuilt = true;
 	}
 
 	// Exclusion mode (engine default = remove the listed bodies from exclusion).
@@ -1415,7 +1432,7 @@ TSharedPtr<FJsonObject> HandleCreateWaterBodyExclusionVolume(
 		: EWaterExclusionMode::RemoveWaterBodiesListFromExclusion;
 
 	// Bind explicit water bodies into the volume's list (resolved by actor label).
-	int32 BoundCount = 0;
+	TArray<AWaterBody*> Resolved;
 	const TArray<TSharedPtr<FJsonValue>>* LabelsArr = nullptr;
 	if (Params->TryGetArrayField(TEXT("water_body_labels"), LabelsArr) && LabelsArr)
 	{
@@ -1427,7 +1444,7 @@ TSharedPtr<FJsonObject> HandleCreateWaterBodyExclusionVolume(
 				if (AWaterBody* Bound = Cast<AWaterBody>(mcp_common::FindActorByLabel(World, Label)))
 				{
 					Volume->WaterBodies.Add(Bound);
-					++BoundCount;
+					Resolved.Add(Bound);
 				}
 			}
 		}
@@ -1436,14 +1453,32 @@ TSharedPtr<FJsonObject> HandleCreateWaterBodyExclusionVolume(
 	// Finalize: recompute which water bodies this volume affects.
 	Volume->UpdateOverlappingWaterBodies(FWaterExclusionVolumeChangedParams());
 
+	// Read back: the volume is live in the editor world with its label, its brush holds polys, and every body that
+	// resolved is in its list.
+	const FString WantedLabel = ActorLabel.TrimStartAndEnd();
+	const FString LabelNow = Volume->GetActorLabel();
+	const bool bInWorld = IsValid(Volume) && !Volume->IsActorBeingDestroyed() && Volume->GetWorld() == World
+		&& LabelNow == WantedLabel;
+	const bool bBrushBuilt = Volume->Brush != nullptr && Volume->Brush->Polys != nullptr
+		&& Volume->Brush->Polys->Element.Num() > 0;
+	int32 BoundCount = 0;
+	for (AWaterBody* Each : Resolved)
+	{
+		BoundCount += Volume->WaterBodies.Contains(Each) ? 1 : 0;
+	}
+	const bool bCreated = bInWorld && bBrushBuilt && BoundCount == Resolved.Num();
+
 	TSharedPtr<FJsonObject> Data = MakeShared<FJsonObject>();
-	Data->SetStringField(TEXT("actor_label"), Volume->GetActorLabel());
+	Data->SetStringField(TEXT("actor_label"), LabelNow);
 	Data->SetStringField(TEXT("actor_name"), Volume->GetName());
 	Data->SetStringField(TEXT("exclusion_mode"),
 		Volume->ExclusionMode == EWaterExclusionMode::AddWaterBodiesListToExclusion ? TEXT("add") : TEXT("remove"));
 	Data->SetNumberField(TEXT("water_body_count"), BoundCount);
 	Data->SetBoolField(TEXT("brush_built"), bBrushBuilt);
-	return mcp_common::MakeOkReply(Data);
+	return mcp_common::MakeOutcomeReply(Data, bCreated, bCreated ? FString() : FString::Printf(
+		TEXT("create_water_body_exclusion_volume: '%s' reads back label '%s' in the editor world=%s, brush with polys=%s, %d of %d resolved water bodies in its list."),
+		*Volume->GetName(), *LabelNow, bInWorld ? TEXT("true") : TEXT("false"), bBrushBuilt ? TEXT("true") : TEXT("false"),
+		BoundCount, Resolved.Num()));
 }
 
 // ---------------------------------------------------------------------------
