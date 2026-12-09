@@ -631,7 +631,7 @@ TSharedPtr<FJsonObject> HandleResumeLevelSequenceRuntime(const TSharedPtr<FJsonO
     if (bWasPlaying)
     {
         Report->SetStringField(TEXT("note"), TEXT("The player was already playing; nothing changed."));
-        return mcp_common::MakeOkReply(Report);
+        return mcp_common::MakeNoChangeReply(Report, TEXT("ULevelSequencePlayer::IsPlaying read true before Play"));
     }
     return mcp_common::MakeOutcomeReply(Report, bPlaying,
         bPlaying ? FString() : mcp_common::MeasuredOutcomeError(TEXT("resume_level_sequence_runtime"), TEXT("playing")));

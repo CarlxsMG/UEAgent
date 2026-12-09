@@ -980,7 +980,8 @@ TSharedPtr<FJsonObject> HandleCreateRVTVolume(const TSharedPtr<FJsonObject>& Par
             D->SetStringField(TEXT("rvt_asset_path"), RVTPath);
             D->SetBoolField(TEXT("bounds_aligned"), false);
             D->SetBoolField(TEXT("already_existed"), true);
-            return mcp_common::MakeOkReply(D);
+            return mcp_common::MakeNoChangeReply(D,
+                TEXT("TActorIterator found an ARuntimeVirtualTextureVolume whose GetVirtualTexture is the RVT"));
         }
     }
 

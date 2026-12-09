@@ -245,13 +245,14 @@ namespace
 	}
 
 	/** The reply of an edit that leaves the definition as it was: changed and saved false, and Note. Nothing was written
-	 *  or saved, and no Modify() ran, so the call leaves no undo step. */
-	TSharedPtr<FJsonObject> SmartObjects_NoChangeReply(const TSharedPtr<FJsonObject>& Data, const TCHAR* Note)
+	 *  or saved, and no Modify() ran, so the call leaves no undo step. ReadMethod names the read that found the
+	 *  definition already as requested. */
+	TSharedPtr<FJsonObject> SmartObjects_NoChangeReply(const TSharedPtr<FJsonObject>& Data, const TCHAR* ReadMethod, const TCHAR* Note)
 	{
 		Data->SetBoolField(TEXT("changed"), false);
 		Data->SetBoolField(TEXT("saved"), false);
 		Data->SetStringField(TEXT("note"), Note);
-		return mcp_common::MakeOkReply(Data);
+		return mcp_common::MakeNoChangeReply(Data, ReadMethod);
 	}
 
 	/** A reply payload that starts with Def's definition_path. */
@@ -477,7 +478,8 @@ TSharedPtr<FJsonObject> HandleCreateSmartObjectDefinition(
 	if (!bCreated && Existing >= NumActivitySlots)
 	{
 		Data->SetNumberField(TEXT("num_slots"), Existing);
-		return SmartObjects_NoChangeReply(Data, TEXT("The definition already exists with at least that many slots; nothing changed and nothing was saved."));
+		return SmartObjects_NoChangeReply(Data, TEXT("USmartObjectDefinition::GetSlots of the existing definition has at least num_activity_slots"),
+			TEXT("The definition already exists with at least that many slots; nothing changed and nothing was saved."));
 	}
 
 	// Slots added to a definition that was already there are one undo step; a new asset has no earlier state.
@@ -537,7 +539,8 @@ TSharedPtr<FJsonObject> HandleAddSmartObjectSlot(
 			Data->SetStringField(TEXT("slot_name"), SlotName);
 			Data->SetNumberField(TEXT("slot_count"), Def->GetSlots().Num());
 			Data->SetBoolField(TEXT("already_existed"), true);
-			return SmartObjects_NoChangeReply(Data, TEXT("The definition already has a slot with that name; nothing changed and nothing was saved."));
+			return SmartObjects_NoChangeReply(Data, TEXT("USmartObjectDefinition::GetSlots has a slot of that name"),
+				TEXT("The definition already has a slot with that name; nothing changed and nothing was saved."));
 		}
 	}
 
@@ -830,7 +833,8 @@ TSharedPtr<FJsonObject> HandleSetSmartObjectSlotActivityTags(
 	{
 		TSharedPtr<FJsonObject> Data = SmartObjects_NewSlotData(Def, SlotIndex);
 		Data->SetArrayField(TEXT("activity_tags"), mcp_common::GameplayTagsToJson(NewTags));
-		return SmartObjects_NoChangeReply(Data, TEXT("The slot already has those activity tags; nothing changed and nothing was saved."));
+		return SmartObjects_NoChangeReply(Data, TEXT("FSmartObjectSlotDefinition::ActivityTags equals the requested tags"),
+			TEXT("The slot already has those activity tags; nothing changed and nothing was saved."));
 	}
 
 	const FScopedTransaction Transaction(NSLOCTEXT("UEAgent", "SetSmartObjectSlotActivityTags", "Set Smart Object Slot Activity Tags (MCP)"));
@@ -888,11 +892,9 @@ TSharedPtr<FJsonObject> HandleSetSmartObjectSlotUserTagFilter(
 	Data->SetBoolField(TEXT("cleared"), bChanged && bApplied && Query.IsEmpty());
 	if (!bChanged)
 	{
-		Data->SetBoolField(TEXT("saved"), false);
-		Data->SetStringField(TEXT("note"), Query.IsEmpty()
+		return SmartObjects_NoChangeReply(Data, TEXT("FSmartObjectSlotDefinition::UserTagFilter equals the requested query"), Query.IsEmpty()
 			? TEXT("The slot filter was already empty; nothing changed and nothing was saved.")
 			: TEXT("The slot already has that filter; nothing changed and nothing was saved."));
-		return mcp_common::MakeOkReply(Data);
 	}
 	mcp_common::AddSaveOutcome(Data, bSaved, SaveError);
 	const bool bOk = bApplied && bSaved;
@@ -917,7 +919,8 @@ TSharedPtr<FJsonObject> HandleSetSmartObjectSlotEnabled(
 	{
 		TSharedPtr<FJsonObject> Data = SmartObjects_NewSlotData(Def, SlotIndex);
 		Data->SetBoolField(TEXT("enabled"), bEnabled);
-		return SmartObjects_NoChangeReply(Data, TEXT("The slot already has that enabled flag; nothing changed and nothing was saved."));
+		return SmartObjects_NoChangeReply(Data, TEXT("FSmartObjectSlotDefinition::bEnabled equals enabled"),
+			TEXT("The slot already has that enabled flag; nothing changed and nothing was saved."));
 	}
 
 	const FScopedTransaction Transaction(NSLOCTEXT("UEAgent", "SetSmartObjectSlotEnabled", "Set Smart Object Slot Enabled (MCP)"));
@@ -961,7 +964,8 @@ TSharedPtr<FJsonObject> HandleSetSmartObjectSlotTransform(
 		TSharedPtr<FJsonObject> Data = SmartObjects_NewSlotData(Def, SlotIndex);
 		Data->SetArrayField(TEXT("offset"), mcp_common::VectorToJsonArray(Current.Offset));
 		Data->SetArrayField(TEXT("rotation"), mcp_common::RotatorToJsonArray(Current.Rotation));
-		return SmartObjects_NoChangeReply(Data, TEXT("The slot already has that offset and rotation; nothing changed and nothing was saved."));
+		return SmartObjects_NoChangeReply(Data, TEXT("FSmartObjectSlotDefinition::Offset and Rotation equal the requested ones"),
+			TEXT("The slot already has that offset and rotation; nothing changed and nothing was saved."));
 	}
 
 	const FScopedTransaction Transaction(NSLOCTEXT("UEAgent", "SetSmartObjectSlotTransform", "Set Smart Object Slot Transform (MCP)"));
@@ -1043,9 +1047,9 @@ TSharedPtr<FJsonObject> HandleSetSmartObjectDefinitionActivityTags(
 	Data->SetBoolField(TEXT("changed"), bChanged && bApplied);
 	if (!bChanged)
 	{
-		Data->SetBoolField(TEXT("saved"), false);
-		Data->SetStringField(TEXT("note"), TEXT("The definition already has those activity tags and policies; nothing changed and nothing was saved."));
-		return mcp_common::MakeOkReply(Data);
+		return SmartObjects_NoChangeReply(Data,
+			TEXT("USmartObjectDefinition::GetActivityTags, GetActivityTagsMergingPolicy and GetUserTagsFilteringPolicy equal the requested ones"),
+			TEXT("The definition already has those activity tags and policies; nothing changed and nothing was saved."));
 	}
 	mcp_common::AddSaveOutcome(Data, bSaved, SaveError);
 	const bool bOk = bApplied && bSaved;
@@ -1089,11 +1093,9 @@ TSharedPtr<FJsonObject> HandleSetSmartObjectDefinitionUserTagFilter(
 	Data->SetBoolField(TEXT("cleared"), bChanged && bApplied && Query.IsEmpty());
 	if (!bChanged)
 	{
-		Data->SetBoolField(TEXT("saved"), false);
-		Data->SetStringField(TEXT("note"), Query.IsEmpty()
+		return SmartObjects_NoChangeReply(Data, TEXT("USmartObjectDefinition::GetUserTagFilter equals the requested query"), Query.IsEmpty()
 			? TEXT("The object-level filter was already empty; nothing changed and nothing was saved.")
 			: TEXT("The definition already has that filter; nothing changed and nothing was saved."));
-		return mcp_common::MakeOkReply(Data);
 	}
 	mcp_common::AddSaveOutcome(Data, bSaved, SaveError);
 	const bool bOk = bApplied && bSaved;
@@ -1386,14 +1388,14 @@ TSharedPtr<FJsonObject> HandleSetComponentDefinition(
 	Data->SetStringField(TEXT("definition_path"), Def->GetPathName());
 
 	// The component already references that definition: nothing to write.
-	if (Comp->GetDefinitionReference().GetSmartObjectDefinition() == Def)
+	const bool bAlreadySet = Comp->GetDefinitionReference().GetSmartObjectDefinition() == Def;
+	if (bAlreadySet)
 	{
 		Data->SetStringField(TEXT("definition"), Def->GetPathName());
 		Data->SetBoolField(TEXT("registered"), Comp->GetRegisteredHandle().IsValid());
-		Data->SetBoolField(TEXT("set"), true);
-		Data->SetBoolField(TEXT("changed"), false);
+		Data->SetBoolField(TEXT("set"), bAlreadySet);
 		Data->SetStringField(TEXT("note"), TEXT("The component already uses that definition; nothing changed."));
-		return mcp_common::MakeOkReply(Data);
+		return mcp_common::MakeNoChangeReply(Data, TEXT("USmartObjectComponent::GetDefinitionReference already names the definition"));
 	}
 
 	// SetDefinition ignores the change while the component is bound to the Smart Object simulation, so that case
@@ -1564,7 +1566,7 @@ TSharedPtr<FJsonObject> HandleRemoveSmartObjectSlotBehaviorDefinition(
 		Data->SetBoolField(TEXT("removed"), false);
 		Data->SetBoolField(TEXT("already_absent"), true);
 		Data->SetBoolField(TEXT("saved"), false);
-		return mcp_common::MakeOkReply(Data);
+		return mcp_common::MakeNoChangeReply(Data, TEXT("FSmartObjectSlotDefinition::BehaviorDefinitions has no entry at behavior_index"));
 	}
 
 	const int32 CountBefore = Slot.BehaviorDefinitions.Num();
@@ -1607,7 +1609,8 @@ TSharedPtr<FJsonObject> HandleSetSmartObjectSlotRuntimeTags(
 	{
 		TSharedPtr<FJsonObject> Data = SmartObjects_NewSlotData(Def, SlotIndex);
 		Data->SetArrayField(TEXT("runtime_tags"), mcp_common::GameplayTagsToJson(NewTags));
-		return SmartObjects_NoChangeReply(Data, TEXT("The slot already has those runtime tags; nothing changed and nothing was saved."));
+		return SmartObjects_NoChangeReply(Data, TEXT("FSmartObjectSlotDefinition::RuntimeTags equals the requested tags"),
+			TEXT("The slot already has those runtime tags; nothing changed and nothing was saved."));
 	}
 
 	const FScopedTransaction Transaction(NSLOCTEXT("UEAgent", "SetSmartObjectSlotRuntimeTags", "Set Smart Object Slot Runtime Tags (MCP)"));
@@ -1772,16 +1775,17 @@ TSharedPtr<FJsonObject> HandleUseSmartObject(
 	// Idempotency: if the slot we picked is already occupied, report it without
 	// re-occupying. (A fresh free slot cannot already be occupied, but this
 	// guards a re-run against a slot that transitioned Occupied out-of-band.)
-	if (Sub->GetSlotState(FreeSlot) == ESmartObjectSlotState::Occupied)
+	const bool bAlreadyOccupied = Sub->GetSlotState(FreeSlot) == ESmartObjectSlotState::Occupied;
+	if (bAlreadyOccupied)
 	{
 		TSharedPtr<FJsonObject> Data = MakeShared<FJsonObject>();
 		Data->SetStringField(TEXT("actor_label"), ActorLabel);
 		Data->SetStringField(TEXT("slot_id"), LexToString(FreeSlot));
 		Data->SetStringField(TEXT("behavior_definition"), FString());
-		Data->SetBoolField(TEXT("is_occupied"), true);
-		Data->SetBoolField(TEXT("already_occupied"), true);
-		Data->SetBoolField(TEXT("success"), true);
-		return mcp_common::MakeOkReply(Data);
+		Data->SetBoolField(TEXT("is_occupied"), bAlreadyOccupied);
+		Data->SetBoolField(TEXT("already_occupied"), bAlreadyOccupied);
+		Data->SetBoolField(TEXT("success"), bAlreadyOccupied);
+		return mcp_common::MakeNoChangeReply(Data, TEXT("USmartObjectSubsystem::GetSlotState read Occupied"));
 	}
 
 	const FSmartObjectClaimHandle Claim =
@@ -1847,7 +1851,7 @@ TSharedPtr<FJsonObject> HandleRemoveSmartObjectDefinitionDefaultBehavior(
 		Data->SetBoolField(TEXT("removed"), false);
 		Data->SetBoolField(TEXT("already_absent"), true);
 		Data->SetBoolField(TEXT("saved"), false);
-		return mcp_common::MakeOkReply(Data);
+		return mcp_common::MakeNoChangeReply(Data, TEXT("DefaultBehaviorDefinitions, read through reflection, has no entry at behavior_index"));
 	}
 
 	// The definition is recorded before the removal, as its add twin does, so the removal is one undo step.
@@ -1912,7 +1916,7 @@ TSharedPtr<FJsonObject> HandleRemoveSmartObjectSlotEntranceAnnotation(
 		Data->SetBoolField(TEXT("removed"), false);
 		Data->SetBoolField(TEXT("already_absent"), true);
 		Data->SetBoolField(TEXT("saved"), false);
-		return mcp_common::MakeOkReply(Data);
+		return mcp_common::MakeNoChangeReply(Data, TEXT("FSmartObjectSlotDefinition::DefinitionData has no entrance annotation at entrance_index"));
 	}
 
 	// DefinitionData is a public member of the (private-Slots) slot struct, reached

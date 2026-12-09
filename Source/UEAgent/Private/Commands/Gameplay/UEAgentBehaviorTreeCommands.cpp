@@ -750,20 +750,19 @@ TSharedPtr<FJsonObject> HandleStopBehaviorTree(const TSharedPtr<FJsonObject>& Pa
     Result->SetStringField(TEXT("actor_name"), ActorName);
     AddAnsweringWorld(Result, WorldLabel, Actor);
     Result->SetBoolField(TEXT("was_running"), bWasRunning);
-    Result->SetBoolField(TEXT("stopped"), bWasStarted && !bStillStarted);
-    if (bStillStarted)
-    {
-        return mcp_common::MakeOutcomeReply(Result, false, FString::Printf(
-            TEXT("stop_behavior_tree: the tree of '%s' is still started after StopTree (a task is still aborting); call again"),
-            *ActorName));
-    }
-    // Past here the tree reads as not started: either it was not (read before the stop) or StopTree tore it down.
+    // A tree that was not started before the call had nothing to stop: StopTree never starts one.
     if (!bWasStarted)
     {
+        Result->SetBoolField(TEXT("stopped"), false);
         Result->SetStringField(TEXT("note"), TEXT("No behavior tree was started on this actor; nothing was stopped."));
+        return mcp_common::MakeNoChangeReply(Result, TEXT("UBehaviorTreeComponent::TreeHasBeenStarted read false before StopTree"));
     }
 
-    return mcp_common::MakeOkReply(Result);
+    const bool bStopped = !bStillStarted;
+    Result->SetBoolField(TEXT("stopped"), bStopped);
+    return mcp_common::MakeOutcomeReply(Result, bStopped, bStopped ? FString() : FString::Printf(
+        TEXT("stop_behavior_tree: the tree of '%s' is still started after StopTree (a task is still aborting); call again"),
+        *ActorName));
 }
 
 //----------------------------------------------------------------------//
@@ -1092,7 +1091,7 @@ TSharedPtr<FJsonObject> HandleCreateBlackboardData(const TSharedPtr<FJsonObject>
         // Returned unchanged: nothing was written, so nothing is saved.
         R->SetBoolField(TEXT("saved"), false);
         R->SetStringField(TEXT("message"), TEXT("BlackboardData already exists; returned it unchanged, nothing saved"));
-        return mcp_common::MakeOkReply(R);
+        return mcp_common::MakeNoChangeReply(R, TEXT("LoadAssetOrSoftPath found a UBlackboardData at the path"));
     }
 
     FString CreateError;
@@ -1206,7 +1205,7 @@ TSharedPtr<FJsonObject> HandleAddBlackboardKey(const TSharedPtr<FJsonObject>& Pa
                     KeysArray.Add(MakeShared<FJsonValueObject>(KeyObj));
                 }
                 Result->SetArrayField(TEXT("keys"), KeysArray);
-                return mcp_common::MakeOkReply(Result);
+                return mcp_common::MakeNoChangeReply(Result, TEXT("UBlackboardData::Keys has an entry of that name and key type class"));
             }
             else
             {
@@ -1331,7 +1330,9 @@ TSharedPtr<FJsonObject> HandleRemoveBlackboardKey(const TSharedPtr<FJsonObject>&
         R->SetNumberField(TEXT("key_count"), BBData->Keys.Num());
         R->SetBoolField(TEXT("saved"), false);
         R->SetArrayField(TEXT("keys"), BehaviorTree_KeysToJson(BBData));
-        return mcp_common::MakeOkReply(R);
+        return mcp_common::MakeNoChangeReply(R, KeyIndex >= 0
+            ? TEXT("UBlackboardData::Keys has no entry at that index")
+            : TEXT("UBlackboardData::Keys has no entry of that name"));
     }
 
     BBData->Modify();
@@ -1548,7 +1549,7 @@ TSharedPtr<FJsonObject> HandleSetBlackboardKeySubsettings(const TSharedPtr<FJson
     Result->SetStringField(TEXT("note"), TEXT("the key already has these subsettings; nothing changed, nothing saved"));
     Result->SetArrayField(TEXT("keys"), BehaviorTree_KeysToJson(BBData));
 
-    return mcp_common::MakeOkReply(Result);
+    return mcp_common::MakeNoChangeReply(Result, TEXT("the key's BaseClass or EnumType already holds the resolved type"));
 }
 
 // MCP:create_behavior_tree - Create a UBehaviorTree asset at package_path/name (default folder /Game/AI), optionally bound to the UBlackboardData at blackboard_path, register it and save it; no undo step, and the tree starts with no root node (add one with set_behavior_tree_root). An existing tree at that path is returned with already_exists=true: when blackboard_path names a different blackboard it is rebound and saved (blackboard_rebound=true), otherwise it is left unchanged with saved=false and a message, nothing saved, so a repeat call is idempotent. A blackboard_path that does not load, or a name taken by an asset of another class, is an error; a failed save of a new or rebound tree gives success false with saved=false and save_error. Make the blackboard with create_blackboard_data; read the tree with get_behavior_tree_info; add nodes with add_behavior_tree_child.
@@ -1625,7 +1626,9 @@ TSharedPtr<FJsonObject> HandleCreateBehaviorTree(const TSharedPtr<FJsonObject>& 
         }
         R->SetBoolField(TEXT("saved"), false);
         R->SetStringField(TEXT("message"), TEXT("BehaviorTree already exists; returned it unchanged, nothing saved"));
-        return mcp_common::MakeOkReply(R);
+        return mcp_common::MakeNoChangeReply(R, BBData
+            ? TEXT("LoadAssetOrSoftPath found a UBehaviorTree at the path whose BlackboardAsset is already the requested one")
+            : TEXT("LoadAssetOrSoftPath found a UBehaviorTree at the path"));
     }
 
     FString CreateError;
@@ -1805,7 +1808,7 @@ namespace
             R->SetBoolField(TEXT("already_exists"), true);
             R->SetNumberField(TEXT("child_count"), Parent->Children.Num());
             R->SetBoolField(TEXT("saved"), false);
-            return mcp_common::MakeOkReply(R);
+            return mcp_common::MakeNoChangeReply(R, TEXT("UBTCompositeNode::Children of the parent has a node of that name"));
         }
 
         BTAsset->Modify();
@@ -1980,7 +1983,7 @@ namespace
             R->SetBoolField(TEXT("already_absent"), true);
             R->SetNumberField(TEXT("child_count"), Parent->Children.Num());
             R->SetBoolField(TEXT("saved"), false);
-            return mcp_common::MakeOkReply(R);
+            return mcp_common::MakeNoChangeReply(R, TEXT("UBTCompositeNode::Children of the parent has no node of that name and kind"));
         }
 
         BTAsset->Modify();
@@ -2097,7 +2100,7 @@ TSharedPtr<FJsonObject> HandleAddBTDecorator(const TSharedPtr<FJsonObject>& Para
             R->SetBoolField(TEXT("already_exists"), true);
             R->SetNumberField(TEXT("decorator_count"), Edge->Decorators.Num());
             R->SetBoolField(TEXT("saved"), false);
-            return mcp_common::MakeOkReply(R);
+            return mcp_common::MakeNoChangeReply(R, TEXT("FBTCompositeChild::Decorators of the child edge has a decorator of that name"));
         }
     }
 
@@ -2200,7 +2203,7 @@ TSharedPtr<FJsonObject> HandleRemoveBTDecorator(const TSharedPtr<FJsonObject>& P
         R->SetBoolField(TEXT("already_absent"), true);
         R->SetNumberField(TEXT("decorator_count"), Edge->Decorators.Num());
         R->SetBoolField(TEXT("saved"), false);
-        return mcp_common::MakeOkReply(R);
+        return mcp_common::MakeNoChangeReply(R, TEXT("FBTCompositeChild::Decorators of the child edge has no decorator of that name"));
     }
 
     BTAsset->Modify();
@@ -2280,7 +2283,7 @@ TSharedPtr<FJsonObject> HandleAddBTService(const TSharedPtr<FJsonObject>& Params
             R->SetBoolField(TEXT("already_exists"), true);
             R->SetNumberField(TEXT("service_count"), Composite->Services.Num());
             R->SetBoolField(TEXT("saved"), false);
-            return mcp_common::MakeOkReply(R);
+            return mcp_common::MakeNoChangeReply(R, TEXT("UBTCompositeNode::Services of the composite has a service of that name"));
         }
     }
 
@@ -2368,7 +2371,7 @@ TSharedPtr<FJsonObject> HandleRemoveBTService(const TSharedPtr<FJsonObject>& Par
         R->SetBoolField(TEXT("already_absent"), true);
         R->SetNumberField(TEXT("service_count"), Composite->Services.Num());
         R->SetBoolField(TEXT("saved"), false);
-        return mcp_common::MakeOkReply(R);
+        return mcp_common::MakeNoChangeReply(R, TEXT("UBTCompositeNode::Services of the composite has no service of that name"));
     }
 
     BTAsset->Modify();

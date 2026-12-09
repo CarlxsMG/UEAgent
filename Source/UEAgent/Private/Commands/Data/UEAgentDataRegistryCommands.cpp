@@ -324,7 +324,8 @@ TSharedPtr<FJsonObject> HandleCreateDataRegistry(
     {
         if (UDataRegistry* Existing = mcp_common::ResolveAsset<UDataRegistry>(FullPath))
         {
-            if (Existing->GetClass() != UDataRegistry::StaticClass())
+            const bool bExactClass = Existing->GetClass() == UDataRegistry::StaticClass();
+            if (!bExactClass)
             {
                 return DataAuthoringUtils::OtherClassAtPathReply(FullPath, Existing, UDataRegistry::StaticClass());
             }
@@ -333,11 +334,11 @@ TSharedPtr<FJsonObject> HandleCreateDataRegistry(
             ResultObj->SetStringField(TEXT("registry_type"), Existing->GetRegistryType().ToString());
             ResultObj->SetStringField(TEXT("item_struct"),
                 Existing->GetItemStruct() ? Existing->GetItemStruct()->GetName() : TEXT("None"));
-            ResultObj->SetBoolField(TEXT("success"), true);
-            ResultObj->SetBoolField(TEXT("already_exists"), true);
+            ResultObj->SetBoolField(TEXT("success"), bExactClass);
+            ResultObj->SetBoolField(TEXT("already_exists"), bExactClass);
             ResultObj->SetBoolField(TEXT("saved"), false);
             ResultObj->SetStringField(TEXT("message"), TEXT("DataRegistry already exists; returned the existing asset unchanged, nothing saved"));
-            return mcp_common::MakeOkReply(ResultObj);
+            return mcp_common::MakeNoChangeReply(ResultObj, TEXT("UEditorAssetLibrary::DoesAssetExist and ResolveAsset found a UDataRegistry at the path"));
         }
     }
 
@@ -811,7 +812,7 @@ TSharedPtr<FJsonObject> HandleRemoveDataRegistrySource(const TSharedPtr<FJsonObj
             ResultObj->SetBoolField(TEXT("removed"), false);
             ResultObj->SetBoolField(TEXT("saved"), false);
             ResultObj->SetStringField(TEXT("note"), TEXT("no sources to remove"));
-            return mcp_common::MakeOkReply(ResultObj);
+            return mcp_common::MakeNoChangeReply(ResultObj, TEXT("DataSources[], counted through reflection, is empty"));
         }
 
         Registry->Modify();
@@ -930,7 +931,9 @@ TSharedPtr<FJsonObject> HandleRemoveDataRegistrySource(const TSharedPtr<FJsonObj
         ResultObj->SetBoolField(TEXT("removed"), false);
         ResultObj->SetBoolField(TEXT("saved"), false);
         ResultObj->SetStringField(TEXT("note"), TEXT("source not found"));
-        return mcp_common::MakeOkReply(ResultObj);
+        return mcp_common::MakeNoChangeReply(ResultObj, bHasTablePath
+            ? TEXT("no DataTable source in DataSources[] has that SourceTable")
+            : TEXT("DataSources[] has no slot at source_index"));
     }
 
     UE_LOG(LogTemp, Verbose,
