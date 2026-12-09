@@ -1471,10 +1471,13 @@ TSharedPtr<FJsonObject> HandleDuplicateActor(const TSharedPtr<FJsonObject>& Para
     {
         return mcp_common::MakeErrorReply(TEXT("Failed to duplicate actor"));
     }
-    // Read the copy back: a live actor of the source's class in the editor world's current level.
+    // Read the copy back: a live actor of the source's class in the editor world, in the level it was duplicated
+    // into. edactDuplicateSelected may keep a copy in its source's level (a sublevel or a level instance) rather
+    // than the current one, so either level is accepted.
+    const ULevel* CopyLevel = Copy->GetLevel();
     const bool bDuplicated = Copy->GetClass() == Source->GetClass()
         && Copy->GetWorld() == EditorWorld
-        && Copy->GetLevel() == EditorWorld->GetCurrentLevel()
+        && (CopyLevel == Source->GetLevel() || CopyLevel == EditorWorld->GetCurrentLevel())
         && !Copy->IsActorBeingDestroyed();
 
     TSharedPtr<FJsonObject> Reply = MakeShared<FJsonObject>();
@@ -1484,7 +1487,7 @@ TSharedPtr<FJsonObject> HandleDuplicateActor(const TSharedPtr<FJsonObject>& Para
     if (!bDuplicated)
     {
         Reply->SetStringField(TEXT("error"), FString::Printf(
-            TEXT("duplicate_actor: the actor selected after the duplicate ('%s', class %s) is not a live %s in the current level of the editor world."),
+            TEXT("duplicate_actor: the actor selected after the duplicate ('%s', class %s) is not a live %s in the source's level or the current level of the editor world."),
             *Copy->GetName(), *Copy->GetClass()->GetName(), *Source->GetClass()->GetName()));
     }
     return Reply;
