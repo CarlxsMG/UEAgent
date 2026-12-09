@@ -93,14 +93,14 @@ Duplicates an asset to a new name, in the same directory or in destination_path,
 
 *Destructive.*
 
-Recursively copy a content folder to a new path, REMAPPING references among the copied assets so the new subtree points at its own copies (true graph isolation) while references to assets OUTSIDE the set stay shared with the originals (the "copy what you modify, share the rest" policy). Unlike EditorAssetLibrary.DuplicateDirectory / duplicate_asset (which copy without remapping, so copies keep pointing at the originals), this duplicates every asset then runs a second reference-replacement pass with the full old->new map, and saves the copies. Intended for material/instance/texture/data-asset libraries; Blueprints may need a recompile and maps (UWorld) are not handled specially.
+Recursively copy a content folder to a new path, REMAPPING references among the copied assets so the new subtree points at its own copies (true graph isolation) while references to assets OUTSIDE the set stay shared with the originals (the "copy what you modify, share the rest" policy). Unlike EditorAssetLibrary.DuplicateDirectory / duplicate_asset (which copy without remapping, so copies keep pointing at the originals), this duplicates every asset then runs a second reference-replacement pass with the full old->new map, and saves the copies. The call fails when an asset was not duplicated (not_duplicated lists it) or a copy is still unsaved afterwards (saved false, save_error); the copies made are kept either way. Intended for material/instance/texture/data-asset libraries; Blueprints may need a recompile and maps (UWorld) are not handled specially.
 
 | Parameter | Type | Required | Description |
 |---|---|---|---|
 | `source_path` | string | yes | Source content folder, e.g. /Game/VendorPack/Environment/AutoLandscape |
 | `dest_path` | string | yes | Destination content folder, e.g. /Game/MyGame/Environment/AutoLandscape |
 
-**Returns:** `{ source_path: string, dest_path: string, source_asset_count: int, duplicated_count: int, remapped: bool, new_asset_paths: [string] }`
+**Returns:** `{ source_path: string, dest_path: string, source_asset_count: int, duplicated_count: int, remapped: bool, refs_remapped: int, new_asset_paths: [string], not_duplicated?: [string], saved: bool, save_error?: string, success: bool, error?: string }`
 
 ## `get_all_primary_asset_types`
 

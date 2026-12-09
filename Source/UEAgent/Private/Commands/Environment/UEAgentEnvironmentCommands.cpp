@@ -46,6 +46,47 @@ namespace UEAgentEnvironmentImpl
         return Result;
     }
 
+    // The spawn commands' read-back: the new actor is alive in World at Location, unrotated.
+    bool SpawnHolds(const AActor* Actor, const UWorld* World, const FVector& Location)
+    {
+        return IsValid(Actor) && !Actor->IsActorBeingDestroyed() && Actor->GetWorld() == World
+            && Actor->GetActorLocation().Equals(Location, 0.01)
+            && Actor->GetActorQuat().Equals(FQuat::Identity, 1.e-4);
+    }
+
+    // The error of a spawn command whose read-back failed: Command, the actor, and what did not hold.
+    FString SpawnError(const TCHAR* Command, const AActor* Actor, const FVector& Location, bool bPlaced, const TCHAR* Otherwise)
+    {
+        return FString::Printf(TEXT("%s: '%s' reads back %s; the payload holds what was read."),
+            Command, *Actor->GetName(),
+            !bPlaced ? *FString::Printf(TEXT("outside the editor world or away from location %s"), *Location.ToString()) : Otherwise);
+    }
+
+    // The value and bOverride flag of the FPostProcessSettings field set_post_process_setting writes under Canonical
+    // (enums as their index); false for a name it does not write.
+    bool ReadPostProcessScalar(const FPostProcessSettings& S, const FString& Canonical, double& OutValue, bool& bOutOverride)
+    {
+        if (Canonical == TEXT("BloomIntensity"))            { OutValue = S.BloomIntensity;            bOutOverride = S.bOverride_BloomIntensity != 0;            return true; }
+        if (Canonical == TEXT("VignetteIntensity"))         { OutValue = S.VignetteIntensity;         bOutOverride = S.bOverride_VignetteIntensity != 0;         return true; }
+        if (Canonical == TEXT("AmbientOcclusionIntensity")) { OutValue = S.AmbientOcclusionIntensity; bOutOverride = S.bOverride_AmbientOcclusionIntensity != 0; return true; }
+        if (Canonical == TEXT("AutoExposureBias"))          { OutValue = S.AutoExposureBias;          bOutOverride = S.bOverride_AutoExposureBias != 0;          return true; }
+        if (Canonical == TEXT("AutoExposureMinBrightness")) { OutValue = S.AutoExposureMinBrightness; bOutOverride = S.bOverride_AutoExposureMinBrightness != 0; return true; }
+        if (Canonical == TEXT("AutoExposureMaxBrightness")) { OutValue = S.AutoExposureMaxBrightness; bOutOverride = S.bOverride_AutoExposureMaxBrightness != 0; return true; }
+        if (Canonical == TEXT("AutoExposureMethod"))
+        {
+            OutValue = static_cast<double>(static_cast<int32>(S.AutoExposureMethod.GetValue()));
+            bOutOverride = S.bOverride_AutoExposureMethod != 0;
+            return true;
+        }
+        if (Canonical == TEXT("DynamicGlobalIlluminationMethod"))
+        {
+            OutValue = static_cast<double>(static_cast<int32>(S.DynamicGlobalIlluminationMethod.GetValue()));
+            bOutOverride = S.bOverride_DynamicGlobalIlluminationMethod != 0;
+            return true;
+        }
+        return false;
+    }
+
     // Resolves the PostProcessVolume the post-process commands work on: the actor_name is looked up in the
     // editor world (no editor means no world, which reports as "not found") and must be a volume.
     // Returns nullptr with OutError set when either step fails.
@@ -68,7 +109,7 @@ namespace UEAgentEnvironmentImpl
     }
 }
 
-// MCP:spawn_sky_atmosphere - Spawn a new SkyAtmosphere actor in the editor world at location (no rotation) as one undoable transaction, without checking for an existing one, so each call adds another; nothing is saved (save_level). spawn_actor has no atmosphere type. Returns actor_name (the label), actor_internal_name, actor_class and has_component. Tune it with set_sky_atmosphere_properties; the rest of a sky: spawn_sky_light, spawn_volumetric_cloud, spawn_exponential_height_fog.
+// MCP:spawn_sky_atmosphere - Spawn a new SkyAtmosphere actor in the editor world at location (no rotation) as one undoable transaction, without checking for an existing one, so each call adds another; nothing is saved (save_level). spawn_actor has no atmosphere type. Returns actor_name (the label), actor_internal_name, actor_class and has_component; spawned is read back, and the call fails when the actor is not in the editor world at location with its component. Tune it with set_sky_atmosphere_properties; the rest of a sky: spawn_sky_light, spawn_volumetric_cloud, spawn_exponential_height_fog.
 //   @retired spawn_actor - type="SkyAtmosphere", location
 //   @param location - [X, Y, Z] world location in cm; defaults to the origin. Any other value (an object, another length) is an error and nothing is spawned.
 //   @returns { actor_name: string, actor_internal_name: string, actor_class: string, has_component: bool, spawned: bool }
@@ -86,14 +127,17 @@ TSharedPtr<FJsonObject> HandleSpawnSkyAtmosphere(const TSharedPtr<FJsonObject>& 
         return mcp_common::MakeErrorReply(TEXT("Failed to spawn SkyAtmosphere actor"));
 
     const bool bHasComponent = (Actor->GetComponent() != nullptr);
+    const bool bPlaced = UEAgentEnvironmentImpl::SpawnHolds(Actor, World, Location);
+    const bool bSpawned = bPlaced && bHasComponent;
 
     TSharedPtr<FJsonObject> Result = UEAgentEnvironmentImpl::SpawnedActorData(Actor);
     Result->SetBoolField(TEXT("has_component"), bHasComponent);
-    Result->SetBoolField(TEXT("spawned"), true);
-    return mcp_common::MakeOkReply(Result);
+    Result->SetBoolField(TEXT("spawned"), bSpawned);
+    return mcp_common::MakeOutcomeReply(Result, bSpawned, bSpawned ? FString() : UEAgentEnvironmentImpl::SpawnError(
+        TEXT("spawn_sky_atmosphere"), Actor, Location, bPlaced, TEXT("no SkyAtmosphereComponent")));
 }
 
-// MCP:spawn_volumetric_cloud - Spawn a new VolumetricCloud actor in the editor world at location (no rotation) as one undoable transaction, without checking for an existing one, so each call adds another; nothing is saved (save_level). spawn_actor has no cloud type. Returns actor_name (the label), actor_internal_name, actor_class and has_component. Tune it with set_volumetric_cloud_properties; the rest of a sky: spawn_sky_atmosphere, spawn_sky_light, spawn_exponential_height_fog.
+// MCP:spawn_volumetric_cloud - Spawn a new VolumetricCloud actor in the editor world at location (no rotation) as one undoable transaction, without checking for an existing one, so each call adds another; nothing is saved (save_level). spawn_actor has no cloud type. Returns actor_name (the label), actor_internal_name, actor_class and has_component; spawned is read back, and the call fails when the actor is not in the editor world at location with its component. Tune it with set_volumetric_cloud_properties; the rest of a sky: spawn_sky_atmosphere, spawn_sky_light, spawn_exponential_height_fog.
 //   @retired spawn_actor - type="VolumetricCloud", location
 //   @param location - [X, Y, Z] world location in cm; defaults to the origin. Any other value (an object, another length) is an error and nothing is spawned.
 //   @returns { actor_name: string, actor_internal_name: string, actor_class: string, has_component: bool, spawned: bool }
@@ -112,14 +156,17 @@ TSharedPtr<FJsonObject> HandleSpawnVolumetricCloud(const TSharedPtr<FJsonObject>
 
     // AVolumetricCloud has no public component getter; resolve it via the component class.
     const bool bHasComponent = (Actor->FindComponentByClass<UVolumetricCloudComponent>() != nullptr);
+    const bool bPlaced = UEAgentEnvironmentImpl::SpawnHolds(Actor, World, Location);
+    const bool bSpawned = bPlaced && bHasComponent;
 
     TSharedPtr<FJsonObject> Result = UEAgentEnvironmentImpl::SpawnedActorData(Actor);
     Result->SetBoolField(TEXT("has_component"), bHasComponent);
-    Result->SetBoolField(TEXT("spawned"), true);
-    return mcp_common::MakeOkReply(Result);
+    Result->SetBoolField(TEXT("spawned"), bSpawned);
+    return mcp_common::MakeOutcomeReply(Result, bSpawned, bSpawned ? FString() : UEAgentEnvironmentImpl::SpawnError(
+        TEXT("spawn_volumetric_cloud"), Actor, Location, bPlaced, TEXT("no VolumetricCloudComponent")));
 }
 
-// MCP:spawn_exponential_height_fog - Spawn a new ExponentialHeightFog actor in the editor world at location (no rotation) as one undoable transaction, without checking for an existing one, so each call adds another fog actor (not idempotent); nothing is saved (save_level). spawn_actor has no fog type, and this one also seeds fog_density: when given, it is written to its UExponentialHeightFogComponent with SetFogDensity and density_set turns true; either way the reply reads fog_density back from the component, so without the param it shows the class default. No editor world, or a failed spawn, is an error. actor_name is the label and actor_internal_name the object name. Tune or inspect an existing fog with set_exponential_height_fog_properties and get_exponential_height_fog_properties; other atmosphere actors: spawn_sky_atmosphere, spawn_volumetric_cloud or spawn_sky_light.
+// MCP:spawn_exponential_height_fog - Spawn a new ExponentialHeightFog actor in the editor world at location (no rotation) as one undoable transaction, without checking for an existing one, so each call adds another fog actor (not idempotent); nothing is saved (save_level). spawn_actor has no fog type, and this one also seeds fog_density: when given, it is written to its UExponentialHeightFogComponent with SetFogDensity and density_set turns true; either way the reply reads fog_density back from the component, so without the param it shows the class default. No editor world, or a failed spawn, is an error, and so is a read-back that disagrees: the actor not in the editor world at location, no fog component, or a fog_density other than the one given. actor_name is the label and actor_internal_name the object name. Tune or inspect an existing fog with set_exponential_height_fog_properties and get_exponential_height_fog_properties; other atmosphere actors: spawn_sky_atmosphere, spawn_volumetric_cloud or spawn_sky_light.
 //   @retired spawn_actor - type="ExponentialHeightFog", location, properties={"ExponentialHeightFogComponent.FogDensity":..}
 //   @param location - Optional [X, Y, Z] world location in cm (defaults to origin); any other value is an error and nothing is spawned
 //   @param fog_density - Optional fog density multiplier; if supplied, applied to the component and read back
@@ -153,20 +200,27 @@ TSharedPtr<FJsonObject> HandleSpawnExponentialHeightFog(const TSharedPtr<FJsonOb
         // Read back the value from the component to prove the effect.
         AppliedDensity = Comp->FogDensity;
     }
+    const bool bPlaced = UEAgentEnvironmentImpl::SpawnHolds(Actor, World, Location);
+    const bool bSpawned = bPlaced && Actor->GetComponent() != nullptr;
+    const bool bDensityHolds = !bHasDensity
+        || (bDensitySet && FMath::IsNearlyEqual(AppliedDensity, static_cast<double>(static_cast<float>(FogDensity)), 1.e-6));
+    const bool bOk = bSpawned && bDensityHolds;
 
     TSharedPtr<FJsonObject> Result = UEAgentEnvironmentImpl::SpawnedActorData(Actor);
     Result->SetBoolField(TEXT("density_set"), bDensitySet);
     Result->SetNumberField(TEXT("fog_density"), AppliedDensity);
-    Result->SetBoolField(TEXT("spawned"), true);
-    return mcp_common::MakeOkReply(Result);
+    Result->SetBoolField(TEXT("spawned"), bSpawned);
+    return mcp_common::MakeOutcomeReply(Result, bOk, bOk ? FString() : UEAgentEnvironmentImpl::SpawnError(
+        TEXT("spawn_exponential_height_fog"), Actor, Location, bPlaced,
+        bSpawned ? TEXT("another fog_density than the one given") : TEXT("no ExponentialHeightFogComponent")));
 }
 
-// MCP:spawn_sky_light - Spawn a new SkyLight actor in the editor world at location (no rotation) as one undoable transaction, without checking for an existing one; nothing is saved. intensity, when given, is set on its USkyLightComponent, and recapture=true calls RecaptureSky so the light refreshes its captured sky lighting now. spawn_actor(type='SkyLight') also spawns one and adds color, a name and a PIE world; pick this one for the recapture. The reply reads intensity back from the component and names the actor (actor_name is the label). Tune an existing sky light with set_sky_light_properties; spawn_sky_atmosphere adds the atmosphere.
+// MCP:spawn_sky_light - Spawn a new SkyLight actor in the editor world at location (no rotation) as one undoable transaction, without checking for an existing one; nothing is saved. intensity, when given, is set on its USkyLightComponent, and recapture=true calls RecaptureSky so the light refreshes its captured sky lighting now. spawn_actor(type='SkyLight') also spawns one and adds color, a name and a PIE world; pick this one for the recapture. The reply reads intensity back from the component and names the actor (actor_name is the label); the call fails when the actor is not in the editor world at location with its light component, or a given intensity reads back different. The recapture runs on the renderer and is not read back (verification says not_verifiable when recapture=true). Tune an existing sky light with set_sky_light_properties; spawn_sky_atmosphere adds the atmosphere.
 //   @retired spawn_actor - type="SkyLight", intensity, then call_function(object_path="<actor>.SkyLightComponent", function_name="RecaptureSky") to recapture
 //   @param location - Optional [X, Y, Z] world location (defaults to origin)
 //   @param intensity - Optional SkyLight intensity multiplier; if supplied, applied to the component
 //   @param recapture - If true, call RecaptureSky on the component (optional, default false)
-//   @returns { actor_name: string, actor_internal_name: string, actor_class: string, intensity_set: bool, intensity: number, recaptured: bool, spawned: bool }
+//   @returns { actor_name: string, actor_internal_name: string, actor_class: string, intensity_set: bool, intensity: number, recaptured: bool, spawned: bool, verification?: { status, ... }, verification_checks? }
 
 TSharedPtr<FJsonObject> HandleSpawnSkyLight(const TSharedPtr<FJsonObject>& Params)
 {
@@ -204,16 +258,30 @@ TSharedPtr<FJsonObject> HandleSpawnSkyLight(const TSharedPtr<FJsonObject>& Param
         // Read back the live intensity from the component.
         AppliedIntensity = Comp->Intensity;
     }
+    const bool bPlaced = UEAgentEnvironmentImpl::SpawnHolds(Actor, World, Location);
+    const bool bSpawned = bPlaced && Actor->GetLightComponent() != nullptr;
+    const bool bIntensityHolds = !bHasIntensity
+        || (bIntensitySet && FMath::IsNearlyEqual(AppliedIntensity, static_cast<double>(static_cast<float>(Intensity)), 1.e-6));
+    const bool bOk = bSpawned && bIntensityHolds;
 
     TSharedPtr<FJsonObject> Result = UEAgentEnvironmentImpl::SpawnedActorData(Actor);
     Result->SetBoolField(TEXT("intensity_set"), bIntensitySet);
     Result->SetNumberField(TEXT("intensity"), AppliedIntensity);
     Result->SetBoolField(TEXT("recaptured"), bRecaptured);
-    Result->SetBoolField(TEXT("spawned"), true);
-    return mcp_common::MakeOkReply(Result);
+    Result->SetBoolField(TEXT("spawned"), bSpawned);
+    if (bRecaptured)
+    {
+        // RecaptureSky only queues the capture; the renderer redoes it later, with nothing on this thread to read.
+        mcp_common::AddVerificationEvidence(Result, mcp_common::EMcpVerification::NotVerifiable,
+            TEXT("USkyLightComponent::RecaptureSky"),
+            TEXT("the recapture is queued for the renderer and its captured lighting is not read back; recaptured means it was requested"));
+    }
+    return mcp_common::MakeOutcomeReply(Result, bOk, bOk ? FString() : UEAgentEnvironmentImpl::SpawnError(
+        TEXT("spawn_sky_light"), Actor, Location, bPlaced,
+        bSpawned ? TEXT("another intensity than the one given (a setter refused it)") : TEXT("no SkyLightComponent")));
 }
 
-// MCP:spawn_post_process_volume - Spawn a new PostProcessVolume actor in the editor world at location in one undo step, unbound (affecting the whole world) by default; not saved (save_level). It builds NO brush, so unbound=false covers no space: for a bounded volume use spawn_box_volume(volume_class='PostProcessVolume'). spawn_actor has no post-process type. Returns actor_name (the label), actor_internal_name, unbound and enabled. Configure it with set_post_process_setting or set_post_process_color_grading.
+// MCP:spawn_post_process_volume - Spawn a new PostProcessVolume actor in the editor world at location in one undo step, unbound (affecting the whole world) by default; not saved (save_level). It builds NO brush, so unbound=false covers no space: for a bounded volume use spawn_box_volume(volume_class='PostProcessVolume'). spawn_actor has no post-process type. Returns actor_name (the label), actor_internal_name, unbound and enabled, read back; the call fails when the actor is not in the editor world at location or unbound reads back other than asked. Configure it with set_post_process_setting or set_post_process_color_grading.
 //   @retired spawn_box_volume - volume_class="PostProcessVolume", location, extent; then set_properties(object_path=<label>, properties={"bUnbound":true}) for an unbound one
 //   @param location - [X, Y, Z] world location in cm; defaults to the origin. Any other value (an object, another length) is an error and nothing is spawned.
 //   @param unbound - true (default) makes the volume affect the whole world; false limits it to its brush, which this spawn leaves without geometry, so it then covers no space.
@@ -239,14 +307,18 @@ TSharedPtr<FJsonObject> HandleSpawnPostProcessVolume(const TSharedPtr<FJsonObjec
     // Read back the bitfield to prove the effect.
     const bool bUnboundApplied = (Actor->bUnbound != 0);
 
+    const bool bPlaced = UEAgentEnvironmentImpl::SpawnHolds(Actor, World, Location);
+    const bool bOk = bPlaced && bUnboundApplied == bUnbound;
+
     TSharedPtr<FJsonObject> Result = UEAgentEnvironmentImpl::SpawnedActorData(Actor);
     Result->SetBoolField(TEXT("unbound"), bUnboundApplied);
     Result->SetBoolField(TEXT("enabled"), (Actor->bEnabled != 0));
-    Result->SetBoolField(TEXT("spawned"), true);
-    return mcp_common::MakeOkReply(Result);
+    Result->SetBoolField(TEXT("spawned"), bPlaced);
+    return mcp_common::MakeOutcomeReply(Result, bOk, bOk ? FString() : UEAgentEnvironmentImpl::SpawnError(
+        TEXT("spawn_post_process_volume"), Actor, Location, bPlaced, TEXT("another unbound flag than the one asked for")));
 }
 
-// MCP:set_post_process_setting - Sets a post-process setting on a PostProcessVolume (sets bOverride flag + field, reads back).          exposure (auto_exposure_bias), exposure_min, exposure_max, exposure_method         (0=Histogram,1=Basic,2=Manual), lumen_gi / dynamic_global_illumination_method         (0=None,1=Lumen,2=ScreenSpace,3=Plugin)
+// MCP:set_post_process_setting - Sets a post-process setting on a PostProcessVolume (sets bOverride flag + field, reads back; the call fails when applied is false). An out-of-range method index is clamped; applied_value is the stored value.          exposure (auto_exposure_bias), exposure_min, exposure_max, exposure_method         (0=Histogram,1=Basic,2=Manual), lumen_gi / dynamic_global_illumination_method         (0=None,1=Lumen,2=ScreenSpace,3=Plugin)
 //   @retired set_properties - object_path=<post-process volume>, properties={"Settings":{"bOverride_<Name>":true,"<Name>":value}}
 //   @param actor_name - Label/name of the target PostProcessVolume actor
 //   @param setting - One of: bloom_intensity, vignette_intensity, ambient_occlusion_intensity,
@@ -278,9 +350,9 @@ TSharedPtr<FJsonObject> HandleSetPostProcessSetting(const TSharedPtr<FJsonObject
     FPostProcessSettings& S = PPV->Settings;
 
     // Map of friendly setting names -> (set bOverride + value) then read-back.
-    // Each branch sets bOverride_<X>=1 and the corresponding field, then reports
-    // the value read back out of the struct so success is proven by readback.
-    double Applied = 0.0;
+    // Each branch sets bOverride_<X>=1 and the corresponding field and notes the value it stores (the float of the
+    // request, or the clamped enum index); the struct is read back once the volume is refreshed.
+    double Expected = 0.0;
     FString Canonical;
     bool bHandled = true;
 
@@ -288,14 +360,14 @@ TSharedPtr<FJsonObject> HandleSetPostProcessSetting(const TSharedPtr<FJsonObject
     {
         S.bOverride_BloomIntensity = 1;
         S.BloomIntensity = static_cast<float>(Value);
-        Applied = S.BloomIntensity;
+        Expected = static_cast<float>(Value);
         Canonical = TEXT("BloomIntensity");
     }
     else if (Key == TEXT("vignette_intensity") || Key == TEXT("vignette") || Key == TEXT("vignetteintensity"))
     {
         S.bOverride_VignetteIntensity = 1;
         S.VignetteIntensity = static_cast<float>(Value);
-        Applied = S.VignetteIntensity;
+        Expected = static_cast<float>(Value);
         Canonical = TEXT("VignetteIntensity");
     }
     else if (Key == TEXT("ambient_occlusion_intensity") || Key == TEXT("ao") ||
@@ -303,7 +375,7 @@ TSharedPtr<FJsonObject> HandleSetPostProcessSetting(const TSharedPtr<FJsonObject
     {
         S.bOverride_AmbientOcclusionIntensity = 1;
         S.AmbientOcclusionIntensity = static_cast<float>(Value);
-        Applied = S.AmbientOcclusionIntensity;
+        Expected = static_cast<float>(Value);
         Canonical = TEXT("AmbientOcclusionIntensity");
     }
     else if (Key == TEXT("exposure") || Key == TEXT("exposure_bias") ||
@@ -312,7 +384,7 @@ TSharedPtr<FJsonObject> HandleSetPostProcessSetting(const TSharedPtr<FJsonObject
         // Exposure compensation (EV bias).
         S.bOverride_AutoExposureBias = 1;
         S.AutoExposureBias = static_cast<float>(Value);
-        Applied = S.AutoExposureBias;
+        Expected = static_cast<float>(Value);
         Canonical = TEXT("AutoExposureBias");
     }
     else if (Key == TEXT("exposure_min") || Key == TEXT("auto_exposure_min_brightness") ||
@@ -320,7 +392,7 @@ TSharedPtr<FJsonObject> HandleSetPostProcessSetting(const TSharedPtr<FJsonObject
     {
         S.bOverride_AutoExposureMinBrightness = 1;
         S.AutoExposureMinBrightness = static_cast<float>(Value);
-        Applied = S.AutoExposureMinBrightness;
+        Expected = static_cast<float>(Value);
         Canonical = TEXT("AutoExposureMinBrightness");
     }
     else if (Key == TEXT("exposure_max") || Key == TEXT("auto_exposure_max_brightness") ||
@@ -328,7 +400,7 @@ TSharedPtr<FJsonObject> HandleSetPostProcessSetting(const TSharedPtr<FJsonObject
     {
         S.bOverride_AutoExposureMaxBrightness = 1;
         S.AutoExposureMaxBrightness = static_cast<float>(Value);
-        Applied = S.AutoExposureMaxBrightness;
+        Expected = static_cast<float>(Value);
         Canonical = TEXT("AutoExposureMaxBrightness");
     }
     else if (Key == TEXT("exposure_method") || Key == TEXT("auto_exposure_method") ||
@@ -338,7 +410,7 @@ TSharedPtr<FJsonObject> HandleSetPostProcessSetting(const TSharedPtr<FJsonObject
         const int32 Mode = FMath::Clamp(static_cast<int32>(Value), 0, (int32)AEM_MAX - 1);
         S.bOverride_AutoExposureMethod = 1;
         S.AutoExposureMethod = static_cast<EAutoExposureMethod>(Mode);
-        Applied = static_cast<double>(static_cast<int32>(S.AutoExposureMethod.GetValue()));
+        Expected = Mode;
         Canonical = TEXT("AutoExposureMethod");
     }
     else if (Key == TEXT("lumen_gi") || Key == TEXT("gi") || Key == TEXT("global_illumination") ||
@@ -348,7 +420,7 @@ TSharedPtr<FJsonObject> HandleSetPostProcessSetting(const TSharedPtr<FJsonObject
         const int32 Method = FMath::Clamp(static_cast<int32>(Value), 0, 3);
         S.bOverride_DynamicGlobalIlluminationMethod = 1;
         S.DynamicGlobalIlluminationMethod = static_cast<EDynamicGlobalIlluminationMethod::Type>(Method);
-        Applied = static_cast<double>(static_cast<int32>(S.DynamicGlobalIlluminationMethod.GetValue()));
+        Expected = Method;
         Canonical = TEXT("DynamicGlobalIlluminationMethod");
     }
     else
@@ -368,14 +440,22 @@ TSharedPtr<FJsonObject> HandleSetPostProcessSetting(const TSharedPtr<FJsonObject
     PPV->MarkComponentsRenderStateDirty();
     PPV->PostEditChange();
 
+    // Read back: the field holds the stored value and its override is on, so the volume blends it.
+    double ReadValue = 0.0;
+    bool bOverride = false;
+    const bool bApplied = UEAgentEnvironmentImpl::ReadPostProcessScalar(S, Canonical, ReadValue, bOverride)
+        && bOverride && FMath::IsNearlyEqual(ReadValue, Expected, 1.e-6);
+
     TSharedPtr<FJsonObject> Result = MakeShared<FJsonObject>();
     Result->SetStringField(TEXT("actor_name"), PPV->GetActorLabel());
     Result->SetStringField(TEXT("setting"), Setting);
     Result->SetStringField(TEXT("canonical_setting"), Canonical);
     Result->SetNumberField(TEXT("requested_value"), Value);
-    Result->SetNumberField(TEXT("applied_value"), Applied);
-    Result->SetBoolField(TEXT("applied"), true);
-    return mcp_common::MakeOkReply(Result);
+    Result->SetNumberField(TEXT("applied_value"), ReadValue);
+    Result->SetBoolField(TEXT("applied"), bApplied);
+    return mcp_common::MakeOutcomeReply(Result, bApplied, bApplied ? FString() : FString::Printf(
+        TEXT("set_post_process_setting: '%s' reads back %s=%g (override %s) after writing %g."),
+        *PPV->GetActorLabel(), *Canonical, ReadValue, bOverride ? TEXT("on") : TEXT("off"), Expected));
 }
 
 // ===========================================================================
@@ -416,7 +496,7 @@ namespace
     }
 }
 
-// MCP:set_post_process_color_grading - Set the global AND per-range (shadows/midtones/highlights) color-grading wheels plus white balance and the range pivots on a PostProcessVolume.  Each wheel is an FVector4 [R, G, B, master]; white balance and pivots are scalars — set_post_process_setting never covered these. Setting a field also turns on its bOverride flag (so it takes effect) and reads the value back. Only the supplied fields change.
+// MCP:set_post_process_color_grading - Set the global AND per-range (shadows/midtones/highlights) color-grading wheels plus white balance and the range pivots on a PostProcessVolume.  Each wheel is an FVector4 [R, G, B, master]; white balance and pivots are scalars — set_post_process_setting never covered these. Setting a field also turns on its bOverride flag (so it takes effect) and reads the value back; applied is false, and the call fails listing mismatched_fields, when a written field or its flag reads back different. Only the supplied fields change.
 //   @retired set_properties - object_path=<post-process volume>, properties={"Settings":{"bOverride_ColorSaturation":true,"ColorSaturation":{"X":1,"Y":1,"Z":1,"W":1}}}
 //   @param actor_name - Label/name of the target PostProcessVolume actor.
 //   @param saturation [array] - Optional [R, G, B, master] saturation (default master 1.0; neutral is [1,1,1,1]).
@@ -434,7 +514,7 @@ namespace
 //   @param white_tint [number] - Optional white balance tint.
 //   @param shadows_max [number] - Optional pivot: upper bound of the shadows range.
 //   @param highlights_min [number] - Optional pivot: lower bound of the highlights range.
-//   @returns { actor_name: string, settings_applied: object (wheels as arrays, white_temp/white_tint/shadows_max/highlights_min as numbers), applied_count: int, applied: bool }
+//   @returns { actor_name: string, settings_applied: object (wheels as arrays, white_temp/white_tint/shadows_max/highlights_min as numbers), applied_count: int, applied: bool, mismatched_fields?: [string] }
 TSharedPtr<FJsonObject> HandleSetPostProcessColorGrading(const TSharedPtr<FJsonObject>& Params)
 {
     FString ActorName;
@@ -456,25 +536,87 @@ TSharedPtr<FJsonObject> HandleSetPostProcessColorGrading(const TSharedPtr<FJsonO
         return Params->TryGetArrayField(Field, Arr) && ParseColorVec4(Arr, DefaultW, Out);
     };
 
+    // Each applied field with the check that re-reads it (value and bOverride flag), run once the volume is refreshed.
+    TArray<TPair<const TCHAR*, TFunction<bool()>>> Checks;
     FVector4 V;
-    if (TryGetCG(TEXT("saturation"), 1.0, V)) { S.ColorSaturation = V; S.bOverride_ColorSaturation = 1; ++AppliedCount; }
-    if (TryGetCG(TEXT("contrast"),   1.0, V)) { S.ColorContrast   = V; S.bOverride_ColorContrast   = 1; ++AppliedCount; }
-    if (TryGetCG(TEXT("gamma"),      1.0, V)) { S.ColorGamma      = V; S.bOverride_ColorGamma      = 1; ++AppliedCount; }
-    if (TryGetCG(TEXT("gain"),       1.0, V)) { S.ColorGain       = V; S.bOverride_ColorGain       = 1; ++AppliedCount; }
-    if (TryGetCG(TEXT("offset"),     0.0, V)) { S.ColorOffset     = V; S.bOverride_ColorOffset     = 1; ++AppliedCount; }
+    if (TryGetCG(TEXT("saturation"), 1.0, V))
+    {
+        S.ColorSaturation = V; S.bOverride_ColorSaturation = 1; ++AppliedCount;
+        Checks.Emplace(TEXT("saturation"), [&S, V]() { return S.bOverride_ColorSaturation && S.ColorSaturation.Equals(V, 1.e-4); });
+    }
+    if (TryGetCG(TEXT("contrast"), 1.0, V))
+    {
+        S.ColorContrast = V; S.bOverride_ColorContrast = 1; ++AppliedCount;
+        Checks.Emplace(TEXT("contrast"), [&S, V]() { return S.bOverride_ColorContrast && S.ColorContrast.Equals(V, 1.e-4); });
+    }
+    if (TryGetCG(TEXT("gamma"), 1.0, V))
+    {
+        S.ColorGamma = V; S.bOverride_ColorGamma = 1; ++AppliedCount;
+        Checks.Emplace(TEXT("gamma"), [&S, V]() { return S.bOverride_ColorGamma && S.ColorGamma.Equals(V, 1.e-4); });
+    }
+    if (TryGetCG(TEXT("gain"), 1.0, V))
+    {
+        S.ColorGain = V; S.bOverride_ColorGain = 1; ++AppliedCount;
+        Checks.Emplace(TEXT("gain"), [&S, V]() { return S.bOverride_ColorGain && S.ColorGain.Equals(V, 1.e-4); });
+    }
+    if (TryGetCG(TEXT("offset"), 0.0, V))
+    {
+        S.ColorOffset = V; S.bOverride_ColorOffset = 1; ++AppliedCount;
+        Checks.Emplace(TEXT("offset"), [&S, V]() { return S.bOverride_ColorOffset && S.ColorOffset.Equals(V, 1.e-4); });
+    }
 
-    if (TryGetCG(TEXT("saturation_shadows"),    1.0, V)) { S.ColorSaturationShadows    = V; S.bOverride_ColorSaturationShadows    = 1; ++AppliedCount; }
-    if (TryGetCG(TEXT("saturation_midtones"),   1.0, V)) { S.ColorSaturationMidtones   = V; S.bOverride_ColorSaturationMidtones   = 1; ++AppliedCount; }
-    if (TryGetCG(TEXT("saturation_highlights"), 1.0, V)) { S.ColorSaturationHighlights = V; S.bOverride_ColorSaturationHighlights = 1; ++AppliedCount; }
-    if (TryGetCG(TEXT("contrast_shadows"),      1.0, V)) { S.ColorContrastShadows      = V; S.bOverride_ColorContrastShadows      = 1; ++AppliedCount; }
-    if (TryGetCG(TEXT("contrast_midtones"),     1.0, V)) { S.ColorContrastMidtones     = V; S.bOverride_ColorContrastMidtones     = 1; ++AppliedCount; }
-    if (TryGetCG(TEXT("contrast_highlights"),   1.0, V)) { S.ColorContrastHighlights   = V; S.bOverride_ColorContrastHighlights   = 1; ++AppliedCount; }
+    if (TryGetCG(TEXT("saturation_shadows"), 1.0, V))
+    {
+        S.ColorSaturationShadows = V; S.bOverride_ColorSaturationShadows = 1; ++AppliedCount;
+        Checks.Emplace(TEXT("saturation_shadows"), [&S, V]() { return S.bOverride_ColorSaturationShadows && S.ColorSaturationShadows.Equals(V, 1.e-4); });
+    }
+    if (TryGetCG(TEXT("saturation_midtones"), 1.0, V))
+    {
+        S.ColorSaturationMidtones = V; S.bOverride_ColorSaturationMidtones = 1; ++AppliedCount;
+        Checks.Emplace(TEXT("saturation_midtones"), [&S, V]() { return S.bOverride_ColorSaturationMidtones && S.ColorSaturationMidtones.Equals(V, 1.e-4); });
+    }
+    if (TryGetCG(TEXT("saturation_highlights"), 1.0, V))
+    {
+        S.ColorSaturationHighlights = V; S.bOverride_ColorSaturationHighlights = 1; ++AppliedCount;
+        Checks.Emplace(TEXT("saturation_highlights"), [&S, V]() { return S.bOverride_ColorSaturationHighlights && S.ColorSaturationHighlights.Equals(V, 1.e-4); });
+    }
+    if (TryGetCG(TEXT("contrast_shadows"), 1.0, V))
+    {
+        S.ColorContrastShadows = V; S.bOverride_ColorContrastShadows = 1; ++AppliedCount;
+        Checks.Emplace(TEXT("contrast_shadows"), [&S, V]() { return S.bOverride_ColorContrastShadows && S.ColorContrastShadows.Equals(V, 1.e-4); });
+    }
+    if (TryGetCG(TEXT("contrast_midtones"), 1.0, V))
+    {
+        S.ColorContrastMidtones = V; S.bOverride_ColorContrastMidtones = 1; ++AppliedCount;
+        Checks.Emplace(TEXT("contrast_midtones"), [&S, V]() { return S.bOverride_ColorContrastMidtones && S.ColorContrastMidtones.Equals(V, 1.e-4); });
+    }
+    if (TryGetCG(TEXT("contrast_highlights"), 1.0, V))
+    {
+        S.ColorContrastHighlights = V; S.bOverride_ColorContrastHighlights = 1; ++AppliedCount;
+        Checks.Emplace(TEXT("contrast_highlights"), [&S, V]() { return S.bOverride_ColorContrastHighlights && S.ColorContrastHighlights.Equals(V, 1.e-4); });
+    }
 
     double Scalar = 0.0;
-    if (Params->TryGetNumberField(TEXT("white_temp"),     Scalar)) { S.WhiteTemp                   = Scalar; S.bOverride_WhiteTemp                   = 1; ++AppliedCount; }
-    if (Params->TryGetNumberField(TEXT("white_tint"),     Scalar)) { S.WhiteTint                   = Scalar; S.bOverride_WhiteTint                   = 1; ++AppliedCount; }
-    if (Params->TryGetNumberField(TEXT("shadows_max"),    Scalar)) { S.ColorCorrectionShadowsMax   = Scalar; S.bOverride_ColorCorrectionShadowsMax   = 1; ++AppliedCount; }
-    if (Params->TryGetNumberField(TEXT("highlights_min"), Scalar)) { S.ColorCorrectionHighlightsMin = Scalar; S.bOverride_ColorCorrectionHighlightsMin = 1; ++AppliedCount; }
+    if (Params->TryGetNumberField(TEXT("white_temp"), Scalar))
+    {
+        S.WhiteTemp = Scalar; S.bOverride_WhiteTemp = 1; ++AppliedCount;
+        Checks.Emplace(TEXT("white_temp"), [&S, Wanted = static_cast<float>(Scalar)]() { return S.bOverride_WhiteTemp && FMath::IsNearlyEqual(S.WhiteTemp, Wanted, 1.e-4f); });
+    }
+    if (Params->TryGetNumberField(TEXT("white_tint"), Scalar))
+    {
+        S.WhiteTint = Scalar; S.bOverride_WhiteTint = 1; ++AppliedCount;
+        Checks.Emplace(TEXT("white_tint"), [&S, Wanted = static_cast<float>(Scalar)]() { return S.bOverride_WhiteTint && FMath::IsNearlyEqual(S.WhiteTint, Wanted, 1.e-4f); });
+    }
+    if (Params->TryGetNumberField(TEXT("shadows_max"), Scalar))
+    {
+        S.ColorCorrectionShadowsMax = Scalar; S.bOverride_ColorCorrectionShadowsMax = 1; ++AppliedCount;
+        Checks.Emplace(TEXT("shadows_max"), [&S, Wanted = static_cast<float>(Scalar)]() { return S.bOverride_ColorCorrectionShadowsMax && FMath::IsNearlyEqual(S.ColorCorrectionShadowsMax, Wanted, 1.e-4f); });
+    }
+    if (Params->TryGetNumberField(TEXT("highlights_min"), Scalar))
+    {
+        S.ColorCorrectionHighlightsMin = Scalar; S.bOverride_ColorCorrectionHighlightsMin = 1; ++AppliedCount;
+        Checks.Emplace(TEXT("highlights_min"), [&S, Wanted = static_cast<float>(Scalar)]() { return S.bOverride_ColorCorrectionHighlightsMin && FMath::IsNearlyEqual(S.ColorCorrectionHighlightsMin, Wanted, 1.e-4f); });
+    }
 
     if (AppliedCount == 0)
         return mcp_common::MakeErrorReply(
@@ -482,6 +624,16 @@ TSharedPtr<FJsonObject> HandleSetPostProcessColorGrading(const TSharedPtr<FJsonO
 
     PPV->MarkComponentsRenderStateDirty();
     PPV->PostEditChange();
+
+    TArray<FString> Mismatched;
+    for (const TPair<const TCHAR*, TFunction<bool()>>& Check : Checks)
+    {
+        if (!Check.Value())
+        {
+            Mismatched.Add(Check.Key);
+        }
+    }
+    const bool bOk = Mismatched.Num() == 0;
 
     // Verified read-back of the current values.
     TSharedPtr<FJsonObject> Applied = MakeShared<FJsonObject>();
@@ -505,8 +657,14 @@ TSharedPtr<FJsonObject> HandleSetPostProcessColorGrading(const TSharedPtr<FJsonO
     Result->SetStringField(TEXT("actor_name"), PPV->GetActorLabel());
     Result->SetObjectField(TEXT("settings_applied"), Applied);
     Result->SetNumberField(TEXT("applied_count"), AppliedCount);
-    Result->SetBoolField(TEXT("applied"), true);
-    return mcp_common::MakeOkReply(Result);
+    Result->SetBoolField(TEXT("applied"), bOk);
+    if (!bOk)
+    {
+        Result->SetArrayField(TEXT("mismatched_fields"), mcp_common::StringsToJson(Mismatched));
+    }
+    return mcp_common::MakeOutcomeReply(Result, bOk, bOk ? FString() : FString::Printf(
+        TEXT("set_post_process_color_grading: '%s' reads back other values (or no override) than the ones written for: %s."),
+        *PPV->GetActorLabel(), *FString::Join(Mismatched, TEXT(", "))));
 }
 
 // MCP:get_post_process_settings - Read a PostProcessVolume without changing it: the actor-level enabled / unbounded / priority, its color grading and the scalar settings set_properties manages, each with its override flag, plus film grain, motion blur, the auto-exposure method and the color grading LUT.  Every graded or scalar value comes with `overridden` (its bOverride_* flag) so you can see what is actually active.
@@ -753,6 +911,25 @@ namespace
         return nullptr;
     }
 
+    // Whether a float field reads back as the value written, to a tolerance relative to its size: a setter that
+    // clamps or ignores the value fails the comparison.
+    bool PropertyHandlers_FloatHolds(double Stored, double Wanted)
+    {
+        return FMath::IsNearlyEqual(Stored, Wanted, 1.e-4 * FMath::Max(1.0, FMath::Abs(Wanted)));
+    }
+
+    // Whether a linear color field reads back as the value written: an FLinearColor to a small tolerance, and a field
+    // the engine stores as an sRGB FColor (SetLightColor) against the request quantized the way the setter stores it.
+    bool PropertyHandlers_ColorHolds(const FLinearColor& Stored, const FLinearColor& Wanted)
+    {
+        return Stored.Equals(Wanted, 1.e-4f);
+    }
+
+    bool PropertyHandlers_ColorHolds(const FColor& Stored, const FLinearColor& Wanted)
+    {
+        return Stored == Wanted.ToFColor(/*bSRGB=*/true);
+    }
+
     // The refusal of a set call on Component when it is registered with Static mobility, and null for any other: the
     // engine setters change nothing on such a component (USceneComponent::AreDynamicDataChangesAllowed, protected,
     // outside a construction script), so a write would count fields that never reach it. Kind and ActorName name the
@@ -797,7 +974,7 @@ namespace
     }
 }
 
-// MCP:set_sky_atmosphere_properties - Set atmosphere fields (Rayleigh/Mie scattering, anisotropy, ground albedo, radius, height, multi-scattering, aerial perspective, height fog) of a SkyAtmosphere actor found by label or name, through the component's setters, which refresh its render state; set_properties writes any other field. Only supplied fields change, in one undo step; all are read back. Colors are linear [R,G,B(,A)], ground_albedo [R,G,B(,A)] whole 0-255 bytes. A malformed field, or a component of Static mobility (its setters change nothing; make it Movable first), is an error and nothing changes. Not saved.
+// MCP:set_sky_atmosphere_properties - Set atmosphere fields (Rayleigh/Mie scattering, anisotropy, ground albedo, radius, height, multi-scattering, aerial perspective, height fog) of a SkyAtmosphere actor found by label or name, through the component's setters, which refresh its render state; set_properties writes any other field. Only supplied fields change, in one undo step; all are read back. Colors are linear [R,G,B(,A)], ground_albedo [R,G,B(,A)] whole 0-255 bytes. A malformed field, or a component of Static mobility (its setters change nothing; make it Movable first), is an error and nothing changes. Not saved. A supplied field that does not read back as written (a setter clamped or ignored it) fails the call and is listed in mismatched_fields; the other writes stay.
 //   @retired set_properties - object_path="<actor>.SkyAtmosphereComponent", properties with the engine names (BottomRadius, RayleighScatteringScale, GroundAlbedo as {"R","G","B","A"} bytes...)
 //   @param actor_name - Label/name of the target SkyAtmosphere actor.
 //   @param rayleigh_scattering [array] - Optional [R,G,B(,A)] Rayleigh scattering color.
@@ -811,7 +988,7 @@ namespace
 //   @param multi_scattering_factor [number] - Optional multi-scattering factor (0..2).
 //   @param aerial_perspective_view_distance_scale [number] - Optional aerial perspective view distance scale.
 //   @param height_fog_contribution [number] - Optional height fog contribution (0..1).
-//   @returns { actor_name: string, properties: object, applied_count: int, applied: bool }
+//   @returns { actor_name: string, properties: object, applied_count: int, applied: bool, mismatched_fields?: [string] }
 TSharedPtr<FJsonObject> HandleSetSkyAtmosphereProperties(const TSharedPtr<FJsonObject>& Params)
 {
     FString ActorName;
@@ -908,12 +1085,66 @@ TSharedPtr<FJsonObject> HandleSetSkyAtmosphereProperties(const TSharedPtr<FJsonO
         Component->SetHeightFogContribution(*HeightFogContribution);
     }
 
+    // Every supplied field is read back from the component: one a setter clamped or ignored is listed.
+    TArray<FString> Mismatched;
+    if (RayleighScattering && !(PropertyHandlers_ColorHolds(Component->RayleighScattering, *RayleighScattering)))
+    {
+        Mismatched.Add(TEXT("rayleigh_scattering"));
+    }
+    if (RayleighScatteringScale && !(PropertyHandlers_FloatHolds(Component->RayleighScatteringScale, *RayleighScatteringScale)))
+    {
+        Mismatched.Add(TEXT("rayleigh_scattering_scale"));
+    }
+    if (MieScattering && !(PropertyHandlers_ColorHolds(Component->MieScattering, *MieScattering)))
+    {
+        Mismatched.Add(TEXT("mie_scattering"));
+    }
+    if (MieScatteringScale && !(PropertyHandlers_FloatHolds(Component->MieScatteringScale, *MieScatteringScale)))
+    {
+        Mismatched.Add(TEXT("mie_scattering_scale"));
+    }
+    if (MieAnisotropy && !(PropertyHandlers_FloatHolds(Component->MieAnisotropy, *MieAnisotropy)))
+    {
+        Mismatched.Add(TEXT("mie_anisotropy"));
+    }
+    if (GroundAlbedo && !(Component->GroundAlbedo == *GroundAlbedo))
+    {
+        Mismatched.Add(TEXT("ground_albedo"));
+    }
+    if (BottomRadius && !(PropertyHandlers_FloatHolds(Component->BottomRadius, *BottomRadius)))
+    {
+        Mismatched.Add(TEXT("bottom_radius"));
+    }
+    if (AtmosphereHeight && !(PropertyHandlers_FloatHolds(Component->AtmosphereHeight, *AtmosphereHeight)))
+    {
+        Mismatched.Add(TEXT("atmosphere_height"));
+    }
+    if (MultiScatteringFactor && !(PropertyHandlers_FloatHolds(Component->MultiScatteringFactor, *MultiScatteringFactor)))
+    {
+        Mismatched.Add(TEXT("multi_scattering_factor"));
+    }
+    if (AerialPerspectiveViewDistanceScale && !(PropertyHandlers_FloatHolds(Component->AerialPespectiveViewDistanceScale, *AerialPerspectiveViewDistanceScale)))
+    {
+        Mismatched.Add(TEXT("aerial_perspective_view_distance_scale"));
+    }
+    if (HeightFogContribution && !(PropertyHandlers_FloatHolds(Component->HeightFogContribution, *HeightFogContribution)))
+    {
+        Mismatched.Add(TEXT("height_fog_contribution"));
+    }
+    const bool bApplied = Mismatched.Num() == 0;
+
     TSharedPtr<FJsonObject> Result = MakeShared<FJsonObject>();
     Result->SetStringField(TEXT("actor_name"), ActorName);
     Result->SetObjectField(TEXT("properties"), PropertyHandlers_SkyAtmosphereJson(Component));
     Result->SetNumberField(TEXT("applied_count"), AppliedCount);
-    Result->SetBoolField(TEXT("applied"), true);
-    return mcp_common::MakeOkReply(Result);
+    Result->SetBoolField(TEXT("applied"), bApplied);
+    if (!bApplied)
+    {
+        Result->SetArrayField(TEXT("mismatched_fields"), mcp_common::StringsToJson(Mismatched));
+    }
+    return mcp_common::MakeOutcomeReply(Result, bApplied, bApplied ? FString() : FString::Printf(
+        TEXT("set_sky_atmosphere_properties: '%s' reads back other values than the ones written for: %s; properties holds what it reads."),
+        *ActorName, *FString::Join(Mismatched, TEXT(", "))));
 }
 
 // MCP:get_sky_atmosphere_properties - Read the atmosphere settings of a SkyAtmosphere actor's component, found by label or name in the editor world, under the snake_case names set_sky_atmosphere_properties takes (Rayleigh/Mie scattering, ground albedo, planet radius, height). A curated view; get_properties (internal names only) reads any other UPROPERTY on the component.
@@ -972,7 +1203,7 @@ namespace
     }
 }
 
-// MCP:set_exponential_height_fog_properties - Set an ExponentialHeightFog actor's fog component, actor found by label or name in the editor world: density, falloff, inscattering, distances, max opacity, volumetric fog, second fog layer, directional inscattering. Over set_properties it needs no component path and goes through the component's own setters; other fog properties: set_properties. Supplied fields only, one undo step, not saved (save_level); applied_count counts them and every property is read back. Colors are [R,G,B(,A)] floats, volumetric_fog_albedo [R,G,B(,A)] whole 0-255 bytes. Every field is checked before any write: a color that is not 3 or 4 numbers, a byte color with a fraction or a value past 255, a number given as a string or a non-boolean volumetric_fog is an error and nothing changes.
+// MCP:set_exponential_height_fog_properties - Set an ExponentialHeightFog actor's fog component, actor found by label or name in the editor world: density, falloff, inscattering, distances, max opacity, volumetric fog, second fog layer, directional inscattering. Over set_properties it needs no component path and goes through the component's own setters; other fog properties: set_properties. Supplied fields only, one undo step, not saved (save_level); applied_count counts them and every property is read back. Colors are [R,G,B(,A)] floats, volumetric_fog_albedo [R,G,B(,A)] whole 0-255 bytes. Every field is checked before any write: a color that is not 3 or 4 numbers, a byte color with a fraction or a value past 255, a number given as a string or a non-boolean volumetric_fog is an error and nothing changes. A supplied field that does not read back as written (a setter clamped or ignored it) fails the call and is listed in mismatched_fields; the other writes stay.
 //   @retired set_properties - object_path="<actor>.ExponentialHeightFogComponent", properties={"FogDensity":..,"FogHeightFalloff":..,"FogInscatteringLuminance":{"R","G","B","A"},"SecondFogData":{"FogDensity":..}}
 //   @param actor_name - Label/name of the target ExponentialHeightFog actor.
 //   @param fog_density [number] - Optional global fog density.
@@ -993,7 +1224,7 @@ namespace
 //   @param directional_inscattering_exponent [number] - Optional directional inscattering exponent (sun glow tightness).
 //   @param directional_inscattering_start_distance [number] - Optional directional inscattering start distance.
 //   @param directional_inscattering_color [array] - Optional [R,G,B(,A)] directional inscattering color (luminance).
-//   @returns { actor_name: string, properties: object, applied_count: int, applied: bool }
+//   @returns { actor_name: string, properties: object, applied_count: int, applied: bool, mismatched_fields?: [string] }
 TSharedPtr<FJsonObject> HandleSetExponentialHeightFogProperties(const TSharedPtr<FJsonObject>& Params)
 {
     FString ActorName;
@@ -1131,12 +1362,94 @@ TSharedPtr<FJsonObject> HandleSetExponentialHeightFogProperties(const TSharedPtr
         Component->SetDirectionalInscatteringColor(*DirectionalInscatteringColor);
     }
 
+    // Every supplied field is read back from the component: one a setter clamped or ignored is listed.
+    TArray<FString> Mismatched;
+    if (FogDensity && !(PropertyHandlers_FloatHolds(Component->FogDensity, *FogDensity)))
+    {
+        Mismatched.Add(TEXT("fog_density"));
+    }
+    if (FogHeightFalloff && !(PropertyHandlers_FloatHolds(Component->FogHeightFalloff, *FogHeightFalloff)))
+    {
+        Mismatched.Add(TEXT("fog_height_falloff"));
+    }
+    if (FogInscatteringColor && !(PropertyHandlers_ColorHolds(Component->FogInscatteringLuminance, *FogInscatteringColor)))
+    {
+        Mismatched.Add(TEXT("fog_inscattering_color"));
+    }
+    if (FogMaxOpacity && !(PropertyHandlers_FloatHolds(Component->FogMaxOpacity, *FogMaxOpacity)))
+    {
+        Mismatched.Add(TEXT("fog_max_opacity"));
+    }
+    if (StartDistance && !(PropertyHandlers_FloatHolds(Component->StartDistance, *StartDistance)))
+    {
+        Mismatched.Add(TEXT("start_distance"));
+    }
+    if (EndDistance && !(PropertyHandlers_FloatHolds(Component->EndDistance, *EndDistance)))
+    {
+        Mismatched.Add(TEXT("end_distance"));
+    }
+    if (FogCutoffDistance && !(PropertyHandlers_FloatHolds(Component->FogCutoffDistance, *FogCutoffDistance)))
+    {
+        Mismatched.Add(TEXT("fog_cutoff_distance"));
+    }
+    if (VolumetricFog && !((Component->bEnableVolumetricFog != 0) == *VolumetricFog))
+    {
+        Mismatched.Add(TEXT("volumetric_fog"));
+    }
+    if (VolumetricFogScatteringDistribution && !(PropertyHandlers_FloatHolds(Component->VolumetricFogScatteringDistribution, *VolumetricFogScatteringDistribution)))
+    {
+        Mismatched.Add(TEXT("volumetric_fog_scattering_distribution"));
+    }
+    if (VolumetricFogAlbedo && !(Component->VolumetricFogAlbedo == *VolumetricFogAlbedo))
+    {
+        Mismatched.Add(TEXT("volumetric_fog_albedo"));
+    }
+    if (VolumetricFogEmissive && !(PropertyHandlers_ColorHolds(Component->VolumetricFogEmissive, *VolumetricFogEmissive)))
+    {
+        Mismatched.Add(TEXT("volumetric_fog_emissive"));
+    }
+    if (VolumetricFogExtinctionScale && !(PropertyHandlers_FloatHolds(Component->VolumetricFogExtinctionScale, *VolumetricFogExtinctionScale)))
+    {
+        Mismatched.Add(TEXT("volumetric_fog_extinction_scale"));
+    }
+    if (SecondFogDensity && !(PropertyHandlers_FloatHolds(Component->SecondFogData.FogDensity, *SecondFogDensity)))
+    {
+        Mismatched.Add(TEXT("second_fog_density"));
+    }
+    if (SecondFogHeightFalloff && !(PropertyHandlers_FloatHolds(Component->SecondFogData.FogHeightFalloff, *SecondFogHeightFalloff)))
+    {
+        Mismatched.Add(TEXT("second_fog_height_falloff"));
+    }
+    if (SecondFogHeightOffset && !(PropertyHandlers_FloatHolds(Component->SecondFogData.FogHeightOffset, *SecondFogHeightOffset)))
+    {
+        Mismatched.Add(TEXT("second_fog_height_offset"));
+    }
+    if (DirectionalInscatteringExponent && !(PropertyHandlers_FloatHolds(Component->DirectionalInscatteringExponent, *DirectionalInscatteringExponent)))
+    {
+        Mismatched.Add(TEXT("directional_inscattering_exponent"));
+    }
+    if (DirectionalInscatteringStartDistance && !(PropertyHandlers_FloatHolds(Component->DirectionalInscatteringStartDistance, *DirectionalInscatteringStartDistance)))
+    {
+        Mismatched.Add(TEXT("directional_inscattering_start_distance"));
+    }
+    if (DirectionalInscatteringColor && !(PropertyHandlers_ColorHolds(Component->DirectionalInscatteringLuminance, *DirectionalInscatteringColor)))
+    {
+        Mismatched.Add(TEXT("directional_inscattering_color"));
+    }
+    const bool bApplied = Mismatched.Num() == 0;
+
     TSharedPtr<FJsonObject> Result = MakeShared<FJsonObject>();
     Result->SetStringField(TEXT("actor_name"), ActorName);
     Result->SetObjectField(TEXT("properties"), PropertyHandlers_ExponentialHeightFogJson(Component));
     Result->SetNumberField(TEXT("applied_count"), AppliedCount);
-    Result->SetBoolField(TEXT("applied"), true);
-    return mcp_common::MakeOkReply(Result);
+    Result->SetBoolField(TEXT("applied"), bApplied);
+    if (!bApplied)
+    {
+        Result->SetArrayField(TEXT("mismatched_fields"), mcp_common::StringsToJson(Mismatched));
+    }
+    return mcp_common::MakeOutcomeReply(Result, bApplied, bApplied ? FString() : FString::Printf(
+        TEXT("set_exponential_height_fog_properties: '%s' reads back other values than the ones written for: %s; properties holds what it reads."),
+        *ActorName, *FString::Join(Mismatched, TEXT(", "))));
 }
 
 // MCP:get_exponential_height_fog_properties - Read the fog of an ExponentialHeightFog actor's component, found by label or name in the editor world, under the snake_case names set_exponential_height_fog_properties takes (density, falloff, inscattering, distances, volumetric fog, second layer). A curated view; get_properties (internal names only) reads any other UPROPERTY on the component.
@@ -1189,7 +1502,7 @@ namespace
     }
 }
 
-// MCP:set_volumetric_cloud_properties - Set layer and planet geometry, ground albedo, tracing distances and sample counts of a VolumetricCloud actor found by label or name, through the component's setters, which refresh its render state; set_properties writes any other field. Only supplied fields change, in one undo step (applied_count counts them), and the reply reads every property back. ground_albedo is [R,G,B(,A)] in whole 0-255 bytes. A malformed field, or a component of Static mobility (its setters change nothing; make it Movable first), is an error and nothing changes. Not saved.
+// MCP:set_volumetric_cloud_properties - Set layer and planet geometry, ground albedo, tracing distances and sample counts of a VolumetricCloud actor found by label or name, through the component's setters, which refresh its render state; set_properties writes any other field. Only supplied fields change, in one undo step (applied_count counts them), and the reply reads every property back. ground_albedo is [R,G,B(,A)] in whole 0-255 bytes. A malformed field, or a component of Static mobility (its setters change nothing; make it Movable first), is an error and nothing changes. Not saved. A supplied field that does not read back as written (a setter clamped or ignored it) fails the call and is listed in mismatched_fields; the other writes stay.
 //   @retired set_properties - object_path="<actor>.VolumetricCloudComponent", properties with the engine names (LayerBottomAltitude, LayerHeight...)
 //   @param actor_name - Label/name of the target VolumetricCloud actor.
 //   @param layer_bottom_altitude [number] - Optional layer bottom altitude (km).
@@ -1204,7 +1517,7 @@ namespace
 //   @param shadow_tracing_distance [number] - Optional shadow tracing distance (km).
 //   @param stop_tracing_transmittance_threshold [number] - Optional stop-tracing transmittance threshold.
 //   @param use_per_sample_atmospheric_light_transmittance [bool] - Optional per-sample atmospheric light transmittance.
-//   @returns { actor_name: string, properties: object, applied_count: int, applied: bool }
+//   @returns { actor_name: string, properties: object, applied_count: int, applied: bool, mismatched_fields?: [string] }
 TSharedPtr<FJsonObject> HandleSetVolumetricCloudProperties(const TSharedPtr<FJsonObject>& Params)
 {
     FString ActorName;
@@ -1308,12 +1621,70 @@ TSharedPtr<FJsonObject> HandleSetVolumetricCloudProperties(const TSharedPtr<FJso
         Component->SetbUsePerSampleAtmosphericLightTransmittance(*UsePerSampleAtmosphericLightTransmittance);
     }
 
+    // Every supplied field is read back from the component: one a setter clamped or ignored is listed.
+    TArray<FString> Mismatched;
+    if (LayerBottomAltitude && !(PropertyHandlers_FloatHolds(Component->LayerBottomAltitude, *LayerBottomAltitude)))
+    {
+        Mismatched.Add(TEXT("layer_bottom_altitude"));
+    }
+    if (LayerHeight && !(PropertyHandlers_FloatHolds(Component->LayerHeight, *LayerHeight)))
+    {
+        Mismatched.Add(TEXT("layer_height"));
+    }
+    if (PlanetRadius && !(PropertyHandlers_FloatHolds(Component->PlanetRadius, *PlanetRadius)))
+    {
+        Mismatched.Add(TEXT("planet_radius"));
+    }
+    if (GroundAlbedo && !(Component->GroundAlbedo == *GroundAlbedo))
+    {
+        Mismatched.Add(TEXT("ground_albedo"));
+    }
+    if (TracingStartMaxDistance && !(PropertyHandlers_FloatHolds(Component->TracingStartMaxDistance, *TracingStartMaxDistance)))
+    {
+        Mismatched.Add(TEXT("tracing_start_max_distance"));
+    }
+    if (TracingMaxDistance && !(PropertyHandlers_FloatHolds(Component->TracingMaxDistance, *TracingMaxDistance)))
+    {
+        Mismatched.Add(TEXT("tracing_max_distance"));
+    }
+    if (SkyLightCloudBottomOcclusion && !(PropertyHandlers_FloatHolds(Component->SkyLightCloudBottomOcclusion, *SkyLightCloudBottomOcclusion)))
+    {
+        Mismatched.Add(TEXT("sky_light_cloud_bottom_occlusion"));
+    }
+    if (ViewSampleCountScale && !(PropertyHandlers_FloatHolds(Component->ViewSampleCountScale, *ViewSampleCountScale)))
+    {
+        Mismatched.Add(TEXT("view_sample_count_scale"));
+    }
+    if (ShadowViewSampleCountScale && !(PropertyHandlers_FloatHolds(Component->ShadowViewSampleCountScale, *ShadowViewSampleCountScale)))
+    {
+        Mismatched.Add(TEXT("shadow_view_sample_count_scale"));
+    }
+    if (ShadowTracingDistance && !(PropertyHandlers_FloatHolds(Component->ShadowTracingDistance, *ShadowTracingDistance)))
+    {
+        Mismatched.Add(TEXT("shadow_tracing_distance"));
+    }
+    if (StopTracingTransmittanceThreshold && !(PropertyHandlers_FloatHolds(Component->StopTracingTransmittanceThreshold, *StopTracingTransmittanceThreshold)))
+    {
+        Mismatched.Add(TEXT("stop_tracing_transmittance_threshold"));
+    }
+    if (UsePerSampleAtmosphericLightTransmittance && !((Component->bUsePerSampleAtmosphericLightTransmittance != 0) == *UsePerSampleAtmosphericLightTransmittance))
+    {
+        Mismatched.Add(TEXT("use_per_sample_atmospheric_light_transmittance"));
+    }
+    const bool bApplied = Mismatched.Num() == 0;
+
     TSharedPtr<FJsonObject> Result = MakeShared<FJsonObject>();
     Result->SetStringField(TEXT("actor_name"), ActorName);
     Result->SetObjectField(TEXT("properties"), PropertyHandlers_VolumetricCloudJson(Component));
     Result->SetNumberField(TEXT("applied_count"), AppliedCount);
-    Result->SetBoolField(TEXT("applied"), true);
-    return mcp_common::MakeOkReply(Result);
+    Result->SetBoolField(TEXT("applied"), bApplied);
+    if (!bApplied)
+    {
+        Result->SetArrayField(TEXT("mismatched_fields"), mcp_common::StringsToJson(Mismatched));
+    }
+    return mcp_common::MakeOutcomeReply(Result, bApplied, bApplied ? FString() : FString::Printf(
+        TEXT("set_volumetric_cloud_properties: '%s' reads back other values than the ones written for: %s; properties holds what it reads."),
+        *ActorName, *FString::Join(Mismatched, TEXT(", "))));
 }
 
 // MCP:get_volumetric_cloud_properties - Read the layer and tracing settings of a VolumetricCloud actor's component, found by label or name in the editor world, under the snake_case names set_volumetric_cloud_properties takes. A curated view; get_properties (internal names only) reads any other UPROPERTY on the component.
@@ -1362,7 +1733,7 @@ namespace
     }
 }
 
-// MCP:set_sky_light_properties - Set intensity, light color, indirect and volumetric intensity, lower-hemisphere color and occlusion of a SkyLight actor found by label or name, through the component's setters, which update its rendering state; set_properties writes any other field. Only supplied fields change, in one undo step, and all are read back. light_color and lower_hemisphere_color are linear [R,G,B(,A)]; occlusion_tint is [R,G,B(,A)] in whole 0-255 bytes. A Static SkyLight is refused, since its setters change nothing (make it Stationary or Movable first), and so is a malformed field; nothing changes then. Not saved.
+// MCP:set_sky_light_properties - Set intensity, light color, indirect and volumetric intensity, lower-hemisphere color and occlusion of a SkyLight actor found by label or name, through the component's setters, which update its rendering state; set_properties writes any other field. Only supplied fields change, in one undo step, and all are read back. light_color and lower_hemisphere_color are linear [R,G,B(,A)]; occlusion_tint is [R,G,B(,A)] in whole 0-255 bytes. A Static SkyLight is refused, since its setters change nothing (make it Stationary or Movable first), and so is a malformed field; nothing changes then. Not saved. A supplied field that does not read back as written (a setter clamped or ignored it) fails the call and is listed in mismatched_fields; the other writes stay.
 //   @retired set_properties - object_path="<actor>.SkyLightComponent", properties={"Intensity":..,"Contrast":..,"LightColor":{"R","G","B","A"}}; recapture with call_function(function_name="RecaptureSky")
 //   @param actor_name - Label/name of the target SkyLight actor.
 //   @param intensity [number] - Optional sky light intensity.
@@ -1374,7 +1745,7 @@ namespace
 //   @param occlusion_contrast [number] - Optional AO contrast (0..1).
 //   @param occlusion_exponent [number] - Optional AO exponent.
 //   @param min_occlusion [number] - Optional minimum occlusion (0..1).
-//   @returns { actor_name: string, properties: object, applied_count: int, applied: bool }
+//   @returns { actor_name: string, properties: object, applied_count: int, applied: bool, mismatched_fields?: [string] }
 TSharedPtr<FJsonObject> HandleSetSkyLightProperties(const TSharedPtr<FJsonObject>& Params)
 {
     FString ActorName;
@@ -1458,12 +1829,58 @@ TSharedPtr<FJsonObject> HandleSetSkyLightProperties(const TSharedPtr<FJsonObject
         Component->SetMinOcclusion(*MinOcclusion);
     }
 
+    // Every supplied field is read back from the component: one a setter clamped or ignored is listed.
+    TArray<FString> Mismatched;
+    if (Intensity && !(PropertyHandlers_FloatHolds(Component->Intensity, *Intensity)))
+    {
+        Mismatched.Add(TEXT("intensity"));
+    }
+    if (LightColor && !(PropertyHandlers_ColorHolds(Component->LightColor, *LightColor)))
+    {
+        Mismatched.Add(TEXT("light_color"));
+    }
+    if (IndirectLightingIntensity && !(PropertyHandlers_FloatHolds(Component->IndirectLightingIntensity, *IndirectLightingIntensity)))
+    {
+        Mismatched.Add(TEXT("indirect_lighting_intensity"));
+    }
+    if (VolumetricScatteringIntensity && !(PropertyHandlers_FloatHolds(Component->VolumetricScatteringIntensity, *VolumetricScatteringIntensity)))
+    {
+        Mismatched.Add(TEXT("volumetric_scattering_intensity"));
+    }
+    if (LowerHemisphereColor && !(PropertyHandlers_ColorHolds(Component->LowerHemisphereColor, *LowerHemisphereColor)))
+    {
+        Mismatched.Add(TEXT("lower_hemisphere_color"));
+    }
+    if (OcclusionTint && !(Component->OcclusionTint == *OcclusionTint))
+    {
+        Mismatched.Add(TEXT("occlusion_tint"));
+    }
+    if (OcclusionContrast && !(PropertyHandlers_FloatHolds(Component->Contrast, *OcclusionContrast)))
+    {
+        Mismatched.Add(TEXT("occlusion_contrast"));
+    }
+    if (OcclusionExponent && !(PropertyHandlers_FloatHolds(Component->OcclusionExponent, *OcclusionExponent)))
+    {
+        Mismatched.Add(TEXT("occlusion_exponent"));
+    }
+    if (MinOcclusion && !(PropertyHandlers_FloatHolds(Component->MinOcclusion, *MinOcclusion)))
+    {
+        Mismatched.Add(TEXT("min_occlusion"));
+    }
+    const bool bApplied = Mismatched.Num() == 0;
+
     TSharedPtr<FJsonObject> Result = MakeShared<FJsonObject>();
     Result->SetStringField(TEXT("actor_name"), ActorName);
     Result->SetObjectField(TEXT("properties"), PropertyHandlers_SkyLightJson(Component));
     Result->SetNumberField(TEXT("applied_count"), AppliedCount);
-    Result->SetBoolField(TEXT("applied"), true);
-    return mcp_common::MakeOkReply(Result);
+    Result->SetBoolField(TEXT("applied"), bApplied);
+    if (!bApplied)
+    {
+        Result->SetArrayField(TEXT("mismatched_fields"), mcp_common::StringsToJson(Mismatched));
+    }
+    return mcp_common::MakeOutcomeReply(Result, bApplied, bApplied ? FString() : FString::Printf(
+        TEXT("set_sky_light_properties: '%s' reads back other values than the ones written for: %s; properties holds what it reads."),
+        *ActorName, *FString::Join(Mismatched, TEXT(", "))));
 }
 
 // MCP:get_sky_light_properties - Read the intensity, color and occlusion settings of a SkyLight actor's component, found by label or name in the editor world, under the snake_case names set_sky_light_properties takes. A curated view; get_properties (internal names only) reads any other UPROPERTY on it.

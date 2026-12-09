@@ -4,6 +4,40 @@ Notable changes to UEAgent, newest first. Versions follow [Semantic Versioning](
 
 ## Unreleased
 
+No mutating tool answers a constant `success: true` any more: the remaining 194 on the outcome-honesty baseline now
+take it from a re-read, an engine return value or a counter, or declare what they cannot observe. The baseline is 0.
+
+### Changed
+
+- **The last hardcoded successes read back what they changed.** GAS authoring and gameplay tags, gameplay runtime
+  (abilities, attributes, Mass, Smart Objects, AI, game mode), decals, reflection and scene captures, lights,
+  sky/fog/cloud/post-process, cameras and widgets, physics, PCG, runtime virtual textures, replication, HLOD,
+  Geometry Script and procedural meshes, navigation and EQS, StateTree, triggers, water, imports, collections,
+  render jobs, Interchange and the Blueprint debugger tools. A value the engine clamps or ignores, an asset that does
+  not load back, a save that fails or an effect that did not land now fails the call, with what was read in the
+  payload (`mismatched_fields`, `not_applied`, `saved`/`save_error` and similar).
+- **Effects with no getter say so.** The gameplay debugger's category list, a sky light recapture, the reflection
+  capture cubemaps and a runtime virtual texture volume's fitted transform are reported as `not_verifiable`.
+- **`set_state_tree_component_parameter_override` with `clear_overrides`** clears every override flag the re-bind
+  leaves set, instead of relying on the re-bind to drop them.
+- **`unassign_runtime_virtual_texture_from_landscape`** also clears the slot on the landscape's streaming proxies,
+  which `assign_runtime_virtual_texture_to_landscape` writes.
+- **`rebuild_reflection_captures`** fails where nothing can render (`-nullrhi`) and there are captures to redo.
+- **The generated `set_sky_atmosphere_properties`, `set_exponential_height_fog_properties`,
+  `set_volumetric_cloud_properties` and `set_sky_light_properties`** compare each supplied field with the component
+  (`Tools/codegen_property_handlers.py`).
+
+### Fixed
+
+- **`Tools/audit_outcome_honesty.py`** counts a flat reply's guarded `success = false` that falls through to its one
+  return as a measured outcome, and audits a tool whose catalog entry declares `readOnlyHint` as read-only whatever
+  its verb (`select_mesh_triangles`, `create_asset_documentation`, `create_project_overview`).
+- **`add_gameplay_tag_redirect`** no longer claims a `RefreshTagRedirects` call the code never made, nor that the
+  redirect is live in the editor at once: `needs_restart` is true whenever the call added a pair, in the editor too.
+  `remove_gameplay_tag_redirect` says the same of a removal.
+- **The `set_attribute_meta_on_set_class` description** says that its validation call writes the AttributeSet
+  CDO's values in memory for the session; it claimed the CDO was never written.
+
 ## 2.13.0 - 2026-11-27
 
 About 230 tools now take their `success` from a re-read of what they changed, where it used to be a constant. A

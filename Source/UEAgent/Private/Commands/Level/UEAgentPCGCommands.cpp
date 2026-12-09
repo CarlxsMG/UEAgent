@@ -1041,7 +1041,7 @@ namespace
     }
 }
 
-// MCP:add_pcg_component - Attach a PCG component (the procedural generation engine) to an editor-world actor, found by name or label, and optionally point it at a PCG graph -- what turns a plain actor or volume into something that scatters meshes and points by rule. Over add_component_to_actor it assigns the graph via UPCGComponent::SetGraph, which set_properties cannot (the graph lives in a read-only GraphInstance). Idempotent: an actor that already has one (an APCGVolume does) gets it back, graph re-assigned. It generates within the actor's BOUNDS, so a volume with no brush geometry yields zero instances with no error -- check get_actor_bounds first. Then generate_pcg_component and get_pcg_component_info. Not saved.
+// MCP:add_pcg_component - Attach a PCG component (the procedural generation engine) to an editor-world actor, found by name or label, and optionally point it at a PCG graph -- what turns a plain actor or volume into something that scatters meshes and points by rule. Over add_component_to_actor it assigns the graph via UPCGComponent::SetGraph, which set_properties cannot (the graph lives in a read-only GraphInstance). Idempotent: an actor that already has one (an APCGVolume does) gets it back, graph re-assigned. It generates within the actor's BOUNDS, so a volume with no brush geometry yields zero instances with no error -- check get_actor_bounds first. Then generate_pcg_component and get_pcg_component_info. Not saved. The component is read back (owned by the actor and, when added here, a registered instance component) with its graph; a mismatch fails the call.
 //   @param actor_name - Display label or internal name of the target editor-world actor (required)
 //   @param pcg_graph_path - Optional /Game/... path of a UPCGGraph to assign to the component
 //   @returns { actor_name, component_name, already_existed, graph_path, graph_assigned }
@@ -1080,6 +1080,11 @@ TSharedPtr<FJsonObject> HandleAddPCGComponent(const TSharedPtr<FJsonObject>& Par
         bGraphAssigned = (Comp->GetGraph() == Graph);
     }
 
+    // Read back: the component belongs to the actor and, when added here, is a registered instance component.
+    const bool bOnActor = IsValid(Comp) && Comp->GetOwner() == Actor
+        && (bAlreadyExisted || (Comp->IsRegistered() && Actor->GetInstanceComponents().Contains(Comp)));
+    const bool bOk = bOnActor && (Graph == nullptr || bGraphAssigned);
+
     TSharedPtr<FJsonObject> Data = MakeShared<FJsonObject>();
     Data->SetStringField(TEXT("actor_name"), Actor->GetName());
     Data->SetStringField(TEXT("component_name"), Comp ? Comp->GetName() : TEXT(""));
@@ -1089,7 +1094,10 @@ TSharedPtr<FJsonObject> HandleAddPCGComponent(const TSharedPtr<FJsonObject>& Par
         Data->SetStringField(TEXT("graph_path"), Graph->GetPathName());
         Data->SetBoolField(TEXT("graph_assigned"), bGraphAssigned);
     }
-    return mcp_common::MakeOkReply(Data);
+    return mcp_common::MakeOutcomeReply(Data, bOk, bOk ? FString() : FString::Printf(
+        TEXT("add_pcg_component: the PCG component of '%s' reads back on_actor=%s, graph_assigned=%s."),
+        *Actor->GetName(), bOnActor ? TEXT("true") : TEXT("false"),
+        (Graph == nullptr || bGraphAssigned) ? TEXT("true") : TEXT("false")));
 }
 
 // MCP:generate_pcg_component - Triggers PCG generation on an actor's UPCGComponent. Generation is ASYNCHRONOUS (scheduled on the PCG subsystem, resolved over subsequent editor ticks) — this returns the scheduled task id, NOT a finished result. Poll get_pcg_component_info / get_pcg_generated_data for completion (honest).
@@ -1150,7 +1158,7 @@ TSharedPtr<FJsonObject> HandleCleanupPCGComponent(const TSharedPtr<FJsonObject>&
     return mcp_common::MakeOkReply(Data);
 }
 
-// MCP:set_pcg_component_properties - Write UPROPERTYs (Seed, bActivated, GenerationTrigger, ...) on the PCG component of an editor-world actor found by label or name, reading each stored value back. Over set_properties: no component path and no edit gate, but no PostEditChange is sent, so the component is not refreshed -- run generate_pcg_component. Nothing is saved.
+// MCP:set_pcg_component_properties - Write UPROPERTYs (Seed, bActivated, GenerationTrigger, ...) on the PCG component of an editor-world actor found by label or name, reading each stored value back. Over set_properties: no component path and no edit gate, but no PostEditChange is sent, so the component is not refreshed -- run generate_pcg_component. Nothing is saved. Any key that is not written (listed in failed) makes success false; the others stay written.
 //   @retired set_properties - object_path="<actor>.PCGComponent", properties with the engine names
 //   @param actor_name - Actor holding the UPCGComponent (required)
 //   @param properties - JSON object { PropertyName: value, ... } applied to the component
@@ -1184,7 +1192,10 @@ TSharedPtr<FJsonObject> HandleSetPCGComponentProperties(const TSharedPtr<FJsonOb
     Data->SetArrayField(TEXT("set"), Writes.Set);
     Data->SetArrayField(TEXT("failed"), Writes.Failed);
     Data->SetObjectField(TEXT("applied"), Writes.Applied);
-    return mcp_common::MakeOkReply(Data);
+    const bool bAllWritten = Writes.Failed.Num() == 0;
+    return mcp_common::MakeOutcomeReply(Data, bAllWritten, bAllWritten ? FString() : FString::Printf(
+        TEXT("set_pcg_component_properties: %d of %d propert(ies) of the PCG component of '%s' were not written; see failed."),
+        Writes.Failed.Num(), Writes.Failed.Num() + Writes.Set.Num(), *Actor->GetName()));
 }
 
 // MCP:get_pcg_component_info - Read an actor's PCG component: which graph it runs, its seed, whether it is generating or already generated, activated, partitioned, and its generation trigger. Read-only. Use it to find which graph is driving an actor and to confirm a seed for deterministic scatter -- but NOT as proof the world matches the graph: generated:true is satisfied by a cached result, so after editing a graph the flag says done while the spawned meshes are stale. The real check is the actor's spawned components (get_pcg_generated_data / get_components_by_class), after cleanup_pcg_component + generate_pcg_component.
@@ -1317,11 +1328,11 @@ TSharedPtr<FJsonObject> HandleGetPCGGraphParameters(const TSharedPtr<FJsonObject
     return mcp_common::MakeOkReply(Data);
 }
 
-// MCP:add_pcg_graph_parameter - Expose a tunable on a PCG graph (bool / int / float / double / string) so density, radius or a toggle can be driven from outside instead of being welded into a node. Idempotent (already_existed when the name is taken). Only worth doing on graphs you own -- adding one to a library graph means editing that asset. Set a value with set_pcg_graph_parameter and list them with get_pcg_graph_parameters; inverse: remove_pcg_graph_parameter.
+// MCP:add_pcg_graph_parameter - Expose a tunable on a PCG graph (bool / int / float / double / string) so density, radius or a toggle can be driven from outside instead of being welded into a node. Idempotent (already_existed when the name is taken; type is then the existing parameter's). The parameter is read back from the graph: a new one that is missing or of another type fails the call. Only worth doing on graphs you own -- adding one to a library graph means editing that asset. Set a value with set_pcg_graph_parameter and list them with get_pcg_graph_parameters; inverse: remove_pcg_graph_parameter.
 //   @param pcg_graph_path - /Game/... path to the UPCGGraph (required)
 //   @param name - Parameter name (required)
 //   @param type - "bool" | "int" | "float" | "double" | "string" (required); int32 and integer are accepted too.
-//   @returns { pcg_graph_path, name, type, added, already_existed, parameter_count }
+//   @returns { pcg_graph_path, name, type, requested_type, added, already_existed, parameter_count }
 TSharedPtr<FJsonObject> HandleAddPCGGraphParameter(const TSharedPtr<FJsonObject>& Params)
 {
     FString GraphPath, Name, TypeStr;
@@ -1351,18 +1362,24 @@ TSharedPtr<FJsonObject> HandleAddPCGGraphParameter(const TSharedPtr<FJsonObject>
     const FInstancedPropertyBag* NewBag = Graph->GetUserParametersStruct();
     const UPropertyBag* NewStruct = NewBag ? NewBag->GetPropertyBagStruct() : nullptr;
     const int32 Count = NewStruct ? NewStruct->GetPropertyDescs().Num() : 0;
+    // Re-read the parameter off the graph: a new one must be there with the requested type.
+    const FPropertyBagPropertyDesc* FoundDesc = NewBag ? NewBag->FindPropertyDescByName(FName(*Name)) : nullptr;
+    const bool bPresent = FoundDesc != nullptr && (bExisted || FoundDesc->ValueType == Type);
 
     TSharedPtr<FJsonObject> Data = MakeShared<FJsonObject>();
     Data->SetStringField(TEXT("pcg_graph_path"), GraphPath);
     Data->SetStringField(TEXT("name"), Name);
-    Data->SetStringField(TEXT("type"), PBTypeToString(Type));
-    Data->SetBoolField(TEXT("added"), !bExisted);
+    Data->SetStringField(TEXT("type"), FoundDesc ? PBTypeToString(FoundDesc->ValueType) : TEXT(""));
+    Data->SetStringField(TEXT("requested_type"), PBTypeToString(Type));
+    Data->SetBoolField(TEXT("added"), !bExisted && bPresent);
     Data->SetBoolField(TEXT("already_existed"), bExisted);
     Data->SetNumberField(TEXT("parameter_count"), Count);
-    return mcp_common::MakeOkReply(Data);
+    return mcp_common::MakeOutcomeReply(Data, bPresent, bPresent ? FString() : FString::Printf(
+        TEXT("add_pcg_graph_parameter: '%s' reads back %s on %s after adding it as %s."),
+        *Name, FoundDesc ? PBTypeToString(FoundDesc->ValueType) : TEXT("as missing"), *GraphPath, PBTypeToString(Type)));
 }
 
-// MCP:set_pcg_graph_parameter - Write the value of an existing PCG graph user parameter (bool / int / float / double) and read the stored value back, so the reply is its own oracle -- how you tune scatter density or a rule threshold without opening the graph. The parameter must already exist (add_pcg_graph_parameter) and the value type must match. IMPORTANT: it accepts a PCGGraph ASSET only and answers "PCG graph not found" for a PCGGraphInstance -- per-instance overrides have no headless route and must be ticked in the details panel. Changing a parameter does not update the world: cleanup_pcg_component then generate_pcg_component, or the cached output is reused.
+// MCP:set_pcg_graph_parameter - Write the value of an existing PCG graph user parameter (bool / int / float / double) and read the stored value back, so the reply is its own oracle -- how you tune scatter density or a rule threshold without opening the graph. The parameter must already exist (add_pcg_graph_parameter) and the value type must match. A value the bag refuses (set=false, as for a string or name parameter) or one that reads back different fails the call. IMPORTANT: it accepts a PCGGraph ASSET only and answers "PCG graph not found" for a PCGGraphInstance -- per-instance overrides have no headless route and must be ticked in the details panel. Changing a parameter does not update the world: cleanup_pcg_component then generate_pcg_component, or the cached output is reused.
 //   @param pcg_graph_path - /Game/... path to the UPCGGraph (required)
 //   @param name - Parameter name (must already exist; add with add_pcg_graph_parameter) (required)
 //   @param value - New value; its type must match the parameter's declared type (required)
@@ -1403,13 +1420,38 @@ TSharedPtr<FJsonObject> HandleSetPCGGraphParameter(const TSharedPtr<FJsonObject>
     Graph->Modify();
     Graph->MarkPackageDirty();
 
+    // Re-read the stored value: it must be the requested one, as the bag stores that type.
+    const FInstancedPropertyBag* ReadBag = Graph->GetUserParametersStruct();
+    bool bHolds = false;
+    if (ReadBag)
+    {
+        switch (Type)
+        {
+        case EPropertyBagPropertyType::Bool:   { auto V = ReadBag->GetValueBool(ParamName);   bHolds = V.IsValid() && V.GetValue() == Val->AsBool(); break; }
+        case EPropertyBagPropertyType::Int32:  { auto V = ReadBag->GetValueInt32(ParamName);  bHolds = V.IsValid() && V.GetValue() == static_cast<int32>(Val->AsNumber()); break; }
+        case EPropertyBagPropertyType::Int64:  { auto V = ReadBag->GetValueInt64(ParamName);  bHolds = V.IsValid() && V.GetValue() == static_cast<int64>(Val->AsNumber()); break; }
+        case EPropertyBagPropertyType::Float:  { auto V = ReadBag->GetValueFloat(ParamName);  bHolds = V.IsValid() && V.GetValue() == static_cast<float>(Val->AsNumber()); break; }
+        case EPropertyBagPropertyType::Double: { auto V = ReadBag->GetValueDouble(ParamName); bHolds = V.IsValid() && V.GetValue() == Val->AsNumber(); break; }
+        default: break;
+        }
+    }
+    const bool bApplied = bSet && bHolds;
+
     TSharedPtr<FJsonObject> Data = MakeShared<FJsonObject>();
     Data->SetStringField(TEXT("pcg_graph_path"), GraphPath);
     Data->SetStringField(TEXT("name"), Name);
     Data->SetStringField(TEXT("type"), PBTypeToString(Type));
-    Data->SetBoolField(TEXT("set"), bSet);
-    Data->SetField(TEXT("value"), PBReadValue(*Graph->GetUserParametersStruct(), ParamName, Type));
-    return mcp_common::MakeOkReply(Data);
+    Data->SetBoolField(TEXT("set"), bApplied);
+    TSharedPtr<FJsonValue> ValueNow = MakeShared<FJsonValueNull>();
+    if (ReadBag)
+    {
+        ValueNow = PBReadValue(*ReadBag, ParamName, Type);
+    }
+    Data->SetField(TEXT("value"), ValueNow);
+    return mcp_common::MakeOutcomeReply(Data, bApplied, bApplied ? FString() : FString::Printf(
+        TEXT("set_pcg_graph_parameter: '%s' (%s) of %s %s; value holds what was read back."),
+        *Name, PBTypeToString(Type), *GraphPath,
+        bSet ? TEXT("reads back a value other than the one written") : TEXT("refused the value (type mismatch or an unsupported parameter type)")));
 }
 
 // MCP:remove_pcg_graph_parameter - Remove a user parameter from a PCG graph asset, in one undo step, and delete the Get Parameter nodes that read it, as the PCG editor does when a parameter goes (getter_nodes_removed); the graph is marked dirty, not saved, as add_pcg_graph_parameter leaves it. Inverse of add_pcg_graph_parameter. A name the graph has no parameter for is an honest no-op (removed=false); a graph that does not load is an error (a PCGGraphInstance is not accepted, as for set_pcg_graph_parameter). The reply re-reads the parameters (parameters). Generated output is not refreshed: cleanup_pcg_component then generate_pcg_component. Read: get_pcg_graph_parameters.

@@ -2126,7 +2126,7 @@ UDirectionalLightComponent* ResolveDirectionalLightComponent(const TSharedPtr<FJ
 // Cascaded Shadow Map (CSM) settings on a UDirectionalLightComponent. They get dedicated commands because
 // set_light_properties works across light types and writes no CSM field.
 
-// MCP:set_directional_light_cascade_settings - Configure Cascaded Shadow Map (CSM) settings on a directional light: dynamic shadow distance (movable/stationary), cascade count, distribution exponent, transition fraction, distance-fadeout fraction, and per-object inset shadows for movable objects. Partial update (idempotent): only fields present are written; the engine setters auto-dedup, and the inset-shadows bit (no setter) is guarded by hand. The edit is one undo step that marks the level dirty, nothing is saved, and a call that changes nothing leaves neither and says changed false. Errors honestly if the actor is not a directional light. Verify by read-back (every field is echoed) or via get_directional_light_cascade_settings.
+// MCP:set_directional_light_cascade_settings - Configure Cascaded Shadow Map (CSM) settings on a directional light: dynamic shadow distance (movable/stationary), cascade count, distribution exponent, transition fraction, distance-fadeout fraction, and per-object inset shadows for movable objects. Partial update (idempotent): only fields present are written; the engine setters auto-dedup, and the inset-shadows bit (no setter) is guarded by hand. The edit is one undo step that marks the level dirty, nothing is saved, and a call that changes nothing leaves neither and says changed false. Errors honestly if the actor is not a directional light. Every field is read back off the light; a given field that reads back another value (a setter that refused it, e.g. on a static light in a running world) fails the call and is listed in mismatched_fields. Also via get_directional_light_cascade_settings.
 //   @retired set_properties - object_path="<light>.DirectionalLightComponent", properties={"DynamicShadowDistanceMovableLight":..,"DynamicShadowCascades":..,"bUseInsetShadowsForMovableObjects":..}
 //   @param light_name [string!] - Name of the directional light actor to modify
 //   @param dynamic_shadow_distance_movable [number] - How far CSM dynamic shadows cover for a movable light, measured from the camera (0 disables)
@@ -2136,7 +2136,7 @@ UDirectionalLightComponent* ResolveDirectionalLightComponent(const TSharedPtr<FJ
 //   @param cascade_transition_fraction [number] - Proportion of the blended fade region between cascades (0 = hard transitions)
 //   @param shadow_distance_fadeout_fraction [number] - Size of the fade-out region at the far extent of the dynamic shadow, as a fraction of the shadow distance
 //   @param use_inset_shadows_for_movable_objects [bool] - Stationary lights: use per-object inset shadows for movable components even though CSM is enabled
-//   @returns { light_name, light_subtype, settings_applied: {...}, applied_count, changed, dynamic_shadow_distance_movable, dynamic_shadow_distance_stationary, num_dynamic_shadow_cascades, cascade_distribution_exponent, cascade_transition_fraction, shadow_distance_fadeout_fraction, use_inset_shadows_for_movable_objects }
+//   @returns { light_name, light_subtype, settings_applied: {...}, applied_count, changed, dynamic_shadow_distance_movable, dynamic_shadow_distance_stationary, num_dynamic_shadow_cascades, cascade_distribution_exponent, cascade_transition_fraction, shadow_distance_fadeout_fraction, use_inset_shadows_for_movable_objects, success, mismatched_fields?: [string], error? }
 TSharedPtr<FJsonObject> HandleSetDirectionalLightCascadeSettings(const TSharedPtr<FJsonObject>& Params)
 {
     TSharedPtr<FJsonObject> Error;
@@ -2158,35 +2158,53 @@ TSharedPtr<FJsonObject> HandleSetDirectionalLightCascadeSettings(const TSharedPt
 
     // The six ENGINE_API setters guard internally (if (X != NewValue) { ...; MarkRenderStateDirty(); }),
     // so re-applying the same value is a true no-op (idempotent). Partial update: only present keys.
+    // Each given field is read back right after its write; one that reads back another value is listed.
+    TArray<FString> Mismatched;
+    auto CheckFloat = [&Mismatched](const TCHAR* Field, float ReadValue, double Wanted)
+    {
+        if (!FMath::IsNearlyEqual(ReadValue, static_cast<float>(Wanted), 1.e-4f))
+        {
+            Mismatched.Add(Field);
+        }
+    };
     if (Params->TryGetNumberField(TEXT("dynamic_shadow_distance_movable"), Num))
     {
         Directional->SetDynamicShadowDistanceMovableLight(static_cast<float>(Num));
         Applied->SetNumberField(TEXT("dynamic_shadow_distance_movable"), Directional->DynamicShadowDistanceMovableLight);
+        CheckFloat(TEXT("dynamic_shadow_distance_movable"), Directional->DynamicShadowDistanceMovableLight, Num);
     }
     if (Params->TryGetNumberField(TEXT("dynamic_shadow_distance_stationary"), Num))
     {
         Directional->SetDynamicShadowDistanceStationaryLight(static_cast<float>(Num));
         Applied->SetNumberField(TEXT("dynamic_shadow_distance_stationary"), Directional->DynamicShadowDistanceStationaryLight);
+        CheckFloat(TEXT("dynamic_shadow_distance_stationary"), Directional->DynamicShadowDistanceStationaryLight, Num);
     }
     if (Params->TryGetNumberField(TEXT("num_dynamic_shadow_cascades"), Num))
     {
         Directional->SetDynamicShadowCascades(static_cast<int32>(Num));
         Applied->SetNumberField(TEXT("num_dynamic_shadow_cascades"), Directional->DynamicShadowCascades);
+        if (Directional->DynamicShadowCascades != static_cast<int32>(Num))
+        {
+            Mismatched.Add(TEXT("num_dynamic_shadow_cascades"));
+        }
     }
     if (Params->TryGetNumberField(TEXT("cascade_distribution_exponent"), Num))
     {
         Directional->SetCascadeDistributionExponent(static_cast<float>(Num));
         Applied->SetNumberField(TEXT("cascade_distribution_exponent"), Directional->CascadeDistributionExponent);
+        CheckFloat(TEXT("cascade_distribution_exponent"), Directional->CascadeDistributionExponent, Num);
     }
     if (Params->TryGetNumberField(TEXT("cascade_transition_fraction"), Num))
     {
         Directional->SetCascadeTransitionFraction(static_cast<float>(Num));
         Applied->SetNumberField(TEXT("cascade_transition_fraction"), Directional->CascadeTransitionFraction);
+        CheckFloat(TEXT("cascade_transition_fraction"), Directional->CascadeTransitionFraction, Num);
     }
     if (Params->TryGetNumberField(TEXT("shadow_distance_fadeout_fraction"), Num))
     {
         Directional->SetShadowDistanceFadeoutFraction(static_cast<float>(Num));
         Applied->SetNumberField(TEXT("shadow_distance_fadeout_fraction"), Directional->ShadowDistanceFadeoutFraction);
+        CheckFloat(TEXT("shadow_distance_fadeout_fraction"), Directional->ShadowDistanceFadeoutFraction, Num);
     }
 
     // bUseInsetShadowsForMovableObjects has NO setter — set the UPROPERTY bit directly (as the editor
@@ -2201,6 +2219,10 @@ TSharedPtr<FJsonObject> HandleSetDirectionalLightCascadeSettings(const TSharedPt
             Directional->MarkRenderStateDirty();
         }
         Applied->SetBoolField(TEXT("use_inset_shadows_for_movable_objects"), Directional->bUseInsetShadowsForMovableObjects != 0);
+        if ((Directional->bUseInsetShadowsForMovableObjects != 0) != B)
+        {
+            Mismatched.Add(TEXT("use_inset_shadows_for_movable_objects"));
+        }
     }
 
     const bool bChanged = Edit.Finish();
@@ -2210,6 +2232,15 @@ TSharedPtr<FJsonObject> HandleSetDirectionalLightCascadeSettings(const TSharedPt
     ResultObj->SetObjectField(TEXT("settings_applied"), Applied);
     ResultObj->SetNumberField(TEXT("applied_count"), Applied->Values.Num());
     ResultObj->SetBoolField(TEXT("changed"), bChanged);
+    const bool bOk = Mismatched.Num() == 0;
+    ResultObj->SetBoolField(TEXT("success"), bOk);
+    if (!bOk)
+    {
+        ResultObj->SetArrayField(TEXT("mismatched_fields"), mcp_common::StringsToJson(Mismatched));
+        ResultObj->SetStringField(TEXT("error"), FString::Printf(
+            TEXT("set_directional_light_cascade_settings: '%s' reads back other values than the ones asked for in: %s (the setters refuse changes to a static light in a running world); settings_applied holds what was read."),
+            *LightName, *FString::Join(Mismatched, TEXT(", "))));
+    }
     return ResultObj;
 }
 
@@ -2267,14 +2298,14 @@ namespace
 // FPostProcessSettings of one specific volume actor and returns the values actually in effect
 // (get_post_process_settings reads them back).
 
-// MCP:set_post_process_volume_settings - Set enabled, priority, film_grain_intensity and motion_blur_amount of a PostProcessVolume in the editor world as one undo step; only the fields you pass change, and film grain and motion blur also get their bOverride flag so they take effect. The level is not saved. Returns applied_count and applied_fields; other settings use set_post_process_setting.
+// MCP:set_post_process_volume_settings - Set enabled, priority, film_grain_intensity and motion_blur_amount of a PostProcessVolume in the editor world as one undo step; only the fields you pass change, and film grain and motion blur also get their bOverride flag so they take effect. The level is not saved. Returns applied_count and applied_fields; every applied field (and its bOverride flag) is read back off the volume, and one that reads back another value fails the call, listed in mismatched_fields. Other settings use set_post_process_setting.
 //   @retired set_properties - object_path=<post-process volume>, properties={"bEnabled":..,"Priority":..,"Settings":{"bOverride_<Name>":true,"<Name>":value}}
 //   @param volume_name - Editor label of the PostProcessVolume in the editor world; object names are not matched.
 //   @param enabled - Whether the volume is enabled (APostProcessVolume bEnabled).
 //   @param priority [number] - Blend priority among overlapping volumes, a number such as 1; a numeric string is also accepted.
 //   @param film_grain_intensity [number] - Film grain intensity from 0 to 1, a number; a numeric string is also accepted.
 //   @param motion_blur_amount [number] - Motion blur strength from 0 to 1 (0 is off), a number; a numeric string is also accepted.
-//   @returns { volume_name, applied_count, applied_fields: [string] }
+//   @returns { volume_name, applied_count, applied_fields: [string], mismatched_fields?: [string] }
 TSharedPtr<FJsonObject> HandleSetPostProcessVolumeSettings(
     const TSharedPtr<FJsonObject>& Params)
 {
@@ -2323,11 +2354,40 @@ TSharedPtr<FJsonObject> HandleSetPostProcessVolumeSettings(
     if (TryApplyFloat(TEXT("film_grain_intensity"), S.FilmGrainIntensity))               { S.bOverride_FilmGrainIntensity = 1; }
     if (TryApplyFloat(TEXT("motion_blur_amount"), S.MotionBlurAmount))                   { S.bOverride_MotionBlurAmount = 1; }
 
+    // Read back every applied field off the volume (FPostProcessSettings ones with the override that makes them blend).
+    TArray<FString> Mismatched;
+    bool bWantedEnabled = false;
+    if (Params->TryGetBoolField(TEXT("enabled"), bWantedEnabled)
+        && (PPV->bEnabled != 0) != bWantedEnabled)
+    {
+        Mismatched.Add(TEXT("enabled"));
+    }
+    // A field is applied exactly when it reads as a number (TryApplyFloat), so the same read tells which to check.
+    auto FloatHolds = [&Params](const TCHAR* FieldName, float ReadValue, bool bOverride) -> bool
+    {
+        double Wanted = 0.0;
+        if (!Params->TryGetNumberField(FieldName, Wanted))
+        {
+            return true;
+        }
+        return bOverride && FMath::IsNearlyEqual(ReadValue, static_cast<float>(Wanted), 1.e-6f);
+    };
+    if (!FloatHolds(TEXT("priority"), PPV->Priority, true))                                         { Mismatched.Add(TEXT("priority")); }
+    if (!FloatHolds(TEXT("film_grain_intensity"), S.FilmGrainIntensity, S.bOverride_FilmGrainIntensity != 0)) { Mismatched.Add(TEXT("film_grain_intensity")); }
+    if (!FloatHolds(TEXT("motion_blur_amount"), S.MotionBlurAmount, S.bOverride_MotionBlurAmount != 0))       { Mismatched.Add(TEXT("motion_blur_amount")); }
+
     TSharedPtr<FJsonObject> Data = MakeShared<FJsonObject>();
     Data->SetStringField(TEXT("volume_name"), PPV->GetActorLabel());
     Data->SetNumberField(TEXT("applied_count"), Applied);
     Data->SetArrayField(TEXT("applied_fields"), mcp_common::StringsToJson(AppliedFields));
-    return mcp_common::MakeOkReply(Data);
+    const bool bOk = Mismatched.Num() == 0;
+    if (!bOk)
+    {
+        Data->SetArrayField(TEXT("mismatched_fields"), mcp_common::StringsToJson(Mismatched));
+    }
+    return mcp_common::MakeOutcomeReply(Data, bOk, bOk ? FString() : FString::Printf(
+        TEXT("set_post_process_volume_settings: '%s' reads back other values (or no override) than the ones written for: %s."),
+        *PPV->GetActorLabel(), *FString::Join(Mismatched, TEXT(", "))));
 }
 
 const McpCommandFamilies::FRegistrar Registration =

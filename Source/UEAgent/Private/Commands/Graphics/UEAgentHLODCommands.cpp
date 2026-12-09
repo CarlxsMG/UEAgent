@@ -598,10 +598,10 @@ TSharedPtr<FJsonObject> HandleGetHLODLayerActors(const TSharedPtr<FJsonObject>& 
     return mcp_common::MakeOkReply(Resp);
 }
 
-// MCP:set_hlod_layer_actors - Assign a UHLODLayer to a BATCH of loaded actors in the current editor world -- or clear it from them by passing hlod_layer_path="". WORLD PARTITION ONLY: on a non-WP world it fails with not_applicable=true and changes nothing. Idempotent per actor: one that already has that layer is not touched at all and comes back counted as unchanged, so the changed/unchanged/cleared split tells you exactly what really moved. Each changed actor's layer is read back; a path that does not load (not_found) or an actor that does not hold the layer afterwards (not_assigned) fails the call, the others staying assigned.
+// MCP:set_hlod_layer_actors - Assign a UHLODLayer to a BATCH of loaded actors in the current editor world -- or clear it from them by passing hlod_layer_path="". WORLD PARTITION ONLY: on a non-WP world it fails with not_applicable=true and changes nothing. Idempotent per actor: one that already has that layer is not touched at all and comes back counted as unchanged, so the changed/unchanged/cleared split tells you exactly what really moved. Each written actor's layer is read back: a path that does not load (not_found) or an actor that does not hold the requested layer afterwards (not_applied) fails the call, the others staying assigned.
 //   @param hlod_layer_path - Full /Game path of the UHLODLayer asset. Pass empty string ("") to clear.
 //   @param actor_paths - JSON array of actor paths (long package paths or object paths) to assign.
-//   @returns { hlod_layer_path, world, is_world_partition, not_applicable, note?, requested: int, changed: int, unchanged: int, cleared: int, not_found: [paths], not_assigned: [paths], changed_actors: [{actor_path, old_hlod_layer, new_hlod_layer}] }
+//   @returns { hlod_layer_path, world, is_world_partition, not_applicable, note?, requested: int, changed: int, unchanged: int, cleared: int, not_found: [paths], not_applied: [paths], changed_actors: [{actor_path, old_hlod_layer, new_hlod_layer}] }
 
 TSharedPtr<FJsonObject> HandleSetHLODLayerActors(const TSharedPtr<FJsonObject>& Params)
 {
@@ -651,9 +651,8 @@ TSharedPtr<FJsonObject> HandleSetHLODLayerActors(const TSharedPtr<FJsonObject>& 
     int32 UnchangedCount = 0;
     int32 ClearedCount = 0;
     TArray<TSharedPtr<FJsonValue>> NotFoundArr;
+    TArray<TSharedPtr<FJsonValue>> NotAppliedArr;
     TArray<TSharedPtr<FJsonValue>> ChangedActorsArr;
-    // Actors whose HLOD layer reads back as something else after SetHLODLayer.
-    TArray<FString> NotHeld;
 
     for (const TSharedPtr<FJsonValue>& V : *ActorPathsArr)
     {
@@ -684,10 +683,12 @@ TSharedPtr<FJsonObject> HandleSetHLODLayerActors(const TSharedPtr<FJsonObject>& 
         // (see WorldPartitionActorDesc.cpp where the desc re-reads from the actor).
         Actor->Modify();
         Actor->SetHLODLayer(TargetLayer);
+
+        // Re-read the actor's layer: only an actor that now holds the requested one counts as changed.
         const UHLODLayer* NewHLOD = Actor->GetHLODLayer();
         if (NewHLOD != TargetLayer)
         {
-            NotHeld.Add(Actor->GetPathName());
+            NotAppliedArr.Add(MakeShared<FJsonValueString>(Actor->GetPathName()));
             continue;
         }
         ++ChangedCount;
@@ -700,22 +701,17 @@ TSharedPtr<FJsonObject> HandleSetHLODLayerActors(const TSharedPtr<FJsonObject>& 
         ChangedActorsArr.Add(MakeShared<FJsonValueObject>(ChangedEntry));
     }
 
+    const bool bAllApplied = NotFoundArr.Num() == 0 && NotAppliedArr.Num() == 0;
     Resp->SetBoolField(TEXT("not_applicable"), false);
     Resp->SetNumberField(TEXT("changed"), ChangedCount);
     Resp->SetNumberField(TEXT("unchanged"), UnchangedCount);
     Resp->SetNumberField(TEXT("cleared"), ClearedCount);
     Resp->SetArrayField(TEXT("not_found"), NotFoundArr);
+    Resp->SetArrayField(TEXT("not_applied"), NotAppliedArr);
     Resp->SetArrayField(TEXT("changed_actors"), ChangedActorsArr);
-    TArray<TSharedPtr<FJsonValue>> NotHeldArr;
-    for (const FString& Path : NotHeld)
-    {
-        NotHeldArr.Add(MakeShared<FJsonValueString>(Path));
-    }
-    Resp->SetArrayField(TEXT("not_assigned"), NotHeldArr);
-    const bool bAllHeld = NotFoundArr.Num() == 0 && NotHeld.Num() == 0;
-    return mcp_common::MakeOutcomeReply(Resp, bAllHeld, bAllHeld ? FString() : FString::Printf(
-        TEXT("set_hlod_layer_actors: %d actor path(s) did not load (not_found) and %d actor(s) read back another HLOD layer after SetHLODLayer (not_assigned); the others were assigned"),
-        NotFoundArr.Num(), NotHeld.Num()));
+    return mcp_common::MakeOutcomeReply(Resp, bAllApplied, bAllApplied ? FString() : FString::Printf(
+        TEXT("set_hlod_layer_actors: %d actor path(s) did not load (not_found) and %d actor(s) read back an HLOD layer other than '%s' after SetHLODLayer (not_applied); the others were assigned"),
+        NotFoundArr.Num(), NotAppliedArr.Num(), bIsClear ? TEXT("(none)") : *LayerPath));
 }
 
 const McpCommandFamilies::FRegistrar Registration =

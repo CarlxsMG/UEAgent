@@ -40,7 +40,7 @@ Spawn a water body actor -- a lake, an ocean or a river, by body_type -- through
 
 *Additive.*
 
-Spawn an AWaterBodyExclusionVolume (a brush volume that excludes water bodies), build its cube brush, set the exclusion mode, and optionally bind specific water bodies by label.
+Spawn an AWaterBodyExclusionVolume (a brush volume that excludes water bodies), build its cube brush, set the exclusion mode, and optionally bind specific water bodies by label (a label that resolves to no water body is skipped). Read back: brush_built is whether the brush holds polys and water_body_count the bound bodies found in its list; a volume outside the editor world, without its label or polys, or missing a resolved body fails the call.
 
 | Parameter | Type | Required | Description |
 |---|---|---|---|
@@ -146,7 +146,7 @@ Set the width and/or depth of every spline point of a river water body, found by
 
 *Destructive, idempotent.*
 
-Build a Gerstner wave set (UGerstnerWaterWaves + simple parametric generator) and apply it to a wave-supporting water body (Lake/Ocean; rivers are rejected). The generator ramps per-wave Steepness from large_wave_steepness to small_wave_steepness; the no-self-intersection (no fold, no black-crest) criterion is total_steepness (returned) &lt;= 1 — lower the two steepness params and/or num_waves if it exceeds 1.
+Build a Gerstner wave set (UGerstnerWaterWaves + simple parametric generator) and apply it to a wave-supporting water body (Lake/Ocean; rivers are rejected). The generator ramps per-wave Steepness from large_wave_steepness to small_wave_steepness; the no-self-intersection (no fold, no black-crest) criterion is total_steepness (returned) &lt;= 1 — lower the two steepness params and/or num_waves if it exceeds 1. applied is read back (the body holds the new waves object); false fails the call.
 
 | Parameter | Type | Required | Description |
 |---|---|---|---|
@@ -167,7 +167,7 @@ Build a Gerstner wave set (UGerstnerWaterWaves + simple parametric generator) an
 
 *Destructive, idempotent.*
 
-Set the surface water material on a water body's UWaterBodyComponent (body found by actor label in the editor world, material loaded by asset path) and rebuild its material instances. The change is one undo step and dirties the level; nothing is saved. The material it already has changes nothing, adds no undo step and still answers set=true; set confirms the component now holds the requested material, and material is that material's short name, not its path. An unknown label, a body without a water body component, or a path that does not load as a UMaterialInterface is an error. Read it back with get_water_body_info; other body settings: set_water_body_properties; waves: set_water_body_gerstner_waves.
+Set the surface water material on a water body's UWaterBodyComponent (body found by actor label in the editor world, material loaded by asset path) and rebuild its material instances. The change is one undo step and dirties the level; nothing is saved. The material it already has changes nothing, adds no undo step and still answers set=true; set confirms the component now holds the requested material (false fails the call), and material is that material's short name, not its path. An unknown label, a body without a water body component, or a path that does not load as a UMaterialInterface is an error. Read it back with get_water_body_info; other body settings: set_water_body_properties; waves: set_water_body_gerstner_waves.
 
 | Parameter | Type | Required | Description |
 |---|---|---|---|

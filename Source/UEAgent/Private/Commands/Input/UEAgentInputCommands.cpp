@@ -2177,7 +2177,7 @@ TSharedPtr<FJsonObject> HandleGetInputActionState(const TSharedPtr<FJsonObject>&
 
 // create_force_feedback_effect
 // ---------------------------------------------------------------------------- //
-// MCP:create_force_feedback_effect - Create a force feedback effect asset (the controller rumble a Play Force Feedback call plays) at package_path/name, with one default channel (all four motors affected, an intensity curve with no keys, so it does not vibrate until the curve is keyed), then save it; there is no undo step. Idempotent: when a force feedback effect already exists at that path it is loaded and returned as it is, with already_existed true, and nothing is saved. An asset of another type at the path, or an invalid name, is an error and nothing changes; a failed save is an error, the new asset staying only in memory. Edit its channels and curves with set_properties (ChannelDetails) on the asset path and read them back with get_properties.
+// MCP:create_force_feedback_effect - Create a force feedback effect asset (the controller rumble a Play Force Feedback call plays) at package_path/name, with one default channel (all four motors affected, an intensity curve with no keys, so it does not vibrate until the curve is keyed), then save it; there is no undo step. Idempotent: when a force feedback effect already exists at that path it is loaded and returned as it is, with already_existed true, and nothing is saved. An asset of another type at the path, or an invalid name, is an error and nothing changes; a failed save is an error, the new asset staying only in memory. The asset is found again by path afterwards (created is true only for a new one that resolves back with its channel), and the call fails when it does not. Edit its channels and curves with set_properties (ChannelDetails) on the asset path and read them back with get_properties.
 //   @param name - Asset name without folder, e.g. "FFE_Rumble".
 //   @param package_path - Content folder for the asset, e.g. "/Game/Input/Feedback" (optional, default "/Game/Gameplay"); a trailing slash is ignored.
 //   @returns { name: string, asset_path: string, asset_class: string, channel_detail_count: number, is_force_feedback_effect: bool, already_existed: bool, created: bool }
@@ -2238,6 +2238,11 @@ TSharedPtr<FJsonObject> HandleCreateForceFeedbackEffect(const TSharedPtr<FJsonOb
     }
 
     const bool bIsForceFeedbackEffect = Effect->IsA(UForceFeedbackEffect::StaticClass());
+    // Found again by path: the registry knows the asset and the path resolves to this effect; a new one holds its
+    // seeded channel.
+    const bool bFoundAgain = UEditorAssetLibrary::DoesAssetExist(FullPath)
+        && mcp_common::ResolveAsset<UForceFeedbackEffect>(FullPath) == Effect;
+    const bool bOk = bFoundAgain && (bAlreadyExisted || Effect->ChannelDetails.Num() == 1);
 
     TSharedPtr<FJsonObject> Result = MakeShared<FJsonObject>();
     Result->SetStringField(TEXT("name"), Name);
@@ -2246,8 +2251,10 @@ TSharedPtr<FJsonObject> HandleCreateForceFeedbackEffect(const TSharedPtr<FJsonOb
     Result->SetNumberField(TEXT("channel_detail_count"), Effect->ChannelDetails.Num());
     Result->SetBoolField(TEXT("is_force_feedback_effect"), bIsForceFeedbackEffect);
     Result->SetBoolField(TEXT("already_existed"), bAlreadyExisted);
-    Result->SetBoolField(TEXT("created"), true);
-    return mcp_common::MakeOkReply(Result);
+    Result->SetBoolField(TEXT("created"), !bAlreadyExisted && bOk);
+    return mcp_common::MakeOutcomeReply(Result, bOk, bOk ? FString() : FString::Printf(
+        TEXT("create_force_feedback_effect: %s does not resolve back to the effect (found_again=%s, %d channel(s))."),
+        *FullPath, bFoundAgain ? TEXT("true") : TEXT("false"), Effect->ChannelDetails.Num()));
 }
 
 // ============================================================================

@@ -794,10 +794,10 @@ TSharedPtr<FJsonObject> HandleGetSubmixEffectChain(const TSharedPtr<FJsonObject>
 // sets child->ParentClass = parent (via the exported editor SetParentClass, which
 // keeps both sides consistent). Saves both packages.
 // ---------------------------------------------------------------------------- //
-// MCP:set_sound_class_parent - Make one USoundClass the child of another, wiring ParentClass and ChildClasses, and save both packages. A previous parent loses the child in memory but is not saved; only self-parenting is refused, not cycles. Returns child_count, saved_parent and saved_child, succeeding even when a save fails.
+// MCP:set_sound_class_parent - Make one USoundClass the child of another, wiring ParentClass and ChildClasses, and save both packages. A previous parent loses the child in memory but is not saved; only self-parenting is refused, not cycles. Returns child_count, linked (the child's ParentClass read back) and saved_parent / saved_child; the call fails when linked is false or either save fails, the change then staying in memory.
 //   @param child_sound_class_path - Asset path of the USoundClass to re-parent, e.g. "/Game/Audio/SC_Footsteps.SC_Footsteps".
 //   @param parent_sound_class_path - Asset path of the USoundClass that becomes its parent, e.g. "/Game/Audio/SC_SFX.SC_SFX".
-//   @returns { child: string, parent: string, child_path: string, parent_path: string, child_count: int, saved_parent: bool, saved_child: bool }
+//   @returns { child: string, parent: string, child_path: string, parent_path: string, child_count: int, linked: bool, saved_parent: bool, saved_child: bool, save_error_parent?: string, save_error_child?: string }
 TSharedPtr<FJsonObject> HandleSetSoundClassParent(const TSharedPtr<FJsonObject>& Params)
 {
     FString ChildPath, ParentPath;
@@ -820,13 +820,15 @@ TSharedPtr<FJsonObject> HandleSetSoundClassParent(const TSharedPtr<FJsonObject>&
     // owner and wires both sides (adds to Parent->ChildClasses, sets Child->ParentClass).
     Child->SetParentClass(Parent);
 
-    // Defensive: guarantee both sides regardless of editor path (no dups).
-    Child->ParentClass = Parent;
+    // SetParentClass writes the child's side; the parent's ChildClasses list is guaranteed here (no dups).
     Parent->ChildClasses.AddUnique(Child);
+    // Read the child back: SetParentClass is what sets ParentClass.
+    const bool bLinked = Child->ParentClass == Parent;
 
     FString SaveErrorParent, SaveErrorChild;
     const bool bSavedParent = mcp_common::SaveAssetPackage(Parent->GetOutermost(), Parent, SaveErrorParent);
     const bool bSavedChild = mcp_common::SaveAssetPackage(Child->GetOutermost(), Child, SaveErrorChild);
+    const bool bOk = bLinked && bSavedParent && bSavedChild;
 
     TSharedPtr<FJsonObject> ResultObj = MakeShared<FJsonObject>();
     ResultObj->SetStringField(TEXT("child"), Child->GetName());
@@ -834,10 +836,23 @@ TSharedPtr<FJsonObject> HandleSetSoundClassParent(const TSharedPtr<FJsonObject>&
     ResultObj->SetStringField(TEXT("child_path"), Child->GetPathName());
     ResultObj->SetStringField(TEXT("parent_path"), Parent->GetPathName());
     ResultObj->SetNumberField(TEXT("child_count"), Parent->ChildClasses.Num());
+    ResultObj->SetBoolField(TEXT("linked"), bLinked);
     ResultObj->SetBoolField(TEXT("saved_parent"), bSavedParent);
     ResultObj->SetBoolField(TEXT("saved_child"), bSavedChild);
+    if (!bSavedParent)
+    {
+        ResultObj->SetStringField(TEXT("save_error_parent"), SaveErrorParent);
+    }
+    if (!bSavedChild)
+    {
+        ResultObj->SetStringField(TEXT("save_error_child"), SaveErrorChild);
+    }
 
-    return mcp_common::MakeOkReply(ResultObj);
+    return mcp_common::MakeOutcomeReply(ResultObj, bOk, bOk ? FString() : !bLinked
+        ? FString::Printf(TEXT("set_sound_class_parent: '%s' reads ParentClass '%s' after setting '%s'."),
+            *Child->GetName(), Child->ParentClass ? *Child->ParentClass->GetName() : TEXT("None"), *Parent->GetName())
+        : FString::Printf(TEXT("set_sound_class_parent: the hierarchy changed in memory but a save failed (saved_parent=%s, saved_child=%s); read save_error_parent / save_error_child."),
+            bSavedParent ? TEXT("true") : TEXT("false"), bSavedChild ? TEXT("true") : TEXT("false")));
 }
 
 // <generated:property-handlers> -- DO NOT EDIT BY HAND. Source of truth:
