@@ -471,7 +471,7 @@ TSharedPtr<FJsonObject> HandleCheckoutFiles(const TSharedPtr<FJsonObject>& Param
         Data->SetStringField(TEXT("note"), FString::Printf(
             TEXT("The %s provider does not use checkout: its files are writable as they are, so nothing was changed."),
             *Provider.GetName().ToString()));
-        return mcp_common::MakeOkReply(Data);
+        return mcp_common::MakeNoChangeReply(Data, TEXT("ISourceControlProvider::UsesCheckout is false"));
     }
 
     TArray<FSourceControlStateRef> Before;

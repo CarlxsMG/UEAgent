@@ -290,7 +290,7 @@ namespace UEAgentInputCommandsImpl
             Reply->SetBoolField(TEXT("added"), false);
             Reply->SetBoolField(TEXT("already_mapped"), true);
             Reply->SetBoolField(TEXT("saved"), false);
-            return mcp_common::MakeOkReply(Reply);
+            return mcp_common::MakeNoChangeReply(Reply, TEXT("UInputMappingContext::GetMappings holds a mapping of the key to the action"));
         }
 
         Context->Modify();
@@ -1518,7 +1518,8 @@ TSharedPtr<FJsonObject> HandleRemoveMappingFromContext(const TSharedPtr<FJsonObj
         ResultObj->SetBoolField(TEXT("already_absent"), true);
         ResultObj->SetNumberField(TEXT("mapping_count"), CountBefore);
         ResultObj->SetBoolField(TEXT("saved"), false);
-        return mcp_common::MakeOkReply(ResultObj);
+        return mcp_common::MakeNoChangeReply(ResultObj,
+            TEXT("UInputMappingContext::GetMappings holds no mapping of the key to the action"));
     }
 
     Context->Modify();
