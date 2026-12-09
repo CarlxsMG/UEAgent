@@ -615,8 +615,10 @@ TSharedPtr<FJsonObject> HandleReparentBlueprintSafe(const TSharedPtr<FJsonObject
 
     TArray<TSharedPtr<FJsonValue>> RenamedVarsJson;
 
-    // Idempotent early-out: already parented to the requested class.
-    if (OldParent == NewParent)
+    // Idempotent early-out: already parented to the requested class. The parent read on entry is the evidence,
+    // and the success the reply carries.
+    const bool bAlreadyParented = OldParent == NewParent;
+    if (bAlreadyParented)
     {
         TSharedPtr<FJsonObject> Result = StartReparentReply_Reparent(BlueprintName, *Blueprint, OldParentName, *NewParent);
         Result->SetBoolField(TEXT("dry_run"), bDryRun);
@@ -625,11 +627,9 @@ TSharedPtr<FJsonObject> HandleReparentBlueprintSafe(const TSharedPtr<FJsonObject
         Result->SetBoolField(TEXT("post_check_ok"), true);
         Result->SetBoolField(TEXT("rolled_back"), false);
         Result->SetBoolField(TEXT("rollback_complete"), false);
-        // Honest evidence -- nothing was written, so there is nothing to verify. This is
-        // NotAttempted, NOT a fake "verified".
-        mcp_common::AddVerificationEvidence(Result, mcp_common::EMcpVerification::NotAttempted,
-            TEXT("no-op: parent already matches"), TEXT("Blueprint->ParentClass == new_parent_class on entry; no write performed."));
-        Result->SetBoolField(TEXT("success"), true);
+        mcp_common::AddVerificationEvidence(Result, mcp_common::EMcpVerification::Verified,
+            TEXT("Blueprint->ParentClass read on entry"), TEXT("It is already new_parent_class; nothing was written."));
+        Result->SetBoolField(TEXT("success"), bAlreadyParented);
         return Result;
     }
 
@@ -664,7 +664,9 @@ TSharedPtr<FJsonObject> HandleReparentBlueprintSafe(const TSharedPtr<FJsonObject
             TEXT("Actor reparent and the scene-root reconciliation is what resolves it."));
         mcp_common::AddVerificationEvidence(Result, mcp_common::EMcpVerification::NotAttempted,
             TEXT("dry_run"), TEXT("dry_run=true: analysis only, nothing was mutated, so nothing was verified."));
-        Result->SetBoolField(TEXT("success"), true);
+        // What a dry run promises is that nothing changed: the parent and the own variables read back as before.
+        const bool bUntouched = Blueprint->ParentClass == OldParent && Blueprint->NewVariables.Num() == PreVarCount;
+        Result->SetBoolField(TEXT("success"), bUntouched);
         return Result;
     }
 
