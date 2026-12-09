@@ -526,7 +526,7 @@ TSharedPtr<FJsonObject> HandleEndBehaviorOnActor(
 		Data->SetNumberField(TEXT("still_running"), 0);
 		Data->SetStringField(TEXT("note"), FString::Printf(
 			TEXT("No %s behavior is running on %s; nothing was stopped."), *ClsToStop->GetName(), *ActorLabel));
-		return mcp_common::MakeOkReply(Data);
+		return mcp_common::MakeNoChangeReply(Data, TEXT("UGameplayBehaviorSubsystem running behaviors counted 0 matching ones before StopBehavior"));
 	}
 
 	Sub->StopBehavior(*LabelledPawn, ClsToStop);
@@ -616,7 +616,7 @@ TSharedPtr<FJsonObject> HandleRemoveBehaviorConfig(
         Resp->SetBoolField(TEXT("deleted"), false);
         Resp->SetBoolField(TEXT("already_existed"), false);
         Resp->SetStringField(TEXT("note"), TEXT("config_path does not exist; nothing to remove"));
-        return mcp_common::MakeOkReply(Resp);
+        return mcp_common::MakeNoChangeReply(Resp, TEXT("LoadObject found no asset at config_path"));
     }
 
     UGameplayBehaviorConfig* Config = Cast<UGameplayBehaviorConfig>(Asset);
