@@ -335,16 +335,15 @@ TSharedPtr<FJsonObject> HandleSetControlBusValue(
 	Data->SetNumberField(TEXT("fade_time"), FadeTimeD);
 	// The manager applies the mix on the audio render thread and fades to the value over fade_time, so nothing on
 	// this thread holds the new value when the call returns.
-	mcp_common::AddVerificationEvidence(Data, mcp_common::EMcpVerification::NotVerifiable,
+	return mcp_common::MakeVerifiedReply(Data, true, mcp_common::EMcpVerification::NotVerifiable,
 		TEXT("UAudioModulationStatics::SetGlobalBusMixValue"),
 		TEXT("the bus value is applied on the audio render thread after fade_time; read it with get_control_bus_info"));
-	return mcp_common::MakeOkReply(Data);
 }
 
 // ---------------------------------------------------------------------------
 // add_bus_to_mix
 // ---------------------------------------------------------------------------
-// MCP:add_bus_to_mix - Adds a USoundControlBus to a USoundControlBusMix asset as a new stage whose target value is default_value, and saves the mix. A bus already in the mix is left unchanged (already_in_mix true, not saved); edit a stage with set_control_bus_mix_stage_value. Returns mix_path, bus_path, bus_count, added, saved; for a new stage added is read back (one more stage, holding the bus), and false or a failed save makes success false.
+// MCP:add_bus_to_mix - Adds a USoundControlBus to a USoundControlBusMix asset as a new stage whose target value is default_value, and saves the mix. A bus already in the mix is left unchanged (added false, already_in_mix true, not saved); edit a stage with set_control_bus_mix_stage_value. Returns mix_path, bus_path, bus_count, added, saved; for a new stage added is read back (one more stage, holding the bus), and false or a failed save makes success false.
 //   @param mix_path - Asset path to the USoundControlBusMix
 //   @param bus_path - Asset path to the USoundControlBus
 //   @param default_value - Target value for the new mix stage (default 1.0)
@@ -369,9 +368,7 @@ TSharedPtr<FJsonObject> HandleAddBusToMix(
 		return AudioMod_CannotLoadReply(TEXT("bus"), BusPath);
 	}
 
-	// Idempotency: skip if this bus is already in the mix. We still report
-	// `added: true` because the bus IS in the mix now (either we added it
-	// or it was already there — either way, the desired state is reached).
+	// Idempotency: a bus already in the mix is the state asked for, so nothing is added (added false) or saved.
 	for (const FSoundControlBusMixStage& Stage : Mix->MixStages)
 	{
 		if (Stage.Bus == Bus)
@@ -380,10 +377,10 @@ TSharedPtr<FJsonObject> HandleAddBusToMix(
 			Data->SetStringField(TEXT("mix_path"), Mix->GetPathName());
 			Data->SetStringField(TEXT("bus_path"), Bus->GetPathName());
 			Data->SetNumberField(TEXT("bus_count"), Mix->MixStages.Num());
-			Data->SetBoolField(TEXT("added"), true);
+			Data->SetBoolField(TEXT("added"), false);
 			Data->SetBoolField(TEXT("already_in_mix"), true);
 			Data->SetBoolField(TEXT("saved"), false);
-			return mcp_common::MakeOkReply(Data);
+			return mcp_common::MakeNoChangeReply(Data, TEXT("USoundControlBusMix::MixStages holds a stage with the bus"));
 		}
 	}
 
@@ -604,7 +601,7 @@ TSharedPtr<FJsonObject> HandleRemoveBusFromMix(
 	if (Removed == 0)
 	{
 		Data->SetBoolField(TEXT("saved"), false);
-		return mcp_common::MakeOkReply(Data);
+		return mcp_common::MakeNoChangeReply(Data, TEXT("USoundControlBusMix::MixStages holds no stage with the bus"));
 	}
 	const bool bSaved = mcp_common::SaveAssetPackage(Mix->GetPackage(), Mix);
 	return mcp_common::MakeSavedReply(Data, bSaved, TEXT("remove_bus_from_mix"));
@@ -631,16 +628,16 @@ TSharedPtr<FJsonObject> HandleCreateSoundModulationPatch(
 	// Both outcomes report the patch's settings as they stand.
 	auto BuildPayload = [](const USoundModulationPatch* Patch, bool bCreated) -> TSharedPtr<FJsonObject>
 	{
-		TSharedPtr<FJsonObject> Data = MakeShared<FJsonObject>();
-		Data->SetStringField(TEXT("patch_path"), Patch->GetPathName());
-		Data->SetStringField(TEXT("patch_name"), Patch->GetName());
-		Data->SetBoolField(TEXT("bBypass"), Patch->PatchSettings.bBypass);
-		Data->SetNumberField(TEXT("input_count"), Patch->PatchSettings.Inputs.Num());
-		Data->SetStringField(TEXT("output_parameter_path"),
+		TSharedPtr<FJsonObject> Payload = MakeShared<FJsonObject>();
+		Payload->SetStringField(TEXT("patch_path"), Patch->GetPathName());
+		Payload->SetStringField(TEXT("patch_name"), Patch->GetName());
+		Payload->SetBoolField(TEXT("bBypass"), Patch->PatchSettings.bBypass);
+		Payload->SetNumberField(TEXT("input_count"), Patch->PatchSettings.Inputs.Num());
+		Payload->SetStringField(TEXT("output_parameter_path"),
 			Patch->PatchSettings.OutputParameter
 				? Patch->PatchSettings.OutputParameter->GetPathName() : FString());
-		Data->SetBoolField(TEXT("created"), bCreated);
-		return Data;
+		Payload->SetBoolField(TEXT("created"), bCreated);
+		return Payload;
 	};
 
 	// Idempotency probe: load first. If it already exists we keep the existing
@@ -651,7 +648,7 @@ TSharedPtr<FJsonObject> HandleCreateSoundModulationPatch(
 		TSharedPtr<FJsonObject> Data = BuildPayload(Existing, /*bCreated=*/false);
 		Data->SetBoolField(TEXT("already_existed"), true);
 		Data->SetBoolField(TEXT("saved"), false);
-		return mcp_common::MakeOkReply(Data);
+		return mcp_common::MakeNoChangeReply(Data, TEXT("LoadObject<USoundModulationPatch> found a patch at the path"));
 	}
 
 	FString CreateError;
@@ -713,7 +710,8 @@ TSharedPtr<FJsonObject> HandleAddModulationInputToPatch(
 			Data->SetBoolField(TEXT("added"), false);
 			Data->SetBoolField(TEXT("already_present"), true);
 			Data->SetBoolField(TEXT("saved"), false);
-			return mcp_common::MakeOkReply(Data);
+			return mcp_common::MakeNoChangeReply(Data,
+				TEXT("USoundModulationPatch PatchSettings.Inputs holds an input whose bus has that asset name"));
 		}
 	}
 
@@ -794,7 +792,8 @@ TSharedPtr<FJsonObject> HandleRemoveModulationInputFromPatch(
 	if (Removed == 0)
 	{
 		Data->SetBoolField(TEXT("saved"), false);
-		return mcp_common::MakeOkReply(Data);
+		return mcp_common::MakeNoChangeReply(Data,
+			TEXT("USoundModulationPatch PatchSettings.Inputs holds no input whose bus has that asset name"));
 	}
 	const bool bSaved = AudioMod_ModifyDirtyAndSave(Patch);
 	return mcp_common::MakeSavedReply(Data, bSaved, TEXT("remove_modulation_input_from_patch"));
@@ -968,7 +967,7 @@ TSharedPtr<FJsonObject> HandleCreateModulationParameter(
 		TSharedPtr<FJsonObject> Data = AudioMod_CreatedAssetData(
 			Existing, TEXT("parameter_path"), TEXT("parameter_name"), TEXT("parameter_class"), /*bCreated=*/false);
 		Data->SetBoolField(TEXT("saved"), false);
-		return mcp_common::MakeOkReply(Data);
+		return mcp_common::MakeNoChangeReply(Data, TEXT("LoadObject<USoundModulationParameter> found a parameter at the path"));
 	}
 
 	// Resolve the concrete class from the friendly name. USoundModulationParameter
@@ -1186,7 +1185,7 @@ TSharedPtr<FJsonObject> HandleCreateModulationGenerator(
 		Data->SetObjectField(TEXT("settings"), AudioMod_GeneratorSettingsJson(Gen, /*bWithShape=*/true));
 		Data->SetBoolField(TEXT("updated"), false);
 		Data->SetBoolField(TEXT("saved"), false);
-		return mcp_common::MakeOkReply(Data);
+		return mcp_common::MakeNoChangeReply(Data, TEXT("LoadObject<USoundModulationGenerator> found a generator at the path"));
 	}
 	if (Gen && !Gen->IsA<USoundModulationGeneratorLFO>())
 	{
