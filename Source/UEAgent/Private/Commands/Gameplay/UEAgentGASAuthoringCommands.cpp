@@ -2607,9 +2607,10 @@ namespace
     bool GASAuthoring_CueTagReadsBack(const TSharedPtr<FJsonObject>& Params, const FGameplayTag& CueTag, FName CueName)
     {
         FString CueTagStr;
-        if (!Params->TryGetStringField(TEXT("gameplay_cue_tag"), CueTagStr) || CueTagStr.IsEmpty())
+        Params->TryGetStringField(TEXT("gameplay_cue_tag"), CueTagStr);
+        if (CueTagStr.IsEmpty())
         {
-            return true;
+            return true;   // no tag asked for: nothing to read back
         }
         const FGameplayTag Requested = UGameplayTagsManager::Get().RequestGameplayTag(FName(*CueTagStr), /*ErrorIfNotFound=*/false);
         return Requested.IsValid() && CueTag == Requested && CueName == Requested.GetTagName();
@@ -2960,9 +2961,12 @@ TSharedPtr<FJsonObject> HandleSetGameplayCueNotifyStaticProperties(const TShared
         // BurstEffects/DefaultSpawnCondition/DefaultPlacementInfo are protected UObject-ref (Niagara/Sound) structs.
         Result->SetStringField(TEXT("note"), TEXT("burst effects (particles/sounds) require asset-ref authoring; deferred"));
     }
+    // is_override, when given, reads back from the CDO.
     bool bRequestedOverride = false;
+    const bool bOverrideHeld = Params->TryGetBoolField(TEXT("is_override"), bRequestedOverride)
+        ? Edit.CueCDO->IsOverride == bRequestedOverride : true;
     const bool bSet = GASAuthoring_CueTagReadsBack(Params, Edit.CueCDO->GameplayCueTag, Edit.CueCDO->GameplayCueName)
-        && (!Params->TryGetBoolField(TEXT("is_override"), bRequestedOverride) || Edit.CueCDO->IsOverride == bRequestedOverride);
+        && bOverrideHeld;
     Result->SetBoolField(TEXT("set"), bSet);
     return mcp_common::MakeOutcomeReply(Result, bSet, bSet ? FString()
         : mcp_common::MeasuredOutcomeError(TEXT("set_gameplay_cue_notify_static_properties"), TEXT("set")));

@@ -10,13 +10,13 @@ Back to the [index](README.md).
 
 *Additive.*
 
-Emit a TRACE_BOOKMARK into the active .utrace at the current frame. The bookmark channel must be enabled in the trace (default start_trace channels include it). The text is dynamic via printf-style formatting, but the Format token itself is a TEXT() literal as required by the macro's static_assert.
+Emit a TRACE_BOOKMARK into the active .utrace at the current frame. The bookmark channel must be enabled in the trace (default start_trace channels include it). The text is dynamic via printf-style formatting, but the Format token itself is a TEXT() literal as required by the macro's static_assert. With no trace connected it is an error; bookmarked true means the event was emitted while a trace was connected. Whether it reaches the file (the bookmark channel on) is not verifiable here: open the .utrace in Insights.
 
 | Parameter | Type | Required | Description |
 |---|---|---|---|
 | `text` | string | yes | The bookmark text. Becomes the bookmark label in UnrealInsights. |
 
-**Returns:** `{ bookmarked: bool, text: string, frame: int, note: string }`
+**Returns:** `{ bookmarked: bool, text: string, frame: int, note: string, verification: object }`
 
 ## `assign_runtime_virtual_texture_to_landscape`
 
@@ -69,13 +69,13 @@ Spawn an ARuntimeVirtualTextureVolume (the RVT producer that registers the runti
 
 *Destructive.*
 
-Close an open named region and return its duration in ms. Removes the region from the active set; subsequent end_timing_region with the same name returns an error.
+Close an open named region and return its duration in ms. Removes the region from the active set; subsequent end_timing_region with the same name returns an error. ended is whether the region was open and is now removed; a name that is not open fails the call with ended false.
 
 | Parameter | Type | Required | Description |
 |---|---|---|---|
 | `name` | string | yes | Region identifier. Must match an open region. |
 
-**Returns:** `{ ended: bool, name: string, duration_ms: float, duration_s: float }`
+**Returns:** `{ ended: bool, name: string, duration_ms?: float, duration_s?: float } -- the durations only when ended`
 
 ## `get_fps_info`
 
@@ -183,24 +183,24 @@ Starts a named wall-clock timer in this editor session, to measure how long a st
 
 *Additive, idempotent.*
 
-Starts recording an Unreal Insights trace of this editor process to a new .utrace file, for profiling CPU, GPU and frame timing with the chosen channels. Idempotent: while any trace is active, including one started with -trace on the command line, it starts nothing and returns already_tracing true with the current destination; call stop_trace first for a new recording. The engine will not write over an existing file: an output_path that already exists makes the call fail with nothing started. Only the trace file is written; assets and levels are untouched. Flow: start_trace, reproduce the problem, mark moments with add_trace_bookmark, stop_trace to flush, list_traces to find the file; get_trace_status tells whether a trace is running. Of the marking tools only add_trace_bookmark writes into the trace: start_timing_region timers are kept in memory and never written to it. For a quick reading without a file use get_frame_timing or get_fps_info.
+Starts recording an Unreal Insights trace of this editor process to a new .utrace file, for profiling CPU, GPU and frame timing with the chosen channels. Idempotent: while any trace is active, including one started with -trace on the command line, it starts nothing and returns already_tracing true with the current destination; call stop_trace first for a new recording. The engine will not write over an existing file: an output_path that already exists makes the call fail with nothing started. tracing is read back from the trace system right after Start, and a trace that is not connected then fails the call; destination is the one the trace system reports. Only the trace file is written; assets and levels are untouched. Flow: start_trace, reproduce the problem, mark moments with add_trace_bookmark, stop_trace to flush, list_traces to find the file; get_trace_status tells whether a trace is running. Of the marking tools only add_trace_bookmark writes into the trace: start_timing_region timers are kept in memory and never written to it. For a quick reading without a file use get_frame_timing or get_fps_info.
 
 | Parameter | Type | Required | Description |
 |---|---|---|---|
 | `channels` | string | no | Comma-separated Insights channels to enable (default "cpu,frame,bookmark"; others: gpu, region, memtag, counters, log, screenshot), e.g. "cpu,gpu,frame,bookmark". |
 | `output_path` | string | no | Path of the .utrace file to create, absolute (e.g. "D:/Traces/run1.utrace") or relative to &lt;ProjectDir>/Saved/Profiling; another extension is changed to .utrace and the folder is created. Default &lt;ProjectDir>/Saved/Profiling/MCP_&lt;YYYYMMDD_HHMMSS>.utrace. |
 
-**Returns:** `{ tracing: bool, already_tracing: bool, destination: string, channels?: string, started_at_s?: number, connection_type?: string, elapsed_s?: number, note: string } -- channels and started_at_s for a new trace; connection_type (file, server, custom_relay...) and elapsed_s when a trace was already active`
+**Returns:** `{ tracing: bool, already_tracing: bool, destination: string, requested_output_path?: string, channels?: string, started_at_s?: number, connection_type?: string, elapsed_s?: number, note: string } -- requested_output_path, channels and started_at_s for a new trace; connection_type (file, server, custom_relay...) and elapsed_s when a trace was already active`
 
 ## `stop_trace`
 
 *Destructive, idempotent.*
 
-Stop the active Unreal Insights trace and return its destination, duration and file size. Idempotent — calling stop_trace when no trace is active returns was_tracing:false with a note instead of failing.
+Stop the active Unreal Insights trace and return its destination, duration and file size. Idempotent — calling stop_trace when no trace is active returns was_tracing:false with a note instead of failing. connected_after is the trace system read right after Stop: the writer closes the file asynchronously, so it may still be true after an accepted stop (not verifiable here; get_trace_status confirms). A Stop() the engine refuses while a trace is still connected is an error; refused with the trace already gone, it succeeds with stopped false.
 
 No parameters.
 
-**Returns:** `{ stopped: bool, was_tracing: bool, destination?: string, duration_s?: float, size_bytes?: int, note: string } -- with no trace running only stopped:false, was_tracing:false and note; when the engine's Stop() refuses because the trace is already stopping, stopped is false and size_bytes is absent; after a stop, note says to open the .utrace in Unreal Insights. duration_s is 0 for a trace start_trace did not start.`
+**Returns:** `{ stopped: bool, was_tracing: bool, connected_after?: bool, destination?: string, duration_s?: float, size_bytes?: int, note: string } -- with no trace running only stopped:false, was_tracing:false and note; when the engine's Stop() refuses, stopped is false and size_bytes is absent; after a stop, note says to open the .utrace in Unreal Insights, and size_bytes may be read before the final flush. duration_s is 0 for a trace start_trace did not start.`
 
 ## `unassign_runtime_virtual_texture_from_landscape`
 

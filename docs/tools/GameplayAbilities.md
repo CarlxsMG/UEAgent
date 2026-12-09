@@ -10,14 +10,14 @@ Back to the [index](README.md).
 
 *Destructive.*
 
-Try to activate one granted ability on an editor-world actor ability system component with TryActivateAbility; activated is the engine verdict, false when the activation checks of the ability refuse it. Use grant_ability first, and cancel_ability to stop it.
+Try to activate one granted ability on an editor-world actor ability system component with TryActivateAbility; activated is the engine verdict, and a refusal by the activation checks of the ability makes success false with an error. was_active and is_active read the spec before and after: an ability that ends inside its own activation (instant) reads is_active=false although it ran. Use grant_ability first, and cancel_ability to stop it.
 
 | Parameter | Type | Required | Description |
 |---|---|---|---|
 | `actor_name` | string | yes | Object name (not the label) of the editor-world actor, e.g. "BP_Hero_C_1", matched case-insensitively; find_actors_by_name maps labels to names |
 | `ability_name` | string | yes | Ability to match among the granted specs: the ability_name from get_active_abilities, the class name with or without _C ("GA_Jump"), the asset path ("/Game/Abilities/GA_Jump") or the class path; case-insensitive, first match wins |
 
-**Returns:** `{ actor_name, ability_name, activated }`
+**Returns:** `{ actor_name, ability_name, was_active, activated, is_active }`
 
 ## `add_attribute_to_set`
 
@@ -362,7 +362,7 @@ Reads fires recorded for a register_gameplay_tag_event subscription since a curs
 
 *Destructive, idempotent.*
 
-Registers a REAL listener on a target actor's UAbilitySystemComponent for a gameplay tag's count changes (UAbilitySystemComponent::RegisterGameplayTagEvent, AbilitySystemComponent.h), binding an actual callback (.AddLambda) and keeping its FDelegateHandle so unregister_gameplay_tag_event can honestly undo it later. Idempotent: re-registering the same (actor, tag, event_type) returns the existing subscription_id instead of stacking a duplicate listener. registered is read back: the subscription's handle is valid and the component's delegate for that tag and event type is bound; false (an existing subscription left on another or destroyed component: unregister it first) makes success false. Poll fires with poll_gameplay_tag_events.
+Registers a REAL listener on a target actor's UAbilitySystemComponent for a gameplay tag's count changes (UAbilitySystemComponent::RegisterGameplayTagEvent, AbilitySystemComponent.h), binding an actual callback (.AddLambda) and keeping its FDelegateHandle so unregister_gameplay_tag_event can honestly undo it later. Idempotent: re-registering the same (actor, tag, event_type) returns the existing subscription_id instead of stacking a duplicate listener. registered is the delegate handle AddLambda returned being valid, and for an existing subscription that it is still held on this actor's component; false (an existing subscription left on another or destroyed component: unregister it first) makes success false. The multicast delegate offers no lookup by handle, so whether the engine later fires it is seen only through poll_gameplay_tag_events. Poll fires with poll_gameplay_tag_events.
 
 | Parameter | Type | Required | Description |
 |---|---|---|---|
@@ -402,7 +402,7 @@ Remove one active gameplay effect, with all its stacks, from an editor-world act
 
 *Destructive.*
 
-Remove a component from a GameplayEffect CDO's GEComponents array by index or by component_type/component_class (inverse of add_gameplay_effect_component), and save; the removed component is left out of the saved asset. A running PIE session, a read-only root or a .uasset read-only on disk fails before any edit, and a failed save undoes the edit.
+Remove a component from a GameplayEffect CDO's GEComponents array by index or by component_type/component_class (inverse of add_gameplay_effect_component), and save; the removed component is left out of the saved asset. A running PIE session, a read-only root or a .uasset read-only on disk fails before any edit, and a failed save undoes the edit. removed is read back from the array after the save (one entry fewer, the component gone); false makes success false. A component_type the effect does not have is a no-op success with removed=false.
 
 | Parameter | Type | Required | Description |
 |---|---|---|---|

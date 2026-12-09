@@ -202,7 +202,7 @@ Lists the concrete UCameraNode subclasses usable in a camera rig, sorted by name
 
 *Destructive.*
 
-Remove the child at index from the composite ArrayCameraNode root of a camera rig, in one undo step, then save the rig. Inverse of add_camera_node_child; the children after it move down one index. A root that is not an ArrayCameraNode or an index out of range is an error and nothing changes; a failed save fails the call, with saved false and save_error, and leaves the change in memory. The reply re-reads the children (children). Gameplay Camera System is EXPERIMENTAL (plugin GameplayCameras). Read: get_camera_rig_nodes.
+Remove the child at index from the composite ArrayCameraNode root of a camera rig, in one undo step, then save the rig. Inverse of add_camera_node_child; the children after it move down one index. A root that is not an ArrayCameraNode or an index out of range is an error and nothing changes; a failed save fails the call, with saved false and save_error, and leaves the change in memory; so does a root that does not read back one child fewer (removed false). The reply re-reads the children (children). Gameplay Camera System is EXPERIMENTAL (plugin GameplayCameras). Read: get_camera_rig_nodes.
 
 | Parameter | Type | Required | Description |
 |---|---|---|---|

@@ -317,7 +317,7 @@ Change an InputAction's value type after the fact (button vs axis: Bool / Axis1D
 
 *Destructive.*
 
-Inject a value for an Enhanced Input action into a local player's UEnhancedInputLocalPlayerSubsystem in a running PIE or game session, so the real bound handlers run with the action's own modifiers and triggers (headless key injection never reaches Enhanced Input). dispatched true does not prove a handler fired: compare get_input_action_state before and after.
+Inject a value for an Enhanced Input action into a local player's UEnhancedInputLocalPlayerSubsystem in a running PIE or game session, so the real bound handlers run with the action's own modifiers and triggers (headless key injection never reaches Enhanced Input). dispatched true does not prove a handler fired (verification not_verifiable): compare get_input_action_state before and after. A PlayerController without a UEnhancedPlayerInput, which would drop the value, fails the call with dispatched false.
 
 | Parameter | Type | Required | Description |
 |---|---|---|---|

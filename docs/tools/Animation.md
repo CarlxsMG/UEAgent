@@ -26,7 +26,7 @@ Add an FAnimSegment that plays a whole UAnimSequence to a UAnimComposite's Anima
 
 *Additive, idempotent.*
 
-Add a conduit node named conduit_name to an existing state machine of an Animation Blueprint (a missing blueprint or machine is an error; create the machine with add_anim_state_machine), then mark the blueprint structurally modified and save it without compiling. Idempotent by name: an existing conduit is returned unchanged (already_existed true). The conduit is placed unconnected: link it to states with add_anim_transition; remove_anim_conduit undoes it. Refused while PIE runs unless force=true; a failed save is an error, the change kept in memory.
+Add a conduit node named conduit_name to an existing state machine of an Animation Blueprint (a missing blueprint or machine is an error; create the machine with add_anim_state_machine), then mark the blueprint structurally modified and save it without compiling. Idempotent by name: an existing conduit is returned unchanged (already_existed true). The conduit is placed unconnected: link it to states with add_anim_transition; remove_anim_conduit undoes it. A new conduit that conduit_name does not then resolve to (a state already holds the name) fails the call. Refused while PIE runs unless force=true; a failed save is an error, the change kept in memory.
 
 | Parameter | Type | Required | Description |
 |---|---|---|---|
@@ -53,7 +53,7 @@ Register a curve name as curve metadata on a USkeleton (USkeleton::AddCurveMetaD
 
 *Destructive, idempotent.*
 
-Add a float curve (Editable flag) to a UAnimSequence, or rekey the one already there, through its data controller: its keys become the [time, value] pairs as linear keys with auto tangents, in one undo step, then the package is saved. An existing float curve of that name is kept and its keys are replaced (idempotent); one that already holds exactly those keys is a success with changed=false, applied=false and saved=false, and nothing is written or saved. curve_found confirms the curve and num_keys counts the keys sent. A missing sequence is an error, and so are keys the data controller rejects, with nothing saved; a failed save makes success false, with saved=false and save_error. curve_type=transform is refused before anything is loaded, since [time, value] keys only fit a float curve. Transform curves: add_anim_transform_curve; a skeleton-only name: add_anim_curve_name; read back: get_anim_curve_data.
+Add a float curve (Editable flag) to a UAnimSequence, or rekey the one already there, through its data controller: its keys become the [time, value] pairs as linear keys with auto tangents, in one undo step, then the package is saved. An existing float curve of that name is kept and its keys are replaced (idempotent); one that already holds exactly those keys is a success with changed=false, applied=false and saved=false, and nothing is written or saved. curve_found confirms the curve and num_keys counts the keys sent; applied re-reads the curve's keys, and a curve that does not hold them makes success false. A missing sequence is an error, and so are keys the data controller rejects, with nothing saved; a failed save makes success false, with saved=false and save_error. curve_type=transform is refused before anything is loaded, since [time, value] keys only fit a float curve. Transform curves: add_anim_transform_curve; a skeleton-only name: add_anim_curve_name; read back: get_anim_curve_data.
 
 | Parameter | Type | Required | Description |
 |---|---|---|---|
@@ -125,7 +125,7 @@ Add an animation slot group (a named group that montage slots belong to; one slo
 
 *Additive, idempotent.*
 
-Add a state node named state_name to an existing state machine of an Animation Blueprint, then mark the blueprint structurally modified and save it without compiling (compile_anim_blueprint gives runtime effect). Not an undo step. Idempotent by name: a state of that name (case-insensitive) is returned unchanged with already_existed true, and nothing is saved. The machine must sit on the top-level AnimGraph (add_anim_state_machine creates it); a missing blueprint or machine is an error. The new state is unconnected and its animation graph empty: link it with add_anim_transition, fill it with add_graph_node (graph_name="&lt;Machine> > &lt;State>"), check the machine with get_anim_state_machine_info; remove_anim_state is the inverse. Refused while PIE runs unless force=true; a failed save is an error, the change kept in memory.
+Add a state node named state_name to an existing state machine of an Animation Blueprint, then mark the blueprint structurally modified and save it without compiling (compile_anim_blueprint gives runtime effect). Not an undo step. Idempotent by name: a state of that name (case-insensitive) is returned unchanged with already_existed true, and nothing is saved. The machine must sit on the top-level AnimGraph (add_anim_state_machine creates it); a missing blueprint or machine is an error. The new state is unconnected and its animation graph empty: link it with add_anim_transition, fill it with add_graph_node (graph_name="&lt;Machine> > &lt;State>"), check the machine with get_anim_state_machine_info; remove_anim_state is the inverse. A new state that state_name does not then resolve to (a conduit already holds the name) fails the call. Refused while PIE runs unless force=true; a failed save is an error, the change kept in memory.
 
 | Parameter | Type | Required | Description |
 |---|---|---|---|
@@ -139,7 +139,7 @@ Add a state node named state_name to an existing state machine of an Animation B
 
 *Additive, idempotent.*
 
-Add a state machine node named machine_name to the top-level AnimGraph of an Animation Blueprint, then mark the blueprint structurally modified and save it without compiling (compile_anim_blueprint gives runtime effect). Idempotent by name: an existing machine is returned unchanged (already_existed true). The node starts with only its entry and is not connected to the Output Pose: wire it with connect_pins (graph_name="AnimGraph"), fill it with add_anim_state, add_anim_conduit and add_anim_transition, or build it in one call with build_anim_state_machine. Refused while PIE runs unless force=true; a failed save is an error, the change kept in memory.
+Add a state machine node named machine_name to the top-level AnimGraph of an Animation Blueprint, then mark the blueprint structurally modified and save it without compiling (compile_anim_blueprint gives runtime effect). Idempotent by name: an existing machine is returned unchanged (already_existed true). The node starts with only its entry and is not connected to the Output Pose: wire it with connect_pins (graph_name="AnimGraph"), fill it with add_anim_state, add_anim_conduit and add_anim_transition, or build it in one call with build_anim_state_machine. A new machine that machine_name does not then resolve to fails the call. Refused while PIE runs unless force=true; a failed save is an error, the change kept in memory.
 
 | Parameter | Type | Required | Description |
 |---|---|---|---|
@@ -152,7 +152,7 @@ Add a state machine node named machine_name to the top-level AnimGraph of an Ani
 
 *Destructive.*
 
-Append an authored sync marker (name and time, on marker track 0) to a UAnimSequence in an undo transaction and save it; duplicates are not checked, nor is the time checked against the sequence length. Returns num_sync_markers. Remove with remove_anim_sync_marker. A failed save makes success false, with saved=false and save_error.
+Append an authored sync marker (name and time, on marker track 0) to a UAnimSequence in an undo transaction and save it; duplicates are not checked, nor is the time checked against the sequence length. Returns num_sync_markers; the new marker is re-read and one that does not read back makes success false. Remove with remove_anim_sync_marker. A failed save makes success false, with saved=false and save_error.
 
 | Parameter | Type | Required | Description |
 |---|---|---|---|
@@ -166,7 +166,7 @@ Append an authored sync marker (name and time, on marker track 0) to a UAnimSequ
 
 *Destructive.*
 
-Add a transform curve (RCT_Transform) to a UAnimSequence via the data controller and set its keys as linear keys per axis, in one undo step, then save the package; the sampling rate of the sequence is left as it is. An existing transform curve of that name is kept and its keys are replaced; one that already holds exactly those keys is a success with changed=false, keys_set=false and saved=false, and nothing is written or saved. A failed save makes success false, with saved=false and save_error.
+Add a transform curve (RCT_Transform) to a UAnimSequence via the data controller and set its keys as linear keys per axis, in one undo step, then save the package; the sampling rate of the sequence is left as it is. An existing transform curve of that name is kept and its keys are replaced; one that already holds exactly those keys is a success with changed=false, keys_set=false and saved=false, and nothing is written or saved. After a write the curve's keys are re-read; keys that do not read back make success false. A failed save makes success false, with saved=false and save_error.
 
 | Parameter | Type | Required | Description |
 |---|---|---|---|
@@ -180,7 +180,7 @@ Add a transform curve (RCT_Transform) to a UAnimSequence via the data controller
 
 *Additive, idempotent.*
 
-Add a transition from source_state to target_state in an existing state machine of an Animation Blueprint, set its crossfade, blend mode, bidirectional flag and priority, then mark the blueprint structurally modified and save it without compiling (compile_anim_blueprint gives runtime effect). The machine (top-level AnimGraph) and both endpoints (a state or a conduit) are matched by name without case; a missing one, the same state twice or an unknown blend_mode is an error. Idempotent per pair: an existing source->target transition is returned unchanged with already_existed=true and nothing is saved (to change its settings, remove_anim_transition and add it again). It starts with no rule: wire one with set_anim_transition_rule_from_bool, set_anim_transition_rule_from_comparison or set_anim_transition_rule_automatic. Refused while PIE runs unless force=true; a failed save is an error, the change kept in memory.
+Add a transition from source_state to target_state in an existing state machine of an Animation Blueprint, set its crossfade, blend mode, bidirectional flag and priority, then mark the blueprint structurally modified and save it without compiling (compile_anim_blueprint gives runtime effect). The machine (top-level AnimGraph) and both endpoints (a state or a conduit) are matched by name without case; a missing one, the same state twice or an unknown blend_mode is an error. Idempotent per pair: an existing source->target transition is returned unchanged with already_existed=true and nothing is saved (to change its settings, remove_anim_transition and add it again). It starts with no rule: wire one with set_anim_transition_rule_from_bool, set_anim_transition_rule_from_comparison or set_anim_transition_rule_automatic. A new transition that the source's transition list does not then lead to the target through fails the call. Refused while PIE runs unless force=true; a failed save is an error, the change kept in memory.
 
 | Parameter | Type | Required | Description |
 |---|---|---|---|
@@ -199,7 +199,7 @@ Add a transition from source_state to target_state in an existing state machine 
 
 *Additive.*
 
-Append an animation asset to a UPoseSearchDatabase as an enabled entry over its full range, then save the database; an asset already in it is left alone (already_existed=true, saved=false, nothing saved). The asset type is not checked, and the search index is not rebuilt: run build_pose_search_database_index afterwards.
+Append an animation asset to a UPoseSearchDatabase as an enabled entry over its full range, then save the database; an asset already in it is left alone (already_existed=true, saved=false, nothing saved). The asset type is not checked, and the search index is not rebuilt: run build_pose_search_database_index afterwards. added is read back (one more entry, holding the asset); false, or a failed save, makes success false.
 
 | Parameter | Type | Required | Description |
 |---|---|---|---|
@@ -226,7 +226,7 @@ Add one sample (an animation placed at a blend position) to a UBlendSpace or UBl
 
 *Additive, idempotent.*
 
-Add a bone named bone_name to the reference skeleton of a USkeleton asset under parent_name (omitted or empty: an extra root bone), with local_transform relative to the parent (a zero or missing scale becomes 1), then save the skeleton. Idempotent by name: an existing bone is returned (added false, already_existed true) without checking its parent or saving. An unknown parent is an error, and so is a failed save. Only the skeleton changes: skeletal meshes using it get no new bone, and there is no undo entry. No commit_bone_changes is needed; set_bone_parent and set_bone_transform edit bones, add_virtual_bone adds virtual ones.
+Add a bone named bone_name to the reference skeleton of a USkeleton asset under parent_name (omitted or empty: an extra root bone), with local_transform relative to the parent (a zero or missing scale becomes 1), then save the skeleton. Idempotent by name: an existing bone is returned (added false, already_existed true) without checking its parent or saving. An unknown parent is an error. added is read back (the bone is found under that parent); false, or a failed save (saved false, save_error), makes success false. Only the skeleton changes: skeletal meshes using it get no new bone, and there is no undo entry. No commit_bone_changes is needed; set_bone_parent and set_bone_transform edit bones, add_virtual_bone adds virtual ones.
 
 | Parameter | Type | Required | Description |
 |---|---|---|---|
@@ -235,7 +235,7 @@ Add a bone named bone_name to the reference skeleton of a USkeleton asset under 
 | `parent_name` | string | no | Parent bone name, or empty/null for a new root bone |
 | `local_transform` | object | no | Optional {location:[x,y,z], rotation:[p,y,r], scale:[x,y,z]}, defaults to identity |
 
-**Returns:** `{ asset_path, bone_name, bone_index, parent_index, bone_count, added, already_existed, saved, op: "add_bone" }`
+**Returns:** `{ asset_path, bone_name, bone_index, parent_index, bone_count, added, already_existed, saved, save_error?, op: "add_bone" }`
 
 ## `add_foot_ik_node`
 
@@ -298,7 +298,7 @@ Add a new, unconfigured IK solver at the bottom of an existing IK Rig's solver s
 
 *Destructive.*
 
-Append a name-only notify event (no UAnimNotify class) to a UAnimMontage at an absolute trigger time on notify track 0 and save the montage; every call appends another event. Returns trigger_time, notify_count and the notifies name list. Remove with remove_montage_notify. A failed save makes success false, with saved=false and save_error.
+Append a name-only notify event (no UAnimNotify class) to a UAnimMontage at an absolute trigger time on notify track 0 and save the montage; every call appends another event. Returns trigger_time (read back), notify_count and the notifies name list; an event that does not read back at trigger_time (a time past the montage's length moves) makes added false and the call fail, the event kept. Remove with remove_montage_notify. A failed save makes success false, with saved=false and save_error.
 
 | Parameter | Type | Required | Description |
 |---|---|---|---|
@@ -312,7 +312,7 @@ Append a name-only notify event (no UAnimNotify class) to a UAnimMontage at an a
 
 *Additive.*
 
-Add a composite section to a UAnimMontage at an absolute start time, or move the existing section of that name there; it does not link sections (use link_montage_sections). Saves the montage in an undo transaction and returns start_time, section_count, sections, already_existed and added (true only for a new section). A section of that name already at that start time is a success with changed=false and saved=false, and the montage is neither modified nor saved. A failed save makes success false, with saved=false and save_error.
+Add a composite section to a UAnimMontage at an absolute start time, or move the existing section of that name there; it does not link sections (use link_montage_sections). Saves the montage in an undo transaction and returns start_time, section_count, sections, already_existed and added (true only for a new section). A section of that name already at that start time is a success with changed=false and saved=false, and the montage is neither modified nor saved. changed is re-read: a section that does not then read back at start_time fails the call. A failed save makes success false, with saved=false and save_error.
 
 | Parameter | Type | Required | Description |
 |---|---|---|---|
@@ -326,7 +326,7 @@ Add a composite section to a UAnimMontage at an absolute start time, or move the
 
 *Additive.*
 
-Append an animation segment referencing a real UAnimSequence to a montage slot. A failed save makes success false, with saved=false and save_error. Inverse: remove_montage_segment; read: get_montage_info.
+Append an animation segment referencing a real UAnimSequence to a montage slot. The slot is re-read (one segment more, playing that sequence); if not, success is false. A failed save makes success false, with saved=false and save_error. Inverse: remove_montage_segment; read: get_montage_info.
 
 | Parameter | Type | Required | Description |
 |---|---|---|---|
@@ -385,7 +385,7 @@ Add (or update in-place) a FMotionWarpingTarget on an existing UMotionWarpingCom
 
 *Additive.*
 
-Add a named notify TRACK to a UAnimSequence (the track itself, not events on it) in an undo transaction and save it. A track of that name already there is a success with already_existed=true and nothing saved; a failed save makes success false, with saved=false and save_error.
+Add a named notify TRACK to a UAnimSequence (the track itself, not events on it) in an undo transaction and save it. A track of that name already there is a success with already_existed=true and nothing saved. A new track is re-read (added); one that is not there makes success false. A failed save makes success false, with saved=false and save_error.
 
 | Parameter | Type | Required | Description |
 |---|---|---|---|
@@ -393,13 +393,13 @@ Add a named notify TRACK to a UAnimSequence (the track itself, not events on it)
 | `track_name` | string | yes | Notify track name to add. |
 | `color` | string | no | Optional track color as an [r,g,b] or [r,g,b,a] float array (default white). |
 
-**Returns:** `{ animation_path, track_name, track_names, track_count, already_existed, saved, save_error, message }`
+**Returns:** `{ animation_path, track_name, track_names, track_count, already_existed, added?, saved, save_error, message }`
 
 ## `add_pose_search_channel_to_schema`
 
 *Destructive, idempotent.*
 
-Add a feature channel (what motion matching compares: Pose, Trajectory, Position, Velocity or Heading) to a Pose Search schema, or, when the schema already has a channel of that class, set that channel's weight instead (already_existed true), then re-finalize the schema and save it. Use it to shape what a database built on the schema matches on; remove one with remove_pose_search_channel_from_schema, read the result with get_pose_search_schema_info, and rebuild the index afterwards with build_pose_search_database_index, which this does not do. Idempotent per channel class: the check looks at every channel the schema has, finalized or not, so a repeat call never adds a duplicate. finalized says whether the schema finalized with the change: when false (schema_cardinality 0, a finalize_warning, usually a channel naming a bone the skeleton lacks) the channel is still added and saved, but the schema cannot be built until that is fixed. An unknown channel_type or a schema that does not load is an error and nothing changes; a failed save answers success false with the change kept in memory.
+Add a feature channel (what motion matching compares: Pose, Trajectory, Position, Velocity or Heading) to a Pose Search schema, or, when the schema already has a channel of that class, set that channel's weight instead (already_existed true), then re-finalize the schema and save it. Use it to shape what a database built on the schema matches on; remove one with remove_pose_search_channel_from_schema, read the result with get_pose_search_schema_info, and rebuild the index afterwards with build_pose_search_database_index, which this does not do. Idempotent per channel class: the check looks at every channel the schema has, finalized or not, so a repeat call never adds a duplicate. finalized says whether the schema finalized with the change: when false (schema_cardinality 0, a finalize_warning, usually a channel naming a bone the skeleton lacks) the channel is still added and saved, but the schema cannot be built until that is fixed. An unknown channel_type or a schema that does not load is an error and nothing changes; a new channel missing from the schema afterwards, a weight that re-reads different from the request, or a failed save answers success false with the change kept in memory.
 
 | Parameter | Type | Required | Description |
 |---|---|---|---|
@@ -407,7 +407,7 @@ Add a feature channel (what motion matching compares: Pose, Trajectory, Position
 | `channel_type` | string | yes | One of 'Pose', 'Trajectory', 'Position', 'Velocity', 'Heading' (required). |
 | `weight` | number | no | How much this channel counts against the others when matching, a float >= 0 (default 1.0); omitting it on an existing channel resets that channel's weight to 1.0. |
 
-**Returns:** `{ schema_path, channel_type, channel_class, weight, schema_cardinality, channel_count (finalized), source_channel_count, finalized, finalize_warning?, added, already_existed, weight_updated, saved, save_error?, message }`
+**Returns:** `{ schema_path, channel_type, channel_class, weight (re-read), requested_weight, weight_applied, schema_cardinality, channel_count (finalized), source_channel_count, finalized, finalize_warning?, added, already_existed, weight_updated, saved, save_error?, message }`
 
 ## `add_pose_to_pose_asset`
 
@@ -549,7 +549,7 @@ Regenerate the LODs of a skeletal mesh asset (found by content path) with the en
 
 *Destructive, idempotent.*
 
-Atomic JSON-spec builder for an Animation Blueprint state machine. Builds (or reuses) the state machine, then iterates states, transitions, and per-transition rules in one idempotent call. Replaces 8+ primitive cmds (add_anim_state_machine + add_anim_state + add_anim_transition + set_anim_transition_rule_*) with a single spec. Re-running with the same spec is a no-op (each primitive is internally idempotent: state-by-name, transition-by-source+target). For repeated invocations that change rule shape, the rule is re-applied on the existing transition.
+Atomic JSON-spec builder for an Animation Blueprint state machine. Builds (or reuses) the state machine, then iterates states, transitions, and per-transition rules in one idempotent call. Replaces 8+ primitive cmds (add_anim_state_machine + add_anim_state + add_anim_transition + set_anim_transition_rule_*) with a single spec. Re-running with the same spec is a no-op (each primitive is internally idempotent: state-by-name, transition-by-source+target). For repeated invocations that change rule shape, the rule is re-applied on the existing transition. Any failed step (listed in errors) fails the call; the build goes on past it and the steps that succeeded stay applied.
 
 | Parameter | Type | Required | Description |
 |---|---|---|---|
@@ -594,7 +594,7 @@ Remove the property binding from one input pin of an AnimGraph node (inverse of 
 
 *Destructive, idempotent.*
 
-Empty the rule of one transition (source_state to target_state) in an Animation Blueprint state machine: every rule-graph node but the result node is deleted, then the blueprint is marked structurally modified and saved without compiling (compile_anim_blueprint). The transition and its settings stay; with nothing wired it is never taken unless its automatic rule is on (set_anim_transition_rule_automatic). Not an undo step. An already empty rule is a success with removed_count 0, nothing saved; a missing blueprint, machine, state or transition is an error. No need to clear first for a new rule: set_anim_transition_rule_from_bool and set_anim_transition_rule_from_comparison rebuild it; remove_anim_transition drops the whole transition. Refused while PIE runs unless force=true; a failed save is an error, the change kept in memory.
+Empty the rule of one transition (source_state to target_state) in an Animation Blueprint state machine: every rule-graph node but the result node is deleted, then the blueprint is marked structurally modified and saved without compiling (compile_anim_blueprint). The transition and its settings stay; with nothing wired it is never taken unless its automatic rule is on (set_anim_transition_rule_automatic). Not an undo step. An already empty rule is a success with removed_count 0, nothing saved; a missing blueprint, machine, state or transition is an error. rule_cleared is re-read: a node other than the result left in the rule graph fails the call. No need to clear first for a new rule: set_anim_transition_rule_from_bool and set_anim_transition_rule_from_comparison rebuild it; remove_anim_transition drops the whole transition. Refused while PIE runs unless force=true; a failed save is an error, the change kept in memory.
 
 | Parameter | Type | Required | Description |
 |---|---|---|---|
@@ -609,7 +609,7 @@ Empty the rule of one transition (source_state to target_state) in an Animation 
 
 *Destructive.*
 
-Collapse a montage slot track's segments end-to-end (FAnimTrack::CollapseAnimSegments: no gaps, order preserved) in an undo transaction and save the montage. Segments already end-to-end are a success with applied=false and saved=false, and the montage is neither modified nor saved. An unknown slot is an error. A failed save makes success false, with saved=false and save_error.
+Collapse a montage slot track's segments end-to-end (FAnimTrack::CollapseAnimSegments: no gaps, order preserved) in an undo transaction and save the montage. Segments already end-to-end are a success with applied=false and saved=false, and the montage is neither modified nor saved. The track is re-read against the collapse; a mismatch makes success false. An unknown slot is an error. A failed save makes success false, with saved=false and save_error.
 
 | Parameter | Type | Required | Description |
 |---|---|---|---|
@@ -635,7 +635,7 @@ Mark a skeleton dirty + save it. YOU DO NOT NEED THIS after add_bone / remove_bo
 
 *Destructive.*
 
-Compile an Animation Blueprint synchronously and save its package, even when the compile fails; returns status (EBlueprintStatus name), is_up_to_date, has_error and the error and warning messages with their counts. Refused while PIE runs unless force=true. Use get_anim_blueprint_info to inspect without compiling.
+Compile an Animation Blueprint synchronously and save its package, even when the compile fails; returns status (EBlueprintStatus name), is_up_to_date, has_error and the error and warning messages with their counts. compiled is true only with no compiler error and a status other than BS_Error; compiled false fails the call (saved still says whether the package reached disk). Refused while PIE runs unless force=true. Use get_anim_blueprint_info to inspect without compiling.
 
 | Parameter | Type | Required | Description |
 |---|---|---|---|
@@ -679,7 +679,7 @@ Copy a set of AnimGraph nodes (with internal FAnimNode settings + intra-selectio
 
 *Additive.*
 
-Create an Animation Blueprint (parent UAnimInstance) for a skeleton at package_path/name with the editor factory, compile it and save it; an existing Animation Blueprint at that path is returned unchanged (already_existed=true). Refused while PIE runs unless force=true. Returns asset_path, generated_class and target_skeleton_set.
+Create an Animation Blueprint (parent UAnimInstance) for a skeleton at package_path/name with the editor factory, compile it and save it; an existing Animation Blueprint at that path is returned unchanged (already_existed=true). A new blueprint whose compiled class does not derive from UAnimInstance fails the call. Refused while PIE runs unless force=true. Returns asset_path, generated_class and target_skeleton_set.
 
 | Parameter | Type | Required | Description |
 |---|---|---|---|
@@ -722,7 +722,7 @@ Create an empty-but-valid UAnimMontage asset at package_path/name, bound to skel
 
 *Additive, idempotent.*
 
-Create a UAnimSequence at package_path/anim_name bound to the USkeleton at skeleton_path (default the engine SkeletalCube_Skeleton) and save it; its data model gets frame_rate rounded to whole fps and round(length_seconds * fps) frames, but no bone tracks or curves. Idempotent: a UAnimSequence already at that path is returned unchanged (already_existed=true, saved=false, length and rate not applied) and nothing is saved; another asset class there or an unknown skeleton is an error. A failed save makes success false, with saved=false and save_error, and the new asset stays in memory only. Fill it with set_anim_bone_track_keys (identity keys when keys is omitted) or add_anim_float_curve; inspect it with get_anim_sequence_info.
+Create a UAnimSequence at package_path/anim_name bound to the USkeleton at skeleton_path (default the engine SkeletalCube_Skeleton) and save it; its data model gets frame_rate rounded to whole fps and round(length_seconds * fps) frames, but no bone tracks or curves. Idempotent: a UAnimSequence already at that path is returned unchanged (already_existed=true, saved=false, length and rate not applied) and nothing is saved; another asset class there or an unknown skeleton is an error. A new asset whose data model does not read back the rate and frame count is a failure. A failed save makes success false, with saved=false and save_error, and the new asset stays in memory only. Fill it with set_anim_bone_track_keys (identity keys when keys is omitted) or add_anim_float_curve; inspect it with get_anim_sequence_info.
 
 | Parameter | Type | Required | Description |
 |---|---|---|---|
@@ -822,7 +822,7 @@ Create and save a UIKRigDefinition asset and set its source skeletal mesh.  Idem
 
 *Additive, idempotent.*
 
-Create in one call an Animation Blueprint for a skeleton with a locomotion state machine: the machine, its states (Idle, Walk, Run by default), the entry wired to the first state and a transition each way between consecutive states, then compile and save it. Use it as the quick start for a character; for any other layout build the machine from a JSON spec with build_anim_state_machine, or step by step with create_anim_blueprint, add_anim_state_machine, add_anim_state and add_anim_transition. What it leaves to do: the states are empty (put an animation in each with add_graph_node) and the transitions have no rule, so they are never taken (set_anim_transition_rule_from_comparison, _from_bool or _automatic). Idempotent: an existing Animation Blueprint, machine, state or transition is reused, not duplicated, and an entry already wired is left alone; an existing blueprint is kept even if its skeleton is not skeleton_path. Compile errors are not reported here (check with compile_anim_blueprint); a failed save is an error. Refused while PIE runs unless force=true.
+Create in one call an Animation Blueprint for a skeleton with a locomotion state machine: the machine, its states (Idle, Walk, Run by default), the entry wired to the first state and a transition each way between consecutive states, then compile and save it. Use it as the quick start for a character; for any other layout build the machine from a JSON spec with build_anim_state_machine, or step by step with create_anim_blueprint, add_anim_state_machine, add_anim_state and add_anim_transition. What it leaves to do: the states are empty (put an animation in each with add_graph_node) and the transitions have no rule, so they are never taken (set_anim_transition_rule_from_comparison, _from_bool or _automatic). Idempotent: an existing Animation Blueprint, machine, state or transition is reused, not duplicated, and an entry already wired is left alone; an existing blueprint is kept even if its skeleton is not skeleton_path. The machine is re-read at the end: a state, an entry link or a requested transition it lacks is listed in not_built and fails the call; transition_count counts the transitions found. Compile errors are not reported here (check with compile_anim_blueprint); a failed save is an error. Refused while PIE runs unless force=true.
 
 | Parameter | Type | Required | Description |
 |---|---|---|---|
@@ -833,7 +833,7 @@ Create in one call an Animation Blueprint for a skeleton with a locomotion state
 | `states` | array | no | State names in order, e.g. ["Idle", "Walk", "Run", "Sprint"] (default ["Idle", "Walk", "Run"]); the first is the entry state, and transitions link each state with the next one. |
 | `add_transitions` | boolean | no | Whether to add the two-way transitions between consecutive states, with a 0.2 s crossfade (default true); false leaves the states unlinked. |
 
-**Returns:** `{ anim_blueprint_path, package_path, skeleton_path, machine_name, state_count, transition_count, entry_wired, entry_state, note_states_are_empty, already_existed, saved, save_error? }`
+**Returns:** `{ anim_blueprint_path, package_path, skeleton_path, machine_name, state_count, transition_count, entry_wired, entry_state, note_states_are_empty, already_existed, not_built?, saved, save_error? }`
 
 ## `create_pose_asset`
 
@@ -853,7 +853,7 @@ Create an empty UPoseAsset (no poses) at package_path/name, bound to the USkelet
 
 *Additive, idempotent.*
 
-Create a UPoseAsset built from a real UAnimSequence's frames and save it. Idempotent: a UPoseAsset already at that path is returned unchanged with already_existed=true and saved=false, and nothing is saved. A failed save makes success false, with saved=false and save_error.
+Create a UPoseAsset built from a real UAnimSequence's frames and save it; a new asset that reads back no pose (num_poses=0) is a failure. Idempotent: a UPoseAsset already at that path is returned unchanged with already_existed=true and saved=false, and nothing is saved. A failed save makes success false, with saved=false and save_error.
 
 | Parameter | Type | Required | Description |
 |---|---|---|---|
@@ -910,14 +910,14 @@ Create a new retarget pose for editing in an IK Retargeter through its controlle
 
 *Additive, idempotent.*
 
-Register a new morph target on a skeletal mesh asset in memory only, for the rest of the editor session: it is never saved (persisted_to_disk is always false), and a mesh rebuild or reload drops any morph the mesh's imported source data does not contain. Each LOD gets one tiny seed delta on vertex 0 so the morph counts as valid; write real deltas with set_morph_target_deltas. Marks the mesh dirty; it is not an undo step. Idempotent: an existing name returns created=false and already_exists=true.
+Register a new morph target on a skeletal mesh asset in memory only, for the rest of the editor session: it is never saved (persisted_to_disk is always false), and a mesh rebuild or reload drops any morph the mesh's imported source data does not contain. Each LOD gets one tiny seed delta on vertex 0 so the morph counts as valid; write real deltas with set_morph_target_deltas. Marks the mesh dirty; it is not an undo step. created is read back (the mesh resolves the name to the new morph, with valid data); false makes the call fail. Idempotent: an existing name returns created=false and already_exists=true.
 
 | Parameter | Type | Required | Description |
 |---|---|---|---|
 | `skeletal_mesh_path` | string | yes | Content path to the skeletal mesh asset (e.g. /Game/MyGame/SKM_Example) |
 | `morph_target_name` | string | yes | Name for the new morph target |
 
-**Returns:** `{ morph_target_name: string, skeletal_mesh_path: string, created: bool, persisted_to_disk: bool, total_morph_targets: int, note: string }`
+**Returns:** `{ morph_target_name: string, skeletal_mesh_path: string, created: bool, persisted_to_disk: bool, total_morph_targets: int, note: string, verification: object }`
 
 ## `disconnect_ik_goal_from_solver`
 
@@ -1339,7 +1339,7 @@ Find a Skeleton asset in the Asset Registry and report its object path, class pa
 
 *Destructive, idempotent.*
 
-Chain one montage section to the next by setting its NextSectionName.  add_montage_section creates sections but never links them; this writes FCompositeSection::NextSectionName so playback flows section -> next. Pass next_section_name "" or "None" to clear the link. Done in an undo transaction, then saved. Idempotent: the link the section already has is a success with changed=false and saved=false, and the montage is neither modified nor saved. A failed save makes success false, with saved=false and save_error.
+Chain one montage section to the next by setting its NextSectionName.  add_montage_section creates sections but never links them; this writes FCompositeSection::NextSectionName so playback flows section -> next. Pass next_section_name "" or "None" to clear the link. Done in an undo transaction, then saved. Idempotent: the link the section already has is a success with changed=false and saved=false, and the montage is neither modified nor saved. The link is re-read after the write; a mismatch makes success false. A failed save makes success false, with saved=false and save_error.
 
 | Parameter | Type | Required | Description |
 |---|---|---|---|
@@ -1408,7 +1408,7 @@ Reimport a UAnimSequence from a source file you name (source_file_path), or else
 
 *Destructive.*
 
-Remove the animation track of one bone from a UAnimSequence through its data controller (IAnimationDataController::RemoveBoneTrack, one undo step) and save the package. No track with that bone name is a success with removed=false and nothing saved; a failed save makes success false, with saved=false and save_error. List tracks with get_anim_sequence_info (bone_tracks).
+Remove the animation track of one bone from a UAnimSequence through its data controller (IAnimationDataController::RemoveBoneTrack, one undo step) and save the package. No track with that bone name is a success with removed=false and nothing saved; a track the data model still lists after the removal is a failure with nothing saved. A failed save makes success false, with saved=false and save_error. List tracks with get_anim_sequence_info (bone_tracks).
 
 | Parameter | Type | Required | Description |
 |---|---|---|---|
@@ -1421,7 +1421,7 @@ Remove the animation track of one bone from a UAnimSequence through its data con
 
 *Destructive.*
 
-Remove one segment (an FAnimSegment) by zero-based index from a UAnimComposite's track in one undo step, re-stack the remaining segments end to end, recompute the composite length and save the asset. An index outside [0, num_segments) is an error and nothing changes. The later segments shift down one index, so a repeat with the same index removes a different segment: re-read segments from the reply before the next call. Count the segments with get_anim_asset_info; add_anim_composite_segment is the inverse. A failed save makes success false, with saved=false and save_error.
+Remove one segment (an FAnimSegment) by zero-based index from a UAnimComposite's track in one undo step, re-stack the remaining segments end to end, recompute the composite length and save the asset. An index outside [0, num_segments) is an error and nothing changes. The later segments shift down one index, so a repeat with the same index removes a different segment: re-read segments from the reply before the next call. Count the segments with get_anim_asset_info; add_anim_composite_segment is the inverse. A segment count that does not drop by one makes success false. A failed save makes success false, with saved=false and save_error.
 
 | Parameter | Type | Required | Description |
 |---|---|---|---|
@@ -1434,7 +1434,7 @@ Remove one segment (an FAnimSegment) by zero-based index from a UAnimComposite's
 
 *Destructive, idempotent.*
 
-Remove a conduit node from a state machine of an Animation Blueprint, together with its rule graph and every transition into or out of it (cascaded_transitions_removed), then mark the blueprint structurally modified and save it without compiling (compile_anim_blueprint gives runtime effect). Not an undo step. Idempotent by name: a conduit that is not there is a success with already_absent=true, and nothing is changed or saved. A name that belongs to a state is an error (use remove_anim_state), and so is a missing blueprint or machine. List the conduits first with get_anim_state_machine_info; add_anim_conduit is the inverse, and remove_anim_transition takes out a single transition instead. Refused while PIE runs unless force=true; a failed save is an error, the change kept in memory.
+Remove a conduit node from a state machine of an Animation Blueprint, together with its rule graph and every transition into or out of it (cascaded_transitions_removed), then mark the blueprint structurally modified and save it without compiling (compile_anim_blueprint gives runtime effect). Not an undo step. Idempotent by name: a conduit that is not there is a success with already_absent=true, and nothing is changed or saved. A name that belongs to a state is an error (use remove_anim_state), and so is a missing blueprint or machine. removed is re-read off the machine: a conduit or incident transition still there fails the call. List the conduits first with get_anim_state_machine_info; add_anim_conduit is the inverse, and remove_anim_transition takes out a single transition instead. Refused while PIE runs unless force=true; a failed save is an error, the change kept in memory.
 
 | Parameter | Type | Required | Description |
 |---|---|---|---|
@@ -1448,7 +1448,7 @@ Remove a conduit node from a state machine of an Animation Blueprint, together w
 
 *Destructive.*
 
-Remove a float or transform curve by name from a UAnimSequence through its data controller (one undo step) and save the package. No such curve is a success with removed=false and nothing saved; a failed save makes success false, with saved=false and save_error. Any curve_type other than transform targets float curves.
+Remove a float or transform curve by name from a UAnimSequence through its data controller (one undo step) and save the package. No such curve is a success with removed=false and nothing saved; a curve the data model still has after the removal is a failure with nothing saved. A failed save makes success false, with saved=false and save_error. Any curve_type other than transform targets float curves.
 
 | Parameter | Type | Required | Description |
 |---|---|---|---|
@@ -1462,7 +1462,7 @@ Remove a float or transform curve by name from a UAnimSequence through its data 
 
 *Destructive, idempotent.*
 
-Unregister a curve name from the curve metadata of a USkeleton asset (USkeleton::RemoveCurveMetaData), in one undo step, then save the skeleton. Inverse of add_anim_curve_name. It removes only the skeleton's registration: keyed curves of that name on animation sequences stay, and those are removed with remove_anim_curve (or renamed with rename_anim_curve). Idempotent: a name that is not registered changes and saves nothing and returns removed false and already_absent true. present is read back after the removal and curve_names lists what remains. A skeleton that does not load is an error; a failed save makes success false, with saved false and save_error.
+Unregister a curve name from the curve metadata of a USkeleton asset (USkeleton::RemoveCurveMetaData), in one undo step, then save the skeleton. Inverse of add_anim_curve_name. It removes only the skeleton's registration: keyed curves of that name on animation sequences stay, and those are removed with remove_anim_curve (or renamed with rename_anim_curve). Idempotent: a name that is not registered changes and saves nothing and returns removed false and already_absent true. present is read back after the removal and curve_names lists what remains. A skeleton that does not load is an error; a name still present, or a failed save (saved false, save_error), makes success false.
 
 | Parameter | Type | Required | Description |
 |---|---|---|---|
@@ -1475,7 +1475,7 @@ Unregister a curve name from the curve metadata of a USkeleton asset (USkeleton:
 
 *Destructive.*
 
-Remove every notify event whose NotifyName matches notify_name from a UAnimSequence (UAnimationBlueprintLibrary::RemoveAnimationNotifyEventsByName) in an undo transaction and save it. A name no event has is a success with removed=false, already_absent=true and saved=false, and the sequence is neither dirtied nor saved; a failed save makes success false, with saved=false and save_error.
+Remove every notify event whose NotifyName matches notify_name from a UAnimSequence (UAnimationBlueprintLibrary::RemoveAnimationNotifyEventsByName) in an undo transaction and save it. A name no event has is a success with removed=false, already_absent=true and saved=false, and the sequence is neither dirtied nor saved. Otherwise removed is re-read (events removed and none left with that name); if not, success is false. A failed save makes success false, with saved=false and save_error.
 
 | Parameter | Type | Required | Description |
 |---|---|---|---|
@@ -1501,7 +1501,7 @@ Unregister a notify name from the AnimationNotifies list of a USkeleton (USkelet
 
 *Destructive, idempotent.*
 
-Remove an animation slot group from a skeleton (idempotent; guarded against missing group).
+Remove an animation slot group from a skeleton (idempotent; guarded against missing group) and save it. removed is read back; a group still found or a failed save makes success false.
 
 | Parameter | Type | Required | Description |
 |---|---|---|---|
@@ -1514,7 +1514,7 @@ Remove an animation slot group from a skeleton (idempotent; guarded against miss
 
 *Destructive, idempotent.*
 
-Remove a state node from a state machine of an Animation Blueprint, together with its animation graph and every transition into or out of it (cascaded_transitions_removed), then mark the blueprint structurally modified and save it without compiling (compile_anim_blueprint gives runtime effect). Not an undo step. Idempotent by name: a state that is not there is a success with already_absent=true, and nothing is changed or saved. A name that belongs to a conduit is an error (use remove_anim_conduit), and so is a missing blueprint or machine. List the states first with get_anim_state_machine_info; add_anim_state is the inverse, and remove_anim_transition takes out a single transition instead. Refused while PIE runs unless force=true; a failed save is an error, the change kept in memory.
+Remove a state node from a state machine of an Animation Blueprint, together with its animation graph and every transition into or out of it (cascaded_transitions_removed), then mark the blueprint structurally modified and save it without compiling (compile_anim_blueprint gives runtime effect). Not an undo step. Idempotent by name: a state that is not there is a success with already_absent=true, and nothing is changed or saved. A name that belongs to a conduit is an error (use remove_anim_conduit), and so is a missing blueprint or machine. removed is re-read off the machine: a state or incident transition still there fails the call. List the states first with get_anim_state_machine_info; add_anim_state is the inverse, and remove_anim_transition takes out a single transition instead. Refused while PIE runs unless force=true; a failed save is an error, the change kept in memory.
 
 | Parameter | Type | Required | Description |
 |---|---|---|---|
@@ -1528,7 +1528,7 @@ Remove a state node from a state machine of an Animation Blueprint, together wit
 
 *Destructive.*
 
-Remove every authored sync marker with the given name from a UAnimSequence in an undo transaction and save the package. Returns markers_before, markers_after and removed; no marker with that name is a success with removed=false and nothing saved, and a failed save makes success false, with saved=false and save_error.
+Remove every authored sync marker with the given name from a UAnimSequence in an undo transaction and save the package. Returns markers_before, markers_after and removed (re-read: no marker with that name left, or success is false); no marker with that name is a success with removed=false and nothing saved, and a failed save makes success false, with saved=false and save_error.
 
 | Parameter | Type | Required | Description |
 |---|---|---|---|
@@ -1541,7 +1541,7 @@ Remove every authored sync marker with the given name from a UAnimSequence in an
 
 *Destructive, idempotent.*
 
-Remove the transition from source_state to target_state in a state machine of an Animation Blueprint, with its rule graph (kept while a bidirectional twin shares it), then mark the blueprint structurally modified and save it without compiling (compile_anim_blueprint gives runtime effect). Only that direction goes; the states stay. Not an undo step. Idempotent: a missing source or target state, or no transition between them, is a success with already_absent=true, and nothing is changed or saved; a missing blueprint or machine is an error. add_anim_transition is the inverse; clear_anim_transition_rule empties the rule but keeps the transition; remove_state_transition is the StateTree counterpart. Refused while PIE runs unless force=true; a failed save is an error, the change kept in memory.
+Remove the transition from source_state to target_state in a state machine of an Animation Blueprint, with its rule graph (kept while a bidirectional twin shares it), then mark the blueprint structurally modified and save it without compiling (compile_anim_blueprint gives runtime effect). Only that direction goes; the states stay. Not an undo step. Idempotent: a missing source or target state, or no transition between them, is a success with already_absent=true, and nothing is changed or saved; a missing blueprint or machine is an error. removed is re-read off the machine: a transition node still there fails the call. add_anim_transition is the inverse; clear_anim_transition_rule empties the rule but keeps the transition; remove_state_transition is the StateTree counterpart. Refused while PIE runs unless force=true; a failed save is an error, the change kept in memory.
 
 | Parameter | Type | Required | Description |
 |---|---|---|---|
@@ -1556,7 +1556,7 @@ Remove the transition from source_state to target_state in a state machine of an
 
 *Destructive, idempotent.*
 
-Remove one FPoseSearchDatabaseAnimationAsset entry from a UPoseSearchDatabase by 0-based index (inverse of add_animation_asset_to_pose_search_database). Idempotent: an out-of-range index returns removed:false + note, not an error. The database index is NOT rebuilt here -- run build_pose_search_database_index afterwards.
+Remove one FPoseSearchDatabaseAnimationAsset entry from a UPoseSearchDatabase by 0-based index (inverse of add_animation_asset_to_pose_search_database). Idempotent: an out-of-range index returns removed:false + note, not an error. removed is read back (new_count one below previous_count); false, or a failed save, makes success false. The database index is NOT rebuilt here -- run build_pose_search_database_index afterwards.
 
 | Parameter | Type | Required | Description |
 |---|---|---|---|
@@ -1569,7 +1569,7 @@ Remove one FPoseSearchDatabaseAnimationAsset entry from a UPoseSearchDatabase by
 
 *Destructive, idempotent.*
 
-Remove a WHOLE UBlendProfile from a skeleton (idempotent). Inverse of set_blend_profile_bone, which is what implicitly CREATES a profile -- there is no separate create_blend_profile to undo.
+Remove a WHOLE UBlendProfile from a skeleton (idempotent). Inverse of set_blend_profile_bone, which is what implicitly CREATES a profile -- there is no separate create_blend_profile to undo. removed is read back; a profile still on the skeleton or a failed save makes success false.
 
 | Parameter | Type | Required | Description |
 |---|---|---|---|
@@ -1609,7 +1609,7 @@ Remove a bone from the reference skeleton of a USkeleton asset through FReferenc
 
 *Destructive, idempotent.*
 
-Remove an IK goal from an IK Rig by name through the IK Rig controller (one undo transaction), then save the asset.  Inverse of add_ik_goal: also detaches the goal from every solver's effector and clears it from any retarget chain that referenced it. Idempotent: removing a goal that isn't present is a success with removed:false, already_absent:true, saved:false and a note, and nothing is saved. A failed save makes success false, with saved=false and save_error.
+Remove an IK goal from an IK Rig by name through the IK Rig controller (one undo transaction), then save the asset.  Inverse of add_ik_goal: also detaches the goal from every solver's effector and clears it from any retarget chain that referenced it. Idempotent: removing a goal that isn't present is a success with removed:false, already_absent:true, saved:false and a note, and nothing is saved. removed is read back from the rig after the call; a goal still there, or a failed save (saved=false and save_error), makes success false.
 
 | Parameter | Type | Required | Description |
 |---|---|---|---|
@@ -1635,7 +1635,7 @@ Remove the retarget chain with that name from an IK Rig asset through the IK Rig
 
 *Destructive.*
 
-Remove the solver at a 0-based index from the solver stack of an IK Rig asset through the IK Rig controller (one undo transaction), then save the asset. An out-of-range index is an error. A failed save makes success false, with saved=false and save_error.
+Remove the solver at a 0-based index from the solver stack of an IK Rig asset through the IK Rig controller (one undo transaction), then save the asset. An out-of-range index is an error. removed is read back as the stack holding one solver fewer; false, or a failed save (saved=false and save_error), makes success false.
 
 | Parameter | Type | Required | Description |
 |---|---|---|---|
@@ -1648,7 +1648,7 @@ Remove the solver at a 0-based index from the solver stack of an IK Rig asset th
 
 *Destructive.*
 
-Remove the notify event at a zero-based index from the Notifies array of a UAnimMontage and save it; an index past the end changes nothing and still returns success with removed=false. Returns removed_notify_name, notify_count_before, notify_count and the remaining notify names. A failed save makes success false, with saved=false and save_error.
+Remove the notify event at a zero-based index from the Notifies array of a UAnimMontage and save it; an index past the end changes nothing and still returns success with removed=false. removed is re-read as the notify count dropping by one; if it does not, success is false. Returns removed_notify_name, notify_count_before, notify_count and the remaining notify names. A failed save makes success false, with saved=false and save_error.
 
 | Parameter | Type | Required | Description |
 |---|---|---|---|
@@ -1661,7 +1661,7 @@ Remove the notify event at a zero-based index from the Notifies array of a UAnim
 
 *Destructive.*
 
-Delete the first composite section with that name (FName match, case ignored) from a UAnimMontage and save it; a missing name is a success with removed=false and nothing saved. Links from other sections (NextSectionName) are not updated. Returns removed_index, section_count and the remaining sections. A failed save makes success false, with saved=false and save_error.
+Delete the first composite section with that name (FName match, case ignored) from a UAnimMontage and save it; a missing name is a success with removed=false and nothing saved. Links from other sections (NextSectionName) are not updated. removed is re-read as the section count dropping by one; if it does not, success is false. Returns removed_index, section_count and the remaining sections. A failed save makes success false, with saved=false and save_error.
 
 | Parameter | Type | Required | Description |
 |---|---|---|---|
@@ -1674,7 +1674,7 @@ Delete the first composite section with that name (FName match, case ignored) fr
 
 *Destructive.*
 
-Remove the segment at segment_index from a slot track of a UAnimMontage, in one undo step, recompute the montage length and save the montage. Inverse of add_montage_segment; the segments after it move down one index, and the gap it leaves on the track stays until collapse_montage_segments closes it. A montage that does not load, a slot it does not have, or an index out of range is an error and nothing changes. The reply re-reads the slot (segment_count, montage_length). A failed save makes success false, with saved=false and save_error. Read the montage: get_montage_info.
+Remove the segment at segment_index from a slot track of a UAnimMontage, in one undo step, recompute the montage length and save the montage. Inverse of add_montage_segment; the segments after it move down one index, and the gap it leaves on the track stays until collapse_montage_segments closes it. A montage that does not load, a slot it does not have, or an index out of range is an error and nothing changes. The reply re-reads the slot (segment_count, montage_length); removed is the segment count dropping by one, and success is false if it does not. A failed save makes success false, with saved=false and save_error. Read the montage: get_montage_info.
 
 | Parameter | Type | Required | Description |
 |---|---|---|---|
@@ -1688,7 +1688,7 @@ Remove the segment at segment_index from a slot track of a UAnimMontage, in one 
 
 *Destructive.*
 
-Remove one slot animation track (the FSlotAnimationTrack and every segment on it) from a UAnimMontage, picked by slot_name or slot_index, in one undo step, and save the montage. List the slots first with get_montage_info; add_montage_slot is the inverse, and remove_montage_segment takes out a single segment instead of the whole track. A slot that is not there is a success with removed=false and already_existed=false, and nothing is changed or saved, so a repeat by slot_name is safe; a repeat by slot_index takes out whichever track moved into that index. A failed save makes success false, with saved=false and save_error.
+Remove one slot animation track (the FSlotAnimationTrack and every segment on it) from a UAnimMontage, picked by slot_name or slot_index, in one undo step, and save the montage. List the slots first with get_montage_info; add_montage_slot is the inverse, and remove_montage_segment takes out a single segment instead of the whole track. A slot that is not there is a success with removed=false and already_existed=false, and nothing is changed or saved, so a repeat by slot_name is safe; a repeat by slot_index takes out whichever track moved into that index. removed is re-read as the track count dropping by one; if it does not, success is false. A failed save makes success false, with saved=false and save_error.
 
 | Parameter | Type | Required | Description |
 |---|---|---|---|
@@ -1729,14 +1729,14 @@ Remove a FMotionWarpingTarget from a UMotionWarpingComponent by FName, or with a
 
 *Destructive, idempotent.*
 
-Remove one named notify track from a UAnimSequence in one undo step and save it: the notify events and sync markers on that track go with it and the tracks after it shift down one index. Idempotent by name: a track that is not there is a success with already_absent=true, and nothing is changed or saved. Removing the sequence's last remaining track is refused with an error and nothing changes. List the track names with get_anim_notifies; add_notify_track is the inverse, and remove_anim_notify takes out a single event instead of a whole track. A failed save makes success false, with saved=false and save_error.
+Remove one named notify track from a UAnimSequence in one undo step and save it: the notify events and sync markers on that track go with it and the tracks after it shift down one index. Idempotent by name: a track that is not there is a success with already_absent=true, and nothing is changed or saved. Removing the sequence's last remaining track is refused with an error and nothing changes. After a removal the track is re-read (removed); one still there makes success false. List the track names with get_anim_notifies; add_notify_track is the inverse, and remove_anim_notify takes out a single event instead of a whole track. A failed save makes success false, with saved=false and save_error.
 
 | Parameter | Type | Required | Description |
 |---|---|---|---|
 | `animation_path` | string | yes | Object path of the UAnimSequence, e.g. '/Game/Animation/Run_Fwd'. |
 | `track_name` | string | yes | Name of the notify track, as get_anim_notifies lists it in track_names (matched case-insensitively), e.g. '1' or 'Footsteps'. |
 
-**Returns:** `{ animation_path, track_name, track_names, track_count, already_absent, saved, save_error, message }`
+**Returns:** `{ animation_path, track_name, track_names, track_count, already_absent, removed?, saved, save_error, message }`
 
 ## `remove_pose_curve`
 
@@ -1768,7 +1768,7 @@ Delete the named pose from a UPoseAsset (UPoseAsset::DeletePoses, which also fix
 
 *Destructive.*
 
-Remove one feature channel (a UPoseSearchFeatureChannel_* such as Pose or Trajectory) from a motion-matching UPoseSearchSchema, chosen by index or by type, in one undo step; the schema is then re-finalized (PostEditChange) and saved. The inverse of add_pose_search_channel_to_schema; to only lower a channel's influence, set its weight with that tool instead. List the channels first with get_pose_search_schema_info, and rebuild every database that uses the schema with build_pose_search_database_index afterwards, since the old index no longer matches. An index out of range or no channel of that type is a success with removed=false, already_absent=true and nothing saved. Not idempotent: indices shift after a removal, and by type each call takes the next channel of that class. Passing neither selector, an unknown channel_type, or a schema that does not load is an error. previous_count and channel_count count the schema's source channels (the list channel_index indexes) before and after the call, so a removal shows as one less; finalized_channel_count is the finalized view, 0 when finalizing fails, and finalized and finalize_warning say whether the schema finalized. A failed save (always while PIE runs) makes success false, with saved=false and save_error.
+Remove one feature channel (a UPoseSearchFeatureChannel_* such as Pose or Trajectory) from a motion-matching UPoseSearchSchema, chosen by index or by type, in one undo step; the schema is then re-finalized (PostEditChange) and saved. The inverse of add_pose_search_channel_to_schema; to only lower a channel's influence, set its weight with that tool instead. List the channels first with get_pose_search_schema_info, and rebuild every database that uses the schema with build_pose_search_database_index afterwards, since the old index no longer matches. An index out of range or no channel of that type is a success with removed=false, already_absent=true and nothing saved. Not idempotent: indices shift after a removal, and by type each call takes the next channel of that class. Passing neither selector, an unknown channel_type, or a schema that does not load is an error. previous_count and channel_count count the schema's source channels (the list channel_index indexes) before and after the call, so a removal shows as one less; finalized_channel_count is the finalized view, 0 when finalizing fails, and finalized and finalize_warning say whether the schema finalized. removed is read back (the source list is one shorter without that channel); a channel still there, or a failed save (always while PIE runs, saved=false and save_error), makes success false.
 
 | Parameter | Type | Required | Description |
 |---|---|---|---|
@@ -1782,7 +1782,7 @@ Remove one feature channel (a UPoseSearchFeatureChannel_* such as Pose or Trajec
 
 *Destructive, idempotent.*
 
-Remove one roled skeleton entry (FPoseSearchRoledSkeleton: a role name bound to a USkeleton and optional mirror table) from a UPoseSearchSchema, chosen by role or by index, in one undo step; the schema is then re-finalized (PostEditChange), which can change its finalized channels, and saved. Use it to drop a character from a multi-character schema; it is the inverse of set_pose_search_schema_skeleton with a new role. To swap the skeleton of a role use set_pose_search_schema_skeleton, to rename a role set_pose_search_schema_role, and list the entries with get_pose_search_schema_info. Idempotent by role: no matching entry (or an index out of range) is a success with removed=false, already_absent=true, saved=false and a note, and nothing is written; by index a repeat removes the next entry, since indices shift. Passing both or neither selector, or a schema that does not load, is an error. Rebuild databases on the schema with build_pose_search_database_index afterwards. A failed save (always while PIE runs) makes success false, with saved=false and save_error.
+Remove one roled skeleton entry (FPoseSearchRoledSkeleton: a role name bound to a USkeleton and optional mirror table) from a UPoseSearchSchema, chosen by role or by index, in one undo step; the schema is then re-finalized (PostEditChange), which can change its finalized channels, and saved. Use it to drop a character from a multi-character schema; it is the inverse of set_pose_search_schema_skeleton with a new role. To swap the skeleton of a role use set_pose_search_schema_skeleton, to rename a role set_pose_search_schema_role, and list the entries with get_pose_search_schema_info. Idempotent by role: no matching entry (or an index out of range) is a success with removed=false, already_absent=true, saved=false and a note, and nothing is written; by index a repeat removes the next entry, since indices shift. Passing both or neither selector, or a schema that does not load, is an error. Rebuild databases on the schema with build_pose_search_database_index afterwards. removed is read back (roled_skeleton_count one below previous_count); false, or a failed save (always while PIE runs, saved=false and save_error), makes success false.
 
 | Parameter | Type | Required | Description |
 |---|---|---|---|
@@ -1796,7 +1796,7 @@ Remove one roled skeleton entry (FPoseSearchRoledSkeleton: a role name bound to 
 
 *Destructive, idempotent.*
 
-Remove a retarget pose from an IK Retargeter by name through its controller, then save the asset.  Inverse of create_retarget_pose. If the removed pose was the current one, the retargeter falls back to the default pose. Idempotent: removing a pose that isn't present is a success with removed:false, already_absent:true, saved:false and a note, and nothing is saved. The engine's built-in default pose cannot be removed (honest error). A failed save makes success false, with saved=false and save_error.
+Remove a retarget pose from an IK Retargeter by name through its controller, then save the asset.  Inverse of create_retarget_pose. If the removed pose was the current one, the retargeter falls back to the default pose. Idempotent: removing a pose that isn't present is a success with removed:false, already_absent:true, saved:false and a note, and nothing is saved. The engine's built-in default pose cannot be removed (honest error). removed is read back from the retargeter's poses; a pose still listed, or a failed save (saved=false and save_error), makes success false.
 
 | Parameter | Type | Required | Description |
 |---|---|---|---|
@@ -1876,7 +1876,7 @@ Deletes a socket from a skeletal mesh asset, together with the same-named socket
 
 *Destructive, idempotent.*
 
-Remove a socket from the socket list of a USkeleton asset and save it. Idempotent: a missing socket returns removed false and already_absent true without saving. Returns socket_count and the remaining socket_names; sockets that exist only on a skeletal mesh are untouched (use remove_skeletal_mesh_socket).
+Remove a socket from the socket list of a USkeleton asset and save it. Idempotent: a missing socket returns removed false and already_absent true without saving. removed is read back; a socket still listed or a failed save makes success false. Returns socket_count and the remaining socket_names; sockets that exist only on a skeletal mesh are untouched (use remove_skeletal_mesh_socket).
 
 | Parameter | Type | Required | Description |
 |---|---|---|---|
@@ -1889,7 +1889,7 @@ Remove a socket from the socket list of a USkeleton asset and save it. Idempoten
 
 *Destructive, idempotent.*
 
-Remove a virtual bone from a USkeleton asset, named directly or found by its source and target bones, then save. Idempotent: no match returns removed false and already_absent true without saving. Returns the remaining virtual_bone_names; a failed save returns success false.
+Remove a virtual bone from a USkeleton asset, named directly or found by its source and target bones, then save. Idempotent: no match returns removed false and already_absent true without saving. Returns the remaining virtual_bone_names; removed is read back from them, and a virtual bone still there or a failed save returns success false.
 
 | Parameter | Type | Required | Description |
 |---|---|---|---|
@@ -1947,7 +1947,7 @@ Rename a retarget chain of an IK Rig asset through the IK Rig controller (one un
 
 *Destructive.*
 
-Rename an existing FCompositeSection on a UAnimMontage by zero-based section_index, in an undo transaction, and save it. The name the section already has (FName match, case ignored) is a success with applied=false and saved=false, and the montage is neither modified nor saved. A failed save makes success false, with saved=false and save_error.
+Rename an existing FCompositeSection on a UAnimMontage by zero-based section_index, in an undo transaction, and save it. The name the section already has (FName match, case ignored) is a success with applied=false and saved=false, and the montage is neither modified nor saved. applied re-reads the section's name; a mismatch makes success false. A failed save makes success false, with saved=false and save_error.
 
 | Parameter | Type | Required | Description |
 |---|---|---|---|
@@ -2033,7 +2033,7 @@ Retime a FLOAT curve on a UAnimSequence through its data controller (one undo st
 
 *Destructive, idempotent.*
 
-Replace the keys of one bone track of a UAnimSequence with the given per-key transforms (translation, rotation, scale), or, without keys, with num_keys identity keys (zero translation, identity rotation, unit scale), adding the track when it is missing, through its data controller as one undo step, then save the package; num_keys_readback and first_key are read back from the data model. A track that already holds exactly these keys (the stored track data comes out unchanged, measured with the data model GUID; the engine stores a constant track as one value, whatever num_keys is) is a success with changed=false and saved=false, the package keeps the dirty state it had and nothing is saved. A bone_name the sequence's skeleton does not have is an error and nothing is written; an omitted bone_name targets the root bone. keys and num_keys together, an empty keys array or a num_keys below 1 are refused. A failed save makes success false, with saved=false and save_error.
+Replace the keys of one bone track of a UAnimSequence with the given per-key transforms (translation, rotation, scale), or, without keys, with num_keys identity keys (zero translation, identity rotation, unit scale), adding the track when it is missing, through its data controller as one undo step, then save the package; num_keys_readback and first_key are read back from the data model. A track that already holds exactly these keys (the stored track data comes out unchanged, measured with the data model GUID; the engine stores a constant track as one value, whatever num_keys is) is a success with changed=false and saved=false, the package keeps the dirty state it had and nothing is saved. keys_held re-reads frame 0 against the first key; if it does not match (the data model refused the keys), success is false. A bone_name the sequence's skeleton does not have is an error and nothing is written; an omitted bone_name targets the root bone. keys and num_keys together, an empty keys array or a num_keys below 1 are refused. A failed save makes success false, with saved=false and save_error.
 
 | Parameter | Type | Required | Description |
 |---|---|---|---|
@@ -2042,7 +2042,7 @@ Replace the keys of one bone track of a UAnimSequence with the given per-key tra
 | `keys` | array | no | Optional array of per-key transforms: { translation:[x,y,z], rotation:[pitch,yaw,roll] (deg), scale:[x,y,z] }. translation default [0,0,0], rotation default [0,0,0], scale default [1,1,1]. Omitted: num_keys identity keys are written. |
 | `num_keys` | number | no | Optional number of identity keys to write when keys is omitted, rounded, >= 1 (default 2); not checked against the frame count of the sequence. |
 
-**Returns:** `{ anim_sequence_path, bone_name, num_keys, num_keys_readback, num_bone_tracks, first_key:{translation,rotation_euler}, identity_keys, changed, success, saved, save_error, message }`
+**Returns:** `{ anim_sequence_path, bone_name, num_keys, num_keys_readback, num_bone_tracks, first_key:{translation,rotation_euler}, identity_keys, keys_held, changed, success, saved, save_error, message }`
 
 ## `set_anim_curve_color`
 
@@ -2122,7 +2122,7 @@ Bind an AnimGraph node input pin to a variable or property path in the node prop
 
 *Destructive, idempotent.*
 
-Set the editor preview USkeletalMesh of a UAnimMontage (SetPreviewMesh, one undo step) and save the montage; it only changes what the asset editor shows, and the mesh skeleton is not checked against the montage. Returns mesh_path, prev_mesh_path and applied; the preview mesh the montage already has is a success with applied=false and saved=false, and the montage is neither modified nor saved. A failed save makes success false, with saved=false and save_error.
+Set the editor preview USkeletalMesh of a UAnimMontage (SetPreviewMesh, one undo step) and save the montage; it only changes what the asset editor shows, and the mesh skeleton is not checked against the montage. Returns mesh_path, prev_mesh_path and applied (re-read; a mismatch makes success false); the preview mesh the montage already has is a success with applied=false and saved=false, and the montage is neither modified nor saved. A failed save makes success false, with saved=false and save_error.
 
 | Parameter | Type | Required | Description |
 |---|---|---|---|
@@ -2135,7 +2135,7 @@ Set the editor preview USkeletalMesh of a UAnimMontage (SetPreviewMesh, one undo
 
 *Destructive, idempotent.*
 
-Rebind a UAnimMontage to a different USkeleton (clears existing source link + recomputes bone caches) in an undo transaction and save it. The skeleton the montage already uses is a success with applied=false and saved=false, and the montage is neither modified nor saved. A failed save makes success false, with saved=false and save_error.
+Rebind a UAnimMontage to a different USkeleton (clears existing source link + recomputes bone caches) in an undo transaction and save it. The skeleton the montage already uses is a success with applied=false and saved=false, and the montage is neither modified nor saved. applied re-reads the montage's skeleton; a mismatch makes success false. A failed save makes success false, with saved=false and save_error.
 
 | Parameter | Type | Required | Description |
 |---|---|---|---|
@@ -2148,7 +2148,7 @@ Rebind a UAnimMontage to a different USkeleton (clears existing source link + re
 
 *Destructive, idempotent.*
 
-Edit an existing FAnimNotifyEvent on a UAnimSequence (identified by name + occurrence) in an undo transaction and save it. No editable field is an error before anything changes; edits that leave the event as it is are a success with applied=false, applied_count 0 and saved=false, and the sequence is neither modified nor saved. A failed save makes success false, with saved=false and save_error.
+Edit an existing FAnimNotifyEvent on a UAnimSequence (identified by name + occurrence) in an undo transaction and save it. No editable field is an error before anything changes; edits that leave the event as it is are a success with applied=false, applied_count 0 and saved=false, and the sequence is neither modified nor saved. applied is re-read (an event of that name equals the edited one); if not, success is false. A failed save makes success false, with saved=false and save_error.
 
 | Parameter | Type | Required | Description |
 |---|---|---|---|
@@ -2181,7 +2181,7 @@ Set the number of frames of the data model of a UAnimSequence (IAnimationDataCon
 
 *Destructive, idempotent.*
 
-Set a UAnimSequence's retarget source and/or its retarget reference-pose sequence (RefPoseSeq) in one undo step and save it; pass at least one of the two, and an empty or 'None' value clears that field. Read the current values first with get_anim_sequence_info. A ref_pose_seq_path that does not load is an error before anything changes; a retarget_source the skeleton does not define is still written, with a warning in notes. Values the sequence already has are a success with changed=false, applied_count 0, saved=false and a note, and nothing is modified or saved. A failed save makes success false, with saved=false and save_error.
+Set a UAnimSequence's retarget source and/or its retarget reference-pose sequence (RefPoseSeq) in one undo step and save it; pass at least one of the two, and an empty or 'None' value clears that field. Read the current values first with get_anim_sequence_info. A ref_pose_seq_path that does not load is an error before anything changes; a retarget_source the skeleton does not define is still written, with a warning in notes. Values the sequence already has are a success with changed=false, applied_count 0, saved=false and a note, and nothing is modified or saved. The supplied fields are re-read after the write; a mismatch makes success false. A failed save makes success false, with saved=false and save_error.
 
 | Parameter | Type | Required | Description |
 |---|---|---|---|
@@ -2262,7 +2262,7 @@ Make (variable_name operator comparison_value) the rule of an existing transitio
 
 *Destructive, idempotent.*
 
-Set the play rate of a skeletal mesh component, found by object name in the editor world (or the world the world param selects), and switch its component tick on. Only a component in Use Animation Asset (single node) mode takes it: in Animation Blueprint mode nothing changes and actual_speed reads 0, so check speed_set_successfully. Transient: nothing is saved or undoable. A speed outside 0-10 or no such component is an error. For montages use play_animation with play_rate, or set_properties (rate_scale) on the asset.
+Set the play rate of a skeletal mesh component, found by object name in the editor world (or the world the world param selects), and switch its component tick on. Only a component in Use Animation Asset (single node) mode takes it: in Animation Blueprint mode nothing changes and actual_speed reads 0. speed_set_successfully is read back (the component's play rate is the requested one and its tick is on); false makes success false. Transient: nothing is saved or undoable. A speed outside 0-10 or no such component is an error. For montages use play_animation with play_rate, or set_properties (rate_scale) on the asset.
 
 | Parameter | Type | Required | Description |
 |---|---|---|---|
@@ -2270,13 +2270,13 @@ Set the play rate of a skeletal mesh component, found by object name in the edit
 | `speed` | number | yes | Playback speed multiplier; must be between 0.0 and 10.0 |
 | `world` | string | no | Optional world selector: absent/'editor' (default) \| 'pie' (ambiguous: PlayWorld, else the first PIE context) \| 'server' (the PIE world with authority) \| 'client' \| 'pie:N' \| 'game' (alias of 'pie'). |
 
-**Returns:** `{ component_name: string, requested_speed: number, previous_speed: number, actual_speed: number, speed_set_successfully: bool, previous_tick_enabled: bool, current_tick_enabled: bool, component_valid: bool, component_class: string, anim_instance_class: string?, has_anim_instance: bool, anim_instance_valid: bool?, warning: string?, world: string, world_name: string|null, world_package: string|null, world_type: string|null, net_mode: string|null, pie_instance: number }`
+**Returns:** `{ component_name: string, requested_speed: number, previous_speed: number, actual_speed: number, speed_set_successfully: bool, success: bool, error?: string, previous_tick_enabled: bool, current_tick_enabled: bool, component_valid: bool, component_class: string, anim_instance_class: string?, has_anim_instance: bool, anim_instance_valid: bool?, warning: string?, world: string, world_name: string|null, world_package: string|null, world_type: string|null, net_mode: string|null, pie_instance: number }`
 
 ## `set_blend_profile_bone`
 
 *Destructive, idempotent.*
 
-Set the blend scale of one bone (not its children) in a blend profile of a USkeleton asset, creating the profile when it does not exist yet (there is no separate create tool), in one undo step, then save the skeleton. Blend profiles let blends and montages weight bones differently; delete a whole profile with remove_blend_profile. Idempotent: the same scale again rewrites the same value and saves. Writing the profile's default scale (1 for a new weight profile) removes the bone's entry, as the editor does; stored_scale reads the value back. A skeleton that does not load, a bone_name that is not in the skeleton, or a missing profile with create_if_missing false is an error and nothing changes; a failed save makes success false, with saved false and save_error. Work on a project copy (create_editable_skeleton), not engine content.
+Set the blend scale of one bone (not its children) in a blend profile of a USkeleton asset, creating the profile when it does not exist yet (there is no separate create tool), in one undo step, then save the skeleton. Blend profiles let blends and montages weight bones differently; delete a whole profile with remove_blend_profile. Idempotent: the same scale again rewrites the same value and saves. Writing the profile's default scale (1 for a new weight profile) removes the bone's entry, as the editor does; stored_scale reads the value back, and updated is false (success false) when it differs from scale. A skeleton that does not load, a bone_name that is not in the skeleton, or a missing profile with create_if_missing false is an error and nothing changes; a failed save makes success false, with saved false and save_error. Work on a project copy (create_editable_skeleton), not engine content.
 
 | Parameter | Type | Required | Description |
 |---|---|---|---|
@@ -2341,7 +2341,7 @@ Move a bone, with its children, under another parent in the reference skeleton o
 
 *Destructive, idempotent.*
 
-Overwrite the local, parent-relative reference-pose transform of an existing bone in a USkeleton asset loaded by path, through FReferenceSkeletonModifier, then save the skeleton. local_transform is written whole: an omitted location or rotation becomes zero and an omitted or zero scale becomes 1, so to change one component read the others with get_bone_transform first. The modifier notifies the skeleton listeners itself, so commit_bone_changes is not needed. Every call writes and saves, even with the same transform. An unknown bone is an error, so not_found is never true in a reply; a failed save makes success false with save_error and keeps the change in memory. Only the skeleton changes: skeletal meshes using it keep their own reference pose. Other bone edits: set_bone_parent, rename_bone, add_bone.
+Overwrite the local, parent-relative reference-pose transform of an existing bone in a USkeleton asset loaded by path, through FReferenceSkeletonModifier, then save the skeleton. local_transform is written whole: an omitted location or rotation becomes zero and an omitted or zero scale becomes 1, so to change one component read the others with get_bone_transform first. The modifier notifies the skeleton listeners itself, so commit_bone_changes is not needed. Every call writes and saves, even with the same transform. An unknown bone is an error, so not_found is never true in a reply. updated is read back from the bone's raw reference pose; a pose that differs from the one written, or a failed save (save_error, the change kept in memory), makes success false. Only the skeleton changes: skeletal meshes using it keep their own reference pose. Other bone edits: set_bone_parent, rename_bone, add_bone.
 
 | Parameter | Type | Required | Description |
 |---|---|---|---|
@@ -2355,7 +2355,7 @@ Overwrite the local, parent-relative reference-pose transform of an existing bon
 
 *Destructive, idempotent.*
 
-Set bone-specific settings for a bone within a solver, as one undo transaction, then save the IK Rig asset; a failed save makes success false, with saved=false and save_error.  Partial update (idempotent): only fields present in ``settings`` are applied; bone settings are auto-created if absent (a bone the rig skeleton lacks is an error, with nothing changed), and existing settings that already have those values give changed false, saved false and a note, with nothing saved. FullBodyIK snake_case keys: rotation_stiffness (0-1), position_stiffness (0-1), limit_x/limit_y/limit_z ("Free"/"Limited"/"Locked"), min_x, max_x, min_y, max_y, min_z, max_z, use_preferred_angles (bool), preferred_x, preferred_y, preferred_z. StretchLimb uses its live bone struct's camelCase keys (squashDirection: {x,y,z}). Only FullBodyIK and StretchLimb support per-bone settings; others return an honest error.
+Set bone-specific settings for a bone within a solver, as one undo transaction, then save the IK Rig asset; changed is read back (the stored settings already hold the values given); false, or a failed save (saved=false and save_error), makes success false.  Partial update (idempotent): only fields present in ``settings`` are applied; bone settings are auto-created if absent (a bone the rig skeleton lacks is an error, with nothing changed), and existing settings that already have those values give changed false, saved false and a note, with nothing saved. FullBodyIK snake_case keys: rotation_stiffness (0-1), position_stiffness (0-1), limit_x/limit_y/limit_z ("Free"/"Limited"/"Locked"), min_x, max_x, min_y, max_y, min_z, max_z, use_preferred_angles (bool), preferred_x, preferred_y, preferred_z. StretchLimb uses its live bone struct's camelCase keys (squashDirection: {x,y,z}). Only FullBodyIK and StretchLimb support per-bone settings; others return an honest error.
 
 | Parameter | Type | Required | Description |
 |---|---|---|---|
@@ -2370,7 +2370,7 @@ Set bone-specific settings for a bone within a solver, as one undo transaction, 
 
 *Destructive, idempotent.*
 
-Set goal-specific settings for a goal connected to a solver, as one undo transaction, then save the IK Rig asset.  Partial update (idempotent): only fields present in ``settings`` are applied. FullBodyIK uses snake_case keys: bone_name, chain_depth (0+), strength_alpha (0-1), pull_chain_alpha (0-1), pin_rotation (0-1). BodyMover uses its live goal struct's camelCase keys (influenceMultiplier 0-10, clamped server-side). Connect the goal first with connect_ik_goal_to_solver. Solvers without per-goal settings return an honest error. Settings that already have those values give changed false, saved false and a note, with nothing saved. A failed save makes success false, with saved=false and save_error.
+Set goal-specific settings for a goal connected to a solver, as one undo transaction, then save the IK Rig asset.  Partial update (idempotent): only fields present in ``settings`` are applied. FullBodyIK uses snake_case keys: bone_name, chain_depth (0+), strength_alpha (0-1), pull_chain_alpha (0-1), pin_rotation (0-1). BodyMover uses its live goal struct's camelCase keys (influenceMultiplier 0-10, clamped server-side). Connect the goal first with connect_ik_goal_to_solver. Solvers without per-goal settings return an honest error. Settings that already have those values give changed false, saved false and a note, with nothing saved. changed is read back (the stored settings already hold the values given); false, or a failed save (saved=false and save_error), makes success false.
 
 | Parameter | Type | Required | Description |
 |---|---|---|---|
@@ -2430,7 +2430,7 @@ Enable or disable the solver at a 0-based index of an IK Rig asset through the I
 
 *Destructive, idempotent.*
 
-Set detailed solver-specific settings on a solver in an IK Rig, as one undo transaction, then save the asset.  Partial update: only fields present in ``settings`` are applied (idempotent). FullBodyIK uses snake_case keys: root_bone, iterations (0-1000), sub_iterations (0-1000), mass_multiplier (0-10), allow_stretch (bool), root_behavior (enum string), global_pull_chain_alpha (0-1), max_angle (0-45), over_relaxation (1-2). Other solver types (Limb/Pole/BodyMover/SetTransform/StretchLimb) accept the camelCase names of their live settings struct; ClampMin/ClampMax bounds are enforced server-side. Settings that already have those values give changed false, saved false and a note, with nothing saved. A failed save makes success false, with saved=false and save_error.
+Set detailed solver-specific settings on a solver in an IK Rig, as one undo transaction, then save the asset.  Partial update: only fields present in ``settings`` are applied (idempotent). FullBodyIK uses snake_case keys: root_bone, iterations (0-1000), sub_iterations (0-1000), mass_multiplier (0-10), allow_stretch (bool), root_behavior (enum string), global_pull_chain_alpha (0-1), max_angle (0-45), over_relaxation (1-2). Other solver types (Limb/Pole/BodyMover/SetTransform/StretchLimb) accept the camelCase names of their live settings struct; ClampMin/ClampMax bounds are enforced server-side. Settings that already have those values give changed false, saved false and a note, with nothing saved. changed is read back (the stored settings already hold the values given); false, or a failed save (saved=false and save_error), makes success false.
 
 | Parameter | Type | Required | Description |
 |---|---|---|---|
@@ -2444,7 +2444,7 @@ Set detailed solver-specific settings on a solver in an IK Rig, as one undo tran
 
 *Destructive, idempotent.*
 
-Set the StartTime on an existing FCompositeSection by zero-based section_index, in an undo transaction, and save it. The start time the section already has is a success with applied=false and saved=false, and the montage is neither modified nor saved. A failed save makes success false, with saved=false and save_error.
+Set the StartTime on an existing FCompositeSection by zero-based section_index, in an undo transaction, and save it. The start time the section already has is a success with applied=false and saved=false, and the montage is neither modified nor saved. start_time is re-read; one that does not match makes success false. A failed save makes success false, with saved=false and save_error.
 
 | Parameter | Type | Required | Description |
 |---|---|---|---|
@@ -2458,7 +2458,7 @@ Set the StartTime on an existing FCompositeSection by zero-based section_index, 
 
 *Destructive, idempotent.*
 
-Rebind an existing FAnimSegment on a slot track to a different UAnimSequence (resets segment start/end times to the new sequence's range, play rate and loop count to 1 and its start position to 0) in an undo transaction and save the montage. A segment that already references that sequence with those values is a success with applied=false and saved=false, and the montage is neither modified nor saved. A failed save makes success false, with saved=false and save_error.
+Rebind an existing FAnimSegment on a slot track to a different UAnimSequence (resets segment start/end times to the new sequence's range, play rate and loop count to 1 and its start position to 0) in an undo transaction and save the montage. A segment that already references that sequence with those values is a success with applied=false and saved=false, and the montage is neither modified nor saved. applied re-reads the segment's sequence and end time; a mismatch makes success false. A failed save makes success false, with saved=false and save_error.
 
 | Parameter | Type | Required | Description |
 |---|---|---|---|
@@ -2473,7 +2473,7 @@ Rebind an existing FAnimSegment on a slot track to a different UAnimSequence (re
 
 *Destructive, idempotent.*
 
-Set the AnimStartTime on an existing FAnimSegment by (slot_name, segment_index), clamped to [0, AnimEndTime], in an undo transaction, and save the montage. AnimEndTime is left untouched. The (clamped) start time the segment already has is a success with applied=false and saved=false, and the montage is neither modified nor saved. A failed save makes success false, with saved=false and save_error.
+Set the AnimStartTime on an existing FAnimSegment by (slot_name, segment_index), clamped to [0, AnimEndTime], in an undo transaction, and save the montage. AnimEndTime is left untouched. The (clamped) start time the segment already has is a success with applied=false and saved=false, and the montage is neither modified nor saved. start_time is re-read; one that does not match the clamped value makes success false. A failed save makes success false, with saved=false and save_error.
 
 | Parameter | Type | Required | Description |
 |---|---|---|---|
@@ -2503,14 +2503,14 @@ Overwrite all vertex deltas of an existing morph target on one LOD of a skeletal
 
 *Destructive, idempotent.*
 
-Flag morph targets of a skeletal mesh asset as generated by engine tools rather than imported from a source file, on every LOD, then save the mesh (a failed save is an error). The flag is only ever set, never cleared; names not on the mesh are ignored, and an empty or missing list flags every morph. When any flag changes the engine runs PreEditChange/PostEditChange on the mesh, which rebuilds it. modified says whether anything changed; flagged lists every morph now marked on LOD 0. Names come from get_skeletal_mesh_morph_targets.
+Flag morph targets of a skeletal mesh asset as generated by engine tools rather than imported from a source file, on every LOD, then save the mesh (a failed save makes success false). The flag is only ever set, never cleared; names not on the mesh are ignored, and an empty or missing list flags every morph. When any flag changes the engine runs PreEditChange/PostEditChange on the mesh, which rebuilds it. modified says whether anything changed; flagged lists every morph now marked on LOD 0, read back after the edit, and a targeted morph missing from it (listed in not_flagged, all_flagged false) makes success false. Names come from get_skeletal_mesh_morph_targets.
 
 | Parameter | Type | Required | Description |
 |---|---|---|---|
 | `skeletal_mesh_path` | string | yes | Content path to the skeletal mesh asset |
 | `morph_target_names` | array | no | List of morph target names to flag; empty list = flag every morph on the mesh |
 
-**Returns:** `{ skeletal_mesh_path: string, requested_count: int, named_list: bool, modified: bool, flagged: [string], note: string }`
+**Returns:** `{ skeletal_mesh_path: string, requested_count: int, named_list: bool, modified: bool, flagged: [string], not_flagged: [string], all_flagged: bool, saved: bool, save_error?: string, note: string }`
 
 ## `set_motion_warping_target`
 
@@ -2601,7 +2601,7 @@ Bind (or rebind) the USkeleton, and optionally the UMirrorDataTable, of the sche
 
 *Destructive, idempotent.*
 
-Set a bone's rotation offset in the current retarget pose (euler degrees) of an IK Retargeter asset, as one undo transaction, then save the asset; the offset is read back as quat_x..quat_w. Creates a default pose if none is current. bone_name is stored as given, not checked against the skeleton. When the pose to edit is already current and already holds exactly that offset for the bone, changed is false, saved is false, a note says so and nothing is saved. A failed save makes success false, with saved=false and save_error.
+Set a bone's rotation offset in the current retarget pose (euler degrees) of an IK Retargeter asset, as one undo transaction, then save the asset; the offset is read back as quat_x..quat_w. Creates a default pose if none is current. bone_name is stored as given, not checked against the skeleton. When the pose to edit is already current and already holds exactly that offset for the bone, changed is false, saved is false, a note says so and nothing is saved. changed is read back (the edited pose is current and holds that offset, up to quaternion sign and normalization); false, or a failed save (saved=false and save_error), makes success false.
 
 | Parameter | Type | Required | Description |
 |---|---|---|---|
@@ -2639,7 +2639,7 @@ Make source_chain drive target_chain in an IK Retargeter asset, overwriting the 
 
 *Destructive, idempotent.*
 
-Partial-merge a retarget op's live settings struct (only the JSON fields present are written -> idempotent), and optionally toggle the op enabled flag, as one undo transaction, then save the asset.  Settings keys match get_retargeter_op_info (first char lower-cased, e.g. lODThreshold). Numeric ClampMin/ClampMax metadata is enforced after the merge. The optional `enabled` flag is applied via the controller. The payload echoes the read-back settings. When neither is given, or the op already has those settings and that enabled state, changed is false, saved is false, a note says why and nothing is saved. An out-of-range op_index is an error. A failed save makes success false, with saved=false and save_error.
+Partial-merge a retarget op's live settings struct (only the JSON fields present are written -> idempotent), and optionally toggle the op enabled flag, as one undo transaction, then save the asset.  Settings keys match get_retargeter_op_info (first char lower-cased, e.g. lODThreshold). Numeric ClampMin/ClampMax metadata is enforced after the merge. The optional `enabled` flag is applied via the controller. The payload echoes the read-back settings. When neither is given, or the op already has those settings and that enabled state, changed is false, saved is false, a note says why and nothing is saved. An out-of-range op_index is an error. changed is read back from the re-fetched op (its settings hold the values given and enabled is the one asked for); false, or a failed save (saved=false and save_error), makes success false.
 
 | Parameter | Type | Required | Description |
 |---|---|---|---|
@@ -2897,7 +2897,7 @@ Set the local transform (relative to its parent bone) of an existing socket of a
 
 *Destructive, idempotent.*
 
-Sort the segments of one slot track of a UAnimMontage asset by their position on the track, ascending (FAnimTrack::SortAnimSegments), which then lays them end-to-end from 0 and clamps each segment's end time to its animation's length, in one undo step, and save the montage. Segment indices follow the new order, and the sort key is the track position, not the AnimStartTime that set_montage_segment_start_time edits. Idempotent: a track the sort leaves unchanged (already in order, end-to-end and within its animations) is a success with applied=false and saved=false, and nothing is modified or saved. An unknown montage or slot is an error; a failed save makes success false with saved=false and save_error. To close gaps but keep the array order: collapse_montage_segments; slot names: get_montage_info.
+Sort the segments of one slot track of a UAnimMontage asset by their position on the track, ascending (FAnimTrack::SortAnimSegments), which then lays them end-to-end from 0 and clamps each segment's end time to its animation's length, in one undo step, and save the montage. Segment indices follow the new order, and the sort key is the track position, not the AnimStartTime that set_montage_segment_start_time edits. Idempotent: a track the sort leaves unchanged (already in order, end-to-end and within its animations) is a success with applied=false and saved=false, and nothing is modified or saved. The track is re-read against the sort; a mismatch makes success false. An unknown montage or slot is an error; a failed save makes success false with saved=false and save_error. To close gaps but keep the array order: collapse_montage_segments; slot names: get_montage_info.
 
 | Parameter | Type | Required | Description |
 |---|---|---|---|

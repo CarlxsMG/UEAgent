@@ -98,13 +98,13 @@ Read back the raw geometry (vertices, triangles, normals, UV0, tangents, colors)
 
 *Destructive.*
 
-Destroy the UProceduralMeshComponent on a named actor in the editor world (inverse of create_procedural_mesh_component). It removes only the FIRST such component it finds, so an actor carrying several needs one call each; the response says whether one was found at all, and whether it was the actor's root.
+Destroy the UProceduralMeshComponent on a named actor in the editor world (inverse of create_procedural_mesh_component). It removes only the FIRST such component it finds, so an actor carrying several needs one call each; the response says whether one was found at all, and whether it was the actor's root. An actor without one succeeds with removed false and a note. removed is read back from the actor after DestroyComponent (off its component list and being destroyed), and the call fails when it is false.
 
 | Parameter | Type | Required | Description |
 |---|---|---|---|
 | `actor_label` | string | yes | Editor label of the actor carrying the component |
 
-**Returns:** `{ actor_label, removed, component_name?, was_root? }`
+**Returns:** `{ actor_name, removed, component_name?, was_root?, note? }`
 
 ## `set_procedural_mesh_material`
 

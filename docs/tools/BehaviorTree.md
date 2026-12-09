@@ -10,7 +10,7 @@ Back to the [index](README.md).
 
 *Additive, idempotent.*
 
-Add a child under a BehaviorTree composite: a composite (Selector/Sequence/SimpleParallel) when composite is given, or a leaf task (Wait/MoveTo/PlaySound/RunBehavior/...) when task_class is given; exactly one of the two. The child is appended to the parent's Children (array order = execution order). Authoring is data-only: ParentNode/ExecutionIndex are assigned by the BT runtime at load (run_behavior_tree). Idempotent by child_name within the parent, whatever its kind. The returned child_name is how you address a composite as a parent for further children. Configure the node (a MoveTo's key, a Wait's time) with set_behavior_tree_node_property; read its settings with get_object_info on its object_path from get_behavior_tree_info. A failed save makes success false, with saved=false and save_error, the child kept in memory.
+Add a child under a BehaviorTree composite: a composite (Selector/Sequence/SimpleParallel) when composite is given, or a leaf task (Wait/MoveTo/PlaySound/RunBehavior/...) when task_class is given; exactly one of the two. The child is appended to the parent's Children (array order = execution order). Authoring is data-only: ParentNode/ExecutionIndex are assigned by the BT runtime at load (run_behavior_tree). Idempotent by child_name within the parent, whatever its kind. The returned child_name is how you address a composite as a parent for further children. Configure the node (a MoveTo's key, a Wait's time) with set_behavior_tree_node_property; read its settings with get_object_info on its object_path from get_behavior_tree_info. verified is read back: the parent resolves child_name to the new node; false makes success false. A failed save makes success false, with saved=false and save_error, the child kept in memory.
 
 | Parameter | Type | Required | Description |
 |---|---|---|---|
@@ -20,13 +20,13 @@ Add a child under a BehaviorTree composite: a composite (Selector/Sequence/Simpl
 | `parent_name` | string | no | Optional parent composite name (a child_name from a prior add); "Root" or omitted targets the RootNode. |
 | `child_name` | string | no | Optional stable name for the new node (its identity for idempotency/addressing); defaults to the class type without its BTComposite_/BTTask_ prefix. |
 
-**Returns:** `{ behavior_tree_path: string, parent_name: string, child_name: string, child_class: string, child_kind: "composite"|"task", already_exists: bool, child_count: int, saved: bool, save_error?: string }`
+**Returns:** `{ behavior_tree_path: string, parent_name: string, child_name: string, child_class: string, child_kind: "composite"|"task", already_exists: bool, child_count: int, verified?: bool, saved: bool, save_error?: string }`
 
 ## `add_behavior_tree_decorator`
 
 *Additive, idempotent.*
 
-Attach a decorator (execution condition) to a specific child-edge of a BehaviorTree composite.  The decorator is appended to that child's Decorators array and gates whether the child may run. Authoring is data-only: ParentNode/ExecutionIndex are assigned by the BT runtime at load (run_behavior_tree). Idempotent by decorator_name within the child-edge. Configure it (key, condition) with set_behavior_tree_node_property; read: get_object_info on its object_path.
+Attach a decorator (execution condition) to a specific child-edge of a BehaviorTree composite.  The decorator is appended to that child's Decorators array and gates whether the child may run. Authoring is data-only: ParentNode/ExecutionIndex are assigned by the BT runtime at load (run_behavior_tree). Idempotent by decorator_name within the child-edge. verified is read back: the child-edge resolves decorator_name to the new node; false, or a failed save (saved=false, save_error), makes success false. Configure it (key, condition) with set_behavior_tree_node_property; read: get_object_info on its object_path.
 
 | Parameter | Type | Required | Description |
 |---|---|---|---|
@@ -36,13 +36,13 @@ Attach a decorator (execution condition) to a specific child-edge of a BehaviorT
 | `parent_name` | string | no | Optional parent composite name owning the child-edge; "Root" or omitted targets the RootNode. |
 | `decorator_name` | string | no | Optional stable name for the new decorator (its identity for idempotency); defaults to the decorator type. |
 
-**Returns:** `{ behavior_tree_path: string, parent_name: string, child_name: string, decorator_name: string, decorator_class: string, already_exists: bool, decorator_count: int, saved: bool, save_error?: string }`
+**Returns:** `{ behavior_tree_path: string, parent_name: string, child_name: string, decorator_name: string, decorator_class: string, already_exists: bool, decorator_count: int, verified?: bool, saved: bool, save_error?: string }`
 
 ## `add_behavior_tree_service`
 
 *Additive, idempotent.*
 
-Attach a service (background tick) to a BehaviorTree composite.  The service is appended to the composite's Services array and ticks while that composite branch is active. Authoring is data-only: ParentNode/ExecutionIndex are assigned by the BT runtime at load (run_behavior_tree). Idempotent by service_name within the composite. Configure it with set_behavior_tree_node_property; read: get_object_info on its object_path.
+Attach a service (background tick) to a BehaviorTree composite.  The service is appended to the composite's Services array and ticks while that composite branch is active. Authoring is data-only: ParentNode/ExecutionIndex are assigned by the BT runtime at load (run_behavior_tree). Idempotent by service_name within the composite. verified is read back: the composite resolves service_name to the new node; false, or a failed save (saved=false, save_error), makes success false. Configure it with set_behavior_tree_node_property; read: get_object_info on its object_path.
 
 | Parameter | Type | Required | Description |
 |---|---|---|---|
@@ -51,13 +51,13 @@ Attach a service (background tick) to a BehaviorTree composite.  The service is 
 | `parent_name` | string | no | Optional composite name to attach the service to; "Root" or omitted targets the RootNode. |
 | `service_name` | string | no | Optional stable name for the new service (its identity for idempotency); defaults to the service type. |
 
-**Returns:** `{ behavior_tree_path: string, parent_name: string, service_name: string, service_class: string, already_exists: bool, service_count: int, saved: bool, save_error?: string }`
+**Returns:** `{ behavior_tree_path: string, parent_name: string, service_name: string, service_class: string, already_exists: bool, service_count: int, verified?: bool, saved: bool, save_error?: string }`
 
 ## `add_blackboard_key`
 
 *Additive, idempotent.*
 
-Append one key to the own Keys of a UBlackboardData asset loaded by path, re-index its key IDs and save it; no undo step. key_type is Bool, Int, Float, Vector, Rotator, String, Name, Object, Class or Enum (case-insensitive); instance_synced defaults to false. An Object, Class or Enum key gets no base class or enum here: use set_blackboard_key_subsettings. Idempotent: a key of that name and type already there is a success with already_exists=true and saved=false, nothing added or saved (its instance_synced untouched); the same name with another type is an error. A name a parent blackboard already has is an error naming that parent, nothing added: a key of that name would shadow the parent's. verified confirms the key resolves by name. A failed save gives success false, saved=false and save_error, with the key added in memory. Inverse: remove_blackboard_key; read: get_blackboard_data; create the asset: create_blackboard_data.
+Append one key to the own Keys of a UBlackboardData asset loaded by path, re-index its key IDs and save it; no undo step. key_type is Bool, Int, Float, Vector, Rotator, String, Name, Object, Class or Enum (case-insensitive); instance_synced defaults to false. An Object, Class or Enum key gets no base class or enum here: use set_blackboard_key_subsettings. Idempotent: a key of that name and type already there is a success with already_exists=true and saved=false, nothing added or saved (its instance_synced untouched); the same name with another type is an error. A name a parent blackboard already has is an error naming that parent, nothing added: a key of that name would shadow the parent's. verified confirms the key resolves by name; false makes success false. A failed save gives success false, saved=false and save_error, with the key added in memory. Inverse: remove_blackboard_key; read: get_blackboard_data; create the asset: create_blackboard_data.
 
 | Parameter | Type | Required | Description |
 |---|---|---|---|
@@ -149,7 +149,7 @@ Read one key of the running blackboard of an actor (its AIController blackboard,
 
 *Destructive.*
 
-Pause the behavior tree of an actor (its AIController brain component, else a UBehaviorTreeComponent on the actor) with PauseLogic. The actor is looked up in a running PIE world first, then in the editor world; world says which answered (pie or editor) and world_name names it. paused is always true, not read back; was_running is measured. Runtime state only, nothing saved. An actor found in neither world, or one with no behavior tree component, is an error. Continue it with resume_behavior_tree.
+Pause the behavior tree of an actor (its AIController brain component, else a UBehaviorTreeComponent on the actor) with PauseLogic. The actor is looked up in a running PIE world first, then in the editor world; world says which answered (pie or editor) and world_name names it. paused is read back from the component (IsPaused); false makes success false. was_running is read before the pause. Runtime state only, nothing saved. An actor found in neither world, or one with no behavior tree component, is an error. Continue it with resume_behavior_tree.
 
 | Parameter | Type | Required | Description |
 |---|---|---|---|
@@ -161,7 +161,7 @@ Pause the behavior tree of an actor (its AIController brain component, else a UB
 
 *Destructive, idempotent.*
 
-Remove a child, composite or task, from a BehaviorTree composite.  Inverse of add_behavior_tree_child: drops the matching entry from the parent's Children array and saves. With kind, only child-edges of that kind are considered (a node of the other kind with the same name is untouched, and an index pointing at the other kind is an error); omitted, an edge of either kind matches. child_kind reports the kind of the edge removed. Idempotent: a missing child returns removed:false / already_absent:true. A failed save makes success false, with saved=false and save_error, the removal kept in memory.
+Remove a child, composite or task, from a BehaviorTree composite.  Inverse of add_behavior_tree_child: drops the matching entry from the parent's Children array and saves. With kind, only child-edges of that kind are considered (a node of the other kind with the same name is untouched, and an index pointing at the other kind is an error); omitted, an edge of either kind matches. child_kind reports the kind of the edge removed. Idempotent: a missing child returns removed:false / already_absent:true. removed is read back from the parent's child count; false makes success false. A failed save makes success false, with saved=false and save_error, the removal kept in memory.
 
 | Parameter | Type | Required | Description |
 |---|---|---|---|
@@ -177,7 +177,7 @@ Remove a child, composite or task, from a BehaviorTree composite.  Inverse of ad
 
 *Destructive, idempotent.*
 
-Remove a decorator (execution condition) from a specific child-edge of a BehaviorTree composite.  Inverse of add_behavior_tree_decorator: drops the matching entry from that child's Decorators array (FBTCompositeChild::Decorators). Idempotent: a missing decorator returns removed:false / already_absent:true.
+Remove a decorator (execution condition) from a specific child-edge of a BehaviorTree composite.  Inverse of add_behavior_tree_decorator: drops the matching entry from that child's Decorators array (FBTCompositeChild::Decorators). Idempotent: a missing decorator returns removed:false / already_absent:true. removed is read back from the edge's decorator count; false, or a failed save (saved=false, save_error), makes success false.
 
 | Parameter | Type | Required | Description |
 |---|---|---|---|
@@ -193,7 +193,7 @@ Remove a decorator (execution condition) from a specific child-edge of a Behavio
 
 *Destructive, idempotent.*
 
-Remove a service (background tick) from a BehaviorTree composite.  Inverse of add_behavior_tree_service: drops the matching entry from the composite's Services array (UBTCompositeNode::Services). Idempotent: a missing service returns removed:false / already_absent:true.
+Remove a service (background tick) from a BehaviorTree composite.  Inverse of add_behavior_tree_service: drops the matching entry from the composite's Services array (UBTCompositeNode::Services). Idempotent: a missing service returns removed:false / already_absent:true. removed is read back from the composite's service count; false, or a failed save (saved=false, save_error), makes success false.
 
 | Parameter | Type | Required | Description |
 |---|---|---|---|
@@ -208,7 +208,7 @@ Remove a service (background tick) from a BehaviorTree composite.  Inverse of ad
 
 *Destructive, idempotent.*
 
-Remove a key from a UBlackboardData asset and save it.  Inverse of add_blackboard_key: drops the matching FBlackboardEntry from UBlackboardData::Keys (then UpdateKeyIDs to re-index). Addresses the key by key_name (as add_blackboard_key created it) or by index into the asset's own Keys array (parent-chain keys are not touched). Idempotent: a missing key returns removed:false / already_absent:true.
+Remove a key from a UBlackboardData asset and save it.  Inverse of add_blackboard_key: drops the matching FBlackboardEntry from UBlackboardData::Keys (then UpdateKeyIDs to re-index). Addresses the key by key_name (as add_blackboard_key created it) or by index into the asset's own Keys array (parent-chain keys are not touched). Idempotent: a missing key returns removed:false / already_absent:true. removed is read back from the asset's own Keys; false, or a failed save (saved=false, save_error), makes success false.
 
 | Parameter | Type | Required | Description |
 |---|---|---|---|
@@ -222,19 +222,19 @@ Remove a key from a UBlackboardData asset and save it.  Inverse of add_blackboar
 
 *Destructive.*
 
-Restart the current behavior tree of an actor from its root (RestartTree), through its AIController brain component or a UBehaviorTreeComponent on the actor; a stopped tree starts again from the last tree it ran. The actor is looked up in a running PIE world first, then in the editor world; world says which answered (pie or editor) and world_name names it. restarted is always true, not measured: check get_behavior_tree_status. Runtime state only, nothing saved. An actor found in neither world, or one with no behavior tree component, is an error.
+Restart the current behavior tree of an actor from its root (RestartTree), through its AIController brain component or a UBehaviorTreeComponent on the actor; a stopped tree starts again from the last tree it ran. The actor is looked up in a running PIE world first, then in the editor world; world says which answered (pie or editor) and world_name names it. restarted is read back: whether a tree is started on the component after the call; false makes success false (no tree ran before, or a stop is still aborting a task). That execution went back to the root is processed on the component's tick, so verification is not_verifiable: check get_behavior_tree_status. Runtime state only, nothing saved. An actor found in neither world, or one with no behavior tree component, is an error.
 
 | Parameter | Type | Required | Description |
 |---|---|---|---|
 | `actor_name` | string | yes | Name or label of the AI-possessed pawn (or AIController) whose UBehaviorTreeComponent to restart, searched in the PIE world first, then the editor world. |
 
-**Returns:** `{ actor_name, world: "pie"|"editor", world_name: string, restarted: bool }`
+**Returns:** `{ actor_name, world: "pie"|"editor", world_name: string, restarted: bool, verification: { status: "failed"|"not_verifiable", ... }, verification_checks }`
 
 ## `resume_behavior_tree`
 
 *Destructive.*
 
-Resume a behavior tree paused by pause_behavior_tree (ResumeLogic), through the actor's AIController brain component or a UBehaviorTreeComponent on the actor. The actor is looked up in a running PIE world first, then in the editor world; world says which answered (pie or editor) and world_name names it. Returns was_paused and is_paused, both read from the component. Runtime state only, nothing saved. An actor found in neither world, or one with no behavior tree component, is an error.
+Resume a behavior tree paused by pause_behavior_tree (ResumeLogic), through the actor's AIController brain component or a UBehaviorTreeComponent on the actor. The actor is looked up in a running PIE world first, then in the editor world; world says which answered (pie or editor) and world_name names it. Returns was_paused and is_paused, both read from the component: a tree still paused after the call makes success false; one that was not paused is a success with was_paused false. Runtime state only, nothing saved. An actor found in neither world, or one with no behavior tree component, is an error.
 
 | Parameter | Type | Required | Description |
 |---|---|---|---|
@@ -246,7 +246,7 @@ Resume a behavior tree paused by pause_behavior_tree (ResumeLogic), through the 
 
 *Destructive.*
 
-Start a BehaviorTree asset with AAIController::RunBehaviorTree on an AIController or the pawn it possesses. The actor is looked up in a running PIE world first, where a placed pawn is possessed by its AI controller, then in the editor world, where no pawn is possessed (so an editor-world pawn errors with no AIController); world says which answered (pie or editor) and world_name names it. Returns started and ai_controller; runtime state only, nothing is saved. An actor found in neither world, a tree that does not load, or no AIController is an error. Read the run with get_behavior_tree_status; stop it with stop_behavior_tree.
+Start a BehaviorTree asset with AAIController::RunBehaviorTree on an AIController or the pawn it possesses. The actor is looked up in a running PIE world first, where a placed pawn is possessed by its AI controller, then in the editor world, where no pawn is possessed (so an editor-world pawn errors with no AIController); world says which answered (pie or editor) and world_name names it. Returns started and ai_controller; runtime state only, nothing is saved. started is read back from the controller's brain component, which must have this tree started as its root: false makes success false (a start deferred behind a task still aborting, or a tree the component could not push, e.g. one with no root node). An actor found in neither world, a tree that does not load, no AIController, or a run the controller refuses is an error. Read the run with get_behavior_tree_status; stop it with stop_behavior_tree.
 
 | Parameter | Type | Required | Description |
 |---|---|---|---|

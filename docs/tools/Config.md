@@ -10,7 +10,7 @@ Back to the [index](README.md).
 
 *Additive, idempotent.*
 
-Register a custom project collision channel (claims the first free ECC_GameTraceChannelN slot). Idempotent on channel_name. Inverse: remove_collision_channel.
+Register a custom project collision channel (claims the first free ECC_GameTraceChannelN slot) and write Config/DefaultEngine.ini via TryUpdateDefaultConfigFile; the call fails when that write fails (config_written false; the channel stays in memory). Idempotent on channel_name. Inverse: remove_collision_channel.
 
 | Parameter | Type | Required | Description |
 |---|---|---|---|
@@ -19,7 +19,7 @@ Register a custom project collision channel (claims the first free ECC_GameTrace
 | `trace_type` | boolean | no | True for a trace channel, false for an object channel. Defaults to false. |
 | `static_object` | boolean | no | Whether this channel represents a static object type. Defaults to false. |
 
-**Returns:** `{ channel_name: string, channel: string, default_response: string, trace_type: bool, static_object: bool, already_existed: bool, note: string }`
+**Returns:** `{ channel_name: string, channel: string, default_response: string, trace_type: bool, static_object: bool, already_existed: bool, config_written?: bool, note?: string } -- channel, default_response, trace_type and static_object are read back from the stored channel.`
 
 ## `add_collision_profile`
 
@@ -126,38 +126,38 @@ List every loaded, concrete UDeveloperSettings subclass (the Project/Editor Sett
 
 *Destructive.*
 
-Free a custom project collision channel that add_collision_channel registered (its ECC_GameTraceChannelN slot), as the Project Settings panel deletes one: the channel leaves DefaultChannelResponses and every collision profile drops its per-channel response to it (custom_responses_removed), then Config/DefaultEngine.ini is written via TryUpdateDefaultConfigFile. A channel that is still the object type of a profile is refused, naming the profiles, and nothing changes; a name no custom channel has is an honest no-op (removed=false). As with add_collision_channel, the engine's channel-name tables (and list_collision_channels, which reads them) keep the old name until the editor restarts; add_collision_channel sees the slot free at once. No undo step: the config file is written at once. Inverse of add_collision_channel.
+Free a custom project collision channel that add_collision_channel registered (its ECC_GameTraceChannelN slot), as the Project Settings panel deletes one: the channel leaves DefaultChannelResponses and every collision profile drops its per-channel response to it (custom_responses_removed), then Config/DefaultEngine.ini is written via TryUpdateDefaultConfigFile. A channel that is still the object type of a profile is refused, naming the profiles, and nothing changes; a name no custom channel has is an honest no-op (removed=false). As with add_collision_channel, the engine's channel-name tables (and list_collision_channels, which reads them) keep the old name until the editor restarts; add_collision_channel sees the slot free at once. No undo step: the config file is written at once, and the call fails when that write fails (config_written false; the removal stays in memory). Inverse of add_collision_channel.
 
 | Parameter | Type | Required | Description |
 |---|---|---|---|
 | `channel_name` | string | yes | Friendly name of the custom channel, as given to add_collision_channel |
 
-**Returns:** `{ channel_name: string, channel?: string, removed: bool, custom_responses_removed: int, profiles_updated: [string], note: string }`
+**Returns:** `{ channel_name: string, channel?: string, removed: bool, custom_responses_removed: int, profiles_updated: [string], config_written?: bool, note: string }`
 
 ## `remove_collision_profile`
 
 *Destructive.*
 
-Delete a project collision profile by name, then write Config/DefaultEngine.ini via TryUpdateDefaultConfigFile. Inverse of add_collision_profile. An engine profile the editor marks not modifiable (can_modify false, like BlockAll or Pawn) is refused, and nothing changes; a name no profile has is an honest no-op (removed=false). Components and Blueprints that still name the profile keep the name and fall back to their own settings. No undo step: the config file is written at once. Read back: get_collision_profile, which then reports it not found.
+Delete a project collision profile by name, then write Config/DefaultEngine.ini via TryUpdateDefaultConfigFile. Inverse of add_collision_profile. An engine profile the editor marks not modifiable (can_modify false, like BlockAll or Pawn) is refused, and nothing changes; a name no profile has is an honest no-op (removed=false). Components and Blueprints that still name the profile keep the name and fall back to their own settings. No undo step: the config file is written at once, and the call fails when that write fails (config_written false; the removal stays in memory). Read back: get_collision_profile, which then reports it not found.
 
 | Parameter | Type | Required | Description |
 |---|---|---|---|
 | `profile_name` | string | yes | Name of the collision profile to delete, e.g. "MyPawnProfile" |
 
-**Returns:** `{ profile_name: string, removed: bool, profile_count: int, note?: string }`
+**Returns:** `{ profile_name: string, removed: bool, profile_count: int, config_written?: bool, note?: string }`
 
 ## `rerun_construction_scripts`
 
 *Destructive.*
 
-Run AActor::RerunConstructionScripts() on a level actor: destroys every construction-script-generated component and rebuilds it, exactly as dragging the actor in the editor would. This is the ONLY way to reach that function from MCP -- it is ENGINE_API and public but NOT a UFUNCTION, so reflection, call_function and execute_python cannot see it. Use it to find out what a property edit really survives, or to re-apply a Blueprint's construction logic after editing the instance. Reports the before/after component sets instead of a bare success.
+Run AActor::RerunConstructionScripts() on a level actor: destroys every construction-script-generated component and rebuilds it, exactly as dragging the actor in the editor would. This is the ONLY way to reach that function from MCP -- it is ENGINE_API and public but NOT a UFUNCTION, so reflection, call_function and execute_python cannot see it. Use it to find out what a property edit really survives, or to re-apply a Blueprint's construction logic after editing the instance. Reports the before/after component sets and how many construction-script components were replaced; verification is Verified only when one was (none replaced = NotVerifiable: the rerun may have no-oped, e.g. on a non-Blueprint actor).
 
 | Parameter | Type | Required | Description |
 |---|---|---|---|
 | `actor_name` | string | yes | Object name (or editor label) of the actor to reconstruct |
 | `world` | string | no | Optional world selector: absent/'editor' (default) reconstructs the actor in the editor world; 'server' \| 'client' \| 'pie:N' \| 'pie' (ambiguous) target the LIVE Play-In-Editor actor instead; 'game' is an alias of 'pie'. There is no other side effect. |
 
-**Returns:** `{ actor_name: string, resolved_actor_name: string, actor_label: string, actor_class: string, world: string, has_non_trivial_user_construction_script: bool, actor_survived: bool, components_before: int, components_after: int, component_names_before: [string], component_names_after: [string], destroyed_component_names: [string], created_component_names: [string], verification: object, verification_checks: [object], world_name: string|null, world_package: string|null, world_type: string|null, net_mode: string|null, pie_instance: number }`
+**Returns:** `{ actor_name: string, resolved_actor_name: string, actor_label: string, actor_class: string, world: string, has_non_trivial_user_construction_script: bool, actor_survived: bool, components_before: int, components_after: int, component_names_before: [string], component_names_after: [string], destroyed_component_names: [string], created_component_names: [string], constructed_components_before: int, constructed_components_replaced: int, verification: object, verification_checks: [object], world_name: string|null, world_package: string|null, world_type: string|null, net_mode: string|null, pie_instance: number }`
 
 ## `set_component_property`
 

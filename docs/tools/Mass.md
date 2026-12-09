@@ -23,14 +23,14 @@ Add an FMassTag (a tag, not a trait or fragment, despite the name) to a Mass ent
 
 *Additive, idempotent.*
 
-Adds a trait (a concrete UMassEntityTraitBase subclass) to a UMassEntityConfigAsset and saves the config. Idempotent: if the config already holds a trait of exactly that class, itself or through its parent config chain, nothing is added or saved and the reply has added=false, already_existed=true and that trait's trait_path. trait_class takes a reflected name with or without its U prefix, or a /Script path; an unknown or non-trait class is an error, but an abstract one is not refused: the engine creates it behind an ensure and warns it is nulled out on save. Edit it with set_properties on its object_path from list_mass_traits; remove_mass_trait is the inverse; add_mass_tag_to_entity tags a live entity instead.
+Adds a trait (a concrete UMassEntityTraitBase subclass) to a UMassEntityConfigAsset and saves the config. Idempotent: if the config already holds a trait of exactly that class, itself or through its parent config chain, nothing is added or saved and the reply has added=false, already_existed=true and that trait's trait_path. trait_class takes a reflected name with or without its U prefix, or a /Script path; an unknown or non-trait class is an error, but an abstract one is not refused: the engine creates it behind an ensure and warns it is nulled out on save. added is read back as the config's trait count growing; false, or a failed save (saved=false, save_error), makes success false. Edit it with set_properties on its object_path from list_mass_traits; remove_mass_trait is the inverse; add_mass_tag_to_entity tags a live entity instead.
 
 | Parameter | Type | Required | Description |
 |---|---|---|---|
 | `config_path` | string | yes | Asset path to the UMassEntityConfig |
 | `trait_class` | string | yes | Trait class name to add (e.g. UMassMovementTrait) |
 
-**Returns:** `{ config_path, trait_class, trait_path, trait_count, added, already_existed, saved }`
+**Returns:** `{ config_path, trait_class, trait_path, trait_count, added, already_existed, saved, save_error? }`
 
 ## `create_mass_entity_config`
 
@@ -62,7 +62,7 @@ Destroy a single Mass entity by its handle (Index:SerialNumber), or with all=tru
 
 *Destructive.*
 
-Trigger entity despawning on a AMassSpawner (DoDespawning from the FTSTicker path, outside Mass processing); inverse of spawn_mass_entities. Reports the global Mass entity-count delta; no-op (was_empty) when this spawner spawned nothing.
+Trigger entity despawning on a AMassSpawner (DoDespawning from the FTSTicker path, outside Mass processing); inverse of spawn_mass_entities. Reports the global Mass entity-count delta; no-op (was_empty) when this spawner spawned nothing. A drop of the count is verified; no drop is reported not verifiable, since the spawner's own entity list cannot be read to tell a no-op from a despawn that did nothing.
 
 | Parameter | Type | Required | Description |
 |---|---|---|---|
@@ -74,7 +74,7 @@ Trigger entity despawning on a AMassSpawner (DoDespawning from the FTSTicker pat
 
 *Destructive.*
 
-Raise a named Mass signal through the UMassSignalSubsystem of the editor world (not a PIE world) for one entity, or for every live entity when entity_handle is left out; the signal processors subscribed to that name react the next time Mass processing runs in that world, which is the only side effect (nothing is saved and there is no undo step). Use it to trigger signal-driven logic (for example StateTree re-evaluation) without waiting for gameplay. The signal name is NOT validated: a name no processor listens to is accepted and does nothing, and dispatched_count still counts the entities signalled. An entity_handle that does not parse or names no live entity (check it with get_mass_entity_info) is an error and nothing is signalled; so is a world without the Mass signal or entity subsystem. Count the live entities with list_mass_archetypes or get_mass_entity_count.
+Raise a named Mass signal through the UMassSignalSubsystem of the editor world (not a PIE world) for one entity, or for every live entity when entity_handle is left out; the signal processors subscribed to that name react the next time Mass processing runs in that world, which is the only side effect (nothing is saved and there is no undo step). Use it to trigger signal-driven logic (for example StateTree re-evaluation) without waiting for gameplay. The signal name is NOT validated: a name no processor listens to is accepted and does nothing, and dispatched_count still counts the entities signalled. An entity_handle that does not parse or names no live entity (check it with get_mass_entity_info) is an error and nothing is signalled; so is a world without the Mass signal or entity subsystem, and a broadcast to a world with no live entity. The processors' reaction is reported not verifiable. Count the live entities with list_mass_archetypes or get_mass_entity_count.
 
 | Parameter | Type | Required | Description |
 |---|---|---|---|
@@ -189,7 +189,7 @@ Remove an FMassTag from a Mass entity of the editor world (not PIE) by archetype
 
 *Destructive.*
 
-Remove one trait from the trait list of a Mass entity config asset (UMassEntityConfigAsset), picked by index or by class, then save the asset; there is no undo step. Inverse of add_mass_trait. It only reaches traits the config holds itself, as list_mass_traits shows them: a trait inherited from the parent config (set_mass_config_parent) stays. Not idempotent: once the trait is gone, a repeat call is an error (no matching class, or index out of range), and so are both or neither selector, a config that does not load and an unknown or non-trait class; nothing changes then. Later traits shift down one index. A failed save (for example while PIE runs) makes success false with the removal only in memory. To untag one live entity instead use remove_mass_tag_from_entity.
+Remove one trait from the trait list of a Mass entity config asset (UMassEntityConfigAsset), picked by index or by class, then save the asset; there is no undo step. Inverse of add_mass_trait. It only reaches traits the config holds itself, as list_mass_traits shows them: a trait inherited from the parent config (set_mass_config_parent) stays. Not idempotent: once the trait is gone, a repeat call is an error (no matching class, or index out of range), and so are both or neither selector, a config that does not load and an unknown or non-trait class; nothing changes then. Later traits shift down one index. removed is read back from the trait list (one fewer, that trait gone); false makes success false, and so does a failed save (for example while PIE runs: saved=false, save_error) with the removal only in memory. To untag one live entity instead use remove_mass_tag_from_entity.
 
 | Parameter | Type | Required | Description |
 |---|---|---|---|
@@ -197,7 +197,7 @@ Remove one trait from the trait list of a Mass entity config asset (UMassEntityC
 | `trait_index` | number | no | 0-based position in the config's own trait list, as list_mass_traits reports it (traits[] order); give this or trait_class, not both. |
 | `trait_class` | string | no | Trait class name, with or without its U prefix, or a /Script path, e.g. "MassMovementTrait"; removes the first own trait whose class is that class or a subclass of it. Give this or trait_index, not both. |
 
-**Returns:** `{ config_path, removed, removed_trait_class, removed_index, trait_count, saved }`
+**Returns:** `{ config_path, removed, removed_trait_class, removed_index, trait_count, saved, save_error? }`
 
 ## `set_mass_config_parent`
 
@@ -242,11 +242,11 @@ Replace the entity types of an AMassSpawner actor in the editor world (its prote
 
 *Additive.*
 
-Run DoSpawning on an editor-world AMassSpawner found by actor_label and report the global Mass entity-count delta -- it spawns entities, not an actor (spawn_actor places the spawner). All configured types spawn at the spawner's own count (set_mass_spawner_count); a count that differs from it is an error and nothing is spawned. spawned can be 0. Inverse: despawn_mass_entities.
+Run DoSpawning on an editor-world AMassSpawner found by actor_label and report the global Mass entity-count delta -- it spawns entities, not an actor (spawn_actor places the spawner). All configured types spawn at the spawner's own count (set_mass_spawner_count); a count that differs from it is an error and nothing is spawned. spawned can be 0: spawn-data generators may finish after the reply, so a spawner with work to do that shows no delta yet is reported not verifiable, while one with a zero count or no entity types is an error (verification failed). Inverse: despawn_mass_entities.
 
 | Parameter | Type | Required | Description |
 |---|---|---|---|
 | `actor_label` | string | yes | Editor label of the AMassSpawner actor |
 | `count` | integer | no | Optional; must equal the spawner's own count (set_mass_spawner_count), which is what DoSpawning spawns. Any other value is an error and nothing is spawned. |
 
-**Returns:** `{ actor_label, entity_count_before, entity_count_after, spawned, spawner_count, note }`
+**Returns:** `{ actor_label, entity_count_before, entity_count_after, spawned, spawner_count, entity_type_count, note }`

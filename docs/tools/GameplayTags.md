@@ -62,9 +62,9 @@ Add a new gameplay tag to the project's DefaultGameplayTags.ini AND register it 
 
 ## `create_gameplay_tag_table`
 
-*Additive.*
+*Additive, idempotent.*
 
-Create a DataTable of gameplay tags (row struct FGameplayTagTableRow) -- the alternative to declaring tags in DefaultGameplayTags.ini, and the better choice for a large or team-owned tag set: rows merge and diff like data instead of fighting over one ini that the create_gameplay_tag path rewrites end to end. The table must be registered in the project's gameplay tag settings to be loaded. Fill it with add_gameplay_tag_to_table and check it with get_gameplay_tag_table_rows (valid, missing_tags).
+Create a DataTable of gameplay tags (row struct FGameplayTagTableRow) -- the alternative to declaring tags in DefaultGameplayTags.ini, and the better choice for a large or team-owned tag set: rows merge and diff like data instead of fighting over one ini that the create_gameplay_tag path rewrites end to end. Idempotent: an existing gameplay tag table at that path is returned with already_exists=true; any other asset there is an error and nothing is created. The table must be registered in the project's gameplay tag settings to be loaded. Fill it with add_gameplay_tag_to_table and check it with get_gameplay_tag_table_rows (valid, missing_tags).
 
 | Parameter | Type | Required | Description |
 |---|---|---|---|

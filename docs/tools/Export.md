@@ -10,13 +10,13 @@ Back to the [index](README.md).
 
 *Destructive.*
 
-Cancels the in-progress movie render, if one is running (honest headless gate).  Movie renders run inside a Play-In-Editor session (UMoviePipelinePIEExecutor), so in a headless / non-interactive editor there is normally no active executor. When an active render exists it is canceled via UMoviePipelineExecutorBase::CancelAllJobs; otherwise this reports was_rendering:false honestly (an expected headless state, not an error).
+Cancels the in-progress movie render, if one is running (honest headless gate).  Movie renders run inside a Play-In-Editor session (UMoviePipelinePIEExecutor), so in a headless / non-interactive editor there is normally no active executor. When an active render exists it is canceled via UMoviePipelineExecutorBase::CancelAllJobs; otherwise this reports was_rendering:false honestly (an expected headless state, not an error). The PIE session shuts down asynchronously, so canceled re-reads whether the executor has already stopped and still_rendering says it has not yet; the stop itself is declared not_verifiable in data.verification.
 
 | Parameter | Type | Required | Description |
 |---|---|---|---|
 | `job_name` | string | no | Optional job name (informational only; cancellation stops the active executor's whole render). |
 
-**Returns:** `{ canceled: bool, was_rendering: bool, note: string }`
+**Returns:** `{ canceled: bool, was_rendering: bool, still_rendering?: bool, note: string, verification }`
 
 ## `create_render_job`
 
@@ -89,7 +89,7 @@ Exports the actors of one section of the editor world (name, class, transform) t
 
 *Destructive.*
 
-Block until all in-flight async package loads finish (::FlushAsyncLoading).
+Block until all in-flight async package loads finish (::FlushAsyncLoading). success (flushed) is the async package count re-read after the flush being 0.
 
 No parameters.
 

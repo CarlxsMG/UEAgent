@@ -73,7 +73,7 @@ Set the native team id (FGenericTeamId) of an actor in the editor world through 
 
 *Destructive, idempotent.*
 
-Set SightRadius and LoseSightRadius (default sight_radius times 1.5) on the sight config of the AIPerceptionComponent of an AI-possessed pawn or an AIController. The actor is looked up in the editor world, not PIE, so an unpossessed pawn is an error. Returns sight_radius and lose_sight_radius re-read off the sight config, and sight_sense_count; 0 means no sight config, nothing changed, and the call fails. Radii that re-read different from the request make applied false and the call fail.
+Set SightRadius and LoseSightRadius (default sight_radius times 1.5) on the sight config of the AIPerceptionComponent of an AI-possessed pawn or an AIController. The actor is looked up in the editor world, not PIE, so an unpossessed pawn is an error. Returns sight_radius and lose_sight_radius re-read off the sight config, and sight_sense_count; 0 means no sight config, nothing changed, and the call fails. Radii that re-read different from the request make applied false and the call fail. The perception system is asked to re-read the listener's senses (RequestStimuliListenerUpdate); what a running AI then perceives is not measured here.
 
 | Parameter | Type | Required | Description |
 |---|---|---|---|

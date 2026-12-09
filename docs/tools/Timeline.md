@@ -113,7 +113,7 @@ Add a new root event track (UMovieSceneEventTrack) to a Level Sequence found by 
 
 *Additive, idempotent.*
 
-Add the root fade track of a Level Sequence found by asset name under /Game (first case-insensitive match), with a fade section spanning the playback range, in one undo step, then save the sequence. A fade track already there is reused and gets a section only when it has none, so a repeat call is idempotent: a fade track that already has a section is left as it is, with nothing written or saved (track_added and section_added false, changed false, saved false). A missing sequence is an error; a failed save makes success false with saved=false and save_error. List root tracks with get_sequence_tracks; inverse: remove_sequence_track.
+Add the root fade track of a Level Sequence found by asset name under /Game (first case-insensitive match), with a fade section spanning the playback range, in one undo step, then save the sequence. A fade track already there is reused and gets a section only when it has none, so a repeat call is idempotent: a fade track that already has a section is left as it is, with nothing written or saved (track_added and section_added false, changed false, saved false). A missing sequence is an error; a failed save makes success false with saved=false and save_error. List root tracks with get_sequence_tracks; inverse: remove_sequence_track. A fade track left without a section fails.
 
 | Parameter | Type | Required | Description |
 |---|---|---|---|
@@ -159,7 +159,7 @@ Add a root level-visibility track (UMovieSceneLevelVisibilityTrack) to a Level S
 
 *Destructive, idempotent.*
 
-Adds a marked frame (a labelled marker on the Sequencer timeline) at a tick-resolution frame of a Level Sequence found by asset name under /Game, in one undo step, and saves the sequence; is_determinism_fence turns the same mark into an evaluation fence. Idempotent per frame: an existing mark at that frame is updated instead of duplicated, its label replaced when one is given and both flags overwritten with the values passed (false when omitted); already_existed says which. When the mark already has both flags and the label given (or no label is given), the call changes and saves nothing (changed false, saved false). Read marks with get_marked_frames, delete one with remove_marked_frame.
+Adds a marked frame (a labelled marker on the Sequencer timeline) at a tick-resolution frame of a Level Sequence found by asset name under /Game, in one undo step, and saves the sequence; is_determinism_fence turns the same mark into an evaluation fence. Idempotent per frame: an existing mark at that frame is updated instead of duplicated, its label replaced when one is given and both flags overwritten with the values passed (false when omitted); already_existed says which. When the mark already has both flags and the label given (or no label is given), the call changes and saves nothing (changed false, saved false). Read marks with get_marked_frames, delete one with remove_marked_frame. A mark that does not read back at the frame with the label and flags given fails, unsaved.
 
 | Parameter | Type | Required | Description |
 |---|---|---|---|
@@ -206,7 +206,7 @@ Adds a typed property track + section to a Level Sequence binding.  The track an
 
 *Additive, idempotent.*
 
-Create a Sequencer outliner folder on a Level Sequence's movie scene (root folder, or a child of a named parent), inside an undo transaction, and save the sequence; success requires the save. Idempotent by name: a folder that already exists succeeds with already_existed true and saved false (nothing is written).
+Create a Sequencer outliner folder on a Level Sequence's movie scene (root folder, or a child of a named parent), inside an undo transaction, and save the sequence; success requires the save. Idempotent by name: a folder that already exists succeeds with already_existed true and saved false (nothing is written). The folder is read back at the target level: a new one that does not resolve there fails, unsaved.
 
 | Parameter | Type | Required | Description |
 |---|---|---|---|
@@ -264,7 +264,7 @@ Adds a skeletal-animation track to a Level Sequence binding.  If anim_path loads
 
 *Destructive, idempotent.*
 
-Add the root time-dilation (slomo) track of a Level Sequence found by asset name under /Game (first case-insensitive match), with a section spanning the playback range, and key dilation at frame, in one undo step, then save the sequence. A slomo track already there is reused with its first section; the key overwrites a key at that tick frame whole, interpolation included, or is added. A track whose section already holds that very key at that frame changes and saves nothing (changed false, saved false), so a repeat call is idempotent. This is asset data, not the PIE player play rate. A missing sequence is an error; a failed save makes success false with saved=false and save_error. Change the key's interpolation with set_keyframe_interpolation.
+Add the root time-dilation (slomo) track of a Level Sequence found by asset name under /Game (first case-insensitive match), with a section spanning the playback range, and key dilation at frame, in one undo step, then save the sequence. A slomo track already there is reused with its first section; the key overwrites a key at that tick frame whole, interpolation included, or is added. A track whose section already holds that very key at that frame changes and saves nothing (changed false, saved false), so a repeat call is idempotent. This is asset data, not the PIE player play rate. A missing sequence is an error; a failed save makes success false with saved=false and save_error. Change the key's interpolation with set_keyframe_interpolation. The key is read back off the section: a section that does not hold it fails.
 
 | Parameter | Type | Required | Description |
 |---|---|---|---|
@@ -413,7 +413,7 @@ Creates a Level Sequence asset at package_path/sequence_name and saves it, with 
 
 *Destructive, idempotent.*
 
-Copy the value of one existing key to another time on a property track of a Level Sequence binding, in one undo step, then save the sequence. The sequence is found by asset name under /Game (first case-insensitive match); property_type picks the binding's first track of that type (first section) and channel_index the channel, one per component for Vector and Color. Both times are seconds rounded to tick frames, and the source key must sit exactly on its frame or the call is an error. Only the value is copied, not interpolation or tangents; a key at the destination is overwritten, one equal to the copy is a no-op (changed false, saved false), so a repeat is idempotent. A failed save gives success false, saved=false and save_error. Move instead: move_keyframe; drop: remove_keyframe; list: get_channel_keyframes; fix the copy's interpolation: set_binding_channel_keyframe_interpolation.
+Copy the value of one existing key to another time on a property track of a Level Sequence binding, in one undo step, then save the sequence. The sequence is found by asset name under /Game (first case-insensitive match); property_type picks the binding's first track of that type (first section) and channel_index the channel, one per component for Vector and Color. Both times are seconds rounded to tick frames, and the source key must sit exactly on its frame or the call is an error. Only the value is copied, not interpolation or tangents; a key at the destination is overwritten, one equal to the copy is a no-op (changed false, saved false), so a repeat is idempotent. A failed save gives success false, saved=false and save_error. Move instead: move_keyframe; drop: remove_keyframe; list: get_channel_keyframes; fix the copy's interpolation: set_binding_channel_keyframe_interpolation. The destination key is read back: one that does not hold the value fails, unsaved.
 
 | Parameter | Type | Required | Description |
 |---|---|---|---|
@@ -571,7 +571,7 @@ Reads the timeline summary of a Level Sequence asset (first asset-name match und
 
 *Destructive, idempotent.*
 
-Move one key of a channel of one section on an object-binding track of a Level Sequence to new_frame, keeping its value, interpolation and tangents, in one undo step, then save the sequence. The key is found by index, or by frame within tolerance; channel_type (double, float or bool) and channel_index pick the channel, and the section is resolved like get_section_info. Another key already at new_frame is removed, so a repeat call is idempotent. A key already alone at new_frame changes and saves nothing (changed false, saved false), with moved false. A missing key or channel is an error before anything changes. Remove a key: remove_keyframe; list keys: get_channel_keyframes.
+Move one key of a channel of one section on an object-binding track of a Level Sequence to new_frame, keeping its value, interpolation and tangents, in one undo step, then save the sequence. The key is found by index, or by frame within tolerance; channel_type (double, float or bool) and channel_index pick the channel, and the section is resolved like get_section_info. Another key already at new_frame is removed, so a repeat call is idempotent. A key already alone at new_frame changes and saves nothing (changed false, saved false), with moved false. A missing key or channel is an error before anything changes. Remove a key: remove_keyframe; list keys: get_channel_keyframes. The key is read back at new_frame: one that is not there fails, unsaved.
 
 | Parameter | Type | Required | Description |
 |---|---|---|---|
@@ -595,7 +595,7 @@ Move one key of a channel of one section on an object-binding track of a Level S
 
 *Destructive, idempotent.*
 
-Moves one root (master) track, picked by class, or one object binding, picked by GUID, into an existing Sequencer outliner folder of a Level Sequence, taking it out of any other folder, in one undo step, then saves the sequence; success requires the save. Only the outliner grouping changes: sections, keys and playback stay as they were. Idempotent: a track or binding already in that folder succeeds with already_present true and saved false (nothing is written). Refused with nothing changed when the folder is missing (create it with add_sequence_folder), the GUID is not a binding of the sequence, no track or several tracks of that class match (pass track_name), or both or neither of track_class and binding_guid are given. Check the result with get_sequence_folders; level actors go in folders with set_actor_folder instead.
+Moves one root (master) track, picked by class, or one object binding, picked by GUID, into an existing Sequencer outliner folder of a Level Sequence, taking it out of any other folder, in one undo step, then saves the sequence; success requires the save. Only the outliner grouping changes: sections, keys and playback stay as they were. Idempotent: a track or binding already in that folder succeeds with already_present true and saved false (nothing is written). Refused with nothing changed when the folder is missing (create it with add_sequence_folder), the GUID is not a binding of the sequence, no track or several tracks of that class match (pass track_name), or both or neither of track_class and binding_guid are given. Check the result with get_sequence_folders; level actors go in folders with set_actor_folder instead. The folder membership is read back: an item not in the folder after the move fails, unsaved.
 
 | Parameter | Type | Required | Description |
 |---|---|---|---|
@@ -612,19 +612,19 @@ Moves one root (master) track, picked by class, or one object binding, picked by
 
 *Destructive.*
 
-Pauses, at its current position, the runtime ULevelSequencePlayer whose player_key play_level_sequence_runtime returned. Players live in the PIE or game world and stop resolving once it ends. Returns player_key, paused, playing and current_time in seconds; read it later with get_level_sequence_status_runtime. Inverse: resume_level_sequence_runtime.
+Pauses, at its current position, the runtime ULevelSequencePlayer whose player_key play_level_sequence_runtime returned. Players live in the PIE or game world and stop resolving once it ends. Returns player_key, paused, playing and current_time in seconds, read back after the call; a player still playing after Pause is an error. A player that was not playing (already paused or stopped) is an honest no-op: success with a note. Read it later with get_level_sequence_status_runtime. Inverse: resume_level_sequence_runtime.
 
 | Parameter | Type | Required | Description |
 |---|---|---|---|
 | `player_key` | string | yes | Player key returned from play_level_sequence_runtime |
 
-**Returns:** `{ player_key: string, paused: bool, playing: bool, current_time: number }`
+**Returns:** `{ player_key: string, paused: bool, playing: bool, current_time: number, note?: string }`
 
 ## `pause_timeline`
 
 *Destructive.*
 
-Pause the editor Sequencer's preview playback on a Level Sequence found by asset name under /Game, first opening that sequence in the Sequencer when another one (or none) is shown; the playhead stays where it is. Editor preview only: to pause a sequence playing in PIE or a game use pause_level_sequence_runtime. Changes no asset; pausing a sequence that is not playing does nothing and still succeeds. playing and paused are read right after the call (paused is simply not playing). A sequence that is not found, or no Sequencer that can show it, is an error. Start again with play_timeline; move the playhead with set_timeline_time.
+Pause the editor Sequencer's preview playback on a Level Sequence found by asset name under /Game, first opening that sequence in the Sequencer when another one (or none) is shown; the playhead stays where it is. Editor preview only: to pause a sequence playing in PIE or a game use pause_level_sequence_runtime. Changes no asset; pausing a sequence that is not playing does nothing and still succeeds. playing and paused are read right after the call (paused is simply not playing); a Sequencer still playing then is an error. A sequence that is not found, or no Sequencer that can show it, is an error. Start again with play_timeline; move the playhead with set_timeline_time.
 
 | Parameter | Type | Required | Description |
 |---|---|---|---|
@@ -636,7 +636,7 @@ Pause the editor Sequencer's preview playback on a Level Sequence found by asset
 
 *Additive.*
 
-Spawn an ALevelSequenceActor with a ULevelSequencePlayer for a Level Sequence in a running PIE or game world, start it with default playback settings, and return the player_key the other runtime tools take. Every call makes a new player and actor with its own key, even for a sequence already playing; nothing in the editor level or on disk changes. No PIE or game world, a world selector naming the editor world, or no sequence of that name under /Game is an error and nothing is spawned. The key stops resolving when PIE ends. Then: pause_level_sequence_runtime, set_level_sequence_time_runtime, get_level_sequence_status_runtime, and stop_level_sequence_runtime to release the player and destroy its actor; to scrub in the editor without PIE, play_timeline or set_timeline_time.
+Spawn an ALevelSequenceActor with a ULevelSequencePlayer for a Level Sequence in a running PIE or game world, start it with default playback settings, and return the player_key the other runtime tools take. Every call makes a new player and actor with its own key, even for a sequence already playing; nothing in the editor level or on disk changes. No PIE or game world, a world selector naming the editor world, or no sequence of that name under /Game is an error and nothing is spawned. The key stops resolving when PIE ends. playing is read right after Play: a player that is not playing then is an error that still returns the key, so stop_level_sequence_runtime can release it. Then: pause_level_sequence_runtime, set_level_sequence_time_runtime, get_level_sequence_status_runtime, and stop_level_sequence_runtime to release the player and destroy its actor; to scrub in the editor without PIE, play_timeline or set_timeline_time.
 
 | Parameter | Type | Required | Description |
 |---|---|---|---|
@@ -649,7 +649,7 @@ Spawn an ALevelSequenceActor with a ULevelSequencePlayer for a Level Sequence in
 
 *Additive, idempotent.*
 
-Starts playback in the editor's Sequencer on a Level Sequence found by asset name under /Game, first opening it there when it is not the sequence shown. Editor preview only, no PIE or game player (use play_level_sequence_runtime for that). Returns at once and changes no asset; calling it while playing keeps playing. playing is read right after the call. Errors when the sequence is missing or no Sequencer can show it. Pause with pause_timeline; move the playhead with set_timeline_time.
+Starts playback in the editor's Sequencer on a Level Sequence found by asset name under /Game, first opening it there when it is not the sequence shown. Editor preview only, no PIE or game player (use play_level_sequence_runtime for that). Returns at once and changes no asset; calling it while playing keeps playing. playing is read right after the call, and a Sequencer that is not playing then is an error. Errors when the sequence is missing or no Sequencer can show it. Pause with pause_timeline; move the playhead with set_timeline_time.
 
 | Parameter | Type | Required | Description |
 |---|---|---|---|
@@ -661,7 +661,7 @@ Starts playback in the editor's Sequencer on a Level Sequence found by asset nam
 
 *Destructive.*
 
-Delete one key from one channel of a section of a Level Sequence, found by its index or by its frame. Read the keys first with get_channel_keyframes, which takes the same locator and lists each key's index, frame and value; to move a key use move_keyframe, to copy one duplicate_keyframe, to change its value or tangents set_binding_channel_keyframe_interpolation, and to drop the whole section remove_section. The section is found like set_section_properties: binding_guid with track_type or track_index and section_index, or no binding for a root track; channel_type and channel_index pick the channel (transform location x, y, z are double channels 0-2, rotation 3-5, scale 6-8). A key that does not exist (index out of range, or no key within tolerance of frame) is an error and nothing changes. Not idempotent: repeating a call with the same index removes the key that took its place. One undo step, then the sequence is saved; a failed save answers success false with the change kept in memory.
+Delete one key from one channel of a section of a Level Sequence, found by its index or by its frame. Read the keys first with get_channel_keyframes, which takes the same locator and lists each key's index, frame and value; to move a key use move_keyframe, to copy one duplicate_keyframe, to change its value or tangents set_binding_channel_keyframe_interpolation, and to drop the whole section remove_section. The section is found like set_section_properties: binding_guid with track_type or track_index and section_index, or no binding for a root track; channel_type and channel_index pick the channel (transform location x, y, z are double channels 0-2, rotation 3-5, scale 6-8). A key that does not exist (index out of range, or no key within tolerance of frame) is an error and nothing changes. Not idempotent: repeating a call with the same index removes the key that took its place. One undo step, then the sequence is saved; a failed save answers success false with the change kept in memory. The key count is read back: a channel not one key shorter fails, unsaved.
 
 | Parameter | Type | Required | Description |
 |---|---|---|---|
@@ -684,7 +684,7 @@ Delete one key from one channel of a section of a Level Sequence, found by its i
 
 *Destructive.*
 
-Removes one user marked frame from a Level Sequence, by index, frame, or label -- or, with all=true, every marked frame -- inside an undo transaction, and saves the sequence; success requires the save. A selector that matches no mark, or all=true on a sequence without marks, succeeds with already_removed true and saved false (nothing is written).
+Removes one user marked frame from a Level Sequence, by index, frame, or label -- or, with all=true, every marked frame -- inside an undo transaction, and saves the sequence; success requires the save. A selector that matches no mark, or all=true on a sequence without marks, succeeds with already_removed true and saved false (nothing is written). The mark count is read back: one that is not what the removal leaves fails, unsaved.
 
 | Parameter | Type | Required | Description |
 |---|---|---|---|
@@ -731,7 +731,7 @@ Remove a spawnable or possessable binding, found by GUID, from a Level Sequence 
 
 *Destructive, idempotent.*
 
-Remove a Sequencer outliner folder (root, or a named child of parent_folder) from a Level Sequence's movie scene, inside an undo transaction, and save the sequence; success requires the save. Inverse of add_sequence_folder; idempotent by name: an absent folder succeeds with already_absent true and saved false (nothing is written).
+Remove a Sequencer outliner folder (root, or a named child of parent_folder) from a Level Sequence's movie scene, inside an undo transaction, and save the sequence; success requires the save. Inverse of add_sequence_folder; idempotent by name: an absent folder succeeds with already_absent true and saved false (nothing is written). The folder is read back at the target level: one that still resolves there fails, unsaved.
 
 | Parameter | Type | Required | Description |
 |---|---|---|---|
@@ -798,7 +798,7 @@ Set the attach and detach transform rules of one 3D-attach section on an object-
 
 *Destructive, idempotent.*
 
-Set playback properties of one section (section_index) on a root audio track (audio_track_index) of a Level Sequence, in one undo step, then save the sequence: sound, looping, play until finished (UE 5.8), subtitle suppression, attenuation override and asset, volume, pitch and start offset. Use it rather than set_properties: volume and pitch are keyed channels, not plain properties, the start offset is converted to tick-resolution frames, and the section's own setters run (setting a sound re-derives looping). Only fields you pass change; a sound or attenuation path that does not load, or an offset outside the frame range, is an error before anything changes. volume/pitch without time_seconds become one constant key at frame 0; with time_seconds a linear key is ADDED at that time, rounded to a tick, even over an existing key. When nothing changes, nothing is saved and no undo step is left (changed false). Read: get_audio_section_properties; add: add_audio_section.
+Set playback properties of one section (section_index) on a root audio track (audio_track_index) of a Level Sequence, in one undo step, then save the sequence: sound, looping, play until finished (UE 5.8), subtitle suppression, attenuation override and asset, volume, pitch and start offset. Use it rather than set_properties: volume and pitch are keyed channels, not plain properties, the start offset is converted to tick-resolution frames, and the section's own setters run (setting a sound re-derives looping). Only fields you pass change; a sound or attenuation path that does not load, or an offset outside the frame range, is an error before anything changes. volume/pitch without time_seconds become one constant key at frame 0; with time_seconds a linear key is ADDED at that time, rounded to a tick, even over an existing key. When nothing changes, nothing is saved and no undo step is left (changed false). Read: get_audio_section_properties; add: add_audio_section. Each value passed is read back (looping only on 5.7): one that does not hold fails, unsaved.
 
 | Parameter | Type | Required | Description |
 |---|---|---|---|
@@ -884,7 +884,7 @@ Move a runtime Level Sequence player, found by the player_key play_level_sequenc
 
 *Destructive, idempotent.*
 
-Replace every key of the first section of one property track on a Level Sequence binding (sequence found by asset name under /Game) with key_count keys evenly spaced from the section start to its end, all holding default_value, in one undo step, then save the sequence. Every channel of the section gets the same keys: one channel for a Float, Bool or Visibility track, one per component for a Vector or Color track. key_count 0 clears the keys and 1 keys the section start; keys that would share a frame are merged. Channels that already hold exactly those keys change and save nothing (changed false, saved false). An unsupported property_type, or a missing track or section, is an error. One key at a time: add_keyframe_to_property_track; list keys: get_channel_keyframes.
+Replace every key of the first section of one property track on a Level Sequence binding (sequence found by asset name under /Game) with key_count keys evenly spaced from the section start to its end, all holding default_value, in one undo step, then save the sequence. Every channel of the section gets the same keys: one channel for a Float, Bool or Visibility track, one per component for a Vector or Color track. key_count 0 clears the keys and 1 keys the section start; keys that would share a frame are merged. Channels that already hold exactly those keys change and save nothing (changed false, saved false). An unsupported property_type, or a missing track or section, is an error. One key at a time: add_keyframe_to_property_track; list keys: get_channel_keyframes. The keys are read back: channels that do not hold them fail, unsaved.
 
 | Parameter | Type | Required | Description |
 |---|---|---|---|
@@ -928,7 +928,7 @@ Change any settings of ONE section of a Level Sequence in one call: active (mute
 
 *Destructive, idempotent.*
 
-Sets the frame range of the FIRST section of one track on a Level Sequence binding (sequence found by asset name under /Game), in one undo step, and saves the sequence. track_index picks the track in the binding's track order, or without binding_guid among the root tracks (get_sequence_tracks order, camera cut last); no other section can be targeted, and an unknown binding reads as zero tracks. Frames are tick-resolution frames, rounded; keys are not moved or rescaled. range_set is false when the stored range differs from the request, and a range the section already has changes and saves nothing (changed false, saved false). Read a section's range with get_section_info; for the whole sequence use set_sequence_settings.
+Sets the frame range of the FIRST section of one track on a Level Sequence binding (sequence found by asset name under /Game), in one undo step, and saves the sequence. track_index picks the track in the binding's track order, or without binding_guid among the root tracks (get_sequence_tracks order, camera cut last); no other section can be targeted, and an unknown binding reads as zero tracks. Frames are tick-resolution frames, rounded; keys are not moved or rescaled. range_set is false when the stored range differs from the request, and a range the section already has changes and saves nothing (changed false, saved false). Read a section's range with get_section_info; for the whole sequence use set_sequence_settings. A range that does not read back as asked fails, unsaved.
 
 | Parameter | Type | Required | Description |
 |---|---|---|---|
@@ -1052,7 +1052,7 @@ Move the editor Sequencer's playhead on a Level Sequence, found by asset name un
 
 *Destructive, idempotent.*
 
-Set which channels of one 3D transform section on an object-binding track of a Level Sequence are animated (UMovieScene3DTransformSection::SetMask), in one undo step, then save the sequence. channels names the channels to enable, as an array or a comma-separated string; every other channel is masked off, and an unknown token is an error before anything changes. Existing keys are kept: the mask only filters evaluation and display. The section is resolved like get_section_info; one that is not a 3D transform section is an error. The mask is read back as channels and channel_mask, and a section that already has that mask changes and saves nothing (changed false, saved false). Quaternion rotation: set_transform_section_quaternion_interpolation.
+Set which channels of one 3D transform section on an object-binding track of a Level Sequence are animated (UMovieScene3DTransformSection::SetMask), in one undo step, then save the sequence. channels names the channels to enable, as an array or a comma-separated string; every other channel is masked off, and an unknown token is an error before anything changes. Existing keys are kept: the mask only filters evaluation and display. The section is resolved like get_section_info; one that is not a 3D transform section is an error. The mask is read back as channels and channel_mask, and a section that already has that mask changes and saves nothing (changed false, saved false). Quaternion rotation: set_transform_section_quaternion_interpolation. A value that does not read back as asked fails, unsaved.
 
 | Parameter | Type | Required | Description |
 |---|---|---|---|
@@ -1071,7 +1071,7 @@ Set which channels of one 3D transform section on an object-binding track of a L
 
 *Destructive, idempotent.*
 
-Turns quaternion (slerp) rotation interpolation on or off for one 3D transform section of a Level Sequence binding, in one undo step, and saves the sequence; keys are kept. The section is section_index on the binding's first track of track_type, or on its track_index-th track when track_type is omitted or unrecognised; a section that is not a 3D transform section is an error, and one already in the requested state changes and saves nothing (changed false, saved false). For the section's blend type use set_section_properties; to enable or disable channels use set_transform_section_mask.
+Turns quaternion (slerp) rotation interpolation on or off for one 3D transform section of a Level Sequence binding, in one undo step, and saves the sequence; keys are kept. The section is section_index on the binding's first track of track_type, or on its track_index-th track when track_type is omitted or unrecognised; a section that is not a 3D transform section is an error, and one already in the requested state changes and saves nothing (changed false, saved false). For the section's blend type use set_section_properties; to enable or disable channels use set_transform_section_mask. A value that does not read back as asked fails, unsaved.
 
 | Parameter | Type | Required | Description |
 |---|---|---|---|
@@ -1090,10 +1090,10 @@ Turns quaternion (slerp) rotation interpolation on or off for one 3D transform s
 
 *Destructive.*
 
-Stops the runtime ULevelSequencePlayer whose player_key play_level_sequence_runtime returned, forgets the key and destroys the ALevelSequenceActor hosting it, so the key is invalid afterwards. Returns player_key, stopped (true when a playing or paused player was stopped, read back after Stop) and playing as read just after Stop. A player that had already stopped (it reached its end, say) is still released: success with stopped false and a note. A player still playing or paused after Stop is an error, and the key and its actor are kept. Use pause_level_sequence_runtime to keep the player.
+Stops the runtime ULevelSequencePlayer whose player_key play_level_sequence_runtime returned, forgets the key and destroys the ALevelSequenceActor hosting it, so the key is invalid afterwards. Returns player_key, stopped (true when a playing or paused player was stopped, read back after Stop) and playing as read just after Stop. A player that had already stopped (it reached its end, say) is still released: success with stopped false and a note. A player still playing or paused after Stop, or a host actor the engine does not destroy (actor_destroyed false), is an error, and the key and its actor are kept. Use pause_level_sequence_runtime to keep the player.
 
 | Parameter | Type | Required | Description |
 |---|---|---|---|
 | `player_key` | string | yes | Player key returned from play_level_sequence_runtime |
 
-**Returns:** `{ player_key: string, stopped: bool, playing: bool, note?: string }`
+**Returns:** `{ player_key: string, stopped: bool, playing: bool, actor_destroyed: bool, note?: string }`

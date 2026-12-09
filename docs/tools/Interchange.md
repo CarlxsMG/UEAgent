@@ -47,7 +47,7 @@ Checks whether a translator registered with this editor's Interchange framework 
 
 *Additive, idempotent.*
 
-Create an Interchange pipeline asset of a concrete pipeline class (the generic texture, mesh, material, animation, audio, scenes, groom or assets pipelines, glTF, sparse volume texture, MaterialX). Idempotent: an object of that name already in package_path is returned with already_existed:true.
+Create an Interchange pipeline asset of a concrete pipeline class (the generic texture, mesh, material, animation, audio, scenes, groom or assets pipelines, glTF, sparse volume texture, MaterialX). Idempotent: a pipeline of that class already at package_path/asset_name is returned with already_existed:true; an object of another class there is an error. A new pipeline is created in memory; either way the pipeline is found again at its path (save_interchange_pipeline writes it).
 
 | Parameter | Type | Required | Description |
 |---|---|---|---|
@@ -86,7 +86,7 @@ Report Interchange framework availability and list the file extensions supported
 
 *Destructive.*
 
-Import a source file synchronously through the Interchange manager: unattended, no dialogs, replacing existing assets unless replace_existing is false. When the InterchangeImport plugin is not loaded the note says so.
+Import a source file synchronously through the Interchange manager: unattended, no dialogs, replacing existing assets unless replace_existing is false. imported is the manager's verdict AND at least one object handed back; an import that brings nothing back fails the call. When the InterchangeImport plugin is not loaded the note says so.
 
 | Parameter | Type | Required | Description |
 |---|---|---|---|
@@ -136,13 +136,13 @@ Reimports an asset that was imported through Interchange, from the source file a
 
 *Destructive, idempotent.*
 
-Run an Interchange reset (UInterchangeEditorScriptLibrary::ResetActors) on the editor-world actors listed by object path or persistent-level object name; the library skips actors that fail CanResetActor, and the reply does not say which were reset. Returns count, resolved and unresolved_paths. Check first with can_reset_interchange_actor.
+Run an Interchange reset (UInterchangeEditorScriptLibrary::ResetActors) on the editor-world actors listed by object path or persistent-level object name. CanResetActor is read for each one first: those that pass are reset and listed in reset_actors, the others in not_resettable. The call fails when any actor asked for is unresolved or not resettable (the resettable ones are still reset). ResetActors returns nothing, so what it changed is not verifiable. Check first with can_reset_interchange_actor.
 
 | Parameter | Type | Required | Description |
 |---|---|---|---|
 | `actor_paths` | array | yes | Actors to reset, each a full object path (e.g. "/Game/Maps/MyMap.MyMap:PersistentLevel.ActorName_0") or an object name in the persistent level; labels are not matched, and empty or unknown entries land in unresolved_paths. |
 
-**Returns:** `{ count: number, resolved: number, unresolved_paths: [string], note: string }`
+**Returns:** `{ count: number, resolved: number, unresolved_paths: [string], reset_actors: [string], not_resettable: [string], cvar_enabled: bool, note: string }`
 
 ## `reset_interchange_level_asset`
 

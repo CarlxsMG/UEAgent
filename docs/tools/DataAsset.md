@@ -55,7 +55,7 @@ Create a named row (one rich curve) in a curve table asset, seeded with the give
 
 *Additive.*
 
-Attach a DataTable as a source of a UDataRegistry asset: a UDataRegistrySource_DataTable owned by the registry, pointing at the table, is appended to the registry's DataSources list, in one undo step, and the registry is saved. The DataTable RowStruct must match the registry's ItemStruct (create_data_registry sets it); a mismatch, or a registry or table that does not load, is an error and nothing changes. Each call appends another source, even for a table already attached, so check get_data_registry_info (DataSources) first; remove_data_registry_source is the inverse. The running subsystem does not see the new source until initialize_data_registry or refresh_data_registry_map; then get_data_registry_item reads its rows. A failed save makes success false with saved=false and save_error, the source kept in memory.
+Attach a DataTable as a source of a UDataRegistry asset: a UDataRegistrySource_DataTable owned by the registry, pointing at the table, is appended to the registry's DataSources list, in one undo step, and the registry is saved. The DataTable RowStruct must match the registry's ItemStruct (create_data_registry sets it); a mismatch, or a registry or table that does not load, is an error and nothing changes. Each call appends another source, even for a table already attached, so check get_data_registry_info (DataSources) first; remove_data_registry_source is the inverse. The running subsystem does not see the new source until initialize_data_registry or refresh_data_registry_map; then get_data_registry_item reads its rows. The new source is read back as the last DataSources slot pointing at the table; a failed read-back or a failed save makes success false (saved=false and save_error), the source kept in memory.
 
 | Parameter | Type | Required | Description |
 |---|---|---|---|
@@ -83,7 +83,7 @@ Compile a localization target's archives into runtime LocRes/LocMeta binaries, b
 
 *Additive.*
 
-Creates a UCompositeCurveTable at package_path/name that stacks the given UCurveTables as parents, and saves it. An existing composite there is reused and only gets parents if it has none; when it gets none it is returned unchanged with already_exists=true and saved=false, and nothing is saved. Any other asset class at that path is an error. Parents that fail to load are skipped and listed in missing_parents. A failed save makes success false with saved=false and save_error. Returns parent_count, row_count, created, saved. A plain table is create_curve_table; read back with get_curve_table_info.
+Creates a UCompositeCurveTable at package_path/name that stacks the given UCurveTables as parents, and saves it. An existing composite there is reused and only gets parents if it has none; when it gets none it is returned unchanged with already_exists=true and saved=false, and nothing is saved. Any other asset class at that path is an error. Parents that fail to load are skipped and listed in missing_parents. parent_count is read back and success needs it to equal the parents that loaded (when they were appended) and the save; a failed save gives saved=false and save_error. Returns parent_count, row_count, created, saved. A plain table is create_curve_table; read back with get_curve_table_info.
 
 | Parameter | Type | Required | Description |
 |---|---|---|---|
@@ -154,7 +154,7 @@ Create a DataAsset instance of a given parent class -- the single-record alterna
 
 *Additive, idempotent.*
 
-Create and save a UDataRegistry asset.  The registry's ItemStruct is set to the named UScriptStruct (e.g. "MirrorTableRow"); DataTable sources attached later must use a matching RowStruct. Idempotent: a registry already at the path is returned unchanged with already_exists=true and saved=false (registry_type and item_struct not applied), and nothing is saved; another asset class there is an error. A failed save makes success false with saved=false and save_error. Attach sources with add_data_registry_source, then register it with initialize_data_registry.
+Create and save a UDataRegistry asset.  The registry's ItemStruct is set to the named UScriptStruct (e.g. "MirrorTableRow"); DataTable sources attached later must use a matching RowStruct. Idempotent: a registry already at the path is returned unchanged with already_exists=true and saved=false (registry_type and item_struct not applied), and nothing is saved; another asset class there is an error. A failed save makes success false with saved=false and save_error; so does a registry_type or item_struct that does not read back as written (type_verified, struct_verified). Attach sources with add_data_registry_source, then register it with initialize_data_registry.
 
 | Parameter | Type | Required | Description |
 |---|---|---|---|
@@ -183,7 +183,7 @@ Create a DataTable asset bound to a row struct -- the standard container for gam
 
 *Additive.*
 
-Creates a UStringTable asset at package_path/name with the given namespace and no entries, then saves it. A string table already there is returned unchanged (namespace not applied, already_exists true, saved false) and nothing is saved; an asset of another class there is an error naming that class. A failed save makes success false with saved=false and save_error, the new table staying in memory. Returns asset_path, string_table_id, namespace, entry_count, created, saved. Add entries with set_string_table_entry; list them with get_string_table_entries.
+Creates a UStringTable asset at package_path/name with the given namespace and no entries, then saves it. A string table already there is returned unchanged (namespace not applied, already_exists true, saved false) and nothing is saved; an asset of another class there is an error naming that class. A failed save makes success false with saved=false and save_error, the new table staying in memory; so does a namespace that does not read back as set. Returns asset_path, string_table_id, namespace, entry_count, created, saved. Add entries with set_string_table_entry; list them with get_string_table_entries.
 
 | Parameter | Type | Required | Description |
 |---|---|---|---|
@@ -490,7 +490,7 @@ Delete one keyframe from a curve channel, addressed either by key_index or by ti
 
 *Destructive.*
 
-Remove a single key from an existing UCurveTable row's rich curve by index or time, without deleting the row (inverse of add_curve_table_key).
+Remove a single key from an existing UCurveTable row's rich curve by index or time, without deleting the row (inverse of add_curve_table_key), then save the table. removed is read back (the key handle is gone and key_count dropped by one); success needs it and the save. A missing row or key is an honest no-op (row_existed / key_existed false).
 
 | Parameter | Type | Required | Description |
 |---|---|---|---|
@@ -505,7 +505,7 @@ Remove a single key from an existing UCurveTable row's rich curve by index or ti
 
 *Destructive, idempotent.*
 
-Delete one named row (curve) from a UCurveTable loaded by asset path, in one undo step, then save the table and read back that the row is gone. Works in either table mode, simple or rich curves. Idempotent: a row_name the table does not have (row names compare case-insensitively) is a success with existed=false, removed=false, saved=false and a note, and nothing is touched or saved. A table that does not load is an error. A failed save -- refused while PIE runs, under a read-only root, or a read-only file -- gives success false, saved=false and save_error, with the row already gone in memory. List rows with get_curve_table_info; drop one key but keep the row: remove_curve_table_key; rename a row: rename_curve_table_row; add one: add_curve_table_row; DataTable rows: remove_data_table_row.
+Delete one named row (curve) from a UCurveTable loaded by asset path, in one undo step, then save the table and read back that the row is gone. Works in either table mode, simple or rich curves. Idempotent: a row_name the table does not have (row names compare case-insensitively) is a success with existed=false, removed=false, saved=false and a note, and nothing is touched or saved. A table that does not load is an error. Success needs removed (the row no longer resolves) and the save. A failed save -- refused while PIE runs, under a read-only root, or a read-only file -- gives success false, saved=false and save_error, with the row already gone in memory. List rows with get_curve_table_info; drop one key but keep the row: remove_curve_table_key; rename a row: rename_curve_table_row; add one: add_curve_table_row; DataTable rows: remove_data_table_row.
 
 | Parameter | Type | Required | Description |
 |---|---|---|---|
@@ -518,7 +518,7 @@ Delete one named row (curve) from a UCurveTable loaded by asset path, in one und
 
 *Destructive, idempotent.*
 
-Remove a DataTable source from a UDataRegistry asset (the true inverse of add_data_registry_source), or with all=true empty every DataSources[] slot.  Does a reflective RemoveAt (or Empty) on the registry's protected DataSources[] array and saves the asset. Select one source either by data_table_path (matched against each DataTable source's SourceTable) or by source_index. Does NOT unregister from the subsystem (there is no public UnregisterRegistry): already-cached items may stay queryable until the editor restarts; refresh_data_registry_map makes the subsystem re-read the registry map. Idempotent: a source that is not present, or all=true on a registry without sources, returns removed:false with an unchanged count.
+Remove a DataTable source from a UDataRegistry asset (the true inverse of add_data_registry_source), or with all=true empty every DataSources[] slot.  Does a reflective RemoveAt (or Empty) on the registry's protected DataSources[] array and saves the asset. Select one source either by data_table_path (matched against each DataTable source's SourceTable) or by source_index. Does NOT unregister from the subsystem (there is no public UnregisterRegistry): already-cached items may stay queryable until the editor restarts; refresh_data_registry_map makes the subsystem re-read the registry map. Idempotent: a source that is not present, or all=true on a registry without sources, returns removed:false with an unchanged count. Otherwise removed is read back from DataSources[]: a source still there, or a failed save (saved=false, save_error), makes success false.
 
 | Parameter | Type | Required | Description |
 |---|---|---|---|
@@ -533,7 +533,7 @@ Remove a DataTable source from a UDataRegistry asset (the true inverse of add_da
 
 *Destructive.*
 
-Remove one row from a DataTable by key, saving the asset and VERIFYING the removal by re-reading (it reports existed, removed, still_exists and the new row_count, so the reply is its own oracle rather than a bare success). Check existed to tell "deleted it" from "there was never such a key" (then saved=false, nothing saved). Anything still referencing that row name by handle now resolves to nothing, silently -- audit with find_blueprint_node_references before deleting a live row.
+Remove one row from a DataTable by key, saving the asset and VERIFYING the removal by re-reading (it reports existed, removed, still_exists and the new row_count, so the reply is its own oracle rather than a bare success); a row still there after the removal, or a failed save, makes success false. Check existed to tell "deleted it" from "there was never such a key" (then saved=false, nothing saved). Anything still referencing that row name by handle now resolves to nothing, silently -- audit with find_blueprint_node_references before deleting a live row.
 
 | Parameter | Type | Required | Description |
 |---|---|---|---|
@@ -546,7 +546,7 @@ Remove one row from a DataTable by key, saving the asset and VERIFYING the remov
 
 *Destructive, idempotent.*
 
-Remove the entry key, with all its metadata, from a UStringTable asset inside an undo transaction, then mark the asset dirty and save it. Idempotent: a key that is not in the table is already the state asked for, so the call succeeds with removed false and already_absent true and changes and saves nothing. A missing table is an error, and so is a failed save, which keeps the removal in memory. Use remove_string_table_metadata to drop only metadata, set_string_table_entry to add or change an entry, get_string_table_entries to list them.
+Remove the entry key, with all its metadata, from a UStringTable asset inside an undo transaction, then mark the asset dirty and save it. Idempotent: a key that is not in the table is already the state asked for, so the call succeeds with removed false and already_absent true and changes and saves nothing. A missing table is an error, and so is a failed save, which keeps the removal in memory, or a key still there when read back. Use remove_string_table_metadata to drop only metadata, set_string_table_entry to add or change an entry, get_string_table_entries to list them.
 
 | Parameter | Type | Required | Description |
 |---|---|---|---|
@@ -573,7 +573,7 @@ Remove a metadata id from a UStringTable entry (FStringTable::RemoveMetaData). I
 
 *Destructive, idempotent.*
 
-Rename one row (curve) of a UCurveTable loaded by asset path, in one undo step, then save it and read back both names. UCurveTable::RenameRow would silently do nothing when row_name is missing, new_row_name is already a row, or the names are equal (row names compare case-insensitively, so a case-only rename is one of these); the call checks first and answers those as a success with renamed=false, saved=false and a note, nothing touched -- source_existed and target_existed say which -- so a repeat call is an idempotent no-op. A table that does not load is an error. A failed save -- PIE running, a read-only root or file -- gives success false, saved=false and save_error, with the rename done in memory. List rows: get_curve_table_info; drop one: remove_curve_table_row; DataTable keys: rename_data_table_row.
+Rename one row (curve) of a UCurveTable loaded by asset path, in one undo step, then save it and read back both names. UCurveTable::RenameRow would silently do nothing when row_name is missing, new_row_name is already a row, or the names are equal (row names compare case-insensitively, so a case-only rename is one of these); the call checks first and answers those as a success with renamed=false, saved=false and a note, nothing touched -- source_existed and target_existed say which -- so a repeat call is an idempotent no-op. A table that does not load is an error. Success needs renamed (read back: the new name resolves, the old one does not) and the save. A failed save -- PIE running, a read-only root or file -- gives success false, saved=false and save_error, with the rename done in memory. List rows: get_curve_table_info; drop one: remove_curve_table_row; DataTable keys: rename_data_table_row.
 
 | Parameter | Type | Required | Description |
 |---|---|---|---|
@@ -633,7 +633,7 @@ Set one element of an array column in a DataTable row (a field of a struct eleme
 
 *Destructive, idempotent.*
 
-Write a DataTable row from a plain JSON object of columns and save the table. By default the row must EXIST and a missing key is an error -- the guard that stops a typo'd row name from quietly creating a second row; create_if_missing=true creates the row (from struct defaults) when absent, an upsert. Values go through reflection, so scalars, enums by name, nested structs and arrays all work. Columns you omit keep their current values; the write fails as a whole if any provided column cannot be imported, rather than committing a half-filled row with silent defaults, and unrecognised names come back in unknown_columns -- read that array, a typo'd column name is dropped, not an error. Pass GameplayTag and GameplayTagContainer columns in ExportText form, e.g. (TagName="A.B"). For per-column before/after evidence use set_data_table_row_fields; for one cell use set_data_table_cell.
+Write a DataTable row from a plain JSON object of columns and save the table. By default the row must EXIST and a missing key is an error -- the guard that stops a typo'd row name from quietly creating a second row; create_if_missing=true creates the row (from struct defaults) when absent, an upsert. Values go through reflection, so scalars, enums by name, nested structs and arrays all work. Columns you omit keep their current values; the write fails as a whole if any provided column cannot be imported, rather than committing a half-filled row with silent defaults, and unrecognised names come back in unknown_columns -- read that array, a typo'd column name is dropped, not an error. Pass GameplayTag and GameplayTagContainer columns in ExportText form, e.g. (TagName="A.B"). The row is read back: one that does not hold the values written, or a failed save (saved=false, save_error), makes success false. For per-column before/after evidence use set_data_table_row_fields; for one cell use set_data_table_cell.
 
 | Parameter | Type | Required | Description |
 |---|---|---|---|
@@ -642,7 +642,7 @@ Write a DataTable row from a plain JSON object of columns and save the table. By
 | `row_data` | object | yes | Object of {column_name: value} to apply over the current row (or over struct defaults for a new row) |
 | `create_if_missing` | boolean | no | Optional bool, default false: true creates the row when the key is absent instead of erroring |
 
-**Returns:** `{ table_path: string, row_name: string, row_struct: string, updated_existing: bool, columns_written: int, row_count: int, saved: bool, row_data?: object, unknown_columns?: [string] }`
+**Returns:** `{ table_path: string, row_name: string, row_struct: string, updated_existing: bool, columns_written: int, row_count: int, saved: bool, save_error?: string, row_data?: object, unknown_columns?: [string] }`
 
 ## `set_data_table_row_fields`
 
@@ -681,7 +681,7 @@ Write a whole DataTable row from a native-format JSON object (the shape get_data
 
 *Destructive, idempotent.*
 
-Upsert many rows of a DataTable, loaded by asset path, in one call: each row's fields are deep-merged onto its current values (objects merge into struct members, scalars and arrays take their place), a new row name starts from struct defaults, all merged rows go through one native JSON import, and the table is saved once. Unnamed rows are untouched; no undo step. A bad row (a value that is not an object, or one the import drops) fails alone in results while the call succeeds: check summary.failed, unknown_columns, unchanged_despite_request and problems. save=false leaves the table dirty in memory; a failed save is success false, with saved=false and save_error, the rows kept in memory. A missing table or row struct is an error. One row: set_data_table_row_fields; native whole row: set_data_table_row_from_json; read back: get_data_table_rows.
+Upsert many rows of a DataTable, loaded by asset path, in one call: each row's fields are deep-merged onto its current values (objects merge into struct members, scalars and arrays take their place), a new row name starts from struct defaults, all merged rows go through one native JSON import, and the table is saved once. Unnamed rows are untouched; no undo step. A bad row (a value that is not an object, one the import drops, or one the table does not hold when read back) fails alone in results while the call succeeds: check summary.failed, unknown_columns, unchanged_despite_request and problems. save=false leaves the table dirty in memory; a failed save is success false, with saved=false and save_error, the rows kept in memory. A missing table or row struct is an error. One row: set_data_table_row_fields; native whole row: set_data_table_row_from_json; read back: get_data_table_rows.
 
 | Parameter | Type | Required | Description |
 |---|---|---|---|
@@ -696,7 +696,7 @@ Upsert many rows of a DataTable, loaded by asset path, in one call: each row's f
 
 *Destructive, idempotent.*
 
-Set the source string of key in a UStringTable asset loaded by path, adding the entry when the key is new (created=true) or overwriting its source string when it exists (updated=true, its metadata kept), in one undo step, then save the asset. Every call writes and saves, even with the same string; entry_set and verified both mean the read-back matched. The key must not be empty: an empty one, which the engine asserts on, is refused before anything changes. A missing table is an error. A failed save, as during PIE, still answers success, with saved=false and a message, and the entry set in memory only. Create the table with create_string_table; list entries with get_string_table_entries; take one out with remove_string_table_entry; per-entry metadata: set_string_table_metadata.
+Set the source string of key in a UStringTable asset loaded by path, adding the entry when the key is new (created=true) or overwriting its source string when it exists (updated=true, its metadata kept), in one undo step, then save the asset. Every call writes and saves, even with the same string; entry_set and verified both mean the read-back matched, and a read-back that does not match makes success false. The key must not be empty: an empty one, which the engine asserts on, is refused before anything changes. A missing table is an error. A failed save, as during PIE, still answers success, with saved=false and a message, and the entry set in memory only. Create the table with create_string_table; list entries with get_string_table_entries; take one out with remove_string_table_entry; per-entry metadata: set_string_table_metadata.
 
 | Parameter | Type | Required | Description |
 |---|---|---|---|
