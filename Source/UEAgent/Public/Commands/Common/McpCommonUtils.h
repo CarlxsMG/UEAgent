@@ -1149,6 +1149,20 @@ namespace mcp_common
         const FString& VerificationDetail = FString(),
         const FString& ErrorMessage = FString());
 
+    /**
+     * Reply for a write that had nothing to do: the handler READ the target and found it already as requested
+     * (already present, already absent, already set), so nothing was changed or saved. success is true; data gets
+     * changed=false unless the caller set it, and a Verified evidence entry naming the read that proved it.
+     * Use it only on a path reached after that read, never for a check that was skipped: a skipped check is
+     * NotAttempted, an unobservable one NotVerifiable (MakeVerifiedReply).
+     *   ReadMethod -- the read that found the state, e.g. "USkeleton::GetAnimNotifies contains the name".
+     *   Detail     -- optional; what was found.
+     */
+    UEAGENT_API TSharedPtr<FJsonObject> MakeNoChangeReply(
+        const TSharedPtr<FJsonObject>& Data,
+        const FString& ReadMethod,
+        const FString& Detail = FString());
+
     // =====================================================================
     // RECURSIVE FGameplayTag GUARDRAIL
     // =====================================================================

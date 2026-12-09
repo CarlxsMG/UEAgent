@@ -33,7 +33,8 @@ Flags that are cited (they do not change the class, they explain it):
                         the input returned as if it were a read).
   literal-true:<fields> `SetBoolField(TEXT("applied"), true)` and family: the claim
                         that the effect happened, written by hand.
-  mixed-success-paths   an honest path coexists with a bare `MakeOkReply`.
+  mixed-success-paths   an honest path coexists with a bare `MakeOkReply`. A read-backed
+                        no-op answers `MakeNoChangeReply` instead, which names its read.
   outcome-literal-true  calls `MakeOutcomeReply(..., true, ...)`: uses the honest
                         helper but passes it a constant. Downgrades to hardcoded.
 
@@ -134,6 +135,8 @@ HONEST_PATTERNS = [
     ("saved-response", re.compile(r"\bMakeSavedReply\s*\(")),
     ("verified-response", re.compile(r"\bMakeVerifiedReply\s*\(")),
     ("verification-evidence", re.compile(r"\bAddVerificationEvidence\s*\(")),
+    # A no-op reached after the read that found the state already as requested; the helper records that read.
+    ("no-change-response", re.compile(r"\bMakeNoChangeReply\s*\(")),
     # A `*verified` field published with a COMPUTED boolean (not the literal false,
     # which is the honest admission and falls under DECLARED).
     ("verified-field",
@@ -696,8 +699,8 @@ DEBT_ADVICE = {
     "hardcoded_success": "derive the outcome from a measurement (MakeOutcomeReply/MakeVerifiedReply/"
                          "AddVerificationEvidence) or declare it unverifiable",
     "no_outcome_signal": "emit an outcome the audit can attribute (a measured success, or a declared limit)",
-    "mixed_success_paths": "give every success path the verdict of what it read; a bare MakeOkReply is "
-                           "only right for a no-op whose state was read and found as requested",
+    "mixed_success_paths": "give every success path the verdict of what it read; a no-op whose state was "
+                           "read and found as requested answers MakeNoChangeReply, naming that read",
     "literal_true_claims": "write the measured bool instead of true, or drop the claim when it repeats success",
 }
 

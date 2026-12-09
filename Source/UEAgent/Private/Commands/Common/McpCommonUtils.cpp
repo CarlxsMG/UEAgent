@@ -3346,6 +3346,25 @@ namespace mcp_common
             ErrorMessage);
     }
 
+    TSharedPtr<FJsonObject> MakeNoChangeReply(
+        const TSharedPtr<FJsonObject>& Data,
+        const FString& ReadMethod,
+        const FString& Detail)
+    {
+        // Copy, as MakeVerifiedReply does, so the caller's object is left as it was.
+        TSharedPtr<FJsonObject> Payload = MakeShared<FJsonObject>();
+        if (Data.IsValid())
+        {
+            Payload->Values = Data->Values;
+        }
+        if (!Payload->HasField(TEXT("changed")))
+        {
+            Payload->SetBoolField(TEXT("changed"), false);
+        }
+        return MakeVerifiedReply(Payload, true, EMcpVerification::Verified, ReadMethod,
+            Detail.IsEmpty() ? FString(TEXT("The target already held what was requested; nothing was changed")) : Detail);
+    }
+
     // =====================================================================
     // RECURSIVE FGameplayTag GUARDRAIL -- see header for the contract.
     // =====================================================================
