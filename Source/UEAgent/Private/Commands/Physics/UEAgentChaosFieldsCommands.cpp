@@ -101,7 +101,7 @@ namespace
 // MCP:create_field_system_asset - Create a UFieldSystem asset -- an empty list of Chaos field commands -- at package_path/field_system_name (default folder /Game/MCP), register it with the Asset Registry and save it; no undo step. Idempotent: a field system already at that path is loaded and returned unchanged in the same shape, with saved=false and a message, nothing saved; command_count tells how many commands it already holds. An invalid package name, or a name taken by an asset of another class, is an error; a failed save of the new asset gives success false with saved=false and save_error. field_system_path is the package path (e.g. /Game/MCP/FS_Example). Add commands with add_field_node, read them with get_field_system_info, place the asset in the level with spawn_actor.
 //   @param field_system_name - Asset name (e.g. "FS_Example")
 //   @param package_path - Optional content folder; defaults to /Game/MCP
-//   @returns { field_system_path: string, field_system_name: string, command_count: int, success: bool, saved: bool, save_error?: string, message?: string }
+//   @returns { field_system_path: string, field_system_name: string, command_count: int, success: bool, changed?: bool, saved: bool, save_error?: string, message?: string }
 
 TSharedPtr<FJsonObject> HandleCreateFieldSystemAsset(
 	const TSharedPtr<FJsonObject>& Params)
@@ -118,17 +118,19 @@ TSharedPtr<FJsonObject> HandleCreateFieldSystemAsset(
 	const FString DotName = FString::Printf(TEXT("%s.%s"), *FullPath, *Name);
 
 	// Idempotent: load-if-exists and return the same payload shape.
-	if (UFieldSystem* Existing = mcp_common::LoadAssetOrSoftPath<UFieldSystem>(DotName))
+	const UFieldSystem* Existing = mcp_common::LoadAssetOrSoftPath<UFieldSystem>(DotName);
+	const bool bAlreadyExists = Existing != nullptr;
+	if (bAlreadyExists)
 	{
 		TSharedPtr<FJsonObject> Data = MakeShared<FJsonObject>();
 		Data->SetStringField(TEXT("field_system_path"), FullPath);
 		Data->SetStringField(TEXT("field_system_name"), Name);
 		Data->SetNumberField(TEXT("command_count"), Existing->Commands.Num());
-		Data->SetBoolField(TEXT("success"), true);
+		Data->SetBoolField(TEXT("success"), bAlreadyExists);
 		// Returned unchanged: nothing was written, so nothing is saved.
 		Data->SetBoolField(TEXT("saved"), false);
 		Data->SetStringField(TEXT("message"), TEXT("the field system already exists; returned it unchanged, nothing saved"));
-		return mcp_common::MakeOkReply(Data);
+		return mcp_common::MakeNoChangeReply(Data, TEXT("LoadAssetOrSoftPath<UFieldSystem> found a field system at the path"));
 	}
 
 	FString CreateError;
@@ -406,10 +408,10 @@ TSharedPtr<FJsonObject> HandleAddFieldNode(
 // ---------------------------------------------------------------------------
 // 3. remove_field_node
 // ---------------------------------------------------------------------------
-// MCP:remove_field_node - Remove a field command node from a UFieldSystem by index and persist.  Inverse of add_field_node: selects the FFieldSystemCommand at the given index in UFieldSystem.Commands, removes it (RemoveAt frees the command's owned RootNode graph), and saves the asset.  Idempotent: an out-of-range index is a clean no-op (removed:false, note:"index out of range") so re-running after the node is already gone is safe.
+// MCP:remove_field_node - Remove a field command node from a UFieldSystem by index and persist.  Inverse of add_field_node: selects the FFieldSystemCommand at the given index in UFieldSystem.Commands, removes it (RemoveAt frees the command's owned RootNode graph), and saves the asset.  Idempotent: an out-of-range index is a clean no-op (removed:false, changed:false, note:"index out of range") so re-running after the node is already gone is safe. The command count is read back after the removal: a list that is not one shorter fails the call and nothing is saved.
 //   @param field_system_path - Asset path of the UFieldSystem (e.g. "/Game/MyGame/FS_Example")
 //   @param index - Zero-based index of the field command to remove
-//   @returns { field_system_path: string, removed: bool, removed_index?: int, removed_target?: string, command_count: int, success: bool, saved?: bool, save_error?: string, note?: string }
+//   @returns { field_system_path: string, removed: bool, changed?: bool, removed_index?: int, removed_target?: string, command_count: int, success: bool, saved?: bool, save_error?: string, note?: string }
 
 TSharedPtr<FJsonObject> HandleRemoveFieldNode(
 	const TSharedPtr<FJsonObject>& Params)
@@ -424,15 +426,17 @@ TSharedPtr<FJsonObject> HandleRemoveFieldNode(
 
 	// Out-of-range index is an honest no-op: nothing removed, asset untouched.
 	// Re-running after the node is already gone stays safe (idempotent).
-	if (Index < 0 || Index >= FS->Commands.Num())
+	const int32 CountBefore = FS->Commands.Num();
+	const bool bNoSuchCommand = Index < 0 || Index >= CountBefore;
+	if (bNoSuchCommand)
 	{
 		TSharedPtr<FJsonObject> Data = MakeShared<FJsonObject>();
 		Data->SetStringField(TEXT("field_system_path"), FieldSystemPath);
 		Data->SetBoolField(TEXT("removed"), false);
-		Data->SetNumberField(TEXT("command_count"), FS->Commands.Num());
-		Data->SetBoolField(TEXT("success"), true);
+		Data->SetNumberField(TEXT("command_count"), CountBefore);
+		Data->SetBoolField(TEXT("success"), bNoSuchCommand);
 		Data->SetStringField(TEXT("note"), TEXT("index out of range"));
-		return mcp_common::MakeOkReply(Data);
+		return mcp_common::MakeNoChangeReply(Data, TEXT("UFieldSystem::Commands has no command at that index"));
 	}
 
 	// Capture the target attribute before removal. RemoveAt destroys the command's
@@ -440,15 +444,25 @@ TSharedPtr<FJsonObject> HandleRemoveFieldNode(
 	const FString RemovedTarget = FS->Commands[Index].TargetAttribute.ToString();
 	FS->Commands.RemoveAt(Index);
 
+	// Read back: the command list is one shorter.
+	const bool bRemoved = FS->Commands.Num() == CountBefore - 1;
+	TSharedPtr<FJsonObject> Data = MakeShared<FJsonObject>();
+	Data->SetStringField(TEXT("field_system_path"), FieldSystemPath);
+	Data->SetBoolField(TEXT("removed"), bRemoved);
+	Data->SetNumberField(TEXT("removed_index"), Index);
+	Data->SetStringField(TEXT("removed_target"), RemovedTarget);
+	if (!bRemoved)
+	{
+		Data->SetNumberField(TEXT("command_count"), FS->Commands.Num());
+		Data->SetBoolField(TEXT("success"), false);
+		return mcp_common::MakeOutcomeReply(Data, false, FString::Printf(
+			TEXT("remove_field_node: the field system holds %d commands after removing index %d of %d; nothing was saved"),
+			FS->Commands.Num(), Index, CountBefore));
+	}
+
 	UPackage* Package = FS->GetPackage();
 	FString SaveError;
 	const bool bSaved = Package ? mcp_common::SaveAssetPackage(Package, FS, SaveError) : false;
-
-	TSharedPtr<FJsonObject> Data = MakeShared<FJsonObject>();
-	Data->SetStringField(TEXT("field_system_path"), FieldSystemPath);
-	Data->SetBoolField(TEXT("removed"), true);
-	Data->SetNumberField(TEXT("removed_index"), Index);
-	Data->SetStringField(TEXT("removed_target"), RemovedTarget);
 	ChaosFields_AddCountAndSaveError(Data, *FS, bSaved, SaveError);
 	return mcp_common::MakeSavedReply(Data, bSaved, TEXT("remove_field_node"));
 }
