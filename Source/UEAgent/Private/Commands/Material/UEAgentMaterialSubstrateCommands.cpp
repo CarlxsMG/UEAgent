@@ -86,12 +86,6 @@ namespace
 		return nullptr;
 	}
 
-	/** Save the material's package to disk so the authored node persists across runs. */
-	bool SaveMaterialPackage(UMaterial* Material)
-	{
-		return mcp_common::SaveAssetPackage(Material ? Material->GetPackage() : nullptr, Material);
-	}
-
 	/**
 	 * The input of Expression named PinName, matched the way UMaterialEditingLibrary::ConnectMaterialExpressions
 	 * matches it (each input's name shortened by UMaterialGraphNode::GetShortenPinName, compared as an FName, so
@@ -156,12 +150,12 @@ TSharedPtr<FJsonObject> HandleDetectSubstrateEnabled(
 // ---------------------------------------------------------------------------
 // create_substrate_slab_node  (succeeds even when Substrate disabled)
 // ---------------------------------------------------------------------------
-// MCP:create_substrate_slab_node - Add a Substrate Slab BSDF node to a UMaterial asset.  Performs a real CreateMaterialExpression on the material graph and saves the package. Idempotent: reuses an existing slab node on re-run. Node creation succeeds even when Substrate is disabled (substrate_enabled=false), but the material will not compile/render until Substrate is enabled and the editor restarts.
+// MCP:create_substrate_slab_node - Add a Substrate Slab BSDF node to a UMaterial asset.  Performs a real CreateMaterialExpression on the material graph and saves the package. Idempotent: reuses an existing slab node on re-run (created=false, already_existed=true, nothing saved). A new node is read back among the material's expressions; one that is not, or a failed save (saved=false, save_error), makes success false. Node creation succeeds even when Substrate is disabled (substrate_enabled=false), but the material will not compile/render until Substrate is enabled and the editor restarts.
 //   @retired add_graph_node - asset_path=<material>, node_type="/Script/Engine.MaterialExpressionSubstrateSlabBSDF", position_x=<x>, position_y=<y>; then save_asset. It always adds a node: get_graph_nodes shows an existing slab first
 //   @param material_path - Content path to the UMaterial (e.g. /Game/MyGame/M_Example)
 //   @param node_pos_x - Optional graph editor X position; defaults to -400
 //   @param node_pos_y - Optional graph editor Y position; defaults to 0
-//   @returns { material_path: string, material_name: string, node_id: string, node_class: string, created: bool, already_existed: bool, substrate_enabled: bool, r_substrate_cvar: int, note?: string }
+//   @returns { material_path: string, material_name: string, node_id: string, node_class: string, created: bool, already_existed: bool, saved?: bool, save_error?: string, substrate_enabled: bool, r_substrate_cvar: int, note?: string }
 
 TSharedPtr<FJsonObject> HandleCreateSubstrateSlabNode(
 	const TSharedPtr<FJsonObject>& Params)
@@ -176,39 +170,48 @@ TSharedPtr<FJsonObject> HandleCreateSubstrateSlabNode(
 	Params->TryGetNumberField(TEXT("node_pos_x"), NodePosX);
 	Params->TryGetNumberField(TEXT("node_pos_y"), NodePosY);
 
-	// Idempotency: reuse an existing slab node if one is already present.
-	bool bAlreadyExisted = false;
-	UMaterialExpressionSubstrateSlabBSDF* Slab = FindSlabNode(Material);
-	if (Slab)
+	// Idempotency: a slab node found among the material's expressions is reused as it is, nothing saved.
+	if (UMaterialExpressionSubstrateSlabBSDF* Existing = FindSlabNode(Material))
 	{
-		bAlreadyExisted = true;
+		TSharedPtr<FJsonObject> Data = MakeShared<FJsonObject>();
+		Data->SetStringField(TEXT("material_path"), Material->GetPathName());
+		Data->SetStringField(TEXT("material_name"), Material->GetName());
+		Data->SetStringField(TEXT("node_id"), Existing->GetName());
+		Data->SetStringField(TEXT("node_class"), Existing->GetClass()->GetName());
+		Data->SetBoolField(TEXT("created"), false);
+		Data->SetBoolField(TEXT("already_existed"), true);
+		FillSubstrateState(Data);
+		return mcp_common::MakeOkReply(Data);
 	}
-	else
+
+	UMaterialExpression* NewExpr = UMaterialEditingLibrary::CreateMaterialExpression(
+		Material, UMaterialExpressionSubstrateSlabBSDF::StaticClass(),
+		(int32)NodePosX, (int32)NodePosY);
+	UMaterialExpressionSubstrateSlabBSDF* Slab = Cast<UMaterialExpressionSubstrateSlabBSDF>(NewExpr);
+	if (!Slab)
 	{
-		UMaterialExpression* NewExpr = UMaterialEditingLibrary::CreateMaterialExpression(
-			Material, UMaterialExpressionSubstrateSlabBSDF::StaticClass(),
-			(int32)NodePosX, (int32)NodePosY);
-		Slab = Cast<UMaterialExpressionSubstrateSlabBSDF>(NewExpr);
-		if (!Slab)
-		{
-			return mcp_common::MakeErrorReply(
-				TEXT("Failed to create SubstrateSlabBSDF expression"));
-		}
-		Slab->PostEditChange();
-		Material->PostEditChange();
-		Material->MarkPackageDirty();
-		SaveMaterialPackage(Material);
+		return mcp_common::MakeErrorReply(
+			TEXT("Failed to create SubstrateSlabBSDF expression"));
 	}
+	Slab->PostEditChange();
+	Material->PostEditChange();
+	Material->MarkPackageDirty();
+	// The new node read back among the material's expressions, then the save.
+	const bool bInGraph = Material->GetExpressions().Contains(Slab);
+	FString SaveError;
+	const bool bSaved = mcp_common::SaveAssetPackage(Material->GetPackage(), Material, SaveError);
 
 	TSharedPtr<FJsonObject> Data = MakeShared<FJsonObject>();
 	Data->SetStringField(TEXT("material_path"), Material->GetPathName());
 	Data->SetStringField(TEXT("material_name"), Material->GetName());
 	Data->SetStringField(TEXT("node_id"), Slab->GetName());
 	Data->SetStringField(TEXT("node_class"), Slab->GetClass()->GetName());
-	Data->SetBoolField(TEXT("created"), true);
-	Data->SetBoolField(TEXT("already_existed"), bAlreadyExisted);
+	Data->SetBoolField(TEXT("created"), bInGraph);
+	Data->SetBoolField(TEXT("already_existed"), false);
+	mcp_common::AddSaveOutcome(Data, bSaved, SaveError);
 	FillSubstrateState(Data);
-	return mcp_common::MakeOkReply(Data);
+	const bool bOk = bInGraph && bSaved;
+	return mcp_common::MakeOutcomeReply(Data, bOk, bOk ? FString() : mcp_common::SavedOutcomeError(TEXT("create_substrate_slab_node")));
 }
 
 // ---------------------------------------------------------------------------
@@ -310,10 +313,10 @@ TSharedPtr<FJsonObject> HandleSetSubstrateSlabScalar(
 // ---------------------------------------------------------------------------
 // connect_substrate_slab_to_material  (gated by Substrate; honest warn when disabled)
 // ---------------------------------------------------------------------------
-// MCP:connect_substrate_slab_to_material - Connect the Slab BSDF output to the material's Front Material input.  GATED by Substrate: when Substrate is disabled this returns a clear error ("Substrate disabled: cannot connect slab to Front Material...") because the Front Material input is only meaningful with Substrate enabled. When enabled, connects via ConnectMaterialProperty(MP_FrontMaterial) and recompiles. Unwire: disconnect_to_material_output output_property=FrontMaterial.
+// MCP:connect_substrate_slab_to_material - Connect the Slab BSDF output to the material's Front Material input.  GATED by Substrate: when Substrate is disabled this returns a clear error ("Substrate disabled: cannot connect slab to Front Material...") because the Front Material input is only meaningful with Substrate enabled. When enabled, connects via ConnectMaterialProperty(MP_FrontMaterial), recompiles and saves; connected is the Front Material input read back, and an input that does not point at the slab, or a failed save (saved=false, save_error), makes success false. The shader compile itself is not read back (get_material_stats). Unwire: disconnect_to_material_output output_property=FrontMaterial.
 //   @retired connect_pins - asset_path=<material>, source_node_id=<slab expression name, from get_graph_nodes>, source_pin="", target_node_id="@output", target_pin="FrontMaterial" (refused while Substrate is disabled); then compile_material and save_asset
 //   @param material_path - Content path to the UMaterial holding the slab node
-//   @returns { material_path: string, slab_node_id: string, connected_to: string, connected: bool, substrate_enabled: bool, r_substrate_cvar: int, note?: string } | (error: "Substrate disabled: ...")
+//   @returns { material_path: string, slab_node_id: string, connected_to: string, connected: bool, saved: bool, save_error?: string, substrate_enabled: bool, r_substrate_cvar: int, note?: string } | (error: "Substrate disabled: ...")
 
 TSharedPtr<FJsonObject> HandleConnectSubstrateSlabToMaterial(
 	const TSharedPtr<FJsonObject>& Params)
@@ -349,15 +352,21 @@ TSharedPtr<FJsonObject> HandleConnectSubstrateSlabToMaterial(
 	Material->PostEditChange();
 	Material->MarkPackageDirty();
 	UMaterialEditingLibrary::RecompileMaterial(Material);
-	SaveMaterialPackage(Material);
+	// The re-read: the material's Front Material input now points at the slab.
+	const FExpressionInput* FrontInput = Material->GetExpressionInputForProperty(MP_FrontMaterial);
+	const bool bLinked = FrontInput != nullptr && FrontInput->Expression == Slab;
+	FString SaveError;
+	const bool bSaved = mcp_common::SaveAssetPackage(Material->GetPackage(), Material, SaveError);
 
 	TSharedPtr<FJsonObject> Data = MakeShared<FJsonObject>();
 	Data->SetStringField(TEXT("material_path"), Material->GetPathName());
 	Data->SetStringField(TEXT("slab_node_id"), Slab->GetName());
 	Data->SetStringField(TEXT("connected_to"), TEXT("FrontMaterial"));
-	Data->SetBoolField(TEXT("connected"), true);
+	Data->SetBoolField(TEXT("connected"), bLinked);
+	mcp_common::AddSaveOutcome(Data, bSaved, SaveError);
 	FillSubstrateState(Data);
-	return mcp_common::MakeOkReply(Data);
+	const bool bOk = bLinked && bSaved;
+	return mcp_common::MakeOutcomeReply(Data, bOk, bOk ? FString() : mcp_common::SavedOutcomeError(TEXT("connect_substrate_slab_to_material")));
 }
 
 const McpCommandFamilies::FRegistrar Registration =
