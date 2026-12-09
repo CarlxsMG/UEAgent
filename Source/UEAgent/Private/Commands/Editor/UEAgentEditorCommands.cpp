@@ -721,7 +721,7 @@ TSharedPtr<FJsonObject> HandleFindActorsByName(const TSharedPtr<FJsonObject>& Pa
     return Reply;
 }
 
-// MCP:spawn_actor - Place an actor of ANY placeable class -- a built-in short name (StaticMeshActor, PointLight, SpotLight, DirectionalLight, RectLight, SkyLight, CameraActor, Character), another engine or plugin class by name or path (SkyAtmosphere, ExponentialHeightFog, VolumetricCloud, SceneCapture2D, TextRenderActor, NiagaraActor, /Script/Engine.DecalActor...) or a Blueprint asset path -- into the editor level or a live PIE world, at an optional location/rotation/scale, and set its properties in the same call: properties={"Prop": v} on the actor, {"Component.Prop": v} on a component named so or of a class only one component has (e.g. {"ExponentialHeightFogComponent.FogDensity": 0.05}), written as set_properties writes them. A volume needs a brush: spawn_box_volume places one; an abstract or non-placeable class is refused. Refuses a name an actor already has (omit name to let the engine pick a unique one); the spawn is undoable. A property that cannot be written makes the call fail with properties_failed while the actor stays, so fix it with set_properties or remove it with delete_actor. It creates the actor in MEMORY only -- save_level (with the .umap writable) puts it on disk. WARNING: with 2+ PIE clients world='pie' can land in the CLIENT world, producing an actor the authority never sees -- ask for world='server' instead, and check has_authority and world_package in the reply.
+// MCP:spawn_actor - Place an actor of ANY placeable class -- a built-in short name (StaticMeshActor, PointLight, SpotLight, DirectionalLight, RectLight, SkyLight, CameraActor, Character), another engine or plugin class by name or path (SkyAtmosphere, ExponentialHeightFog, VolumetricCloud, SceneCapture2D, TextRenderActor, NiagaraActor, /Script/Engine.DecalActor...) or a Blueprint asset path -- into the editor level or a live PIE world, at an optional location/rotation/scale, and set its properties in the same call: properties={"Prop": v} on the actor, {"Component.Prop": v} on a component named so or of a class only one component has (e.g. {"ExponentialHeightFogComponent.FogDensity": 0.05}), written as set_properties writes them. A volume needs a brush: spawn_box_volume places one; an abstract or non-placeable class is refused. Refuses a name an actor already has (omit name to let the engine pick a unique one); the spawn is undoable. A property that cannot be written makes the call fail with properties_failed while the actor stays, so fix it with set_properties or remove it with delete_actor; so does a scale, name, mesh or light value that does not read back (spawn_mismatches). It creates the actor in MEMORY only -- save_level (with the .umap writable) puts it on disk. WARNING: with 2+ PIE clients world='pie' can land in the CLIENT world, producing an actor the authority never sees -- ask for world='server' instead, and check has_authority and world_package in the reply.
 //   @pack actors
 //   @param type - The actor class: a built-in short name (StaticMeshActor, PointLight, SpotLight, DirectionalLight, RectLight, SkyLight, CameraActor, Character; a light also as Point, Spot, Directional, Rect or Sky), any other actor class by name or /Script path, or a Blueprint asset path (/Game/BP_Door). Volumes go through spawn_box_volume.
 //   @param name - Optional internal name (and label) for the new actor; must be unused in the target world or the call is refused. When omitted the engine names the actor uniquely and the label is the class default.
@@ -733,7 +733,7 @@ TSharedPtr<FJsonObject> HandleFindActorsByName(const TSharedPtr<FJsonObject>& Pa
 //   @param color - Optional, light types only: [r, g, b] linear color, usually 0..1; engine default (white) when omitted. Sent for a non-light type it is refused and nothing is spawned.
 //   @param properties [object] - Optional {"Prop": value, "Component.Prop": value} written after the spawn with set_properties' writer: engine property names, a struct as a JSON object of the fields to change.
 //   @param world - Optional world selector for WHERE the actor is spawned: absent/'editor' (default) | 'pie' (ambiguous: PlayWorld, else the first PIE context) | 'game' (alias of 'pie') | 'server' (the PIE world with authority -- what you want for anything replicated) | 'client' | 'pie:N'. Case-insensitive; an unrecognised value is a clean error listing the worlds present, never a silent spawn into the editor world.
-//   @returns { actor JSON via DescribeActorObject: name, class, location, rotation, scale, plus world: string (the normalized selector that resolved), world_name: string, world_package: string (the UEDPIE_N prefix lives HERE), world_type: string, net_mode: string, pie_instance: int, has_authority: bool, local_role: string, light_intensity?: number (light types: the intensity now on the component), light_color?: [r, g, b] (light types: the color now on the component), properties_set?: [string], properties_failed?: [{property, error}] (with properties) }
+//   @returns { actor JSON via DescribeActorObject: name, class, location, rotation, scale, plus world: string (the normalized selector that resolved), world_name: string, world_package: string (the UEDPIE_N prefix lives HERE), world_type: string, net_mode: string, pie_instance: int, has_authority: bool, local_role: string, light_intensity?: number (light types: the intensity now on the component), light_color?: [r, g, b] (light types: the color now on the component), properties_set?: [string], properties_failed?: [{property, error}] (with properties), spawn_mismatches?: [string], success: bool, error?: string }
 
 TSharedPtr<FJsonObject> HandleSpawnActor(const TSharedPtr<FJsonObject>& Params)
 {
@@ -869,20 +869,17 @@ TSharedPtr<FJsonObject> HandleSpawnActor(const TSharedPtr<FJsonObject>& Params)
     AActor* Spawned = World->SpawnActor(SpawnClass, &SpawnAt, &SpawnFacing, SpawnParams);
 
     // A static mesh actor can get its mesh right away.
-    if (AStaticMeshActor* MeshHost = Cast<AStaticMeshActor>(Spawned))
+    AStaticMeshActor* MeshHost = Cast<AStaticMeshActor>(Spawned);
+    FString MeshAsset;
+    const bool bMeshAsked = MeshHost != nullptr && Params->TryGetStringField(TEXT("static_mesh"), MeshAsset);
+    UStaticMesh* WantedMesh = bMeshAsked ? UEAgentEditorCommandsImpl::LoadMeshForSpawn(MeshAsset) : nullptr;
+    if (WantedMesh)
     {
-        FString MeshAsset;
-        if (Params->TryGetStringField(TEXT("static_mesh"), MeshAsset))
-        {
-            if (UStaticMesh* Mesh = UEAgentEditorCommandsImpl::LoadMeshForSpawn(MeshAsset))
-            {
-                MeshHost->GetStaticMeshComponent()->SetStaticMesh(Mesh);
-            }
-            else
-            {
-                UE_LOG(LogTemp, Warning, TEXT("spawn_actor: no static mesh loads from '%s'; spawned without one"), *MeshAsset);
-            }
-        }
+        MeshHost->GetStaticMeshComponent()->SetStaticMesh(WantedMesh);
+    }
+    else if (bMeshAsked)
+    {
+        UE_LOG(LogTemp, Warning, TEXT("spawn_actor: no static mesh loads from '%s'; spawned without one"), *MeshAsset);
     }
 
     if (Spawned == nullptr)
@@ -928,6 +925,35 @@ TSharedPtr<FJsonObject> HandleSpawnActor(const TSharedPtr<FJsonObject>& Params)
         }
     }
 
+    // Read back what was asked of the new actor: the transform it was given (its scale), its name, its mesh and its
+    // light seeding. The location the engine picked can differ from the one asked (collision handling); the reply
+    // reports it.
+    TArray<FString> Mismatches;
+    if (!UEAgentEditorCommandsImpl::TransformHolds(Spawned, Placed))
+    {
+        Mismatches.Add(FString::Printf(TEXT("scale reads %s after setting %s"), *Spawned->GetActorScale3D().ToString(), *SpawnScale.ToString()));
+    }
+    if (bNamed && Spawned->GetFName() != FName(*NewName))
+    {
+        Mismatches.Add(FString::Printf(TEXT("the actor is named %s, not %s"), *Spawned->GetName(), *NewName));
+    }
+    if (bMeshAsked && (WantedMesh == nullptr || MeshHost->GetStaticMeshComponent()->GetStaticMesh() != WantedMesh))
+    {
+        Mismatches.Add(FString::Printf(TEXT("its static mesh is not '%s'%s"), *MeshAsset, WantedMesh ? TEXT("") : TEXT(" (no static mesh loads from that path)")));
+    }
+    if (bHasIntensity && !(IntensityNow.IsSet() && FMath::IsNearlyEqual(IntensityNow.GetValue(), static_cast<float>(LightIntensity),
+        1e-4f * FMath::Max(1.0f, FMath::Abs(static_cast<float>(LightIntensity))))))
+    {
+        Mismatches.Add(FString::Printf(TEXT("the light intensity reads %s after setting %g"),
+            IntensityNow.IsSet() ? *FString::SanitizeFloat(IntensityNow.GetValue()) : TEXT("nothing (no light component)"), LightIntensity));
+    }
+    // The light stores its color as an 8-bit sRGB FColor: within 0.01 in linear, and a channel above 1 is clamped.
+    if (bHasColor && !(ColorNow.IsSet() && ColorNow.GetValue().Equals(LightColor, 0.01f)))
+    {
+        Mismatches.Add(FString::Printf(TEXT("the light color reads %s after setting %s (a channel above 1 is clamped)"),
+            ColorNow.IsSet() ? *ColorNow.GetValue().ToString() : TEXT("nothing (no light component)"), *LightColor.ToString()));
+    }
+
     // Stamped with the EXACT world the actor landed in; otherwise a spawn into the client
     // (or the editor) looks like one that worked. world_package is the tell: in World
     // Partition only the package carries the UEDPIE_N prefix.
@@ -953,6 +979,10 @@ TSharedPtr<FJsonObject> HandleSpawnActor(const TSharedPtr<FJsonObject>& Params)
         const FLinearColor& C = ColorNow.GetValue();
         Reply->SetArrayField(TEXT("light_color"), {
             MakeShared<FJsonValueNumber>(C.R), MakeShared<FJsonValueNumber>(C.G), MakeShared<FJsonValueNumber>(C.B) });
+    }
+    if (Mismatches.Num() > 0)
+    {
+        Reply->SetArrayField(TEXT("spawn_mismatches"), mcp_common::StringsToJson(Mismatches));
     }
 
     // properties: written once the actor exists, through set_properties' writer (Details-panel semantics), on the
@@ -1055,6 +1085,14 @@ TSharedPtr<FJsonObject> HandleSpawnActor(const TSharedPtr<FJsonObject>& Params)
                 TEXT("%s was spawned, but %d of its properties were not written (properties_failed says why). The actor exists: fix them with set_properties, or remove it with delete_actor."),
                 *Spawned->GetActorLabel(), Failed.Num()));
         }
+    }
+    const bool bAsAsked = Mismatches.Num() == 0;
+    Reply->SetBoolField(TEXT("success"), bAsAsked);
+    if (!bAsAsked)
+    {
+        Reply->SetStringField(TEXT("error"), FString::Printf(
+            TEXT("spawn_actor: %s was spawned, but it does not read back as asked: %s. The actor exists: fix it with set_properties or set_actor_transform, or remove it with delete_actor."),
+            *Spawned->GetActorLabel(), *FString::Join(Mismatches, TEXT("; "))));
     }
     return Reply;
 }
@@ -3124,11 +3162,11 @@ TSharedPtr<FJsonObject> HandleSetCurrentLevel(const TSharedPtr<FJsonObject>& Par
     return Reply;
 }
 
-// MCP:move_actors_to_level - Relocate existing editor-world actors into another sub-level (persistent or a loaded streaming level) -- it rescues actors that got spawned into the wrong level, which set_current_level only prevents going forward. Idempotent: actors already there come back in already_in_level instead of being touched. WARNING: it is clipboard-backed, so the editor SELECTION is mutated as a side effect, and the destination must be loaded AND unlocked. Both levels' packages get dirty: save_level after.
+// MCP:move_actors_to_level - Relocate existing editor-world actors into another sub-level (persistent or a loaded streaming level) -- it rescues actors that got spawned into the wrong level, which set_current_level only prevents going forward. Idempotent: actors already there come back in already_in_level instead of being touched. WARNING: it is clipboard-backed, so the editor SELECTION is mutated as a side effect, and the destination must be loaded AND unlocked. Both levels' packages get dirty: save_level after. Each actor is read back: one still in its own level makes success false, listed in not_moved (the others stay moved unless move_all_or_fail).
 //   @param actor_names - Array of actor names OR editor labels in the editor world (this one does accept labels, unlike delete_actor/delete_actors).
 //   @param target_level - "persistent" or the short name of a loaded streaming sub-level
 //   @param move_all_or_fail - When true, fail the whole move if any actor cannot be moved; defaults to false
-//   @returns { requested: int, moved_count: int, already_in_level: [string], target_level: string, success: bool, note: string }
+//   @returns { requested: int, moved_count: int, already_in_level: [string], target_level: string, success: bool, note: string, not_moved?: [string], error?: string }
 
 TSharedPtr<FJsonObject> HandleMoveActorsToLevel(const TSharedPtr<FJsonObject>& Params)
 {
@@ -3201,6 +3239,7 @@ TSharedPtr<FJsonObject> HandleMoveActorsToLevel(const TSharedPtr<FJsonObject>& P
     }
 
     // Move (clipboard-backed; mutates the editor selection as a side effect).
+    const TArray<TWeakObjectPtr<AActor>> Originals(ActorsToMove);
     int32 Moved = 0;
     if (ActorsToMove.Num() > 0)
     {
@@ -3212,14 +3251,33 @@ TSharedPtr<FJsonObject> HandleMoveActorsToLevel(const TSharedPtr<FJsonObject>& P
             /*bMoveAllOrFail=*/bMoveAllOrFail);
     }
 
+    // Read back: a moved actor is gone from its level (the copy pasted into DestLevel replaces it) or now in DestLevel;
+    // one still alive in another level was not moved.
+    TArray<FString> NotMoved;
+    for (const TWeakObjectPtr<AActor>& Original : Originals)
+    {
+        if (!UEAgentEditorCommandsImpl::ActorIsGone(Original) && Original->GetLevel() != DestLevel)
+        {
+            NotMoved.Add(Original->GetActorLabel());
+        }
+    }
+    const bool bAllMoved = NotMoved.Num() == 0;
+
     TSharedPtr<FJsonObject> ResultObj = MakeShared<FJsonObject>();
     ResultObj->SetNumberField(TEXT("requested"), Requested);
     ResultObj->SetNumberField(TEXT("moved_count"), Moved);
     ResultObj->SetArrayField(TEXT("already_in_level"), AlreadyInLevel);
     ResultObj->SetStringField(TEXT("target_level"), TargetLevelName);
-    ResultObj->SetBoolField(TEXT("success"), true);
+    ResultObj->SetBoolField(TEXT("success"), bAllMoved);
     ResultObj->SetStringField(TEXT("note"),
         TEXT("clipboard-backed move; the editor selection is mutated as a side effect; destination must be loaded and unlocked."));
+    if (!bAllMoved)
+    {
+        ResultObj->SetArrayField(TEXT("not_moved"), mcp_common::StringsToJson(NotMoved));
+        ResultObj->SetStringField(TEXT("error"), FString::Printf(
+            TEXT("move_actors_to_level: %d actor(s) are still in their own level after the move: %s (a locked or unloaded level, or move_all_or_fail stopped the lot)."),
+            NotMoved.Num(), *FString::Join(NotMoved, TEXT(", "))));
+    }
     return ResultObj;
 }
 
@@ -3276,6 +3334,8 @@ namespace UEAgentEditorCommandsImpl
                 bUndo ? TEXT("undo") : TEXT("redo"), Count, bUndo ? TEXT("undone") : TEXT("redone")));
         }
 
+        // The engine's redo-side counter moves by one per transaction undone (up) or redone (down): the read-back.
+        const int32 RedoSideBefore = Trans->GetUndoCount();
         int32 Applied = 0;
         for (int32 Step = 0; Step < Count; ++Step)
         {
@@ -3287,22 +3347,38 @@ namespace UEAgentEditorCommandsImpl
             ++Applied;
         }
         const bool bCanStepAgain = bUndo ? Trans->CanUndo() : Trans->CanRedo();
+        const int32 Moved = bUndo ? Trans->GetUndoCount() - RedoSideBefore : RedoSideBefore - Trans->GetUndoCount();
+        const bool bAll = Applied == Count && Moved == Applied;
 
         TSharedPtr<FJsonObject> Result = MakeShared<FJsonObject>();
-        Result->SetBoolField(TEXT("applied"), Applied > 0);
+        Result->SetBoolField(TEXT("applied"), Applied > 0 && Moved == Applied);
         Result->SetNumberField(TEXT("requested"), Count);
-        Result->SetNumberField(bUndo ? TEXT("actually_undone") : TEXT("actually_redone"), Applied);
+        Result->SetNumberField(bUndo ? TEXT("actually_undone") : TEXT("actually_redone"), Moved);
         Result->SetNumberField(TEXT("undo_count"), UndoableCount(Trans));
         Result->SetBoolField(bUndo ? TEXT("can_undo") : TEXT("can_redo"), bCanStepAgain);
         Result->SetStringField(bUndo ? TEXT("next_undo") : TEXT("next_redo"), NextLabel(Trans, bUndo));
+        Result->SetBoolField(TEXT("success"), bAll);
+        if (Moved != Applied)
+        {
+            Result->SetStringField(TEXT("error"), FString::Printf(
+                TEXT("%s: the transactor answered %d step(s) applied but its undo counter moved by %d."),
+                bUndo ? TEXT("undo") : TEXT("redo"), Applied, Moved));
+        }
+        else if (!bAll)
+        {
+            Result->SetStringField(TEXT("error"), FString::Printf(
+                TEXT("%s: %d of %d transaction(s) %s: the %s stack ran out%s."),
+                bUndo ? TEXT("undo") : TEXT("redo"), Moved, Count, bUndo ? TEXT("undone") : TEXT("redone"),
+                bUndo ? TEXT("undo") : TEXT("redo"), bUndo ? TEXT(" or an undo barrier stopped it") : TEXT(" (a new edit after an undo discards it)")));
+        }
         return Result;
     }
 }
 
-// MCP:begin_transaction - Open one undoable transaction so a whole batch of edits collapses into a SINGLE undo entry: every Modify() between this and end_transaction joins it, and cancel_transaction rolls the lot back without leaving anything on the stack. Use it to make a multi-step edit atomically reversible; the returned transaction_index is what end_transaction / cancel_transaction need. already_open:true means one was already running -- transactions do not nest here.
+// MCP:begin_transaction - Open one undoable transaction so a whole batch of edits collapses into a SINGLE undo entry: every Modify() between this and end_transaction joins it, and cancel_transaction rolls the lot back without leaving anything on the stack. Use it to make a multi-step edit atomically reversible; the returned transaction_index is what end_transaction / cancel_transaction need. already_open:true means one was already running -- transactions do not nest here; one the undo history reset purged is replaced by a new one. The transactor is read back: no open transaction after Begin makes success false.
 //   @param description - Label shown in the editor's undo history (e.g. 'MCP: retag turrets'). Make it recognisable; it is what get_transaction_history and next_undo report.
 //   @param primary_object_path - Optional object path recorded as the transaction's PrimaryObject, so the undo entry is attributable to one asset/actor.
-//   @returns { description: string, transaction_index: int, already_open: bool, undo_count: int }
+//   @returns { description: string, transaction_index: int, already_open: bool, undo_count: int, primary_object?: string, success?: bool, error?: string }
 TSharedPtr<FJsonObject> HandleBeginTransaction(const TSharedPtr<FJsonObject>& Params)
 {
     UTransactor* Trans = GetEditorTransactor();
@@ -3322,10 +3398,10 @@ TSharedPtr<FJsonObject> HandleBeginTransaction(const TSharedPtr<FJsonObject>& Pa
         PrimaryObject = LoadObject<UObject>(nullptr, *PrimaryObjectPath);
     }
 
-    if (ActiveTransactionIndex != INDEX_NONE)
+    if (ActiveTransactionIndex != INDEX_NONE && Trans->IsActive())
     {
-        // Idempotent: begin_transaction already has a transaction open. The
-        // engine doesn't support nesting Begin() without End(); we surface the
+        // Idempotent: begin_transaction already has a transaction open, and the transactor reads it as still open.
+        // The engine doesn't support nesting Begin() without End(); we surface the
         // already-open index so the caller can End() it before opening a new one.
         TSharedPtr<FJsonObject> ResultObj = MakeShared<FJsonObject>();
         ResultObj->SetStringField(TEXT("description"), Description);
@@ -3335,6 +3411,8 @@ TSharedPtr<FJsonObject> HandleBeginTransaction(const TSharedPtr<FJsonObject>& Pa
         return ResultObj;
     }
 
+    // A recorded index the transactor no longer holds open (a reset of the undo history purged it) is stale: a new
+    // transaction replaces it.
     mcp_common::ForgetAssetsMadeInOpenTransaction();
     const int32 NewIndex = Trans->Begin(TEXT("MCP"), FText::FromString(Description));
     if (PrimaryObject)
@@ -3342,7 +3420,9 @@ TSharedPtr<FJsonObject> HandleBeginTransaction(const TSharedPtr<FJsonObject>& Pa
         Trans->SetPrimaryUndoObject(PrimaryObject);
     }
 
-    ActiveTransactionIndex = NewIndex;
+    // Read back: the transactor holds an open transaction now.
+    const bool bOpen = Trans->IsActive();
+    ActiveTransactionIndex = bOpen ? NewIndex : INDEX_NONE;
 
     TSharedPtr<FJsonObject> ResultObj = MakeShared<FJsonObject>();
     ResultObj->SetStringField(TEXT("description"), Description);
@@ -3350,11 +3430,16 @@ TSharedPtr<FJsonObject> HandleBeginTransaction(const TSharedPtr<FJsonObject>& Pa
     ResultObj->SetBoolField(TEXT("already_open"), false);
     ResultObj->SetNumberField(TEXT("undo_count"), UEAgentEditorCommandsImpl::UndoableCount(Trans));
     ResultObj->SetStringField(TEXT("primary_object"), PrimaryObject ? PrimaryObject->GetPathName() : FString());
+    ResultObj->SetBoolField(TEXT("success"), bOpen);
+    if (!bOpen)
+    {
+        ResultObj->SetStringField(TEXT("error"), TEXT("begin_transaction: the editor's transactor holds no open transaction after Begin."));
+    }
     return ResultObj;
 }
 
-// MCP:end_transaction - Close the transaction opened by begin_transaction and COMMIT it, so everything done inside becomes one entry on the editor's undo stack (undo_count grows by one). Pair it with every begin_transaction -- leaving one open makes later edits silently join it. Use cancel_transaction instead when you want the batch thrown away rather than kept. A transaction that holds objects of the running Play-in-Editor session (a widget made with create_widget) is closed without an undo entry, recorded false: the edits stay, and keeping it would close the editor when PIE stops. So is one that recorded an asset made inside it, because undoing the making of an asset leaves it broken in memory.
-//   @returns { success: bool, transaction_index: int (the one that was closed), recorded: bool (false: no undo entry, see note), undo_count: int after the commit, note?: string }
+// MCP:end_transaction - Close the transaction opened by begin_transaction and COMMIT it, so everything done inside becomes one entry on the editor's undo stack (undo_count grows by one). Pair it with every begin_transaction -- leaving one open makes later edits silently join it. Use cancel_transaction instead when you want the batch thrown away rather than kept. A transaction that holds objects of the running Play-in-Editor session (a widget made with create_widget) is closed without an undo entry, recorded false: the edits stay, and keeping it would close the editor when PIE stops. So is one that recorded an asset made inside it, because undoing the making of an asset leaves it broken in memory, and one that recorded no change. success is read back: a transaction still open afterwards (one opened inside it never closed) makes it false.
+//   @returns { success: bool, transaction_index: int (the one that was closed), recorded: bool (false: no undo entry, see note), undo_count: int after the commit, note?: string, error?: string }
 TSharedPtr<FJsonObject> HandleEndTransaction(const TSharedPtr<FJsonObject>& Params)
 {
     UTransactor* Trans = GetEditorTransactor();
@@ -3378,11 +3463,11 @@ TSharedPtr<FJsonObject> HandleEndTransaction(const TSharedPtr<FJsonObject>& Para
     const FString NewAsset = mcp_common::AssetMadeInOpenTransaction();
     mcp_common::ForgetAssetsMadeInOpenTransaction();
     TSharedPtr<FJsonObject> ResultObj = MakeShared<FJsonObject>();
+    bool bRecorded = false;
     if (!Trans->IsActive())
     {
-        // Nothing is open any more: a reset of the undo history purged the transaction while it was open.
-        ResultObj->SetBoolField(TEXT("success"), true);
-        ResultObj->SetBoolField(TEXT("recorded"), false);
+        // Nothing is open any more (read just above): a reset of the undo history purged the transaction while it
+        // was open, so it is already closed.
         ResultObj->SetStringField(TEXT("note"), TEXT("The undo history was reset while this transaction was open (a "
             "map load, reset_transaction_buffer, or the end of a Play-in-Editor session it held objects of), so "
             "nothing was recorded; the edits stay."));
@@ -3391,8 +3476,6 @@ TSharedPtr<FJsonObject> HandleEndTransaction(const TSharedPtr<FJsonObject>& Para
     {
         // UTransBuffer::Cancel removes the entry without applying it: what was done inside stays.
         Trans->Cancel(0);
-        ResultObj->SetBoolField(TEXT("success"), true);
-        ResultObj->SetBoolField(TEXT("recorded"), false);
         ResultObj->SetStringField(TEXT("note"), TEXT("The transaction held objects of the running Play-in-Editor "
             "session, so it was closed without an undo entry: the edits stay, but undo cannot revert them. Kept, it "
             "would have closed the editor when PIE stops."));
@@ -3401,25 +3484,40 @@ TSharedPtr<FJsonObject> HandleEndTransaction(const TSharedPtr<FJsonObject>& Para
     {
         // Undoing the making of an asset leaves it broken in memory (mcp_common::TransactionRecordedPackage).
         Trans->Cancel(0);
-        ResultObj->SetBoolField(TEXT("success"), true);
-        ResultObj->SetBoolField(TEXT("recorded"), false);
         ResultObj->SetStringField(TEXT("note"), FString::Printf(TEXT("The transaction recorded %s, an asset made inside "
             "it, and undoing the making of an asset would leave it broken in memory; so it was closed without an undo "
             "entry: the edits stay, but undo cannot revert them. delete_asset removes the asset."), *NewAsset));
     }
     else
     {
-        const int32 EndedIndex = Trans->End();
-        ResultObj->SetBoolField(TEXT("success"), EndedIndex != INDEX_NONE);
-        ResultObj->SetBoolField(TEXT("recorded"), EndedIndex != INDEX_NONE);
+        // Begin put the entry last in the buffer and End drops it when it recorded nothing: recorded is whether that
+        // same entry is still last once it is closed.
+        const int32 LastIndex = Trans->GetQueueLength() - 1;
+        const FTransaction* Open = LastIndex >= 0 ? Trans->GetTransaction(LastIndex) : nullptr;
+        Trans->End();
+        bRecorded = Open && Trans->GetQueueLength() == LastIndex + 1 && Trans->GetTransaction(LastIndex) == Open;
+        if (!bRecorded)
+        {
+            ResultObj->SetStringField(TEXT("note"), TEXT("The transaction recorded no undoable change, so the editor "
+                "kept no undo entry for it."));
+        }
     }
+    // Read back: the transactor holds no open transaction any more.
+    const bool bClosed = !Trans->IsActive();
+    ResultObj->SetBoolField(TEXT("success"), bClosed);
+    ResultObj->SetBoolField(TEXT("recorded"), bRecorded && bClosed);
     ResultObj->SetNumberField(TEXT("transaction_index"), ClosedIdx);
     ResultObj->SetNumberField(TEXT("undo_count"), UEAgentEditorCommandsImpl::UndoableCount(Trans));
+    if (!bClosed)
+    {
+        ResultObj->SetStringField(TEXT("error"), TEXT("end_transaction: the editor still holds an open transaction after "
+            "closing this one (another transaction opened inside it was never closed)."));
+    }
     return ResultObj;
 }
 
-// MCP:cancel_transaction - Abort the transaction opened by begin_transaction: the edits made inside it are rolled back (rolled_back true) and NO entry is written to the undo stack (undo_count is unchanged). The escape hatch when a multi-step edit goes wrong halfway -- cleaner than committing with end_transaction and then calling undo, which leaves history behind. Only what the transaction recorded rolls back: a change the editor does not record for undo (one to a Play-in-Editor object, for instance) stays, and rolled_back is false when nothing was recorded. A transaction that recorded an asset made inside it is not rolled back at all (rolled_back false, with a note): rolling back the making of an asset leaves it broken in memory.
-//   @returns { success: bool, transaction_index: int (the one that was cancelled), rolled_back: bool (whether recorded edits were reverted), undo_count: int (unchanged -- nothing was recorded), note?: string }
+// MCP:cancel_transaction - Abort the transaction opened by begin_transaction: the edits made inside it are rolled back (rolled_back true) and NO entry is written to the undo stack (undo_count is unchanged). The escape hatch when a multi-step edit goes wrong halfway -- cleaner than committing with end_transaction and then calling undo, which leaves history behind. Only what the transaction recorded rolls back: a change the editor does not record for undo (one to a Play-in-Editor object, for instance) stays, and rolled_back is false when nothing was recorded. A transaction that recorded an asset made inside it is not rolled back at all (rolled_back false, with a note): rolling back the making of an asset leaves it broken in memory. success is read back: a transaction still open afterwards makes it false; rolled_back is the undo's verdict with the entry gone from the buffer.
+//   @returns { success: bool, transaction_index: int (the one that was cancelled), rolled_back: bool (whether recorded edits were reverted), undo_count: int (unchanged -- nothing was recorded), note?: string, error?: string }
 TSharedPtr<FJsonObject> HandleCancelTransaction(const TSharedPtr<FJsonObject>& Params)
 {
     UTransactor* Trans = GetEditorTransactor();
@@ -3468,7 +3566,8 @@ TSharedPtr<FJsonObject> HandleCancelTransaction(const TSharedPtr<FJsonObject>& P
         else if (Open && Trans->GetQueueLength() == LastIndex + 1 && Trans->GetTransaction(LastIndex) == Open
             && !Open->HasExpired())
         {
-            bRolledBack = Trans->Undo(/*bCanRedo=*/false);
+            // An undo without redo applies the entry and takes it off the buffer: rolled back is both.
+            bRolledBack = Trans->Undo(/*bCanRedo=*/false) && Trans->GetQueueLength() == LastIndex;
         }
         else
         {
@@ -3477,19 +3576,26 @@ TSharedPtr<FJsonObject> HandleCancelTransaction(const TSharedPtr<FJsonObject>& P
         }
     }
 
-    ResultObj->SetBoolField(TEXT("success"), true);
+    // Read back: the transactor holds no open transaction any more. Whether each object reverted is what the undo
+    // applied (rolled_back); re-read an object to see its state.
+    const bool bClosed = !Trans->IsActive();
+    ResultObj->SetBoolField(TEXT("success"), bClosed);
     ResultObj->SetNumberField(TEXT("transaction_index"), ClosedIdx);
     ResultObj->SetBoolField(TEXT("rolled_back"), bRolledBack);
     ResultObj->SetNumberField(TEXT("undo_count"), UEAgentEditorCommandsImpl::UndoableCount(Trans));
+    if (!bClosed)
+    {
+        ResultObj->SetStringField(TEXT("error"), TEXT("cancel_transaction: the editor still holds an open transaction after the cancel."));
+    }
     return ResultObj;
 }
 
 // MCP:undo - Step the editor's undo stack back by one transaction, or by `count` of them, as Ctrl+Z does, and report what is now on top.
 //   @para Use it to revert an edit made in the editor, by a tool or by a person: the stack is shared, so read get_undo_state first to see the label you are about to revert. One tool call that changed something is usually one transaction; begin_transaction and end_transaction make several edits one. Undo reverts objects in memory, not files: an edit already saved stays on disk until the next save.
-//   @para Example: {"count": 3} undoes the last three transactions. It stops early at the bottom of the stack or at an undo barrier (set_undo_barrier), and actually_undone then falls short of requested. `success` is true even with nothing to undo: read `applied`, and re-read what you changed to confirm it.
+//   @para Example: {"count": 3} undoes the last three transactions. It stops early at the bottom of the stack or at an undo barrier (set_undo_barrier), and actually_undone then falls short of requested. actually_undone is read from the editor's undo counter, and `success` is true only when it equals requested: nothing to undo, or an early stop, makes success false (the steps that ran stay undone). Re-read what you changed to confirm the objects.
 //   @core
 //   @param count - Optional. How many transactions to undo, at least 1 (default 1); stops early when the stack runs out or reaches an undo barrier. Below 1 is refused.
-//   @returns { applied: bool, requested: int, actually_undone: int, undo_count: int, can_undo: bool, next_undo: string }
+//   @returns { applied: bool, requested: int, actually_undone: int, undo_count: int, can_undo: bool, next_undo: string, success: bool, error?: string }
 TSharedPtr<FJsonObject> HandleUndo(const TSharedPtr<FJsonObject>& Params)
 {
     UTransactor* Trans = GetEditorTransactor();
@@ -3498,9 +3604,9 @@ TSharedPtr<FJsonObject> HandleUndo(const TSharedPtr<FJsonObject>& Params)
     return UEAgentEditorCommandsImpl::StepUndoStack(Params, Trans, /*bUndo=*/true);
 }
 
-// MCP:redo - Re-apply the transaction that undo just reverted, or `count` of them, and report what remains, including next_redo. WARNING: `success` is ALWAYS true even with an empty redo stack -- read `applied` instead, and with a count compare actually_redone against requested. Note the redo stack is discarded as soon as any NEW edit is made after an undo, so a redo that answers applied:false usually means something was changed in between, not that the command failed.
+// MCP:redo - Re-apply the transaction that undo just reverted, or `count` of them, and report what remains, including next_redo. actually_redone is read from the editor's undo counter, and `success` is true only when it equals requested: an empty redo stack, or one that runs out before count, makes success false (the steps that ran stay redone). Note the redo stack is discarded as soon as any NEW edit is made after an undo, so a redo that answers applied:false usually means something was changed in between, not that the command failed.
 //   @param count - Optional. How many transactions to redo, at least 1 (default 1); stops early when the redo stack runs out. Below 1 is refused.
-//   @returns { applied: bool (THE oracle), requested: int, actually_redone: int (compare against requested), undo_count: int, can_redo: bool, next_redo: string (label of the next redoable entry) }
+//   @returns { applied: bool, requested: int, actually_redone: int, undo_count: int, can_redo: bool, next_redo: string (label of the next redoable entry), success: bool (actually_redone equals requested), error?: string }
 TSharedPtr<FJsonObject> HandleRedo(const TSharedPtr<FJsonObject>& Params)
 {
     UTransactor* Trans = GetEditorTransactor();

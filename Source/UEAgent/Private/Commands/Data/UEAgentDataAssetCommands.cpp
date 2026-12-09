@@ -477,12 +477,12 @@ TSharedPtr<FJsonObject> HandleGetDataAssetInfo(const TSharedPtr<FJsonObject>& Pa
     return mcp_common::MakeOkReply(Reply);
 }
 
-// MCP:set_data_asset_property - Write ONE reflected property on a DataAsset, save the asset, and return old_value and new_value read back. Pick it over set_properties when you want the save in the same call or the before/after proof; set_properties writes several properties at once, undoably, without saving. It runs PreEditChange/PostEditChangeProperty but records no undo step and does not check that the property is editable. A text value uses UE text form: structs as "(X=1,Y=2,Z=3)", object references as a full asset path, GameplayTags as (TagName="A.B"); a JSON object or array goes through the JSON importer instead (a struct as an object, an array as an array). A value that does not import is refused. get_data_asset_info dumps them all.
+// MCP:set_data_asset_property - Write ONE reflected property on a DataAsset, save the asset, and return old_value and new_value read back. Pick it over set_properties when you want the save in the same call or the before/after proof; set_properties writes several properties at once, undoably, without saving. It runs PreEditChange/PostEditChangeProperty but records no undo step and does not check that the property is editable. A text value uses UE text form: structs as "(X=1,Y=2,Z=3)", object references as a full asset path, GameplayTags as (TagName="A.B"); a JSON object or array goes through the JSON importer instead (a struct as an object, an array as an array). A value that does not import is refused; applied is read back, and a value the property does not hold after PostEditChangeProperty (a clamp) makes success false. get_data_asset_info dumps them all.
 //   @retired set_properties - object_path=<data asset>, property_name, value, save=true
 //   @param data_asset_path - Full asset path of the DataAsset.
 //   @param property_name - Name of the UPROPERTY to set (class property name).
 //   @param value - New value: a string in UE text form (structs "(X=1,Y=2,Z=3)", object refs as a full asset path), a number or a bool; or a JSON object/array, written through the JSON importer (a struct as an object, an array or set as an array, a map as an object). null is refused.
-//   @returns { data_asset_path: string, property_name: string, property_type: string, old_value: string, new_value: string, applied: bool, saved: bool, save_error?: string }
+//   @returns { data_asset_path: string, property_name: string, property_type: string, old_value: string, new_value: string, applied: bool (the property holds the value written), saved: bool, save_error?: string }
 TSharedPtr<FJsonObject> HandleSetDataAssetProperty(const TSharedPtr<FJsonObject>& Params)
 {
     namespace Impl = UEAgentDataAssetCommandsImpl;
@@ -522,32 +522,48 @@ TSharedPtr<FJsonObject> HandleSetDataAssetProperty(const TSharedPtr<FJsonObject>
     // Scalars keep the UE text route.
     const bool bStructured = RawValue->Type == EJson::Object || RawValue->Type == EJson::Array;
 
-    Asset->PreEditChange(Property);
+    // The value is parsed into a scratch copy of the held one first, so after the write the object can be compared
+    // with exactly the value asked for: PostEditChangeProperty may clamp or reject it.
+    void* ValuePtr = Property->ContainerPtrToValuePtr<void>(Asset);
+    void* Requested = Property->AllocateAndInitializeValue();
+    Property->CopyCompleteValue(Requested, ValuePtr);
     FString ImportError;
     bool bImported = false;
     if (bStructured)
     {
-        bImported = mcp_common::SetObjectProperty(Asset, PropertyName, RawValue, ImportError);
+        bImported = mcp_common::SetPropertyValueFromJson(Property, Requested, PropertyName, RawValue, ImportError);
     }
     else
     {
         // Strict: a text the property cannot read whole ("abc" for a number) is refused, not written as 0.
         const FString ValueText = Impl::JsonValueAsImportText(RawValue);
         FString ParseError;
-        bImported = mcp_common::ImportPropertyTextStrict(Property, ValueText, Property->ContainerPtrToValuePtr<void>(Asset), Asset, ParseError);
+        bImported = mcp_common::ImportPropertyTextStrict(Property, ValueText, Requested, Asset, ParseError);
         if (!bImported)
         {
             ImportError = FString::Printf(TEXT("Could not import value for property '%s': %s"), *PropertyName, *ParseError);
         }
     }
-    FPropertyChangedEvent ChangeEvent(Property);
-    Asset->PostEditChangeProperty(ChangeEvent);
     if (!bImported)
     {
+        Property->DestroyAndFreeValue(Requested);
         return mcp_common::MakeErrorReply(ImportError.IsEmpty()
             ? FString::Printf(TEXT("Could not import the value for property '%s' (type %s)"), *PropertyName, *Property->GetClass()->GetName())
             : ImportError);
     }
+
+    Asset->PreEditChange(Property);
+    Property->CopyCompleteValue(ValuePtr, Requested);
+    FPropertyChangedEvent ChangeEvent(Property);
+    Asset->PostEditChangeProperty(ChangeEvent);
+    // Read back: every element of the property holds the parsed value once the asset has reacted to the edit.
+    bool bApplied = true;
+    for (int32 Element = 0; bApplied && Element < Property->ArrayDim; ++Element)
+    {
+        bApplied = Property->Identical(Property->ContainerPtrToValuePtr<void>(Asset, Element),
+            static_cast<const uint8*>(Requested) + Element * Property->GetElementSize(), PPF_DeepComparison);
+    }
+    Property->DestroyAndFreeValue(Requested);
     Asset->MarkPackageDirty();
 
     FString SaveError;
@@ -562,7 +578,14 @@ TSharedPtr<FJsonObject> HandleSetDataAssetProperty(const TSharedPtr<FJsonObject>
     Reply->SetStringField(TEXT("property_type"), Property->GetClass()->GetName());
     Reply->SetField(TEXT("old_value"), Before);
     Reply->SetField(TEXT("new_value"), After);
-    Reply->SetBoolField(TEXT("applied"), true);
+    Reply->SetBoolField(TEXT("applied"), bApplied);
+    if (!bApplied)
+    {
+        mcp_common::AddSaveOutcome(Reply, bSaved, SaveError);
+        return mcp_common::MakeOutcomeReply(Reply, false, FString::Printf(
+            TEXT("set_data_asset_property: '%s' (%s) does not hold the value written once the asset reacted to the edit (a clamp or a rejection in PostEditChangeProperty); new_value is what it holds."),
+            *PropertyName, *Property->GetClass()->GetName()));
+    }
 
     return mcp_common::MakeSavedReply(Reply, bSaved, TEXT("set_data_asset_property"), SaveError);
 }
@@ -1523,15 +1546,16 @@ static TSharedPtr<FJsonObject> WriteDataTableRow(const TSharedPtr<FJsonObject>& 
     FString SaveError;
     const bool bSaved = mcp_common::SaveAssetPackage(DataTable->GetOutermost(), DataTable, SaveError);
 
-    // Read the row back to confirm it persisted (verification-by-readback).
+    // Read the row back: it must exist and hold, field for field, the row that was built.
     const uint8* Written = DataTable->FindRowUnchecked(RowFName);
     const bool bRowExists = (Written != nullptr);
+    const bool bRowHolds = bRowExists && RowStruct->CompareScriptStruct(Written, RowMemory, PPF_None);
 
     TSharedPtr<FJsonObject> ResultObj = MakeShared<FJsonObject>();
     ResultObj->SetStringField(TEXT("table_path"), TablePath);
     ResultObj->SetStringField(TEXT("row_name"), RowName);
     ResultObj->SetStringField(TEXT("row_struct"), DataTable->RowStruct->GetName());
-    ResultObj->SetBoolField(TEXT("success"), bRowExists);
+    ResultObj->SetBoolField(TEXT("success"), bRowHolds);
     ResultObj->SetBoolField(TEXT("updated_existing"), bExisted);
     ResultObj->SetNumberField(TEXT("columns_written"), ColumnsWritten);
     ResultObj->SetNumberField(TEXT("row_count"), DataTable->GetRowMap().Num());
@@ -1550,15 +1574,22 @@ static TSharedPtr<FJsonObject> WriteDataTableRow(const TSharedPtr<FJsonObject>& 
         ResultObj->SetObjectField(TEXT("row_data"), RowJson);
     }
 
-    return mcp_common::MakeOkReply(ResultObj);
+    if (!bRowHolds)
+    {
+        mcp_common::AddSaveOutcome(ResultObj, bSaved, SaveError);
+        return mcp_common::MakeOutcomeReply(ResultObj, false, bRowExists
+            ? FString::Printf(TEXT("set_data_table_row: row '%s' of %s does not hold the values written when read back; row_data is what it holds."), *RowName, *TablePath)
+            : FString::Printf(TEXT("set_data_table_row: row '%s' is not in %s after the write."), *RowName, *TablePath));
+    }
+    return mcp_common::MakeSavedReply(ResultObj, bSaved, TEXT("set_data_table_row"), SaveError);
 }
 
-// MCP:set_data_table_row - Write a DataTable row from a plain JSON object of columns and save the table. By default the row must EXIST and a missing key is an error -- the guard that stops a typo'd row name from quietly creating a second row; create_if_missing=true creates the row (from struct defaults) when absent, an upsert. Values go through reflection, so scalars, enums by name, nested structs and arrays all work. Columns you omit keep their current values; the write fails as a whole if any provided column cannot be imported, rather than committing a half-filled row with silent defaults, and unrecognised names come back in unknown_columns -- read that array, a typo'd column name is dropped, not an error. Pass GameplayTag and GameplayTagContainer columns in ExportText form, e.g. (TagName="A.B"). For per-column before/after evidence use set_data_table_row_fields; for one cell use set_data_table_cell.
+// MCP:set_data_table_row - Write a DataTable row from a plain JSON object of columns and save the table. By default the row must EXIST and a missing key is an error -- the guard that stops a typo'd row name from quietly creating a second row; create_if_missing=true creates the row (from struct defaults) when absent, an upsert. Values go through reflection, so scalars, enums by name, nested structs and arrays all work. Columns you omit keep their current values; the write fails as a whole if any provided column cannot be imported, rather than committing a half-filled row with silent defaults, and unrecognised names come back in unknown_columns -- read that array, a typo'd column name is dropped, not an error. Pass GameplayTag and GameplayTagContainer columns in ExportText form, e.g. (TagName="A.B"). The row is read back: one that does not hold the values written, or a failed save (saved=false, save_error), makes success false. For per-column before/after evidence use set_data_table_row_fields; for one cell use set_data_table_cell.
 //   @param table_path - Full asset path of the DataTable (e.g. /Game/MyGame/DT_Example)
 //   @param row_name - Name (key) of the row to write
 //   @param row_data - Object of {column_name: value} to apply over the current row (or over struct defaults for a new row)
 //   @param create_if_missing - Optional bool, default false: true creates the row when the key is absent instead of erroring
-//   @returns { table_path: string, row_name: string, row_struct: string, updated_existing: bool, columns_written: int, row_count: int, saved: bool, row_data?: object, unknown_columns?: [string] }
+//   @returns { table_path: string, row_name: string, row_struct: string, updated_existing: bool, columns_written: int, row_count: int, saved: bool, save_error?: string, row_data?: object, unknown_columns?: [string] }
 TSharedPtr<FJsonObject> HandleSetDataTableRow(const TSharedPtr<FJsonObject>& Params)
 {
     bool bCreateIfMissing = false;
@@ -1566,7 +1597,7 @@ TSharedPtr<FJsonObject> HandleSetDataTableRow(const TSharedPtr<FJsonObject>& Par
     return WriteDataTableRow(Params, /*bRequireExisting*/ !bCreateIfMissing);
 }
 
-// MCP:remove_data_table_row - Remove one row from a DataTable by key, saving the asset and VERIFYING the removal by re-reading (it reports existed, removed, still_exists and the new row_count, so the reply is its own oracle rather than a bare success). Check existed to tell "deleted it" from "there was never such a key" (then saved=false, nothing saved). Anything still referencing that row name by handle now resolves to nothing, silently -- audit with find_blueprint_node_references before deleting a live row.
+// MCP:remove_data_table_row - Remove one row from a DataTable by key, saving the asset and VERIFYING the removal by re-reading (it reports existed, removed, still_exists and the new row_count, so the reply is its own oracle rather than a bare success); a row still there after the removal, or a failed save, makes success false. Check existed to tell "deleted it" from "there was never such a key" (then saved=false, nothing saved). Anything still referencing that row name by handle now resolves to nothing, silently -- audit with find_blueprint_node_references before deleting a live row.
 //   @renamed-from delete_data_table_row
 //   @param table_path - Full asset path of the DataTable
 //   @param row_name - Name (key) of the row to remove
@@ -1593,13 +1624,13 @@ TSharedPtr<FJsonObject> HandleDeleteDataTableRow(const TSharedPtr<FJsonObject>& 
 
     // A key that is not there is answered (existed=false) without touching the asset; nothing to save then.
     bool bSaved = false;
+    FString SaveError;
     if (bExisted)
     {
         // FDataTableEditorUtils::RemoveRow opens its own FScopedTransaction, calls Modify(), frees the row
         // memory and broadcasts the editor pre/post change itself.
         FDataTableEditorUtils::RemoveRow(Table, RowKey);
         Table->MarkPackageDirty();
-        FString SaveError;
         bSaved = mcp_common::SaveAssetPackage(Table->GetOutermost(), Table, SaveError);
     }
 
@@ -1615,12 +1646,19 @@ TSharedPtr<FJsonObject> HandleDeleteDataTableRow(const TSharedPtr<FJsonObject>& 
     Reply->SetNumberField(TEXT("row_count"), Table->GetRowMap().Num());
     if (!bExisted)
     {
+        // The key was looked up in the row map above and is not there: nothing to remove.
         Reply->SetBoolField(TEXT("saved"), false);
         Reply->SetStringField(TEXT("note"), TEXT("row_name is not a row of the table; nothing removed, nothing saved"));
         return mcp_common::MakeOkReply(Reply);
     }
+    if (bStillThere)
+    {
+        mcp_common::AddSaveOutcome(Reply, bSaved, SaveError);
+        return mcp_common::MakeOutcomeReply(Reply, false, FString::Printf(
+            TEXT("remove_data_table_row: row '%s' is still in %s after the removal."), *RequestedRow, *RequestedTable));
+    }
 
-    return mcp_common::MakeSavedReply(Reply, bSaved, TEXT("remove_data_table_row"));
+    return mcp_common::MakeSavedReply(Reply, bSaved, TEXT("remove_data_table_row"), SaveError);
 }
 
 // MCP:import_data_table_csv - Bulk-load a DataTable from a CSV string -- the fast path for authoring or restoring many rows at once. DESTRUCTIVE: it REPLACES the table's rows, so any row not in the CSV is gone; export first (export_data_table_as_csv) if you meant to merge. Always read the problems array and problem_count: the native importer reports per-cell failures there while still succeeding overall, and enum values whose display name contains spaces are cut at the first space and silently land on the index-0 enumerator. For a handful of rows prefer set_data_table_rows_from_json, which reports per-row results.
@@ -2231,7 +2269,7 @@ TSharedPtr<FJsonObject> HandleGetDataTableRow(const TSharedPtr<FJsonObject>& Par
 // MCPExt_DeepMergeJsonObjectInto / ColumnExportText / UEAgentDataAssetCommandsImpl).
 // ==========================================================================
 
-// MCP:set_data_table_rows_from_json - Upsert many rows of a DataTable, loaded by asset path, in one call: each row's fields are deep-merged onto its current values (objects merge into struct members, scalars and arrays take their place), a new row name starts from struct defaults, all merged rows go through one native JSON import, and the table is saved once. Unnamed rows are untouched; no undo step. A bad row (a value that is not an object, or one the import drops) fails alone in results while the call succeeds: check summary.failed, unknown_columns, unchanged_despite_request and problems. save=false leaves the table dirty in memory; a failed save is success false, with saved=false and save_error, the rows kept in memory. A missing table or row struct is an error. One row: set_data_table_row_fields; native whole row: set_data_table_row_from_json; read back: get_data_table_rows.
+// MCP:set_data_table_rows_from_json - Upsert many rows of a DataTable, loaded by asset path, in one call: each row's fields are deep-merged onto its current values (objects merge into struct members, scalars and arrays take their place), a new row name starts from struct defaults, all merged rows go through one native JSON import, and the table is saved once. Unnamed rows are untouched; no undo step. A bad row (a value that is not an object, one the import drops, or one the table does not hold when read back) fails alone in results while the call succeeds: check summary.failed, unknown_columns, unchanged_despite_request and problems. save=false leaves the table dirty in memory; a failed save is success false, with saved=false and save_error, the rows kept in memory. A missing table or row struct is an error. One row: set_data_table_row_fields; native whole row: set_data_table_row_from_json; read back: get_data_table_rows.
 //   @param table_path - Full asset path of the DataTable (data_table also accepted)
 //   @param rows [object|string] - Object of { row_name: {column:value} }, or that object as a JSON string; each fields object is overlaid non-destructively (a value that is a JSON object deep-merges into the existing struct member, scalars/arrays replace)
 //   @param save - When true (default) save the package once after all rows are written; when false leave it dirty in memory
@@ -2389,14 +2427,19 @@ TSharedPtr<FJsonObject> HandleSetDataTableRowsFromJson(const TSharedPtr<FJsonObj
         RowStruct->CopyScriptStruct(FinalMemory, ImportedRow);
         DataTable->AddRow(RowFName, FinalMemory, RowStruct);
 
-        // changed_columns / unchanged_despite_request via before-vs-after ExportText readback.
+        // Read back: the table's row must hold the imported row; then changed_columns / unchanged_despite_request
+        // via before-vs-after ExportText.
         const uint8* Written = DataTable->FindRowUnchecked(RowFName);
+        if (!Written || !RowStruct->CompareScriptStruct(Written, ImportedRow, PPF_None))
+        {
+            RecordFailure(Plan.RowName, Written
+                ? TEXT("the table's row does not hold the imported values when read back")
+                : TEXT("the row is not in the table after AddRow"));
+            continue;
+        }
         TArray<FString> ChangedColumns;
         TArray<FString> UnchangedDespiteRequest;
-        if (Written)
-        {
-            Impl::ClassifyColumnChanges(Plan.ColProps, Plan.BeforeExport, Written, ChangedColumns, UnchangedDespiteRequest);
-        }
+        Impl::ClassifyColumnChanges(Plan.ColProps, Plan.BeforeExport, Written, ChangedColumns, UnchangedDespiteRequest);
 
         TSharedPtr<FJsonObject> RowResult = MakeShared<FJsonObject>();
         RowResult->SetBoolField(TEXT("success"), true);
@@ -2441,7 +2484,8 @@ TSharedPtr<FJsonObject> HandleSetDataTableRowsFromJson(const TSharedPtr<FJsonObj
     SummaryObj->SetNumberField(TEXT("failed"), FailedCount);
     ResultObj->SetObjectField(TEXT("summary"), SummaryObj);
 
-    // save=false leaves the table dirty on purpose; a save that was asked for and failed fails the call.
+    // save=false leaves the table dirty on purpose; a save that was asked for and failed fails the call. Each row's
+    // verdict, read back above, is in results and summary.failed: by contract a failed row does not fail the call.
     if (!bSave)
     {
         return mcp_common::MakeOkReply(ResultObj);

@@ -650,6 +650,7 @@ namespace
         {
             Result->SetStringField(TEXT("hint"), Hint);
         }
+        // Reached only when the interpreter's own verdict (bPythonSuccess) is true and the guard refused nothing.
         return mcp_common::MakeOkReply(Result);
     }
 }
@@ -1341,8 +1342,8 @@ TSharedPtr<FJsonObject> HandleRunAutomationTest(const TSharedPtr<FJsonObject>& P
     return mcp_common::MakeErrorReply(TEXT("RunAutomationTestCommon returned no result (internal error)"));
 }
 
-// MCP:run_smoke_tests - Runs every registered automation test with the smoke filter, synchronously in the editor, and returns only the aggregate: ran, all_passed and a note. Under a commandlet the engine skips them, so ran and all_passed come back false. Refused while run_automation_test or run_functional_test_in_pie has a test running. For one test with its log entries use run_automation_test.
-//   @returns { ran, all_passed, note }
+// MCP:run_smoke_tests - Runs every registered automation test with the smoke filter, synchronously in the editor, and returns only the aggregate: ran, all_passed and a note. Under a commandlet or during a slow task the engine skips them, so ran and all_passed come back false and success is false. Which tests ran, and how many, is not exposed (verification not_verifiable); with none registered all_passed is true. Refused while run_automation_test or run_functional_test_in_pie has a test running. For one test with its log entries use run_automation_test.
+//   @returns { ran, all_passed, note, verification?: object, verification_checks?: [object] }
 TSharedPtr<FJsonObject> HandleRunSmokeTests(const TSharedPtr<FJsonObject>& Params)
 {
     if (TSharedPtr<FJsonObject> Busy = RefuseWhileTestRuns(TEXT("run_smoke_tests")))
@@ -1351,16 +1352,18 @@ TSharedPtr<FJsonObject> HandleRunSmokeTests(const TSharedPtr<FJsonObject>& Param
     }
     TSharedPtr<FJsonObject> Result = MakeShared<FJsonObject>();
 
-    // Honest gate: RunSmokeTests() SKIPS execution (and still returns true) when running
-    // as a commandlet. Detect that up front and report a skip instead of a false-green
-    // "all_passed" with nothing actually run.
-    if (IsRunningCommandlet())
+    // Honest gate: RunSmokeTests() SKIPS execution (and still returns true) when running as a commandlet or while a
+    // slow task is in progress. Detect that up front and fail with the skip instead of a false-green "all_passed"
+    // with nothing actually run.
+    if (IsRunningCommandlet() || GIsSlowTask)
     {
         Result->SetBoolField(TEXT("ran"), false);
         Result->SetBoolField(TEXT("all_passed"), false);
-        Result->SetStringField(TEXT("note"),
-            TEXT("smoke tests are skipped by the engine when running as a commandlet (RunSmokeTests early-outs); not run"));
-        return mcp_common::MakeOkReply(Result);
+        Result->SetStringField(TEXT("note"), IsRunningCommandlet()
+            ? TEXT("smoke tests are skipped by the engine when running as a commandlet (RunSmokeTests early-outs); not run")
+            : TEXT("smoke tests are skipped by the engine while a slow task is in progress (RunSmokeTests early-outs); not run"));
+        return mcp_common::MakeOutcomeReply(Result, false,
+            TEXT("run_smoke_tests: the engine would skip the smoke tests in this state (see note); nothing ran."));
     }
 
     FAutomationTestFramework& Framework = FAutomationTestFramework::Get();
@@ -1370,7 +1373,11 @@ TSharedPtr<FJsonObject> HandleRunSmokeTests(const TSharedPtr<FJsonObject>& Param
     Result->SetBoolField(TEXT("all_passed"), bAllPassed);
     Result->SetStringField(TEXT("note"),
         TEXT("aggregate result of all smoke-filter tests; per-test detail is not exposed by RunSmokeTests"));
-    return mcp_common::MakeOkReply(Result);
+    // The run is synchronous and all_passed is the framework's own verdict; which tests ran, and how many, it does not
+    // say (with no smoke test registered it answers true).
+    return mcp_common::MakeVerifiedReply(Result, true, mcp_common::EMcpVerification::NotVerifiable,
+        TEXT("FAutomationTestFramework::RunSmokeTests return value"),
+        TEXT("all_passed is the framework's aggregate verdict; the set and number of smoke tests that ran are not exposed, and an empty set answers all_passed=true."));
 }
 
 // MCP:get_automation_test_results - The state of the test run_automation_test started, without running anything: while a latent test runs, running true with verdict running and elapsed_seconds; once it ended, its verdict, duration_s, errors, warnings and entries, with timed_out or canceled when it was stopped before it finished. Poll it after run_automation_test answers verdict running. Skipped tests leave it unchanged; fails when no test has run this editor session.
@@ -1956,7 +1963,7 @@ TSharedPtr<FJsonObject> HandleGetFunctionalTestStatus(const TSharedPtr<FJsonObje
     return mcp_common::MakeOkReply(FunctionalTestStatus());
 }
 
-// MCP:cancel_automation_test - Stop the test that run_automation_test or run_functional_test_in_pie left running: an automation test is stopped with its entries so far (get_automation_test_results answers verdict canceled), a functional test is finished as Failed and its session ended when the run requested it (get_functional_test_status answers verdict canceled). With nothing running it changes nothing and answers was_running false, so a repeated call is safe.
+// MCP:cancel_automation_test - Stop the test that run_automation_test or run_functional_test_in_pie left running: an automation test is stopped with its entries so far (get_automation_test_results answers verdict canceled), a functional test is finished as Failed and its session ended when the run requested it (get_functional_test_status answers verdict canceled). With nothing running it changes nothing and answers was_running false, so a repeated call is safe; a test the framework runs that neither tool started (Session Frontend) cannot be stopped here and fails the call with its test_name. canceled is read back (the framework no longer runs the test, or the functional test actor stopped running); a test still running makes success false.
 //   @returns { canceled, was_running, test_name, kind: "automation"|"functional"|"" }
 //   @hints idempotent
 TSharedPtr<FJsonObject> HandleCancelAutomationTest(const TSharedPtr<FJsonObject>& Params)
@@ -1964,12 +1971,18 @@ TSharedPtr<FJsonObject> HandleCancelAutomationTest(const TSharedPtr<FJsonObject>
     TSharedPtr<FJsonObject> Data = MakeShared<FJsonObject>();
     if (GRunningAutomationTest.bActive)
     {
-        Data->SetStringField(TEXT("test_name"), GRunningAutomationTest.TestName);
+        const FString TestName = GRunningAutomationTest.TestName;
+        Data->SetStringField(TEXT("test_name"), TestName);
         Data->SetStringField(TEXT("kind"), TEXT("automation"));
         FinishRunningAutomationTest(EAutomationTestEnd::Canceled);
-        Data->SetBoolField(TEXT("canceled"), true);
+        // Read back: the runner let go of the test and the framework no longer runs it.
+        const FAutomationTestBase* Current = FAutomationTestFramework::Get().GetCurrentTest();
+        const bool bStillRunning = GIsAutomationTesting && Current && Current->GetTestName() == TestName;
+        const bool bCanceled = !GRunningAutomationTest.bActive && !bStillRunning;
+        Data->SetBoolField(TEXT("canceled"), bCanceled);
         Data->SetBoolField(TEXT("was_running"), true);
-        return mcp_common::MakeOkReply(Data);
+        return mcp_common::MakeOutcomeReply(Data, bCanceled, bCanceled ? FString() : FString::Printf(
+            TEXT("cancel_automation_test: the automation framework still runs '%s' after the stop."), *TestName));
     }
     if (GFunctionalTestRun.bRunning)
     {
@@ -1982,15 +1995,26 @@ TSharedPtr<FJsonObject> HandleCancelAutomationTest(const TSharedPtr<FJsonObject>
         }
         GFunctionalTestRun.bCanceled = true;
         FinishFunctionalTestRun(TEXT("canceled"), Message);
-        Data->SetBoolField(TEXT("canceled"), true);
+        // Read back: the run is over and the test actor, when it is still there, no longer runs. Ending the session it
+        // requested is asynchronous: pie_stopped in get_functional_test_status says it was asked for.
+        AFunctionalTest* Left = GFunctionalTestRun.SessionActor.Get();
+        const bool bCanceled = !GFunctionalTestRun.bRunning && !(Left && Left->IsRunning());
+        Data->SetBoolField(TEXT("canceled"), bCanceled);
         Data->SetBoolField(TEXT("was_running"), true);
-        return mcp_common::MakeOkReply(Data);
+        return mcp_common::MakeOutcomeReply(Data, bCanceled, bCanceled ? FString() : FString::Printf(
+            TEXT("cancel_automation_test: the functional test '%s' still runs after FinishTest."), *GFunctionalTestRun.TestPath));
     }
+    // Neither of this tool's runners holds a test (both read above). The framework itself is read too: a test another
+    // runner started (the Session Frontend, -ExecCmds) is not one this call can stop, so it is reported, not hidden.
+    const FAutomationTestBase* Foreign = GIsAutomationTesting ? FAutomationTestFramework::Get().GetCurrentTest() : nullptr;
+    const bool bIdle = Foreign == nullptr;
     Data->SetBoolField(TEXT("canceled"), false);
-    Data->SetBoolField(TEXT("was_running"), false);
-    Data->SetStringField(TEXT("test_name"), FString());
-    Data->SetStringField(TEXT("kind"), FString());
-    return mcp_common::MakeOkReply(Data);
+    Data->SetBoolField(TEXT("was_running"), !bIdle);
+    Data->SetStringField(TEXT("test_name"), bIdle ? FString() : Foreign->GetTestName());
+    Data->SetStringField(TEXT("kind"), bIdle ? FString() : FString(TEXT("automation")));
+    return mcp_common::MakeOutcomeReply(Data, bIdle, bIdle ? FString() : FString::Printf(
+        TEXT("cancel_automation_test: the automation framework runs '%s', which run_automation_test did not start; this call cannot stop it."),
+        *Foreign->GetTestName()));
 }
 
 // MCP:get_output_log_lines - Read the single per-editor-session log buffer UEAgent attaches to GLog (general editor output, not PIE-only -- Serialize() captures every category/verbosity that passes through GLog, regardless of PIE state; usable for PIE Functional Test / wait_for_pie_completion orchestration too). NON-DESTRUCTIVE cursor read (since_sequence_id, same idiom as poll_gameplay_messages), structured entries. Supports all three filters (message text, verbosity level, category).

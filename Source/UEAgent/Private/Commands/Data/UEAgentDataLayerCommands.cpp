@@ -462,11 +462,11 @@ TSharedPtr<FJsonObject> HandleSetDataLayerInitialRuntimeState(const TSharedPtr<F
     return mcp_common::MakeSavedReply(ResultObj, bSaved, TEXT("set_data_layer_initial_runtime_state"), SaveError);
 }
 
-// MCP:set_data_layer_runtime_state - Sets the LIVE runtime state ("Unloaded"|"Loaded"|"Activated") of a runtime data layer in a running World Partition game (PIE).  Requires a World Partition map; outside PIE this is an honest gate (applied:false + note pointing to set_data_layer_initial_runtime_state) rather than a failure.
+// MCP:set_data_layer_runtime_state - Sets the LIVE runtime state ("Unloaded"|"Loaded"|"Activated") of a runtime data layer in a running World Partition game (PIE).  Requires a World Partition map. Outside PIE nothing can be applied, so the call fails (applied:false, success false, a note pointing to set_data_layer_initial_runtime_state). In PIE the instance's runtime state is read back: no instance for the asset, a refusal (a client world) or another state makes success false; the cells then stream asynchronously (effective_runtime_state).
 //   @param data_layer_asset_path - Full /Game path to the (runtime) data layer asset.
 //   @param runtime_state - "Unloaded", "Loaded" or "Activated".
 //   @param is_recursive - Also apply to child data layers (optional, default false).
-//   @returns { data_layer_asset_path: string, runtime_state: string, applied: bool, success: bool, note: string }
+//   @returns { data_layer_asset_path: string, runtime_state: string (read back in PIE), requested_runtime_state?: string, effective_runtime_state?: string, applied: bool, success: bool, note: string, world_name?, world_package?, world_type?, net_mode?, pie_instance? }
 
 TSharedPtr<FJsonObject> HandleSetDataLayerRuntimeState(const TSharedPtr<FJsonObject>& Params)
 {
@@ -495,44 +495,71 @@ TSharedPtr<FJsonObject> HandleSetDataLayerRuntimeState(const TSharedPtr<FJsonObj
         return Failure;
     }
 
-    // HONEST gate #1: live runtime state requires a World Partition map (manager).
-    UWorld* World = nullptr;
-    UDataLayerManager* Manager = nullptr;
-    if (TSharedPtr<FJsonObject> Failure = DataAuthoringUtils::OpenEditorDataLayerManager(
-            TEXT("Setting the live runtime state requires a World Partition map (no data layer manager in this world)"), World, Manager))
+    // HONEST gate #1: live runtime state requires a World Partition map (manager). The world is the running PIE game
+    // when there is one, else the editor world, which gate #2 answers.
+    UWorld* World = mcp_common::GetActiveWorld();
+    UDataLayerManager* Manager = World ? UDataLayerManager::GetDataLayerManager(World) : nullptr;
+    if (Manager == nullptr)
     {
-        return Failure;
+        return mcp_common::MakeErrorReply(
+            TEXT("Setting the live runtime state requires a World Partition map (no data layer manager in this world)"));
     }
 
     // HONEST gate #2: the live runtime state only exists in a running game (PIE).
-    // In the editor world (not a game world) there is nothing to stream, so we
-    // return a non-fatal gate (applied:false + success:true + note) instead of
-    // faking a state change. Authoring headless is done via the initial state.
+    // In the editor world (not a game world) there is nothing to stream, so nothing
+    // is applied and the call fails rather than faking a state change. Authoring
+    // headless is done via the initial state.
     if (!World->IsGameWorld())
     {
+        const FString GateNote =
+            TEXT("Live data layer runtime state requires a running World Partition game (PIE). Use set_data_layer_initial_runtime_state to author the initial state headless.");
         TSharedPtr<FJsonObject> GateObj = MakeShared<FJsonObject>();
         GateObj->SetStringField(TEXT("data_layer_asset_path"), AssetPath);
         GateObj->SetStringField(TEXT("runtime_state"), GetDataLayerRuntimeStateName(DesiredState));
         GateObj->SetBoolField(TEXT("applied"), false);
-        GateObj->SetBoolField(TEXT("success"), true);
-        GateObj->SetStringField(TEXT("note"),
-            TEXT("Live data layer runtime state requires a running World Partition game (PIE). Use set_data_layer_initial_runtime_state to author the initial state headless."));
-        return mcp_common::MakeOkReply(GateObj);
+        GateObj->SetBoolField(TEXT("success"), false);
+        GateObj->SetStringField(TEXT("note"), GateNote);
+        mcp_common::AddWorldEvidence(GateObj, World);
+        return mcp_common::MakeOutcomeReply(GateObj, false, TEXT("set_data_layer_runtime_state: nothing applied. ") + GateNote);
     }
 
-    // Running PIE world: apply the live runtime state via the manager (asset overload).
-    const bool bApplied = Manager->SetDataLayerRuntimeState(Asset, DesiredState, bRecursive);
+    // Running PIE world: apply the live runtime state via the manager (asset overload), then read the instance's
+    // runtime state back. The streaming it starts is asynchronous: effective_runtime_state is where it is so far.
+    const bool bAccepted = Manager->SetDataLayerRuntimeState(Asset, DesiredState, bRecursive);
+    const UDataLayerInstance* Instance = Manager->GetDataLayerInstanceFromAsset(Asset);
+    const EDataLayerRuntimeState ReadState = Instance ? Manager->GetDataLayerInstanceRuntimeState(Instance) : EDataLayerRuntimeState::Unloaded;
+    const bool bApplied = bAccepted && Instance != nullptr && ReadState == DesiredState;
 
     TSharedPtr<FJsonObject> ResultObj = MakeShared<FJsonObject>();
     ResultObj->SetStringField(TEXT("data_layer_asset_path"), AssetPath);
-    ResultObj->SetStringField(TEXT("runtime_state"), GetDataLayerRuntimeStateName(DesiredState));
+    ResultObj->SetStringField(TEXT("requested_runtime_state"), GetDataLayerRuntimeStateName(DesiredState));
+    ResultObj->SetStringField(TEXT("runtime_state"), GetDataLayerRuntimeStateName(ReadState));
+    if (Instance != nullptr)
+    {
+        ResultObj->SetStringField(TEXT("effective_runtime_state"),
+            GetDataLayerRuntimeStateName(Manager->GetDataLayerInstanceEffectiveRuntimeState(Instance)));
+    }
     ResultObj->SetBoolField(TEXT("applied"), bApplied);
-    ResultObj->SetBoolField(TEXT("success"), true);
-    ResultObj->SetStringField(TEXT("note"), bApplied
-        ? TEXT("Live runtime state applied in the running game")
-        : TEXT("No data layer instance for this asset in the running game; nothing applied"));
+    ResultObj->SetBoolField(TEXT("success"), bApplied);
+    FString Note;
+    if (Instance == nullptr)
+    {
+        Note = TEXT("No data layer instance for this asset in the running game; nothing applied");
+    }
+    else if (!bApplied)
+    {
+        Note = TEXT("The running game's data layer manager refused the state (a client world has no authority) or holds another one");
+    }
+    else
+    {
+        Note = TEXT("Runtime state read back from the running game; its cells stream in or out asynchronously (effective_runtime_state)");
+    }
+    ResultObj->SetStringField(TEXT("note"), Note);
+    mcp_common::AddWorldEvidence(ResultObj, World);
 
-    return mcp_common::MakeOkReply(ResultObj);
+    return mcp_common::MakeOutcomeReply(ResultObj, bApplied, bApplied ? FString() : FString::Printf(
+        TEXT("set_data_layer_runtime_state: '%s' reads runtime state %s in the running game after asking for %s; %s."),
+        *AssetPath, GetDataLayerRuntimeStateName(ReadState), GetDataLayerRuntimeStateName(DesiredState), *Note));
 }
 
 const McpCommandFamilies::FRegistrar Registration =
