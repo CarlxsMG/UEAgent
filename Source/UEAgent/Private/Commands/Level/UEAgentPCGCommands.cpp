@@ -561,7 +561,7 @@ namespace
 // MCP:create_pcg_graph - Create an empty UPCGGraph asset at package_path/name and save it, or return the UPCGGraph already there unchanged (created=false, already_exists=true, nothing saved), so repeat calls are idempotent. A fresh graph holds only its implicit Input and Output nodes, which node_count leaves out (0). Another asset class at that path, or an invalid path, is an error; a failed save, as during PIE, makes success false with save_error. No undo step is recorded. Requires the PCG plugin. Next: add nodes with add_graph_node (types from list_pcg_node_types), wire them with connect_pins, expose tunables with add_pcg_graph_parameter, read back with get_graph_nodes, and use it in the level through spawn_box_volume or add_pcg_component.
 //   @param name - Name of the PCG Graph asset to create; the object path becomes package_path/name.name.
 //   @param package_path - Destination /Game folder (default /Game/PCG); a trailing slash is ignored.
-//   @returns { graph_name: string, asset_path: string, created: bool, already_exists?: bool, node_count: int, saved?: bool, save_error?: string }
+//   @returns { graph_name: string, asset_path: string, created: bool, already_exists?: bool, node_count: int, saved?: bool, save_error?: string, changed?: bool }
 
 TSharedPtr<FJsonObject> HandleCreatePCGGraph(const TSharedPtr<FJsonObject>& Params)
 {
@@ -585,7 +585,7 @@ TSharedPtr<FJsonObject> HandleCreatePCGGraph(const TSharedPtr<FJsonObject>& Para
         Data->SetBoolField(TEXT("created"), false);
         Data->SetBoolField(TEXT("already_exists"), true);
         Data->SetNumberField(TEXT("node_count"), Existing->GetNodes().Num());
-        return mcp_common::MakeOkReply(Data);
+        return mcp_common::MakeNoChangeReply(Data, TEXT("LoadObject<UPCGGraph> loads the object path"));
     }
 
     FString CreateError;
@@ -601,13 +601,21 @@ TSharedPtr<FJsonObject> HandleCreatePCGGraph(const TSharedPtr<FJsonObject>& Para
     FString SaveError;
     const bool bSaved = mcp_common::SaveAssetPackage(NewGraph->GetPackage(), NewGraph, SaveError);
 
+    // Created is read back: the object path finds the new graph.
+    const bool bCreated = FindObject<UPCGGraph>(nullptr, *ObjectPath) == NewGraph;
+
     TSharedPtr<FJsonObject> Data = MakeShared<FJsonObject>();
     Data->SetStringField(TEXT("graph_name"), NewGraph->GetName());
     Data->SetStringField(TEXT("asset_path"), ObjectPath);
-    Data->SetBoolField(TEXT("created"), true);
+    Data->SetBoolField(TEXT("created"), bCreated);
     // A fresh UPCGGraph already has the implicit Input/Output nodes; GetNodes()
     // returns only the user-added nodes (initially 0).
     Data->SetNumberField(TEXT("node_count"), NewGraph->GetNodes().Num());
+    if (!bCreated)
+    {
+        mcp_common::AddSaveOutcome(Data, bSaved, SaveError);
+        return mcp_common::MakeOutcomeReply(Data, false, mcp_common::MeasuredOutcomeError(TEXT("create_pcg_graph"), TEXT("created")));
+    }
     return mcp_common::MakeSavedReply(Data, bSaved, TEXT("create_pcg_graph"), SaveError);
 }
 
@@ -1677,7 +1685,7 @@ TSharedPtr<FJsonObject> HandleAddPCGSubgraphNode(const TSharedPtr<FJsonObject>& 
 //   @param to_node - Downstream node: a node_name, or the token "Output" for the graph's implicit output node.
 //   @param from_pin - Optional output-pin label on from_node (default the node's "Out" pin, else its first output pin).
 //   @param to_pin - Optional input-pin label on to_node (default the node's "In" pin, else its first input pin).
-//   @returns { graph_name: string, asset_path: string, from_node: string, from_pin: string, to_node: string, to_pin: string, already_connected: bool, connected: bool, edge_count: int, saved: bool, save_error: string }
+//   @returns { graph_name: string, asset_path: string, from_node: string, from_pin: string, to_node: string, to_pin: string, already_connected: bool, connected: bool, edge_count: int, saved: bool, save_error: string, changed?: bool }
 
 TSharedPtr<FJsonObject> HandleConnectPCGNodes(const TSharedPtr<FJsonObject>& Params)
 {
@@ -1712,13 +1720,16 @@ TSharedPtr<FJsonObject> HandleConnectPCGNodes(const TSharedPtr<FJsonObject>& Par
         bSaved = PCG_SaveGraph(Graph, SaveError);
     }
 
+    // Connected is the edge as read now: before the call (already there) or after AddEdge.
+    const bool bConnected = PCGEdgeExists(Graph, From, FromLabel, To, ToLabel);
+
     TSharedPtr<FJsonObject> Data = PCG_NewGraphData(Graph);
     Data->SetStringField(TEXT("from_node"), From->GetName());
     Data->SetStringField(TEXT("from_pin"), FromLabel.ToString());
     Data->SetStringField(TEXT("to_node"), To->GetName());
     Data->SetStringField(TEXT("to_pin"), ToLabel.ToString());
     Data->SetBoolField(TEXT("already_connected"), bAlready);
-    Data->SetBoolField(TEXT("connected"), true);
+    Data->SetBoolField(TEXT("connected"), bConnected);
 #if UE_VERSION_OLDER_THAN(5, 8, 0)
     Data->SetNumberField(TEXT("edge_count"), PCG_GetAllEdges(Graph).Num());
 #else
@@ -1728,7 +1739,7 @@ TSharedPtr<FJsonObject> HandleConnectPCGNodes(const TSharedPtr<FJsonObject>& Par
     {
         // PCGEdgeExists read this edge in the graph before the call: nothing to add or save.
         Data->SetBoolField(TEXT("saved"), false);
-        return mcp_common::MakeOkReply(Data);
+        return mcp_common::MakeNoChangeReply(Data, TEXT("UPCGGraph edges hold from_node.from_pin -> to_node.to_pin"));
     }
     // A failed save leaves the edge in memory only: not a success.
     return mcp_common::MakeSavedReply(Data, bSaved, TEXT("connect_pcg_nodes"), SaveError);
@@ -1747,7 +1758,7 @@ TSharedPtr<FJsonObject> HandleConnectPCGNodes(const TSharedPtr<FJsonObject>& Par
 //   @param to_node - Downstream node name as get_pcg_graph_info lists it (node_name, case-insensitive), or the token "Output" for the graph's output node.
 //   @param from_pin - Optional output-pin label on from_node (default the node's "Out" pin, else its first output pin).
 //   @param to_pin - Optional input-pin label on to_node (default the node's "In" pin, else its first input pin).
-//   @returns { graph_name: string, asset_path: string, from_node: string, from_pin: string, to_node: string, to_pin: string, already_disconnected: bool, removed: bool, disconnected: bool, edge_count: int, saved: bool, save_error: string }
+//   @returns { graph_name: string, asset_path: string, from_node: string, from_pin: string, to_node: string, to_pin: string, already_disconnected: bool, removed: bool, disconnected: bool, edge_count: int, saved: bool, save_error: string, changed?: bool }
 
 TSharedPtr<FJsonObject> HandleDisconnectPCGNodes(const TSharedPtr<FJsonObject>& Params)
 {
@@ -1793,7 +1804,7 @@ TSharedPtr<FJsonObject> HandleDisconnectPCGNodes(const TSharedPtr<FJsonObject>& 
     if (!bExisted)
     {
         // Idempotent no-op: nothing was changed, so there was nothing to save.
-        return mcp_common::MakeOkReply(Data);
+        return mcp_common::MakeNoChangeReply(Data, TEXT("UPCGGraph edges hold no from_node.from_pin -> to_node.to_pin"));
     }
     if (!bDisconnected)
     {
@@ -1819,7 +1830,7 @@ TSharedPtr<FJsonObject> HandleDisconnectPCGNodes(const TSharedPtr<FJsonObject>& 
 //   @retired remove_graph_node - asset_path=<PCG graph>, node_id=<node_name>
 //   @param pcg_graph_path - Asset path of the PCG Graph (e.g. "/Game/PCG/PCG_Example" or fully-qualified "/Game/PCG/PCG_Example.PCG_Example").
 //   @param node_name - The node_name from get_pcg_graph_info of the node to remove. The tokens "Input"/"Output" (and the endpoints' real names) are rejected: the implicit graph endpoints cannot be removed.
-//   @returns { graph_name: string, asset_path: string, node_name: string, removed: bool, already_removed: bool, node_count: int, saved: bool, save_error: string }
+//   @returns { graph_name: string, asset_path: string, node_name: string, removed: bool, already_removed: bool, node_count: int, saved: bool, save_error: string, changed?: bool }
 
 TSharedPtr<FJsonObject> HandleRemovePCGNode(const TSharedPtr<FJsonObject>& Params)
 {
@@ -1848,7 +1859,7 @@ TSharedPtr<FJsonObject> HandleRemovePCGNode(const TSharedPtr<FJsonObject>& Param
         Data->SetBoolField(TEXT("already_removed"), true);
         Data->SetNumberField(TEXT("node_count"), Graph->GetNodes().Num());
         Data->SetBoolField(TEXT("saved"), false);
-        return mcp_common::MakeOkReply(Data);
+        return mcp_common::MakeNoChangeReply(Data, TEXT("UPCGGraph::GetNodes has no node of that name"));
     }
 
     // CRITICAL GUARD: RemoveNode would silently corrupt the graph if handed an
