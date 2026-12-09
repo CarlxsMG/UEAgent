@@ -1035,14 +1035,18 @@ TSharedPtr<FJsonObject> HandleDeleteChooserTable(const TSharedPtr<FJsonObject>& 
 	FString TablePath;
 	if (TSharedPtr<FJsonObject> Missing = mcp_common::ReadRequiredString(Params, TEXT("table_path"), TablePath)) { return Missing; }
 
-	if (!UEditorAssetLibrary::DoesAssetExist(TablePath))
+	// Probed without side effects and without DoesAssetExist, which answers false for every path during PIE: an
+	// in-memory object, or a package on disk.
+	const bool bPresent = StaticFindObject(UObject::StaticClass(), nullptr, *TablePath) != nullptr
+		|| FPackageName::DoesPackageExist(FPackageName::ObjectPathToPackageName(TablePath));
+	if (!bPresent)
 	{
 		TSharedPtr<FJsonObject> Resp = MakeShared<FJsonObject>();
 		Resp->SetStringField(TEXT("table_path"), TablePath);
 		Resp->SetBoolField(TEXT("deleted"), false);
 		Resp->SetBoolField(TEXT("already_existed"), false);
 		Resp->SetStringField(TEXT("note"), TEXT("table_path does not exist; nothing to remove"));
-		return mcp_common::MakeNoChangeReply(Resp, TEXT("UEditorAssetLibrary::DoesAssetExist found no asset at table_path"));
+		return mcp_common::MakeNoChangeReply(Resp, TEXT("StaticFindObject found no object and FPackageName::DoesPackageExist found no package at table_path"));
 	}
 
 	UObject* Asset = LoadObject<UObject>(nullptr, *TablePath);

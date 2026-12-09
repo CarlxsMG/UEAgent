@@ -246,8 +246,8 @@ TSharedPtr<FJsonObject> HandleCreateSoundCue(const TSharedPtr<FJsonObject>& Para
 
     FString SaveError;
     const bool bSaved = mcp_common::SaveAssetPackage(NewCue->GetPackage(), NewCue, SaveError);
-    // Read back: the asset registry knows the new cue at its path.
-    const bool bCreated = UEditorAssetLibrary::DoesAssetExist(FullPath);
+    // Read back: the asset registry knows the new cue at its path (read directly: DoesAssetExist answers false during PIE).
+    const bool bCreated = mcp_common::FindAssetDataByPath(NewCue->GetPathName()).IsValid();
 
     TSharedPtr<FJsonObject> Obj = MakeShared<FJsonObject>();
     Obj->SetStringField(TEXT("name"), Name);

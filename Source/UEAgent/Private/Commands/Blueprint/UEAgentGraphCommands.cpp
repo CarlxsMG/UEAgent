@@ -2325,7 +2325,7 @@ TSharedPtr<FJsonObject> HandleSetBpVariableDefault(const TSharedPtr<FJsonObject>
         FDefaultConstructedPropertyElement Wanted(Property);
         uint8* const WantedPtr = static_cast<uint8*>(Wanted.GetObjAddress());
         bStored = FBlueprintEditorUtils::PropertyValueFromString_Direct(Property, Value, WantedPtr, CDO)
-            && Property->Identical(WantedPtr, ValuePtr, PPF_None);
+            && Property->Identical(WantedPtr, ValuePtr, PPF_DeepComparison); // an instanced subobject compares by content
     }
 
     FBlueprintEditorUtils::MarkBlueprintAsStructurallyModified(Blueprint);

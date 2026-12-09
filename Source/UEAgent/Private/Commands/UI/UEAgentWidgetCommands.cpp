@@ -1976,8 +1976,8 @@ TSharedPtr<FJsonObject> HandleCreateWidgetBlueprint(const TSharedPtr<FJsonObject
 
     const UWidget* RootWidget = WidgetBP->WidgetTree->RootWidget;
     // Measured on the new asset: the asset registry knows it at the path, the factory gave it the requested parent,
-    // and its tree has a root widget.
-    const bool bCreated = UEditorAssetLibrary::DoesAssetExist(FullPath);
+    // and its tree has a root widget. The registry is read directly: DoesAssetExist answers false during PIE.
+    const bool bCreated = mcp_common::FindAssetDataByPath(WidgetBP->GetPathName()).IsValid();
     const UClass* ReadParent = WidgetBP->ParentClass.Get();
     const bool bShaped = bCreated && ReadParent == ParentClass && RootWidget != nullptr;
 
