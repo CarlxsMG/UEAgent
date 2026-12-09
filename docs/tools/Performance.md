@@ -10,13 +10,13 @@ Back to the [index](README.md).
 
 *Additive.*
 
-Emit a TRACE_BOOKMARK into the active .utrace at the current frame. The bookmark channel must be enabled in the trace (default start_trace channels include it). The text is dynamic via printf-style formatting, but the Format token itself is a TEXT() literal as required by the macro's static_assert.
+Emit a TRACE_BOOKMARK into the active .utrace at the current frame. The bookmark channel must be enabled in the trace (default start_trace channels include it). The text is dynamic via printf-style formatting, but the Format token itself is a TEXT() literal as required by the macro's static_assert. With no trace connected it is an error; bookmarked true means the event was emitted while a trace was connected. Whether it reaches the file (the bookmark channel on) is not verifiable here: open the .utrace in Insights.
 
 | Parameter | Type | Required | Description |
 |---|---|---|---|
 | `text` | string | yes | The bookmark text. Becomes the bookmark label in UnrealInsights. |
 
-**Returns:** `{ bookmarked: bool, text: string, frame: int, note: string }`
+**Returns:** `{ bookmarked: bool, text: string, frame: int, note: string, verification: object }`
 
 ## `assign_runtime_virtual_texture_to_landscape`
 
@@ -37,7 +37,7 @@ Add a URuntimeVirtualTexture to the landscape's RuntimeVirtualTextures array (sl
 
 *Additive.*
 
-Create a URuntimeVirtualTexture asset at directory_path/asset_name with the given material type, tile count and tile size (both exponents, clamped silently), and save it; the save result is not checked. Returns asset_path, tile_count, tile_size and size in texels. Then use create_runtime_virtual_texture_volume and assign_runtime_virtual_texture_to_landscape.
+Create a URuntimeVirtualTexture asset at directory_path/asset_name with the given material type, tile count and tile size (both exponents, clamped silently), and save it. The settings are read back off the asset: applied is false, and the call fails, when one differs from the (clamped) request; a failed save also fails it, with saved=false and save_error. Returns asset_path, tile_count, tile_size and size in texels. Then use create_runtime_virtual_texture_volume and assign_runtime_virtual_texture_to_landscape.
 
 | Parameter | Type | Required | Description |
 |---|---|---|---|
@@ -48,13 +48,13 @@ Create a URuntimeVirtualTexture asset at directory_path/asset_name with the give
 | `tile_size` | integer | no | Exponent of the tile size: 2^(n+6) texels, clamped to 0..4 (default 2 = 256 texels). |
 | `continuous_update` | boolean | no | When true, already mapped pages are re-rendered round-robin (bContinuousUpdate); default false. |
 
-**Returns:** `{ asset_path, material_type, tile_count, tile_size, size }`
+**Returns:** `{ asset_path, material_type, tile_count, tile_size, size, applied, saved, save_error? }`
 
 ## `create_runtime_virtual_texture_volume`
 
 *Additive, idempotent.*
 
-Spawn an ARuntimeVirtualTextureVolume (the RVT producer that registers the runtime virtual texture into the scene and defines its world-space region) bound to an RVT asset. Without a volume, assign_runtime_virtual_texture_to_landscape only wires the landscape as a writer -- nothing produces the RVT. Optionally fits the volume bounds to an actor (usually the landscape) in the same call. Headless-safe: spawns with a null VirtualTexture (no render-state) then binds a valid RVT. Idempotent: returns the existing volume if one already targets this RVT.
+Spawn an ARuntimeVirtualTextureVolume (the RVT producer that registers the runtime virtual texture into the scene and defines its world-space region) bound to an RVT asset. Without a volume, assign_runtime_virtual_texture_to_landscape only wires the landscape as a writer -- nothing produces the RVT. Optionally fits the volume bounds to an actor (usually the landscape) in the same call. Headless-safe: spawns with a null VirtualTexture (no render-state) then binds a valid RVT. Idempotent: returns the existing volume if one already targets this RVT. The new volume is read back (alive in the editor world, RVT bound, label, align actor); a mismatch fails the call. The fitted transform is reported, not checked.
 
 | Parameter | Type | Required | Description |
 |---|---|---|---|
@@ -63,19 +63,19 @@ Spawn an ARuntimeVirtualTextureVolume (the RVT producer that registers the runti
 | `volume_name` | string | no | Optional. Actor label for the spawned volume. |
 | `location` | array | no | Optional [x,y,z] spawn location (default [0,0,0]; overridden by the bounds-align when bounds_align_actor is given). |
 
-**Returns:** `{ volume_name, rvt_asset_path, bounds_aligned, bounds_align_actor?, already_existed }`
+**Returns:** `{ volume_name, rvt_asset_path, bounds_aligned, bounds_align_actor?, already_existed, rvt_bound?, volume_location?, volume_scale?, verification? }`
 
 ## `end_timing_region`
 
 *Destructive.*
 
-Close an open named region and return its duration in ms. Removes the region from the active set; subsequent end_timing_region with the same name returns an error.
+Close an open named region and return its duration in ms. Removes the region from the active set; subsequent end_timing_region with the same name returns an error. ended is whether the region was open and is now removed; a name that is not open fails the call with ended false.
 
 | Parameter | Type | Required | Description |
 |---|---|---|---|
 | `name` | string | yes | Region identifier. Must match an open region. |
 
-**Returns:** `{ ended: bool, name: string, duration_ms: float, duration_s: float }`
+**Returns:** `{ ended: bool, name: string, duration_ms?: float, duration_s?: float } -- the durations only when ended`
 
 ## `get_fps_info`
 
@@ -156,7 +156,7 @@ Enumerate .utrace files in &lt;ProjectDir>/Saved/Profiling/, returning their pat
 
 *Destructive, idempotent.*
 
-Fit an existing ARuntimeVirtualTextureVolume's bounds to an actor -- the engine "Set Bounds" button (RuntimeVirtualTexture::SetBounds). Sets the volume's BoundsAlignActor and recomputes its transform to cover that actor (a landscape uses its complete bounds) plus any primitives writing to the volume's RVT. The volume must already have its RVT bound (create_runtime_virtual_texture_volume). Optional landscape texel-snap + bounds expansion.
+Fit an existing ARuntimeVirtualTextureVolume's bounds to an actor -- the engine "Set Bounds" button (RuntimeVirtualTexture::SetBounds). Sets the volume's BoundsAlignActor and recomputes its transform to cover that actor (a landscape uses its complete bounds) plus any primitives writing to the volume's RVT. The volume must already have its RVT bound (create_runtime_virtual_texture_volume). Optional landscape texel-snap + bounds expansion. The align actor, snap and expand values are read back off the component and applied is false, failing the call, when one differs; the transform SetBounds computes is reported (volume_location/volume_scale), not checked.
 
 | Parameter | Type | Required | Description |
 |---|---|---|---|
@@ -165,7 +165,7 @@ Fit an existing ARuntimeVirtualTextureVolume's bounds to an actor -- the engine 
 | `snap_to_landscape` | boolean | no | Optional bool. Snap virtual-texture texels to landscape vertices (only meaningful when the align actor is a landscape). |
 | `expand_bounds` | number | no | Optional float >= 0. Amount to expand the computed bounds. |
 
-**Returns:** `{ volume_name, bounds_align_actor, snap_to_landscape, expand_bounds, applied }`
+**Returns:** `{ volume_name, bounds_align_actor, snap_to_landscape, expand_bounds, applied, volume_location, volume_scale, verification }`
 
 ## `start_timing_region`
 
@@ -183,34 +183,34 @@ Starts a named wall-clock timer in this editor session, to measure how long a st
 
 *Additive, idempotent.*
 
-Starts recording an Unreal Insights trace of this editor process to a new .utrace file, for profiling CPU, GPU and frame timing with the chosen channels. Idempotent: while any trace is active, including one started with -trace on the command line, it starts nothing and returns already_tracing true with the current destination; call stop_trace first for a new recording. The engine will not write over an existing file: an output_path that already exists makes the call fail with nothing started. Only the trace file is written; assets and levels are untouched. Flow: start_trace, reproduce the problem, mark moments with add_trace_bookmark, stop_trace to flush, list_traces to find the file; get_trace_status tells whether a trace is running. Of the marking tools only add_trace_bookmark writes into the trace: start_timing_region timers are kept in memory and never written to it. For a quick reading without a file use get_frame_timing or get_fps_info.
+Starts recording an Unreal Insights trace of this editor process to a new .utrace file, for profiling CPU, GPU and frame timing with the chosen channels. Idempotent: while any trace is active, including one started with -trace on the command line, it starts nothing and returns already_tracing true with the current destination; call stop_trace first for a new recording. The engine will not write over an existing file: an output_path that already exists makes the call fail with nothing started. tracing is read back from the trace system right after Start, and a trace that is not connected then fails the call; destination is the one the trace system reports. Only the trace file is written; assets and levels are untouched. Flow: start_trace, reproduce the problem, mark moments with add_trace_bookmark, stop_trace to flush, list_traces to find the file; get_trace_status tells whether a trace is running. Of the marking tools only add_trace_bookmark writes into the trace: start_timing_region timers are kept in memory and never written to it. For a quick reading without a file use get_frame_timing or get_fps_info.
 
 | Parameter | Type | Required | Description |
 |---|---|---|---|
 | `channels` | string | no | Comma-separated Insights channels to enable (default "cpu,frame,bookmark"; others: gpu, region, memtag, counters, log, screenshot), e.g. "cpu,gpu,frame,bookmark". |
 | `output_path` | string | no | Path of the .utrace file to create, absolute (e.g. "D:/Traces/run1.utrace") or relative to &lt;ProjectDir>/Saved/Profiling; another extension is changed to .utrace and the folder is created. Default &lt;ProjectDir>/Saved/Profiling/MCP_&lt;YYYYMMDD_HHMMSS>.utrace. |
 
-**Returns:** `{ tracing: bool, already_tracing: bool, destination: string, channels?: string, started_at_s?: number, connection_type?: string, elapsed_s?: number, note: string } -- channels and started_at_s for a new trace; connection_type (file, server, custom_relay...) and elapsed_s when a trace was already active`
+**Returns:** `{ tracing: bool, already_tracing: bool, destination: string, requested_output_path?: string, channels?: string, started_at_s?: number, connection_type?: string, elapsed_s?: number, note: string } -- requested_output_path, channels and started_at_s for a new trace; connection_type (file, server, custom_relay...) and elapsed_s when a trace was already active`
 
 ## `stop_trace`
 
 *Destructive, idempotent.*
 
-Stop the active Unreal Insights trace and return its destination, duration and file size. Idempotent — calling stop_trace when no trace is active returns was_tracing:false with a note instead of failing.
+Stop the active Unreal Insights trace and return its destination, duration and file size. Idempotent — calling stop_trace when no trace is active returns was_tracing:false with a note instead of failing. connected_after is the trace system read right after Stop: the writer closes the file asynchronously, so it may still be true after an accepted stop (not verifiable here; get_trace_status confirms). A Stop() the engine refuses while a trace is still connected is an error; refused with the trace already gone, it succeeds with stopped false.
 
 No parameters.
 
-**Returns:** `{ stopped: bool, was_tracing: bool, destination?: string, duration_s?: float, size_bytes?: int, note: string } -- with no trace running only stopped:false, was_tracing:false and note; when the engine's Stop() refuses because the trace is already stopping, stopped is false and size_bytes is absent; after a stop, note says to open the .utrace in Unreal Insights. duration_s is 0 for a trace start_trace did not start.`
+**Returns:** `{ stopped: bool, was_tracing: bool, connected_after?: bool, destination?: string, duration_s?: float, size_bytes?: int, note: string } -- with no trace running only stopped:false, was_tracing:false and note; when the engine's Stop() refuses, stopped is false and size_bytes is absent; after a stop, note says to open the .utrace in Unreal Insights, and size_bytes may be read before the final flush. duration_s is 0 for a trace start_trace did not start.`
 
 ## `unassign_runtime_virtual_texture_from_landscape`
 
 *Destructive.*
 
-Inverse of assign_runtime_virtual_texture_to_landscape: clears ONE slot of a landscape's RuntimeVirtualTextures array, breaking the binding without leaving a dangling entry behind. It unbinds only -- the RVT asset itself survives (delete_asset with expected_class "RuntimeVirtualTexture" destroys that). Reports the asset path that was in the slot, so the operation is reversible.
+Inverse of assign_runtime_virtual_texture_to_landscape: clears ONE slot of a landscape's RuntimeVirtualTextures array, and the same slot of each of its streaming proxies (assign writes them, and in World Partition they are what render), breaking the binding without leaving a dangling entry behind. The landscape and every proxy are read back: cleared is false, and the call fails, when any still holds an RVT in the slot. It unbinds only -- the RVT asset itself survives (delete_asset with expected_class "RuntimeVirtualTexture" destroys that). Reports the asset path that was in the slot, so the operation is reversible.
 
 | Parameter | Type | Required | Description |
 |---|---|---|---|
 | `landscape_name` | string | no | Actor name (or label) of the ALandscape actor (omit for first landscape in world) |
 | `slot_index` | integer | no | 0-based index to clear (default 0) |
 
-**Returns:** `{ cleared, slot_index, previous_rvt_asset_path?, landscape }`
+**Returns:** `{ cleared, slot_index, previous_rvt_asset_path?, landscape, proxies_cleared, proxies_still_bound }`

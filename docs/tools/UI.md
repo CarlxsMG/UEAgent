@@ -10,7 +10,7 @@ Back to the [index](README.md).
 
 *Additive, idempotent.*
 
-Construct a list-type view -- a UListView, a UTileView (view_type=Tile) or a UTreeView (view_type=Tree) -- named list_view_name in the tree of a Widget Blueprint loaded by asset path, with EntryWidgetClass from entry_widget_class when given, under the panel parent_widget_name or else the root canvas or panel, then compile and save the Blueprint in one undo step. In an empty tree it becomes the root; a parent or root that is not a panel, or a full single-child panel, is an error. Idempotent by name: a view of the requested class already called list_view_name is left untouched (already_existed=true, widget_added=false, saved=false, a note, its own entry_widget_class), nothing compiled or saved; that name held by anything else is an error, and so is a missing Blueprint, an unknown view_type or a non-UUserWidget entry class. A failed save makes success false with saved=false and save_error, the edit kept in memory. Refused during PIE unless force=true. Authoring only: a tree view's items and their children are supplied at runtime; fill a list or tile view in PIE with set_pie_list_view_items. Inverse: remove_widget_from_blueprint.
+Construct a list-type view -- a UListView, a UTileView (view_type=Tile) or a UTreeView (view_type=Tree) -- named list_view_name in the tree of a Widget Blueprint loaded by asset path, with EntryWidgetClass from entry_widget_class when given, under the panel parent_widget_name or else the root canvas or panel, then compile and save the Blueprint in one undo step. In an empty tree it becomes the root; a parent or root that is not a panel, or a full single-child panel, is an error. widget_added is read back from the tree (under the requested parent, with the entry class), and a mismatch makes success false. Idempotent by name: a view of the requested class already called list_view_name is left untouched (already_existed=true, widget_added=false, saved=false, a note, its own entry_widget_class), nothing compiled or saved; that name held by anything else is an error, and so is a missing Blueprint, an unknown view_type or a non-UUserWidget entry class. A failed save makes success false with saved=false and save_error, the edit kept in memory. Refused during PIE unless force=true. Authoring only: a tree view's items and their children are supplied at runtime; fill a list or tile view in PIE with set_pie_list_view_items. Inverse: remove_widget_from_blueprint.
 
 | Parameter | Type | Required | Description |
 |---|---|---|---|
@@ -27,7 +27,7 @@ Construct a list-type view -- a UListView, a UTileView (view_type=Tile) or a UTr
 
 *Additive, idempotent.*
 
-Add a view-model context named context_name, of class view_model_class, to the MVVM view of a Widget Blueprint loaded by asset path, then compile and save the Blueprint, in one undo step. creation_type says how the widget gets its instance at runtime: CreateInstance by default, PropertyPath from source_property_path, GlobalViewModelCollection by global_identifier, or Manual (supplied at runtime, e.g. by set_viewmodel_field). Idempotent by context_name: a context of that name and class is kept as it is, answered with its own creation_type, already_existed=true, saved=false and a note, nothing changed, compiled or saved; one of another class is an error. A Blueprint without MVVM support fails with a note; a bad class or creation_type is an error; a failed save makes success false with saved=false and save_error, the edit kept in memory. Refused during PIE unless force=true. Undo it with remove_viewmodel; bind fields with bind_widget_to_viewmodel.
+Add a view-model context named context_name, of class view_model_class, to the MVVM view of a Widget Blueprint loaded by asset path, then compile and save the Blueprint, in one undo step. creation_type says how the widget gets its instance at runtime: CreateInstance by default, PropertyPath from source_property_path, GlobalViewModelCollection by global_identifier, or Manual (supplied at runtime, e.g. by set_viewmodel_field). Idempotent by context_name: a context of that name and class is kept as it is, answered with its own creation_type, already_existed=true, saved=false and a note, nothing changed, compiled or saved; one of another class is an error. A new context is found again by name after the add, and one missing or of another class or creation type makes success false. A Blueprint without MVVM support fails with a note; a bad class or creation_type is an error; a failed save makes success false with saved=false and save_error, the edit kept in memory. Refused during PIE unless force=true. Undo it with remove_viewmodel; bind fields with bind_widget_to_viewmodel.
 
 | Parameter | Type | Required | Description |
 |---|---|---|---|
@@ -44,7 +44,7 @@ Add a view-model context named context_name, of class view_model_class, to the M
 
 *Additive, idempotent.*
 
-Add a UWidgetAnimation called animation_name to a Widget Blueprint loaded by asset path, as the editor's New Animation button does: an inner UMovieScene at 20 fps with a 0 to 5 s playback range, the display label set to animation_name and the animation registered as a Blueprint variable, then compile and save the Blueprint. object_name can differ from animation_name when a stale object already holds that name. Idempotent: an animation whose object name or display label equals animation_name (ignoring case) is returned with added=false, already_existed=true and saved=false, nothing compiled or saved. A missing Blueprint is an error; a failed save makes success false with save_error, the animation kept in memory. Refused during PIE unless force=true. Animate it with add_widget_animation_track and add_widget_animation_keyframe; list: get_widget_animations; inverse: remove_widget_animation.
+Add a UWidgetAnimation called animation_name to a Widget Blueprint loaded by asset path, as the editor's New Animation button does: an inner UMovieScene at 20 fps with a 0 to 5 s playback range, the display label set to animation_name and the animation registered as a Blueprint variable, then compile and save the Blueprint. object_name can differ from animation_name when a stale object already holds that name. Idempotent: an animation whose object name or display label equals animation_name (ignoring case) is returned with added=false, already_existed=true and saved=false, nothing compiled or saved. added is read back: the animation must be found by name with its MovieScene, else success is false. A missing Blueprint is an error; a failed save makes success false with save_error, the animation kept in memory. Refused during PIE unless force=true. Animate it with add_widget_animation_track and add_widget_animation_keyframe; list: get_widget_animations; inverse: remove_widget_animation.
 
 | Parameter | Type | Required | Description |
 |---|---|---|---|
@@ -91,7 +91,7 @@ Add (or reuse) a MovieScene property track for a widget's property inside a UWid
 
 *Destructive.*
 
-Bind a widget PROPERTY to a function of the Widget Blueprint -- the Designer's "Bind" dropdown, headless. The property then recomputes every frame from that function instead of holding a fixed value (a health bar's Percent, a label's Text, a panel's Visibility). TWO RULES, both enforced by the ENGINE'S OWN validator (FDelegateEditorBinding::IsBindingValid, the same code the UMG compiler runs -- this tool does not second-guess it): the property is bindable only if its widget declares a companion delegate named "&lt;Property>Delegate" (Text -> TextDelegate), and the function must have a COMPATIBLE SIGNATURE (same return type, NO parameters) and be PURE (BlueprintPure or const), because it is called while painting. A refusal names which of the two failed and, when the property is not bindable at all, lists the ones that are. Create the function first with add_blueprint_function + set its return type; one property can hold only ONE binding, so re-binding the same property REPLACES it (reported in replaced_existing).
+Bind a widget PROPERTY to a function of the Widget Blueprint -- the Designer's "Bind" dropdown, headless. The property then recomputes every frame from that function instead of holding a fixed value (a health bar's Percent, a label's Text, a panel's Visibility). TWO RULES, both enforced by the ENGINE'S OWN validator (FDelegateEditorBinding::IsBindingValid, the same code the UMG compiler runs -- this tool does not second-guess it): the property is bindable only if its widget declares a companion delegate named "&lt;Property>Delegate" (Text -> TextDelegate), and the function must have a COMPATIBLE SIGNATURE (same return type, NO parameters) and be PURE (BlueprintPure or const), because it is called while painting. A refusal names which of the two failed and, when the property is not bindable at all, lists the ones that are. Create the function first with add_blueprint_function + set its return type; one property can hold only ONE binding, so re-binding the same property REPLACES it (reported in replaced_existing). bound and valid are read back after the compile (with save=false nothing is compiled and valid is checked against the skeleton class): success needs both (and the save when save=true); an invalid binding stays authored, with validation_messages saying why.
 
 | Parameter | Type | Required | Description |
 |---|---|---|---|
@@ -107,7 +107,7 @@ Bind a widget PROPERTY to a function of the Widget Blueprint -- the Designer's "
 
 *Additive, idempotent.*
 
-Add a widget to the tree of a Widget Blueprint asset as the last child of the panel parent_name (default the root, which must then be a panel), register it as a variable, then compile and save the blueprint; no undo step. widget_type takes the curated palette of list_widget_types (TextBlock, Button, ProgressBar, Slider, ScrollBox...), any native widget class path, or a Widget Blueprint to nest, which must not contain this one. Idempotent by name: a widget already called widget_name with the same class is returned as is (already_existed true), and the blueprint is compiled and saved only when it has unsaved changes (otherwise saved=false, nothing saved); another class under that name, an unknown widget_type or a bad parent is an error. Refused while PIE runs unless force=true; a failed save is an error. Inspect: get_widget_blueprint_tree; inverse: remove_widget_from_blueprint (remove_widget is the runtime tool).
+Add a widget to the tree of a Widget Blueprint asset as the last child of the panel parent_name (default the root, which must then be a panel), register it as a variable, then compile and save the blueprint; no undo step. widget_type takes the curated palette of list_widget_types (TextBlock, Button, ProgressBar, Slider, ScrollBox...), any native widget class path, or a Widget Blueprint to nest, which must not contain this one. Idempotent by name: a widget already called widget_name with the same class is returned as is (already_existed true), and the blueprint is compiled and saved only when it has unsaved changes (otherwise saved=false, nothing saved); another class under that name, an unknown widget_type or a bad parent is an error. A new widget is read back from the tree: not found under parent_name makes success false (added false). Refused while PIE runs unless force=true; a failed save is an error. Inspect: get_widget_blueprint_tree; inverse: remove_widget_from_blueprint (remove_widget is the runtime tool).
 
 | Parameter | Type | Required | Description |
 |---|---|---|---|
@@ -122,7 +122,7 @@ Add a widget to the tree of a Widget Blueprint asset as the last child of the pa
 
 *Destructive.*
 
-Apply ONE block of style properties to EVERY widget of a Widget Blueprint that matches a filter, in a single pass with ONE compile + ONE save -- the multi-widget companion to set_widget_property's multi-path form. Selection is target_widgets (explicit names, wins over everything) OR target_class (matched with IsA, so subclasses count) AND/OR name_pattern (wildcard). At least one selector is required: to hit every widget in the tree say so explicitly with name_pattern="*". Every value goes through the same honest applier, so the per-widget report distinguishes what landed from what was ignored; dry_run=true resolves the match and reports it WITHOUT writing, which is the cheap way to check a filter before it touches 40 widgets.
+Apply ONE block of style properties to EVERY widget of a Widget Blueprint that matches a filter, in a single pass with ONE compile + ONE save -- the multi-widget companion to set_widget_property's multi-path form. Selection is target_widgets (explicit names, wins over everything) OR target_class (matched with IsA, so subclasses count) AND/OR name_pattern (wildcard). At least one selector is required: to hit every widget in the tree say so explicitly with name_pattern="*". Every value goes through the same honest applier, so the per-widget report distinguishes what landed from what was ignored; dry_run=true resolves the match and reports it WITHOUT writing, which is the cheap way to check a filter before it touches 40 widgets. success is all_applied: false when any matched widget has a failure or a target_widgets name is not in the tree (and, when something was written with save=true, when the save fails); a filter that matches nothing is a success with matched_count 0.
 
 | Parameter | Type | Required | Description |
 |---|---|---|---|
@@ -137,7 +137,7 @@ Apply ONE block of style properties to EVERY widget of a Widget Blueprint that m
 | `dry_run` | boolean | no | Resolve the match and report it without writing anything (default false). |
 | `save` | boolean | no | Compile + save the Widget Blueprint when done (default true; a dry run never saves). |
 
-**Returns:** `{ widget_bp_path: string, selector_used: string, matched: [string], matched_count: int, dry_run: bool, results: [{widget_name, widget_class, applied, ignored, errors, failed_paths, applied_count, all_applied}], widgets_fully_applied: int, widgets_with_failures: int, saved: bool, save_error: string }`
+**Returns:** `{ widget_bp_path: string, selector_used: string, matched: [string], matched_count: int, dry_run: bool, results: [{widget_name, widget_class, applied, ignored, errors, failed_paths, applied_count, all_applied}], widgets_fully_applied: int, widgets_with_failures: int, unknown_widget_names?: [string], all_applied: bool, saved: bool, save_error: string }`
 
 ## `bind_widget_to_viewmodel`
 
@@ -158,7 +158,7 @@ Add a binding to the MVVM view of a Widget Blueprint loaded by asset path, from 
 
 *Destructive.*
 
-Fire a LIVE UMG widget's event in the running PIE session (game thread): resolve a UWidget by name among the active viewport UserWidgets (reusing the list_pie_widgets walk) and BROADCAST its named BlueprintAssignable multicast delegate (default OnClicked). Unlike list_pie_widgets (read-only) this MUTATES runtime state -- it runs the exact bound handlers a real click would, including the client->server RPC path, so equip/inventory/craft UI flows can be driven headless instead of by a human (driving them via call_function bypasses that RPC path and yields false negatives). Errors clearly if no Play-In-Editor session is running or the widget/event is not found.
+Fire a LIVE UMG widget's event in the running PIE session (game thread): resolve a UWidget by name among the active viewport UserWidgets (reusing the list_pie_widgets walk) and BROADCAST its named BlueprintAssignable multicast delegate (default OnClicked). Unlike list_pie_widgets (read-only) this MUTATES runtime state -- it runs the exact bound handlers a real click would, including the client->server RPC path, so equip/inventory/craft UI flows can be driven headless instead of by a human (driving them via call_function bypasses that RPC path and yields false negatives). Errors clearly if no Play-In-Editor session is running or the widget/event is not found. Measured: the delegate was broadcast (fired) and whether a handler is bound; what the handlers do is not read back (verification not_verifiable).
 
 | Parameter | Type | Required | Description |
 |---|---|---|---|
@@ -168,13 +168,13 @@ Fire a LIVE UMG widget's event in the running PIE session (game thread): resolve
 | `player_index` | integer | no | Optional (default 0): when set, only consider viewport UserWidgets owned by the local player with this index (single-player PIE resolves globally). |
 | `world` | string | no | Optional world selector: absent/'pie' (default: PlayWorld, else the first PIE context) \| 'server' (the PIE world with authority) \| 'client' \| 'pie:N' \| 'game' (alias of 'pie'). In a 2-player PIE session EVERY client has its OWN widgets, so the default may well read the other player's HUD. |
 
-**Returns:** `{ success: bool, widget_name, resolved_widget, resolved_class, event, is_bound: bool, fired: bool, player_index, child_name?, world: string, world_name: string|null, world_package: string|null, world_type: string|null, net_mode: string|null, pie_instance: number } -- is_bound is false when the delegate exists but has no bound handlers (broadcast is still a safe no-op).`
+**Returns:** `{ success: bool, widget_name, resolved_widget, resolved_class, event, is_bound: bool, fired: bool, player_index, child_name?, world: string, world_name: string|null, world_package: string|null, world_type: string|null, net_mode: string|null, pie_instance: number } -- is_bound is false when the delegate exists but has no bound handlers (broadcast is still a safe no-op); fired false (nothing to broadcast) makes success false. Also verification, verification_checks.`
 
 ## `create_common_ui_stack`
 
 *Additive, idempotent.*
 
-Make a UCommonActivatableWidgetStack the root of the empty tree of a Widget Blueprint loaded by asset path, then compile and save the Blueprint in one undo step. root_class picks the UCommonActivatableWidgetStack subclass to construct; one that does not resolve, or is not such a subclass, falls back to the base class with root_class_resolved=false and root_class_note. The stack is named CommonActivatableWidgetStack, made unique when an object of the tree holds that name. Idempotent: a root that is already a stack is kept as it is (already_existed=true, root_changed=false, saved=false, a note), nothing compiled or saved. Any other root, or a missing Blueprint, is an error and nothing changes. A failed save makes success false with saved=false and save_error, the edit kept in memory. Refused during PIE unless force=true. Screens go on the stack at runtime: push_common_ui_widget and pop_common_ui_widget; read it with list_pie_widgets. Inverse: remove_widget_from_blueprint.
+Make a UCommonActivatableWidgetStack the root of the empty tree of a Widget Blueprint loaded by asset path, then compile and save the Blueprint in one undo step. root_class picks the UCommonActivatableWidgetStack subclass to construct; one that does not resolve, or is not such a subclass, falls back to the base class with root_class_resolved=false and root_class_note. The stack is named CommonActivatableWidgetStack, made unique when an object of the tree holds that name; root_changed is read back (the root is the new stack, of that class), and false makes success false. Idempotent: a root that is already a stack is kept as it is (already_existed=true, root_changed=false, saved=false, a note), nothing compiled or saved. Any other root, or a missing Blueprint, is an error and nothing changes. A failed save makes success false with saved=false and save_error, the edit kept in memory. Refused during PIE unless force=true. Screens go on the stack at runtime: push_common_ui_widget and pop_common_ui_widget; read it with list_pie_widgets. Inverse: remove_widget_from_blueprint.
 
 | Parameter | Type | Required | Description |
 |---|---|---|---|
@@ -215,7 +215,7 @@ Build a styled menu screen: create or reuse the Widget Blueprint at package_path
 
 *Additive.*
 
-Create a runtime UUserWidget instance of a concrete UserWidget class in a running PIE world (the default while PIE runs) or the editor world, owned by that world's first local PlayerController when there is one, and optionally AddToViewport it. Nothing is saved, and an unreferenced widget is garbage-collected. In the editor world add_to_viewport never adds (no PlayerController): read added_to_viewport. A taken name gets a unique variant, reported in widget_name; a class that does not load, is abstract or is not a UserWidget is an error. To change the asset use add_widget_to_blueprint; remove_widget searches the same worlds.
+Create a runtime UUserWidget instance of a concrete UserWidget class in a running PIE world (the default while PIE runs) or the editor world, owned by that world's first local PlayerController when there is one, and optionally AddToViewport it. Nothing is saved, and an unreferenced widget is garbage-collected. In the editor world add_to_viewport never adds (no PlayerController): read added_to_viewport. The widget is read back: success is false when it is not alive in the target world, or when a real AddToViewport left it out of the viewport. A taken name gets a unique variant, reported in widget_name; a class that does not load, is abstract or is not a UserWidget is an error. To change the asset use add_widget_to_blueprint; remove_widget searches the same worlds.
 
 | Parameter | Type | Required | Description |
 |---|---|---|---|
@@ -230,7 +230,7 @@ Create a runtime UUserWidget instance of a concrete UserWidget class in a runnin
 
 *Additive, idempotent.*
 
-Create a UWidgetBlueprint at package_path/name with the editor Widget Blueprint factory, parented to parent_class (a class path such as /Game/UI/WBP_Base.WBP_Base_C, or a short class name), give it a CanvasPanel root named RootCanvas when the factory made no root, then compile and save it. Idempotent by path: a Widget Blueprint already there is returned untouched (created=false, already_existed=true, saved=false), nothing compiled or saved; that reply gives the parent_class it really has, with a note when it is not the requested one. A parent that is not a UUserWidget subclass, an invalid path, or another kind of asset at that path is an error. A failed save makes success false with save_error and keeps the new asset in memory. Refused during PIE unless force=true. Then add widgets with add_widget_to_blueprint and read the tree with get_widget_blueprint_tree; an Editor Utility Widget is create_editor_utility_widget_blueprint.
+Create a UWidgetBlueprint at package_path/name with the editor Widget Blueprint factory, parented to parent_class (a class path such as /Game/UI/WBP_Base.WBP_Base_C, or a short class name), give it a CanvasPanel root named RootCanvas when the factory made no root, then compile and save it. Idempotent by path: a Widget Blueprint already there is returned untouched (created=false, already_existed=true, saved=false), nothing compiled or saved; that reply gives the parent_class it really has, with a note when it is not the requested one. A parent that is not a UUserWidget subclass, an invalid path, or another kind of asset at that path is an error. The new asset is read back: created is whether the asset registry finds it at the path; created false, a parent class other than the requested one or a missing root widget makes success false with an error. A failed save makes success false with save_error and keeps the new asset in memory. Refused during PIE unless force=true. Then add widgets with add_widget_to_blueprint and read the tree with get_widget_blueprint_tree; an Editor Utility Widget is create_editor_utility_widget_blueprint.
 
 | Parameter | Type | Required | Description |
 |---|---|---|---|
@@ -382,7 +382,7 @@ No parameters.
 
 *Destructive.*
 
-Plays an animation of a Widget Blueprint on a live instance of that widget in a running Play-In-Editor session (UUserWidget::PlayAnimation): the first on-screen instance of the Blueprint's class in the PIE world that world selects. Without a PIE session, or without such an instance, nothing plays and the call still succeeds with played false, headless true, requires_pie true and a note: start PIE with start_play_in_editor and get the widget on screen first. A world selector that names no running PIE world while a session runs is an error naming the worlds there. It changes only the running widget, never the asset (saved is always false), and played true means PlayAnimation was called, not read back; a repeat call starts the animation again. An animation name the Blueprint does not have, a world that is not a PIE selector, a num_loops that is not a whole number of 0 or more, and an unknown play_mode are errors, refused before anything plays. Names come from get_widget_animations; stop playback with stop_widget_animation; list_pie_widgets shows which widgets are on screen.
+Plays an animation of a Widget Blueprint on a live instance of that widget in a running Play-In-Editor session (UUserWidget::PlayAnimation): the first on-screen instance of the Blueprint's class in the PIE world that world selects. Without a PIE session, or without such an instance, nothing plays and the call fails (success false) with played false, headless true, requires_pie true and an error: start PIE with start_play_in_editor and get the widget on screen first. A world selector that names no running PIE world while a session runs is an error naming the worlds there. It changes only the running widget, never the asset (saved is always false), and played is read back with IsAnimationPlaying after PlayAnimation: false makes success false; a repeat call starts the animation again. An animation name the Blueprint does not have, a world that is not a PIE selector, a num_loops that is not a whole number of 0 or more, and an unknown play_mode are errors, refused before anything plays. Names come from get_widget_animations; stop playback with stop_widget_animation; list_pie_widgets shows which widgets are on screen.
 
 | Parameter | Type | Required | Description |
 |---|---|---|---|
@@ -401,7 +401,7 @@ Plays an animation of a Widget Blueprint on a live instance of that widget in a 
 
 *Destructive.*
 
-Pop the ACTIVE screen off a live CommonUI stack, or clear the whole stack -- the inverse of push_common_ui_widget and the other half of driving a menu state machine headless (open, go deeper, come back, assert what is on top). WARNING: RUNTIME ONLY, same as the push: with no PIE session there is nothing on any stack. Popping an empty stack is an honest success with popped:false, not an error.
+Pop the ACTIVE screen off a live CommonUI stack, or clear the whole stack -- the inverse of push_common_ui_widget and the other half of driving a menu state machine headless (open, go deeper, come back, assert what is on top). WARNING: RUNTIME ONLY, same as the push: with no PIE session there is nothing on any stack. Popping an empty stack is an honest success with popped:false, not an error. The stack removes its active widget by deactivating it and drops it from its list when its transition ends: a widget (or a clear_all) still listed comes back removal_pending:true with verification not_verifiable; a single pop whose widget stays active and listed fails.
 
 | Parameter | Type | Required | Description |
 |---|---|---|---|
@@ -410,13 +410,13 @@ Pop the ACTIVE screen off a live CommonUI stack, or clear the whole stack -- the
 | `player_index` | integer | no | Optional local player index whose viewport widgets are searched (default 0). |
 | `world` | string | no | Optional world selector: absent/'pie' \| 'server' \| 'client' \| 'pie:N'. |
 
-**Returns:** `{ stack_widget_name, popped: bool, popped_widget: string, cleared_all: bool, widget_count: int, active_widget: string } -- widget_count and active_widget are read AFTER the operation; popped:false with widget_count:0 means the stack was already empty.`
+**Returns:** `{ stack_widget_name, popped: bool, popped_widget: string, cleared_all: bool, removal_pending: bool, widget_count: int, active_widget: string } -- widget_count and active_widget are read AFTER the operation; popped:false with widget_count:0 means the stack was already empty.`
 
 ## `push_common_ui_widget`
 
 *Additive.*
 
-Push a screen onto a LIVE CommonUI activatable stack in the running PIE session -- the operation that lets a menu state machine be driven to a specific state and then asserted. create_common_ui_stack only puts the stack in place; its contents are populated at runtime with AddWidget, which this calls headless, so "open the pause menu, then the options page, now check the back button" is reproducible. WARNING: RUNTIME ONLY: the container's widget list and its widget pool are Transient, so with no PIE session there is genuinely nothing to push onto and this says so rather than pretending. The pushed widget is activated by the stack itself; read the result with get_common_ui_stack or list_pie_widgets, and move focus into it with set_pie_widget_focus.
+Push a screen onto a LIVE CommonUI activatable stack in the running PIE session -- the operation that lets a menu state machine be driven to a specific state and then asserted. create_common_ui_stack only puts the stack in place; its contents are populated at runtime with AddWidget, which this calls headless, so "open the pause menu, then the options page, now check the back button" is reproducible. WARNING: RUNTIME ONLY: the container's widget list and its widget pool are Transient, so with no PIE session there is genuinely nothing to push onto and this says so rather than pretending. Success means the stack's widget count grew by one; the pushed widget is activated by the stack itself, after its transition; read the result with get_common_ui_stack or list_pie_widgets, and move focus into it with set_pie_widget_focus.
 
 | Parameter | Type | Required | Description |
 |---|---|---|---|
@@ -431,7 +431,7 @@ Push a screen onto a LIVE CommonUI activatable stack in the running PIE session 
 
 *Destructive, idempotent.*
 
-Remove the view-model context named context_name from the MVVM view of a Widget Blueprint loaded by asset path, then compile and save the Blueprint in one undo step; view_model_count is what the view keeps. Idempotent: a name that matches no context, or a Blueprint with no MVVM view at all (has_mvvm_extension=false), is a success with removed=false, saved=false and a note, and nothing is changed or saved. A missing Blueprint is an error; a failed save makes success false with saved=false and save_error, the removal kept in memory. Refused during PIE unless force=true. Inverse: add_viewmodel; drop a single binding instead: unbind_widget_from_viewmodel.
+Remove the view-model context named context_name from the MVVM view of a Widget Blueprint loaded by asset path, then compile and save the Blueprint in one undo step; view_model_count is what the view keeps. Idempotent: a name that matches no context, or a Blueprint with no MVVM view at all (has_mvvm_extension=false), is a success with removed=false, saved=false and a note, and nothing is changed or saved. removed is measured (the engine reports it and the view holds one context fewer); false makes success false. A missing Blueprint is an error; a failed save makes success false with saved=false and save_error, the removal kept in memory. Refused during PIE unless force=true. Inverse: add_viewmodel; drop a single binding instead: unbind_widget_from_viewmodel.
 
 | Parameter | Type | Required | Description |
 |---|---|---|---|
@@ -444,20 +444,20 @@ Remove the view-model context named context_name from the MVVM view of a Widget 
 
 *Destructive.*
 
-Detach a runtime UserWidget, found by object name, from the viewport or panel holding it with RemoveFromParent. It searches the worlds create_widget uses: the one target_world names, or without it the running PIE world first and then the editor world; in each, the first widget hosted by a level UWidgetComponent, then any other UserWidget of that world. The object is not deleted, no asset changes and there is no undo. was_in_viewport and had_parent are measured before the call: both false means nothing was detached, as for a component-hosted widget. It never edits a Widget Blueprint asset: remove_widget_from_blueprint deletes a widget from one.
+Detach a runtime UserWidget, found by object name, from the viewport or panel holding it with RemoveFromParent. It searches the worlds create_widget uses: the one target_world names, or without it the running PIE world first and then the editor world; in each, the first widget hosted by a level UWidgetComponent, then any other UserWidget of that world. The object is not deleted, no asset changes and there is no undo. was_in_viewport and had_parent are measured before the call: both false means nothing was detached, as for a component-hosted widget. detached is read back after it; success is false when the widget is still in the viewport or a panel. It never edits a Widget Blueprint asset: remove_widget_from_blueprint deletes a widget from one.
 
 | Parameter | Type | Required | Description |
 |---|---|---|---|
 | `widget_name` | string | yes | Object name of the runtime widget to detach (case-insensitive), as list_level_widget_components or create_widget report it |
 | `target_world` | string | no | Optional world to search, with the values create_widget takes (editor, pie, server, client, pie:N, game). Omitted: the PIE world while PIE runs, then the editor world. |
 
-**Returns:** `{ widget_name: string, target_world: string, was_in_viewport: bool, had_parent: bool, world_name: string|null, world_package: string|null, world_type: string|null, net_mode: string|null, pie_instance: number }`
+**Returns:** `{ widget_name: string, target_world: string, was_in_viewport: bool, had_parent: bool, detached: bool, world_name: string|null, world_package: string|null, world_type: string|null, net_mode: string|null, pie_instance: number }`
 
 ## `remove_widget_animation`
 
 *Destructive.*
 
-Remove a UWidgetAnimation from a Widget Blueprint.  Inverse of add_widget_animation: finds the animation by object name or display label, removes it from WidgetBP->Animations, unregisters it as a blueprint variable (OnVariableRemoved), then compiles and saves. If no such animation exists it is an honest no-op (removed:false, already_existed:false, no save).
+Remove a UWidgetAnimation from a Widget Blueprint.  Inverse of add_widget_animation: finds the animation by object name or display label, removes it from WidgetBP->Animations, unregisters it as a blueprint variable (OnVariableRemoved), then compiles and saves. removed is read back: the animation still in the list makes success false. If no such animation exists it is an honest no-op (removed:false, already_existed:false, no save).
 
 | Parameter | Type | Required | Description |
 |---|---|---|---|
@@ -517,7 +517,7 @@ Delete widgets from the tree of a Widget Blueprint ASSET, children included, as 
 
 *Destructive, idempotent.*
 
-Remove a UMG property binding (the Designer's "Bind" dropdown set back to none), so the property goes back to holding its authored fixed value. Inverse of add_widget_property_binding and idempotent: a property that was not bound is an honest success with removed:false, never an error.
+Remove a UMG property binding (the Designer's "Bind" dropdown set back to none), so the property goes back to holding its authored fixed value. Inverse of add_widget_property_binding and idempotent: a property that was not bound is an honest success with removed:false, never an error. binding_absent is read back after the removal; success is false when a binding for the property is still there (or a save asked for fails).
 
 | Parameter | Type | Required | Description |
 |---|---|---|---|
@@ -526,7 +526,7 @@ Remove a UMG property binding (the Designer's "Bind" dropdown set back to none),
 | `property_name` | string | yes | The bound property, e.g. "Text". Matching is on widget_name + property_name, which is exactly how UMG identifies a binding (one binding per property, max). |
 | `save` | boolean | no | Compile + save the Widget Blueprint when done (default true). |
 
-**Returns:** `{ widget_bp_path: string, widget_name: string, property_name: string, removed: bool, already_absent: bool, remaining_binding_count: int, saved: bool, save_error: string }`
+**Returns:** `{ widget_bp_path: string, widget_name: string, property_name: string, removed: bool, already_absent: bool, binding_absent: bool, remaining_binding_count: int, saved: bool, save_error: string }`
 
 ## `rename_widget`
 
@@ -546,7 +546,7 @@ Rename the widget old_name in the tree of a Widget Blueprint loaded by asset pat
 
 *Destructive.*
 
-Render a Widget Blueprint to a PNG on disk WITHOUT running the game: builds the widget with the editor's own designer flags, draws it through FWidgetRenderer into a render target and writes the file. This is what turns "does this style look right?" from a PIE session someone has to watch into a static read plus one image to LOOK at. HONEST SCOPE: it is a DESIGN preview, the same thing the UMG Designer shows -- not the live HUD. Anything that only exists while the game runs (text filled in NativeConstruct, property bindings, ViewModel data, anything behind an IsDesignTime() guard) renders at its default/empty value. Use list_pie_widgets or capture_pie_screenshot for the running session. Returns rendered:false with a reason (never a blank image) when the editor has no RHI (-nullrhi/headless), because FWidgetRenderer cannot draw there.
+Render a Widget Blueprint to a PNG on disk WITHOUT running the game: builds the widget with the editor's own designer flags, draws it through FWidgetRenderer into a render target and writes the file. This is what turns "does this style look right?" from a PIE session someone has to watch into a static read plus one image to LOOK at. HONEST SCOPE: it is a DESIGN preview, the same thing the UMG Designer shows -- not the live HUD. Anything that only exists while the game runs (text filled in NativeConstruct, property bindings, ViewModel data, anything behind an IsDesignTime() guard) renders at its default/empty value. Use list_pie_widgets or capture_pie_screenshot for the running session. Fails with rendered:false and the reason (never a blank image) when the editor has no RHI (-nullrhi/headless), because FWidgetRenderer cannot draw there, or when the PNG is not found on disk with a size above 0 after the write.
 
 | Parameter | Type | Required | Description |
 |---|---|---|---|
@@ -594,7 +594,7 @@ Move a widget to a new parent panel (optionally at a specific child index), via 
 
 *Destructive, idempotent.*
 
-Set the Slate visibility of a UUserWidget hosted on a UWidgetComponent in the current editor level, found by the widget's object name (list_level_widget_components gives the names; a running PIE session is never searched). visibility is matched without case, and an invalid value is an error before the lookup; a widget not found is an error too. The change goes to the live widget instance only: no undo step, nothing marked dirty or saved, and a widget the component rebuilds, after a level reload for instance, starts from its class default again. A repeat call changes nothing. previous_visibility and actual_visibility are read around the write, and visibility_set compares the result with the request. Read it with get_level_widget_properties; live PIE UI is list_pie_widgets; a Widget Blueprint's own widgets are set_widget_property.
+Set the Slate visibility of a UUserWidget hosted on a UWidgetComponent in the current editor level, found by the widget's object name (list_level_widget_components gives the names; a running PIE session is never searched). visibility is matched without case, and an invalid value is an error before the lookup; a widget not found is an error too. The change goes to the live widget instance only: no undo step, nothing marked dirty or saved, and a widget the component rebuilds, after a level reload for instance, starts from its class default again. A repeat call changes nothing. previous_visibility and actual_visibility are read around the write, and visibility_set compares the result with the request; success is false when it differs. Read it with get_level_widget_properties; live PIE UI is list_pie_widgets; a Widget Blueprint's own widgets are set_widget_property.
 
 | Parameter | Type | Required | Description |
 |---|---|---|---|
@@ -607,7 +607,7 @@ Set the Slate visibility of a UUserWidget hosted on a UWidgetComponent in the cu
 
 *Destructive, idempotent.*
 
-Put a widget into a NAMED SLOT of a NESTED Widget Blueprint instance -- the "template screen with holes" pattern. reparent_widget already fills a UNamedSlot that belongs to your own tree (it is a UContentWidget, so it is just a panel), but the slot of an embedded instance is not a panel in your tree at all: it is an entry in that instance's NamedSlotBindings, and no other tool writes it. WARNING: the engine's SetContentForSlot returns nothing and SILENTLY DROPS the binding when the slot name does not exist, so this re-reads it with GetContentForSlot afterwards and reports the RE-READ, never the call. List what a given instance offers with available_slots in the response, or pass no slot_name at all to just enumerate them.
+Put a widget into a NAMED SLOT of a NESTED Widget Blueprint instance -- the "template screen with holes" pattern. reparent_widget already fills a UNamedSlot that belongs to your own tree (it is a UContentWidget, so it is just a panel), but the slot of an embedded instance is not a panel in your tree at all: it is an entry in that instance's NamedSlotBindings, and no other tool writes it. WARNING: the engine's SetContentForSlot returns nothing and SILENTLY DROPS the binding when the slot name does not exist, so this re-reads it with GetContentForSlot afterwards and reports the RE-READ, never the call. filled false (the re-read found other content or none) or a failed save makes success false. List what a given instance offers with available_slots in the response, or pass no slot_name at all to just enumerate them.
 
 | Parameter | Type | Required | Description |
 |---|---|---|---|
@@ -624,7 +624,7 @@ Put a widget into a NAMED SLOT of a NESTED Widget Blueprint instance -- the "tem
 
 *Destructive, idempotent.*
 
-Populate a LIVE UListView/UTileView in the running PIE session. Resolves widget_name (optionally drilling into child_name) among the active viewport UserWidgets using the same walk click_pie_widget uses, resolves each entry in items[] to a UObject* (an actor name/label in the PIE world, else a /Game asset path via FSoftObjectPath::TryLoad), then calls SetListItems (or AddItems when append=true). Companion to add_list_view (view_type List or Tile), which only constructs an EMPTY view.
+Populate a LIVE UListView/UTileView in the running PIE session. Resolves widget_name (optionally drilling into child_name) among the active viewport UserWidgets using the same walk click_pie_widget uses, resolves each entry in items[] to a UObject* (an actor name/label in the PIE world, else a /Game asset path via FSoftObjectPath::TryLoad), then calls SetListItems (or AddItems when append=true). The list is read back: success is false, with error, when the view does not hold exactly the expected items. Companion to add_list_view (view_type List or Tile), which only constructs an EMPTY view.
 
 | Parameter | Type | Required | Description |
 |---|---|---|---|
@@ -651,13 +651,13 @@ Give keyboard/gamepad FOCUS to a live UMG widget in the running PIE session, so 
 | `player_index` | integer | no | Optional local player index whose viewport widgets are searched (default 0). |
 | `world` | string | no | Optional world selector, same rules as list_pie_widgets: absent/'pie' \| 'server' \| 'client' \| 'pie:N'. |
 
-**Returns:** `{ focused: bool, widget_name: string, widget_class: string, has_keyboard_focus: bool } -- has_keyboard_focus is RE-READ off the widget after the call, so it is evidence and not an echo: false means Slate refused the focus, and the usual cause is that the widget is not focusable (check IsFocusable and its Visibility -- a HitTestInvisible widget cannot take focus).`
+**Returns:** `{ focused: bool, widget_name: string, widget_class: string, has_keyboard_focus: bool } -- has_keyboard_focus is RE-READ off the widget after the call, so it is evidence and not an echo: false (and success false) means Slate refused the focus, and the usual cause is that the widget is not focusable (check IsFocusable and its Visibility -- a HitTestInvisible widget cannot take focus).`
 
 ## `set_pie_widget_value`
 
 *Destructive, idempotent.*
 
-Set a LIVE PIE input widget's REAL value (companion to click_pie_widget, which only broadcasts a delegate with zero-init params and never touches Slider/CheckBox/EditableTextBox/ComboBoxString state first). Resolves the widget exactly like click_pie_widget (same widget_name/child_name/player_index rules), then calls the widget's real setter: USlider::SetValue, UCheckBox::SetIsChecked, UEditableTextBox::SetText/UEditableText::SetText, UComboBoxString::SetSelectedOption, or UProgressBar::SetPercent. fire_event genuinely gates a manual OnCheckStateChanged/OnTextChanged(+OnTextCommitted) broadcast for CheckBox/EditableText(Box); Slider/ComboBoxString auto-broadcast on the engine side whenever the value actually changes (fire_event cannot suppress that -- see event_fired_note); ProgressBar has no change event at all. Errors clearly if no PIE session is running, the widget is not found, or its class is not one of the supported input types.
+Set a LIVE PIE input widget's REAL value (companion to click_pie_widget, which only broadcasts a delegate with zero-init params and never touches Slider/CheckBox/EditableTextBox/ComboBoxString state first). Resolves the widget exactly like click_pie_widget (same widget_name/child_name/player_index rules), then calls the widget's real setter: USlider::SetValue, UCheckBox::SetIsChecked, UEditableTextBox::SetText/UEditableText::SetText, UComboBoxString::SetSelectedOption, or UProgressBar::SetPercent. value and set are read back off the widget afterwards: success is false when it does not hold the requested value. fire_event genuinely gates a manual OnCheckStateChanged/OnTextChanged(+OnTextCommitted) broadcast for CheckBox/EditableText(Box); Slider/ComboBoxString auto-broadcast on the engine side whenever the value actually changes (fire_event cannot suppress that -- see event_fired_note); ProgressBar has no change event at all. Errors clearly if no PIE session is running, the widget is not found, or its class is not one of the supported input types.
 
 | Parameter | Type | Required | Description |
 |---|---|---|---|
@@ -675,7 +675,7 @@ Set a LIVE PIE input widget's REAL value (companion to click_pie_widget, which o
 
 *Destructive, idempotent.*
 
-Set ANY property of a widget's UPanelSlot BY REFLECTION, whatever the concrete slot class is -- including the 9 of UMG's 17 slot types that no shortcut covers (UButtonSlot, which is every widget inside a Button; UUniformGridSlot, UWrapBoxSlot, UStackBoxSlot, UWidgetSwitcherSlot, USafeZoneSlot, UScaleBoxSlot, UBackgroundBlurSlot, UWindowTitleBarAreaSlot) and any slot type a future engine version adds. Accepts dotted paths into nested slot structs ("Padding.Left", "Size.SizeRule") and reports field by field what landed, same honest contract as set_widget_property: the oracle is applied[]/ignored[]/errors[], not success. It covers the common slots too, with the engine's names and formats: a CanvasPanel slot's LayoutData {Anchors, Offsets {Left, Top, Right, Bottom}}, ZOrder and bAutoSize; a box, overlay, border, size-box or scroll-box slot's HorizontalAlignment/VerticalAlignment (HAlign_Center, VAlign_Fill...), Padding {Left, Top, Right, Bottom} and Size {SizeRule, Value}; a grid slot's Row, Column, RowSpan, ColumnSpan, Layer and Nudge {X, Y}.
+Set ANY property of a widget's UPanelSlot BY REFLECTION, whatever the concrete slot class is -- including the 9 of UMG's 17 slot types that no shortcut covers (UButtonSlot, which is every widget inside a Button; UUniformGridSlot, UWrapBoxSlot, UStackBoxSlot, UWidgetSwitcherSlot, USafeZoneSlot, UScaleBoxSlot, UBackgroundBlurSlot, UWindowTitleBarAreaSlot) and any slot type a future engine version adds. Accepts dotted paths into nested slot structs ("Padding.Left", "Size.SizeRule") and reports field by field what landed, same honest contract as set_widget_property: applied[]/ignored[]/errors[] report field by field, and success is all_applied (plus the save when save=true). It covers the common slots too, with the engine's names and formats: a CanvasPanel slot's LayoutData {Anchors, Offsets {Left, Top, Right, Bottom}}, ZOrder and bAutoSize; a box, overlay, border, size-box or scroll-box slot's HorizontalAlignment/VerticalAlignment (HAlign_Center, VAlign_Fill...), Padding {Left, Top, Right, Bottom} and Size {SizeRule, Value}; a grid slot's Row, Column, RowSpan, ColumnSpan, Layer and Nudge {X, Y}.
 
 | Parameter | Type | Required | Description |
 |---|---|---|---|
@@ -704,7 +704,7 @@ Create a fresh instance of view_model_class and give it to a live UUserWidget th
 
 *Destructive, idempotent.*
 
-Set DragDropOperationClass on a widget found by name in the tree of a Widget Blueprint, then compile and save the Blueprint in one undo step (set=true, changed=true, property_set); a failed save makes success false with saved=false and save_error, the class kept in memory. A widget already holding that class is left as it is (changed=false, saved=false, a note), nothing compiled or saved. Only list, tile and tree views (UListViewBase) have that property; any other widget gets set=false and a note, nothing written: its drag and drop is the OnDragDetected and OnDrop events of a User Widget graph, authored with build_blueprint_graph after list_overridable_functions. operation_class defaults to /Script/UMG.DragDropOperation; a class that does not load or is no UDragDropOperation, or a missing Blueprint or widget, is an error, nothing written. Refused during PIE unless force=true. Make the view with add_list_view (view_type List, Tile or Tree).
+Set DragDropOperationClass on a widget found by name in the tree of a Widget Blueprint, then compile and save the Blueprint in one undo step (set=true, changed=true, property_set; set is the property read back, and false makes success false); a failed save makes success false with saved=false and save_error, the class kept in memory. A widget already holding that class is left as it is (changed=false, saved=false, a note), nothing compiled or saved. Only list, tile and tree views (UListViewBase) have that property; any other widget gets set=false, a note and success false, nothing written: its drag and drop is the OnDragDetected and OnDrop events of a User Widget graph, authored with build_blueprint_graph after list_overridable_functions. operation_class defaults to /Script/UMG.DragDropOperation; a class that does not load or is no UDragDropOperation, or a missing Blueprint or widget, is an error, nothing written. Refused during PIE unless force=true. Make the view with add_list_view (view_type List, Tile or Tree).
 
 | Parameter | Type | Required | Description |
 |---|---|---|---|
@@ -718,7 +718,7 @@ Set DragDropOperationClass on a widget found by name in the tree of a Widget Blu
 
 *Destructive, idempotent.*
 
-Author a widget's GAMEPAD/KEYBOARD navigation rules -- what gets focus when the player pushes up, down, left, right, Tab or Shift+Tab off this widget. Without this a menu cannot be driven with a pad, and it is NOT reachable through set_widget_property: UWidget::Navigation is an Instanced SUBOBJECT that starts null, so there is no asset path a reflection setter could point at and a dotted path fails on a null segment. Follows the editor's own flow, including the two details that matter: the subobject is created RF_Transactional with template flags propagated, and if all six directions end up on Escape the subobject is DISCARDED (that is what tells "no navigation authored" apart from "navigation authored that happens to be the default", and it is what the Designer does). Read the result back with get_widget_blueprint_tree include_navigation=true.
+Author a widget's GAMEPAD/KEYBOARD navigation rules -- what gets focus when the player pushes up, down, left, right, Tab or Shift+Tab off this widget. Without this a menu cannot be driven with a pad, and it is NOT reachable through set_widget_property: UWidget::Navigation is an Instanced SUBOBJECT that starts null, so there is no asset path a reflection setter could point at and a dotted path fails on a null segment. Follows the editor's own flow, including the two details that matter: the subobject is created RF_Transactional with template flags propagated, and if all six directions end up on Escape the subobject is DISCARDED (that is what tells "no navigation authored" apart from "navigation authored that happens to be the default", and it is what the Designer does). Each written direction is read back off the widget (navigation_held); success is false when one does not hold or a save asked for fails. Read the result back with get_widget_blueprint_tree include_navigation=true.
 
 | Parameter | Type | Required | Description |
 |---|---|---|---|
@@ -728,13 +728,13 @@ Author a widget's GAMEPAD/KEYBOARD navigation rules -- what gets focus when the 
 | `all_directions` | string | no | Optional rule name applied to ALL SIX directions before `rules` is processed, so you can say "Stop everywhere, except Down" in one call. Explicit is refused here: it would need six different targets. |
 | `save` | boolean | no | Compile + save the Widget Blueprint when done (default true). |
 
-**Returns:** `{ widget_bp_path, widget_name, applied: [{direction, rule, widget_to_focus}], current_navigation: {Up:{rule,widget_to_focus}, ...}, navigation_discarded: bool, saved, save_error } -- navigation_discarded:true means every direction ended on Escape so the subobject was dropped, exactly as the Designer does; current_navigation is then all-Escape.`
+**Returns:** `{ widget_bp_path, widget_name, applied: [{direction, rule, widget_to_focus}], current_navigation: {Up:{rule,widget_to_focus}, ...}, navigation_discarded: bool, navigation_held: bool, not_held_directions?: [string], saved, save_error } -- navigation_discarded:true means every direction ended on Escape so the subobject was dropped, exactly as the Designer does; current_navigation is then all-Escape.`
 
 ## `set_widget_property`
 
 *Destructive, idempotent.*
 
-Set ONE or MANY reflected properties on a widget of a Widget Blueprint, addressing NESTED STYLE FIELDS by dotted path ("WidgetStyle.Normal.TintColor", "Items[0].Label") and reporting FIELD BY FIELD what landed, then compile and save it (save=false defers). Use it instead of set_properties for widgets: it finds the widget by name in the tree, writes leaf fields inside structs, takes color/margin/brush shorthands and compiles; set_properties takes only top-level names and compiles nothing. Two calling shapes over one write path: property_name+value, or a properties map under ONE Modify + ONE compile + ONE save (a FButtonStyle is ~30 leaf fields -- one call, not 30 recompiles). WARNING: the oracle is applied[]/ignored[]/errors[], NOT success: a key matching no reflected field lands in ignored[] and all_applied goes false. Refused while PIE runs unless force=true. Read back with get_widget_blueprint_tree(property_paths=[...]); slot layout: set_slot_properties.
+Set ONE or MANY reflected properties on a widget of a Widget Blueprint, addressing NESTED STYLE FIELDS by dotted path ("WidgetStyle.Normal.TintColor", "Items[0].Label") and reporting FIELD BY FIELD what landed, then compile and save it (save=false defers). Use it instead of set_properties for widgets: it finds the widget by name in the tree, writes leaf fields inside structs, takes color/margin/brush shorthands and compiles; set_properties takes only top-level names and compiles nothing. Two calling shapes over one write path: property_name+value, or a properties map under ONE Modify + ONE compile + ONE save (a FButtonStyle is ~30 leaf fields -- one call, not 30 recompiles). WARNING: applied[]/ignored[]/errors[] say field by field what landed, and success is all_applied (plus the save when save=true): a key matching no reflected field lands in ignored[], all_applied goes false and the call fails even though the other paths were written. Refused while PIE runs unless force=true. Read back with get_widget_blueprint_tree(property_paths=[...]); slot layout: set_slot_properties.
 
 | Parameter | Type | Required | Description |
 |---|---|---|---|
@@ -765,7 +765,7 @@ Stop a widget animation. REAL stop (UUserWidget::StopAnimation) when a live PIE 
 
 *Destructive.*
 
-Remove one binding from the MVVM view of a Widget Blueprint loaded by asset path, picked by binding_index or, when no index is given, by binding_id, then compile and save the Blueprint in one undo step; binding_count is what the view keeps. A binding that is not there (an index out of range, an id no binding has, or a Blueprint with no MVVM view: has_mvvm_extension=false) is a success with removed=false, saved=false and a note, and nothing is changed or saved. By index a repeat call removes the binding that moved into that index. Neither identifier, a binding_id that is not a GUID, or a missing Blueprint is an error. A failed save makes success false with saved=false and save_error, the removal kept in memory. Refused during PIE unless force=true. Inverse: bind_widget_to_viewmodel; a whole context: remove_viewmodel.
+Remove one binding from the MVVM view of a Widget Blueprint loaded by asset path, picked by binding_index or, when no index is given, by binding_id, then compile and save the Blueprint in one undo step; binding_count is what the view keeps. A binding that is not there (an index out of range, an id no binding has, or a Blueprint with no MVVM view: has_mvvm_extension=false) is a success with removed=false, saved=false and a note, and nothing is changed or saved. By index a repeat call removes the binding that moved into that index. removed is measured (one binding fewer, none with the removed id); false makes success false. Neither identifier, a binding_id that is not a GUID, or a missing Blueprint is an error. A failed save makes success false with saved=false and save_error, the removal kept in memory. Refused during PIE unless force=true. Inverse: bind_widget_to_viewmodel; a whole context: remove_viewmodel.
 
 | Parameter | Type | Required | Description |
 |---|---|---|---|

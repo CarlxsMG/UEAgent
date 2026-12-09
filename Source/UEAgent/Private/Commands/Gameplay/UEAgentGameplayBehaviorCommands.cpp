@@ -415,10 +415,10 @@ TSharedPtr<FJsonObject> HandleGetBehaviorConfigInfo(
 // ---------------------------------------------------------------------------
 // trigger_behavior_on_actor  — uses static UGameplayBehaviorSubsystem::TriggerBehavior
 // ---------------------------------------------------------------------------
-// MCP:trigger_behavior_on_actor - Start the behavior of a UGameplayBehaviorConfig on a Pawn found by label in the editor world: the config supplies its UGameplayBehavior, whose Trigger runs on the pawn, and the world UGameplayBehaviorSubsystem tracks it until it ends or end_behavior_on_actor stops it. triggered=false means the behavior refused. Runtime only: nothing is saved or undoable. A config without BehaviorClass (see set_behavior_class), no subsystem in the editor world (see get_behavior_subsystem_info), a missing actor or a non-Pawn is an error.
+// MCP:trigger_behavior_on_actor - Start the behavior of a UGameplayBehaviorConfig on a Pawn found by label in the editor world: the config supplies its UGameplayBehavior, whose Trigger runs on the pawn, and the world UGameplayBehaviorSubsystem tracks it until it ends or end_behavior_on_actor stops it. triggered is the engine verdict: a refusal makes success false. running is the count of that class the subsystem then lists on the pawn (-1 when this engine does not expose it); verification says whether the list grew. Runtime only: nothing is saved or undoable. A config without BehaviorClass (see set_behavior_class), no subsystem in the editor world (see get_behavior_subsystem_info), a missing actor or a non-Pawn is an error.
 //   @param config_path - Content path of the UGameplayBehaviorConfig.
 //   @param actor_label - Label of the Pawn actor in the editor world to receive the behavior.
-//   @returns { config_path: string, actor_label: string, behavior_class: string, triggered: bool }
+//   @returns { config_path: string, actor_label: string, behavior_class: string, triggered: bool, running: int }
 TSharedPtr<FJsonObject> HandleTriggerBehaviorOnActor(
     const TSharedPtr<FJsonObject>& Params)
 {
@@ -449,21 +449,34 @@ TSharedPtr<FJsonObject> HandleTriggerBehaviorOnActor(
 
 	// UGameplayBehaviorSubsystem::TriggerBehavior is a static function in 5.7
 	// that takes the config by const-ref. Returns true on successful trigger.
+	const int32 RunningBefore = GameplayBehavior_CountRunning(Sub, LabelledPawn, BehaviorClass);
 	const bool bTriggered = UGameplayBehaviorSubsystem::TriggerBehavior(
 		*Config, *LabelledPawn, /*SmartObjectOwner*/ nullptr);
+	// The subsystem's own list read back: a triggered behavior is added to the pawn's entry.
+	const int32 RunningAfter = GameplayBehavior_CountRunning(Sub, LabelledPawn, BehaviorClass);
+	const bool bTracked = RunningBefore != INDEX_NONE && RunningAfter > RunningBefore;
 
 	TSharedPtr<FJsonObject> Data = MakeShared<FJsonObject>();
 	Data->SetStringField(TEXT("config_path"), ConfigPath);
 	Data->SetStringField(TEXT("actor_label"), ActorLabel);
 	Data->SetStringField(TEXT("behavior_class"), BehaviorClass->GetName());
 	Data->SetBoolField(TEXT("triggered"), bTriggered);
-	return mcp_common::MakeOkReply(Data);
+	Data->SetNumberField(TEXT("running"), RunningAfter);
+	const mcp_common::EMcpVerification Verification = !bTriggered ? mcp_common::EMcpVerification::Failed
+		: bTracked ? mcp_common::EMcpVerification::Verified : mcp_common::EMcpVerification::NotVerifiable;
+	return mcp_common::MakeVerifiedReply(Data, bTriggered, Verification,
+		TEXT("UGameplayBehaviorSubsystem::TriggerBehavior verdict + its running behaviors re-read"),
+		bTracked || !bTriggered ? FString()
+			: TEXT("TriggerBehavior accepted the behavior, but the subsystem's running list did not grow (an engine without that list, or a behavior that already ended)."),
+		bTriggered ? FString() : FString::Printf(
+			TEXT("trigger_behavior_on_actor: %s refused to trigger on %s (UGameplayBehavior::Trigger returned false)."),
+			*BehaviorClass->GetName(), *ActorLabel));
 }
 
 // ---------------------------------------------------------------------------
 // end_behavior_on_actor  — calls StopBehavior on the subsystem, then reads back what still runs
 // ---------------------------------------------------------------------------
-// MCP:end_behavior_on_actor - Interrupt the gameplay behaviors that the editor world UGameplayBehaviorSubsystem runs on a Pawn found by its label: every running behavior that is a behavior_class (subclasses included), or every one when behavior_class is omitted, gets EndBehavior with interrupted=true. behavior_class is a class path, or the exact name of a loaded UGameplayBehavior subclass; a name two classes share, or one that does not resolve to such a class, is an error and nothing stops. ended is read back from the subsystem: true once every matching behavior stopped, while still_running counts the ones that did not and makes success false. With none running it succeeds with ended false and a note, so a repeat call is idempotent. Runtime only: nothing is saved or undoable. A missing actor, a non-Pawn or no subsystem is an error. Start one: trigger_behavior_on_actor; subsystem check: get_behavior_subsystem_info.
+// MCP:end_behavior_on_actor - Interrupt the gameplay behaviors that the editor world UGameplayBehaviorSubsystem runs on a Pawn found by its label: every running behavior that is a behavior_class (subclasses included), or every one when behavior_class is omitted, gets EndBehavior with interrupted=true. behavior_class is a class path, or the exact name of a loaded UGameplayBehavior subclass; a name two classes share, or one that does not resolve to such a class, is an error and nothing stops. ended is read back from the subsystem: true once every matching behavior stopped, while still_running counts the ones that did not and makes success false. With none running it succeeds with ended false and a note, so a repeat call is idempotent; on an engine whose running list cannot be read, the stop is reported not verifiable. Runtime only: nothing is saved or undoable. A missing actor, a non-Pawn or no subsystem is an error. Start one: trigger_behavior_on_actor; subsystem check: get_behavior_subsystem_info.
 //   @param actor_label - Label of the Pawn actor in the editor world.
 //   @param behavior_class - Optional UGameplayBehavior subclass to stop: its path, e.g. "/Script/GameplayBehaviorsModule.GameplayBehavior_AnimationBased", or its exact class name ("GameplayBehavior_AnimationBased"); omitted stops every behavior on the pawn, and one that does not resolve to such a class is an error
 //   @returns { actor_label: string, behavior_class: string, ended: bool, stopped_count: int, still_running: int, note?: string }
@@ -513,26 +526,33 @@ TSharedPtr<FJsonObject> HandleEndBehaviorOnActor(
 		Data->SetNumberField(TEXT("still_running"), 0);
 		Data->SetStringField(TEXT("note"), FString::Printf(
 			TEXT("No %s behavior is running on %s; nothing was stopped."), *ClsToStop->GetName(), *ActorLabel));
-		return mcp_common::MakeOkReply(Data);
+		return mcp_common::MakeNoChangeReply(Data, TEXT("UGameplayBehaviorSubsystem running behaviors counted 0 matching ones before StopBehavior"));
 	}
 
 	Sub->StopBehavior(*LabelledPawn, ClsToStop);
 
-	if (RunningBefore == INDEX_NONE)
+	// INDEX_NONE: this engine's subsystem does not have the layout read above, so the stop ran but cannot be verified.
+	const bool bReadable = RunningBefore != INDEX_NONE;
+	const int32 RunningAfter = bReadable ? GameplayBehavior_CountRunning(Sub, LabelledPawn, ClsToStop) : INDEX_NONE;
+	const bool bEnded = RunningAfter == 0;
+	if (bReadable)
 	{
-		// This engine's subsystem does not have the layout read above: the stop ran but cannot be verified.
+		Data->SetBoolField(TEXT("ended"), bEnded);
+		Data->SetNumberField(TEXT("stopped_count"), FMath::Max(RunningBefore - RunningAfter, 0));
+		Data->SetNumberField(TEXT("still_running"), RunningAfter);
+	}
+	else
+	{
 		Data->SetStringField(TEXT("note"),
 			TEXT("StopBehavior ran, but this engine version does not expose the running behaviors, so whether any ended is unknown."));
-		return mcp_common::MakeOkReply(Data);
 	}
-
-	const int32 RunningAfter = GameplayBehavior_CountRunning(Sub, LabelledPawn, ClsToStop);
-	const bool bEnded = RunningAfter == 0;
-	Data->SetBoolField(TEXT("ended"), bEnded);
-	Data->SetNumberField(TEXT("stopped_count"), FMath::Max(RunningBefore - RunningAfter, 0));
-	Data->SetNumberField(TEXT("still_running"), RunningAfter);
-	return mcp_common::MakeOutcomeReply(Data, bEnded,
-		bEnded ? FString() : mcp_common::MeasuredOutcomeError(TEXT("end_behavior_on_actor"), TEXT("ended")));
+	const bool bNotRefuted = bEnded || !bReadable;
+	return mcp_common::MakeVerifiedReply(Data, bNotRefuted,
+		!bReadable ? mcp_common::EMcpVerification::NotVerifiable
+			: bEnded ? mcp_common::EMcpVerification::Verified : mcp_common::EMcpVerification::Failed,
+		TEXT("UGameplayBehaviorSubsystem running behaviors re-read before and after StopBehavior"),
+		bReadable ? FString() : TEXT("StopBehavior returns no verdict and the running behaviors are not readable on this engine."),
+		bNotRefuted ? FString() : mcp_common::MeasuredOutcomeError(TEXT("end_behavior_on_actor"), TEXT("ended")));
 }
 
 // ---------------------------------------------------------------------------
@@ -596,7 +616,7 @@ TSharedPtr<FJsonObject> HandleRemoveBehaviorConfig(
         Resp->SetBoolField(TEXT("deleted"), false);
         Resp->SetBoolField(TEXT("already_existed"), false);
         Resp->SetStringField(TEXT("note"), TEXT("config_path does not exist; nothing to remove"));
-        return mcp_common::MakeOkReply(Resp);
+        return mcp_common::MakeNoChangeReply(Resp, TEXT("LoadObject found no asset at config_path"));
     }
 
     UGameplayBehaviorConfig* Config = Cast<UGameplayBehaviorConfig>(Asset);

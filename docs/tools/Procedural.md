@@ -10,7 +10,7 @@ Back to the [index](README.md).
 
 *Additive, idempotent.*
 
-Attach a PCG component (the procedural generation engine) to an editor-world actor, found by name or label, and optionally point it at a PCG graph -- what turns a plain actor or volume into something that scatters meshes and points by rule. Over add_component_to_actor it assigns the graph via UPCGComponent::SetGraph, which set_properties cannot (the graph lives in a read-only GraphInstance). Idempotent: an actor that already has one (an APCGVolume does) gets it back, graph re-assigned. It generates within the actor's BOUNDS, so a volume with no brush geometry yields zero instances with no error -- check get_actor_bounds first. Then generate_pcg_component and get_pcg_component_info. Not saved.
+Attach a PCG component (the procedural generation engine) to an editor-world actor, found by name or label, and optionally point it at a PCG graph -- what turns a plain actor or volume into something that scatters meshes and points by rule. Over add_component_to_actor it assigns the graph via UPCGComponent::SetGraph, which set_properties cannot (the graph lives in a read-only GraphInstance). Idempotent: an actor that already has one (an APCGVolume does) gets it back, graph re-assigned. It generates within the actor's BOUNDS, so a volume with no brush geometry yields zero instances with no error -- check get_actor_bounds first. Then generate_pcg_component and get_pcg_component_info. Not saved. The component is read back (owned by the actor and, when added here, a registered instance component) with its graph; a mismatch fails the call.
 
 | Parameter | Type | Required | Description |
 |---|---|---|---|
@@ -23,7 +23,7 @@ Attach a PCG component (the procedural generation engine) to an editor-world act
 
 *Additive, idempotent.*
 
-Expose a tunable on a PCG graph (bool / int / float / double / string) so density, radius or a toggle can be driven from outside instead of being welded into a node. Idempotent (already_existed when the name is taken). Only worth doing on graphs you own -- adding one to a library graph means editing that asset. Set a value with set_pcg_graph_parameter and list them with get_pcg_graph_parameters; inverse: remove_pcg_graph_parameter.
+Expose a tunable on a PCG graph (bool / int / float / double / string) so density, radius or a toggle can be driven from outside instead of being welded into a node. Idempotent (already_existed when the name is taken; type is then the existing parameter's). The parameter is read back from the graph: a new one that is missing or of another type fails the call. Only worth doing on graphs you own -- adding one to a library graph means editing that asset. Set a value with set_pcg_graph_parameter and list them with get_pcg_graph_parameters; inverse: remove_pcg_graph_parameter.
 
 | Parameter | Type | Required | Description |
 |---|---|---|---|
@@ -31,20 +31,20 @@ Expose a tunable on a PCG graph (bool / int / float / double / string) so densit
 | `name` | string | yes | Parameter name (required) |
 | `type` | string | yes | "bool" \| "int" \| "float" \| "double" \| "string" (required); int32 and integer are accepted too. |
 
-**Returns:** `{ pcg_graph_path, name, type, added, already_existed, parameter_count }`
+**Returns:** `{ pcg_graph_path, name, type, requested_type, added, already_existed, parameter_count }`
 
 ## `cleanup_pcg_component`
 
 *Destructive.*
 
-Wipe a PCG component's generated output synchronously -- and the step you must not skip after editing a graph: a plain generate_pcg_component with force reuses the CACHED result, so the world keeps the STALE meshes and settings while every flag reads generated:true. Call this with remove_components=true FIRST, then generate, then verify by re-reading the actor's spawned components rather than the generated flag. Also the way to clear procedural content before moving or resizing the volume.
+Wipe a PCG component's generated output synchronously -- and the step you must not skip after editing a graph: a plain generate_pcg_component with force reuses the CACHED result, so the world keeps the STALE meshes and settings while every flag reads generated:true. Call this with remove_components=true FIRST, then generate, then verify by re-reading the actor's spawned components rather than the generated flag. Also the way to clear procedural content before moving or resizing the volume. cleaned is the component's generated flag re-read after the cleanup: the call fails when it still reads generated. components_removed counts the actor's components before and after.
 
 | Parameter | Type | Required | Description |
 |---|---|---|---|
 | `actor_name` | string | yes | Actor holding the UPCGComponent (required) |
 | `remove_components` | boolean | no | Optional; also remove spawned managed components (default false) |
 
-**Returns:** `{ actor_name, cleaned, generated }`
+**Returns:** `{ actor_name, cleaned, generated, components_removed }`
 
 ## `create_pcg_graph`
 
@@ -57,20 +57,20 @@ Create an empty UPCGGraph asset at package_path/name and save it, or return the 
 | `name` | string | yes | Name of the PCG Graph asset to create; the object path becomes package_path/name.name. |
 | `package_path` | string | no | Destination /Game folder (default /Game/PCG); a trailing slash is ignored. |
 
-**Returns:** `{ graph_name: string, asset_path: string, created: bool, already_exists?: bool, node_count: int, saved?: bool, save_error?: string }`
+**Returns:** `{ graph_name: string, asset_path: string, created: bool, already_exists?: bool, node_count: int, saved?: bool, save_error?: string, changed?: bool }`
 
 ## `generate_pcg_component`
 
 *Additive.*
 
-Triggers PCG generation on an actor's UPCGComponent. Generation is ASYNCHRONOUS (scheduled on the PCG subsystem, resolved over subsequent editor ticks) — this returns the scheduled task id, NOT a finished result. Poll get_pcg_component_info / get_pcg_generated_data for completion (honest).
+Triggers PCG generation on an actor's UPCGComponent. Generation is ASYNCHRONOUS (scheduled on the PCG subsystem, resolved over subsequent editor ticks) — this returns the scheduled task id, NOT a finished result. Poll get_pcg_component_info / get_pcg_generated_data for completion (honest). The call fails when no task was scheduled and the component is neither generating nor (with force=false) already generated; a scheduled task carries verification not_verifiable, since its output does not exist yet.
 
 | Parameter | Type | Required | Description |
 |---|---|---|---|
 | `actor_name` | string | yes | Actor holding the UPCGComponent (required) |
 | `force` | boolean | no | Optional; force regeneration even if already generated (default true) |
 
-**Returns:** `{ actor_name, scheduled, task_id, is_generating, generated, note }`
+**Returns:** `{ actor_name, scheduled, task_id, is_generating, generated, note, verification, verification_checks }`
 
 ## `get_pcg_component_info`
 
@@ -125,20 +125,20 @@ Enumerate every PCG node type available in this build (all concrete PCGSettings 
 
 *Destructive.*
 
-Remove a user parameter from a PCG graph asset, in one undo step, and delete the Get Parameter nodes that read it, as the PCG editor does when a parameter goes (getter_nodes_removed); the graph is marked dirty, not saved, as add_pcg_graph_parameter leaves it. Inverse of add_pcg_graph_parameter. A name the graph has no parameter for is an honest no-op (removed=false); a graph that does not load is an error (a PCGGraphInstance is not accepted, as for set_pcg_graph_parameter). The reply re-reads the parameters (parameters). Generated output is not refreshed: cleanup_pcg_component then generate_pcg_component. Read: get_pcg_graph_parameters.
+Remove a user parameter from a PCG graph asset, in one undo step, and delete the Get Parameter nodes that read it, as the PCG editor does when a parameter goes (getter_nodes_removed); the call fails when the parameter or one of those nodes (getter_nodes_left) is still there after it. The graph is marked dirty, not saved, as add_pcg_graph_parameter leaves it. Inverse of add_pcg_graph_parameter. A name the graph has no parameter for is an honest no-op (removed=false); a graph that does not load is an error (a PCGGraphInstance is not accepted, as for set_pcg_graph_parameter). The reply re-reads the parameters (parameters). Generated output is not refreshed: cleanup_pcg_component then generate_pcg_component. Read: get_pcg_graph_parameters.
 
 | Parameter | Type | Required | Description |
 |---|---|---|---|
 | `pcg_graph_path` | string | yes | /Game/... path to the UPCGGraph (required) |
 | `name` | string | yes | Parameter name to remove (required) |
 
-**Returns:** `{ pcg_graph_path, name, removed, getter_nodes_removed, parameter_count, parameters: [string], note? }`
+**Returns:** `{ pcg_graph_path, name, removed, getter_nodes_removed, getter_nodes_left?, parameter_count, parameters: [string], note? }`
 
 ## `set_pcg_graph_parameter`
 
 *Destructive, idempotent.*
 
-Write the value of an existing PCG graph user parameter (bool / int / float / double) and read the stored value back, so the reply is its own oracle -- how you tune scatter density or a rule threshold without opening the graph. The parameter must already exist (add_pcg_graph_parameter) and the value type must match. IMPORTANT: it accepts a PCGGraph ASSET only and answers "PCG graph not found" for a PCGGraphInstance -- per-instance overrides have no headless route and must be ticked in the details panel. Changing a parameter does not update the world: cleanup_pcg_component then generate_pcg_component, or the cached output is reused.
+Write the value of an existing PCG graph user parameter (bool / int / float / double) and read the stored value back, so the reply is its own oracle -- how you tune scatter density or a rule threshold without opening the graph. The parameter must already exist (add_pcg_graph_parameter) and the value type must match. A value the bag refuses (set=false, as for a string or name parameter) or one that reads back different fails the call. IMPORTANT: it accepts a PCGGraph ASSET only and answers "PCG graph not found" for a PCGGraphInstance -- per-instance overrides have no headless route and must be ticked in the details panel. Changing a parameter does not update the world: cleanup_pcg_component then generate_pcg_component, or the cached output is reused.
 
 | Parameter | Type | Required | Description |
 |---|---|---|---|

@@ -1229,10 +1229,10 @@ TSharedPtr<FJsonObject> HandleSetSkeletalMeshLodSettings(
 // ---------------------------------------------------------------------------
 // create_skeletal_mesh_morph_target
 // ---------------------------------------------------------------------------
-// MCP:create_skeletal_mesh_morph_target - Register a new morph target on a skeletal mesh asset in memory only, for the rest of the editor session: it is never saved (persisted_to_disk is always false), and a mesh rebuild or reload drops any morph the mesh's imported source data does not contain. Each LOD gets one tiny seed delta on vertex 0 so the morph counts as valid; write real deltas with set_morph_target_deltas. Marks the mesh dirty; it is not an undo step. Idempotent: an existing name returns created=false and already_exists=true.
+// MCP:create_skeletal_mesh_morph_target - Register a new morph target on a skeletal mesh asset in memory only, for the rest of the editor session: it is never saved (persisted_to_disk is always false), and a mesh rebuild or reload drops any morph the mesh's imported source data does not contain. Each LOD gets one tiny seed delta on vertex 0 so the morph counts as valid; write real deltas with set_morph_target_deltas. Marks the mesh dirty; it is not an undo step. created is read back (the mesh resolves the name to the new morph, with valid data); false makes the call fail. Idempotent: an existing name returns created=false and already_exists=true.
 //   @param skeletal_mesh_path - Content path to the skeletal mesh asset (e.g. /Game/MyGame/SKM_Example)
 //   @param morph_target_name - Name for the new morph target
-//   @returns { morph_target_name: string, skeletal_mesh_path: string, created: bool, persisted_to_disk: bool, total_morph_targets: int, note: string }
+//   @returns { morph_target_name: string, skeletal_mesh_path: string, created: bool, persisted_to_disk: bool, total_morph_targets: int, note: string, verification: object }
 
 TSharedPtr<FJsonObject> HandleCreateSkeletalMeshMorphTarget(
 	const TSharedPtr<FJsonObject>& Params)
@@ -1257,7 +1257,9 @@ TSharedPtr<FJsonObject> HandleCreateSkeletalMeshMorphTarget(
 		Data->SetStringField(TEXT("skeletal_mesh_path"), MeshPath);
 		Data->SetBoolField(TEXT("created"), false);
 		Data->SetBoolField(TEXT("already_exists"), true);
-		return mcp_common::MakeOkReply(Data);
+		// The no-op's verdict is the lookup above: the mesh already resolves the name to a morph.
+		return mcp_common::MakeVerifiedReply(Data, true, mcp_common::EMcpVerification::Verified,
+			TEXT("USkeletalMesh::FindMorphTarget"), TEXT("a morph of that name is already on the mesh; nothing was created"));
 	}
 
 	// Create new morph target with the requested name so FindMorphTarget can locate it.
@@ -1376,7 +1378,8 @@ TSharedPtr<FJsonObject> HandleCreateSkeletalMeshMorphTarget(
 	// during save, or the build on PostLoad after a from-disk reload, would strip
 	// it (see trace above). The morph remains valid in-memory for the rest of the
 	// session; we report persisted_to_disk=false rather than hard-erroring.
-	const bool bInMemory = (Mesh->FindMorphTarget(MorphFName) != nullptr);
+	// Read back: the mesh resolves the name to THIS morph, and its seeded LODs count as valid data.
+	const bool bInMemory = Mesh->FindMorphTarget(MorphFName) == NewMT && NewMT->HasValidData();
 
 	TSharedPtr<FJsonObject> Data = MakeShared<FJsonObject>();
 	Data->SetStringField(TEXT("morph_target_name"), MorphName);
@@ -1388,12 +1391,12 @@ TSharedPtr<FJsonObject> HandleCreateSkeletalMeshMorphTarget(
 		     "imported source data only, so a runtime-created morph on a mesh without it in its "
 		     "imported source cannot survive a build/save. Usable for the rest of this session."));
 	Data->SetNumberField(TEXT("total_morph_targets"), Mesh->GetMorphTargets().Num());
-	if (!bInMemory)
-	{
-		return mcp_common::MakeErrorReply(
-			FString::Printf(TEXT("Morph target '%s' could not be registered in-memory"), *MorphName));
-	}
-	return mcp_common::MakeOkReply(Data);
+	return mcp_common::MakeVerifiedReply(Data, bInMemory, bInMemory,
+		TEXT("USkeletalMesh::FindMorphTarget + UMorphTarget::HasValidData after RegisterMorphTarget"),
+		TEXT("The in-memory registration is read back; the morph is never saved (persisted_to_disk=false)."),
+		bInMemory ? FString() : FString::Printf(
+			TEXT("create_skeletal_mesh_morph_target: the mesh does not resolve '%s' to the new morph with valid data; it was not registered in-memory"),
+			*MorphName));
 }
 
 // ---------------------------------------------------------------------------
@@ -2252,13 +2255,13 @@ TSharedPtr<FJsonObject> HandleRenameSkeletalMeshSocket(
 
 	auto NewReply = [&](bool bRenamed, bool bAlreadyRenamed)
 	{
-		TSharedPtr<FJsonObject> Data = SkMesh_NewPayload(MeshPath);
-		Data->SetStringField(TEXT("old_name"), OldName);
-		Data->SetStringField(TEXT("new_name"), NewName);
-		Data->SetBoolField(TEXT("renamed"), bRenamed);
-		Data->SetBoolField(TEXT("already_renamed"), bAlreadyRenamed);
-		Data->SetNumberField(TEXT("socket_count"), Mesh->NumSockets());
-		return Data;
+		TSharedPtr<FJsonObject> Payload = SkMesh_NewPayload(MeshPath);
+		Payload->SetStringField(TEXT("old_name"), OldName);
+		Payload->SetStringField(TEXT("new_name"), NewName);
+		Payload->SetBoolField(TEXT("renamed"), bRenamed);
+		Payload->SetBoolField(TEXT("already_renamed"), bAlreadyRenamed);
+		Payload->SetNumberField(TEXT("socket_count"), Mesh->NumSockets());
+		return Payload;
 	};
 
 	// A repeat call: the rename it asks for is already the state, so nothing changes and nothing is saved.
@@ -2269,7 +2272,8 @@ TSharedPtr<FJsonObject> HandleRenameSkeletalMeshSocket(
 		Data->SetBoolField(TEXT("renamed_on_skeleton"), false);
 		Data->SetArrayField(TEXT("saved_assets"), TArray<TSharedPtr<FJsonValue>>());
 		Data->SetBoolField(TEXT("saved"), false);
-		return mcp_common::MakeOkReply(Data);
+		return mcp_common::MakeNoChangeReply(Data,
+			TEXT("USkeletalMesh::FindSocket finds new_name and not old_name on the mesh or its skeleton"));
 	}
 
 	// Honest dedup: if new_name already exists as a socket, fail loud.
@@ -2352,7 +2356,7 @@ TSharedPtr<FJsonObject> HandleRemoveSkeletalMeshSocket(
 		Data->SetArrayField(TEXT("saved_assets"), TArray<TSharedPtr<FJsonValue>>());
 		Data->SetBoolField(TEXT("saved"), false);
 		Data->SetNumberField(TEXT("socket_count"), SocketsBefore);
-		return mcp_common::MakeOkReply(Data);
+		return mcp_common::MakeNoChangeReply(Data, TEXT("USkeletalMesh::FindSocket finds no socket of that name on the mesh or its skeleton"));
 	}
 
 	// The assets the removal writes, refused before anything changes when one of them cannot be saved.
@@ -2646,10 +2650,10 @@ TSharedPtr<FJsonObject> HandleAssignSkeletalMeshPhysicsAsset(
 // ---------------------------------------------------------------------------
 // set_morph_target_generated_by_engine
 // ---------------------------------------------------------------------------
-// MCP:set_morph_target_generated_by_engine - Flag morph targets of a skeletal mesh asset as generated by engine tools rather than imported from a source file, on every LOD, then save the mesh (a failed save is an error). The flag is only ever set, never cleared; names not on the mesh are ignored, and an empty or missing list flags every morph. When any flag changes the engine runs PreEditChange/PostEditChange on the mesh, which rebuilds it. modified says whether anything changed; flagged lists every morph now marked on LOD 0. Names come from get_skeletal_mesh_morph_targets.
+// MCP:set_morph_target_generated_by_engine - Flag morph targets of a skeletal mesh asset as generated by engine tools rather than imported from a source file, on every LOD, then save the mesh (a failed save makes success false). The flag is only ever set, never cleared; names not on the mesh are ignored, and an empty or missing list flags every morph. When any flag changes the engine runs PreEditChange/PostEditChange on the mesh, which rebuilds it. modified says whether anything changed; flagged lists every morph now marked on LOD 0, read back after the edit, and a targeted morph missing from it (listed in not_flagged, all_flagged false) makes success false. Names come from get_skeletal_mesh_morph_targets.
 //   @param skeletal_mesh_path - Content path to the skeletal mesh asset
 //   @param morph_target_names - List of morph target names to flag; empty list = flag every morph on the mesh
-//   @returns { skeletal_mesh_path: string, requested_count: int, named_list: bool, modified: bool, flagged: [string], note: string }
+//   @returns { skeletal_mesh_path: string, requested_count: int, named_list: bool, modified: bool, flagged: [string], not_flagged: [string], all_flagged: bool, saved: bool, save_error?: string, note: string }
 
 TSharedPtr<FJsonObject> HandleSetMorphTargetGeneratedByEngine(
 	const TSharedPtr<FJsonObject>& Params)
@@ -2683,15 +2687,10 @@ TSharedPtr<FJsonObject> HandleSetMorphTargetGeneratedByEngine(
 	Mesh->Modify();
 	const bool bModified = USkeletalMeshEditorSubsystem::SetMorphTargetsToGeneratedByEngine(Mesh, OptionalNames);
 
-	// Read back the flagged set so the caller can verify which morphs are now
-	// marked generated-by-engine. This is the public getter and is the
-	// only reliable way to confirm "did my edit take?" since the static setter
-	// returns a single bool.
+	// Read back the flagged set (the public getter, LOD 0) after the setter's rebuild: the static setter returns a
+	// single bool, so this is what says whether the edit took.
 	TArray<FName> FlaggedNames;
 	USkeletalMeshEditorSubsystem::GetMorphTargetsGeneratedByEngine(Mesh, FlaggedNames);
-
-	if (TSharedPtr<FJsonObject> SaveFailed = SkMesh_SaveOrReply(Mesh))
-		return SaveFailed;
 
 	TArray<TSharedPtr<FJsonValue>> FlaggedJson;
 	for (const FName& N : FlaggedNames)
@@ -2699,15 +2698,28 @@ TSharedPtr<FJsonObject> HandleSetMorphTargetGeneratedByEngine(
 		FlaggedJson.Add(MakeShared<FJsonValueString>(N.ToString()));
 	}
 
+	// The morphs the call targets -- every morph of the mesh, or the listed ones it has -- that are not flagged.
+	TArray<TSharedPtr<FJsonValue>> NotFlaggedJson;
+	for (const UMorphTarget* MorphTarget : Mesh->GetMorphTargets())
+	{
+		if (MorphTarget && (OptionalNames.IsEmpty() || OptionalNames.Contains(MorphTarget->GetName()))
+			&& !FlaggedNames.Contains(MorphTarget->GetFName()))
+		{
+			NotFlaggedJson.Add(MakeShared<FJsonValueString>(MorphTarget->GetName()));
+		}
+	}
+
 	TSharedPtr<FJsonObject> Data = SkMesh_NewPayload(MeshPath);
 	Data->SetNumberField(TEXT("requested_count"), OptionalNames.Num());
 	Data->SetBoolField(TEXT("named_list"), bHasList);
 	Data->SetBoolField(TEXT("modified"), bModified);
 	Data->SetArrayField(TEXT("flagged"), FlaggedJson);
+	Data->SetArrayField(TEXT("not_flagged"), NotFlaggedJson);
 	Data->SetStringField(TEXT("note"),
 		TEXT("Empty morph_target_names flags every morph on the mesh. "
-		     "Read back via 'flagged' to confirm what is currently marked."));
-	return mcp_common::MakeOkReply(Data);
+		     "all_flagged compares the targeted morphs with 'flagged', read back after the edit."));
+	return SkMesh_SaveCheckedReply(Mesh, Data, NotFlaggedJson.IsEmpty(),
+		TEXT("set_morph_target_generated_by_engine"), TEXT("all_flagged"));
 }
 
 const McpCommandFamilies::FRegistrar Registration =

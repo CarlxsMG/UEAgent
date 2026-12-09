@@ -382,17 +382,23 @@ namespace CodeCommandsPrivate
             : TEXT("failure"));
     }
 
-    TSharedPtr<FJsonObject> StartedReply(const FCppCompileJob& Job, const FString& Note)
+    // The reply of a compile request. bStarted is the compiler's own answer (Live Coding's Compile result, or hot
+    // reload compiling or already finished) and is the verdict; the build's result is not known here.
+    TSharedPtr<FJsonObject> StartedReply(const FCppCompileJob& Job, bool bStarted, const FString& Note)
     {
         TSharedPtr<FJsonObject> Data = MakeShared<FJsonObject>();
-        Data->SetBoolField(TEXT("compile_started"), true);
+        Data->SetBoolField(TEXT("compile_started"), bStarted);
         Data->SetBoolField(TEXT("already_running"), false);
         Data->SetStringField(TEXT("mode"), Job.Mode);
         Data->SetNumberField(TEXT("log_cursor_before"), static_cast<double>(Job.LogCursorBefore));
         Data->SetStringField(TEXT("note"), Note);
-        return mcp_common::MakeOkReply(Data);
+        return mcp_common::MakeVerifiedReply(Data, bStarted,
+            bStarted ? mcp_common::EMcpVerification::NotVerifiable : mcp_common::EMcpVerification::Failed, TEXT("compile_request"),
+            TEXT("compile_started is the compiler's answer to the request; whether the build succeeds is read by get_cpp_compile_status, not here."),
+            bStarted ? FString() : FString::Printf(TEXT("start_cpp_compile: %s"), *Note));
     }
 
+    // A compile is already running, so nothing was started: the request is refused.
     TSharedPtr<FJsonObject> AlreadyRunningReply(const FString& Mode, const FString& Note)
     {
         TSharedPtr<FJsonObject> Data = MakeShared<FJsonObject>();
@@ -400,7 +406,7 @@ namespace CodeCommandsPrivate
         Data->SetBoolField(TEXT("already_running"), true);
         Data->SetStringField(TEXT("mode"), Mode);
         Data->SetStringField(TEXT("note"), Note);
-        return mcp_common::MakeOkReply(Data);
+        return mcp_common::MakeOutcomeReply(Data, false, FString::Printf(TEXT("start_cpp_compile: %s"), *Note));
     }
 
     TSharedPtr<FCppCompileJob> NewJob(const TCHAR* Mode)
@@ -441,7 +447,7 @@ namespace CodeCommandsPrivate
         {
         case ELiveCodingCompileResult::InProgress:
             CurrentCompile = Job;
-            return StartedReply(*Job, TEXT("Live Coding compile requested. Poll get_cpp_compile_status until finished is true; a patch reinstances live objects of the changed classes."));
+            return StartedReply(*Job, true, TEXT("Live Coding compile requested. Poll get_cpp_compile_status until finished is true; a patch reinstances live objects of the changed classes."));
         case ELiveCodingCompileResult::CompileStillActive:
             return AlreadyRunningReply(TEXT("live_coding"), TEXT("Live Coding is still busy with an earlier compile; nothing was started."));
         case ELiveCodingCompileResult::NotStarted:
@@ -452,7 +458,7 @@ namespace CodeCommandsPrivate
             FinishJob(*Job, Result == ELiveCodingCompileResult::Success ? TEXT("success")
                 : Result == ELiveCodingCompileResult::NoChanges ? TEXT("no_changes")
                 : Result == ELiveCodingCompileResult::Cancelled ? TEXT("cancelled") : TEXT("failure"));
-            return StartedReply(*Job, TEXT("Live Coding finished at once; read get_cpp_compile_status."));
+            return StartedReply(*Job, true, TEXT("Live Coding finished at once; read get_cpp_compile_status."));
         }
 #else
         return mcp_common::MakeErrorReply(LiveCodingBlocker());
@@ -490,7 +496,15 @@ namespace CodeCommandsPrivate
         TSharedPtr<FCppCompileJob> Job = NewJob(TEXT("hot_reload"));
         CurrentCompile = Job;
         HotReload->DoHotReloadFromEditor(EHotReloadFlags::None);
-        return StartedReply(*Job, TEXT("Hot reload started. Poll get_cpp_compile_status. Hot reload can corrupt the defaults of Blueprints built on the reloaded classes; check them, or restart the editor."));
+        // Read hot reload back: its compile is running, or it already finished (OnHotReloadFinished ran).
+        const bool bStarted = HotReload->IsCurrentlyCompiling() || Job->bFinished;
+        if (!bStarted)
+        {
+            // No compile is running for this job, so no later call may wait on it.
+            CurrentCompile.Reset();
+            return StartedReply(*Job, false, TEXT("Hot reload did not start a compile; nothing is compiling. Check the Output Log."));
+        }
+        return StartedReply(*Job, true, TEXT("Hot reload started. Poll get_cpp_compile_status. Hot reload can corrupt the defaults of Blueprints built on the reloaded classes; check them, or restart the editor."));
     }
 }
 
@@ -498,10 +512,10 @@ namespace CodeCommandsPrivate
 // start_cpp_compile
 // ---------------------------------------------------------------------------
 // MCP:start_cpp_compile - Compile the C++ modules of the running editor and patch them in, as the editor's Live Coding compile button does; returns as soon as the compile is requested, so poll get_cpp_compile_status for the result and the compiler's errors.
-//   @para One compile at a time: a call while one runs answers already_running true and starts nothing. Live Coding has no cancel. A patch reinstances live objects of the changed classes, so it is refused during Play-in-Editor without force.
+//   @para One compile at a time: a call while one runs fails with already_running true and starts nothing. compile_started is the compiler's answer to the request and the call fails when it is false; the build's own result is not measured here (verification not_verifiable): read it with get_cpp_compile_status. Live Coding has no cancel. A patch reinstances live objects of the changed classes, so it is refused during Play-in-Editor without force.
 //   @para mode "auto" (default) uses Live Coding when it has started in this session and refuses otherwise with the reason; "live_coding" also starts Live Coding first, like the button; "hot_reload" compiles without Live Coding, only when Live Coding has not started, and can corrupt the defaults of Blueprints built on the reloaded classes, so auto never picks it.
 //   @param mode - Optional "auto" | "live_coding" | "hot_reload". Default "auto".
-//   @returns { compile_started: bool, already_running: bool, mode: string, log_cursor_before?: int, note: string }
+//   @returns { compile_started: bool, already_running: bool, mode: string, log_cursor_before?: int, note: string, verification?: object }
 //   @hints code-exec destructive not-idempotent
 TSharedPtr<FJsonObject> HandleStartCppCompile(const TSharedPtr<FJsonObject>& Params)
 {

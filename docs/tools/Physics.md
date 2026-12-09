@@ -54,7 +54,7 @@ Append an additional StaticMesh source to an existing geometry collection, then 
 
 *Additive.*
 
-Kick a physics body: apply an impulse (or, with vel_change, a mass-independent velocity change) to an actor's primitive component, optionally at a world location for torque via AddImpulseAtLocation, or on a named skeletal bone. An impulse moves only a body that simulates physics in a world that steps it: the editor world never steps physics, even for a component with Simulate Physics on, so there the reply says applied:false with a note. Call it with world:"pie" during Play-in-Editor on a body that simulates.
+Kick a physics body: apply an impulse (or, with vel_change, a mass-independent velocity change) to an actor's primitive component, optionally at a world location for torque via AddImpulseAtLocation, or on a named skeletal bone. An impulse moves only a body that simulates physics in a world that steps it: the editor world never steps physics, even for a component with Simulate Physics on, so there the reply says applied:false with a note and success is false. With applied:true the impulse is queued for the next physics step; the resulting velocity is not read back here (verification says not_verifiable). Call it with world:"pie" during Play-in-Editor on a body that simulates.
 
 | Parameter | Type | Required | Description |
 |---|---|---|---|
@@ -72,20 +72,20 @@ Kick a physics body: apply an impulse (or, with vel_change, a mass-independent v
 
 *Additive, idempotent.*
 
-Attach an InstancedStaticMeshComponent (ISM) with an optional static mesh to a placed editor-world actor (name or label), in one undo step, to scatter copies of one mesh through it with add_instanced_static_mesh_instance. Over add_component_to_actor it only saves the separate mesh write, and it is idempotent: an existing ISM (a HISM counts) is returned with already_existed=true and its mesh left as it is (static_mesh in the reply says which). Without static_mesh_path the new ISM has no mesh; a path that does not load is an error and nothing is added. Not saved (save_level). The working alternative to the foliage scatter tools, which crash the editor in this build.
+Attach an InstancedStaticMeshComponent (ISM) with an optional static mesh to a placed editor-world actor (name or label), in one undo step, to scatter copies of one mesh through it with add_instanced_static_mesh_instance. Over add_component_to_actor it only saves the separate mesh write, and it is idempotent: an existing ISM (a HISM counts) is returned with already_existed=true and its mesh left as it is (static_mesh in the reply says which). Without static_mesh_path the new ISM has no mesh; a path that does not load is an error and nothing is added. Not saved (save_level). A new ISM is read back (a registered instance component of the actor, holding the requested mesh); otherwise the call fails. The working alternative to the foliage scatter tools, which crash the editor in this build.
 
 | Parameter | Type | Required | Description |
 |---|---|---|---|
 | `actor_name` | string | yes | Display label or internal name of the target editor-world actor (required) |
 | `static_mesh_path` | string | no | Optional /Game/... path to a UStaticMesh asset; without it the ISM has no mesh. A path that does not load is an error and nothing is added; on an existing ISM it is not applied. |
 
-**Returns:** `{ actor_name: string, component_name: string, component_class: string, num_instances: int, static_mesh: string (the ISM's mesh path, empty when none), already_existed: bool }`
+**Returns:** `{ actor_name: string, component_name: string, component_class: string, num_instances: int, static_mesh: string (the ISM's mesh path, empty when none), already_existed: bool, added?: bool (a new ISM: registered and listed on the actor; false, or a mesh other than the one asked, makes success false) }`
 
 ## `add_instanced_static_mesh_instance`
 
 *Additive.*
 
-Place one more instance of an InstancedStaticMeshComponent's mesh at a world transform -- the cheap way to scatter many copies of a mesh (rocks, props, vegetation) without spawning an actor each. Pair it with add_instanced_static_mesh_component to create the component first. Prefer this route over the foliage tools: scatter_foliage_in_box and add_foliage_instances both CRASH the editor in this build, and an ISM is the same code path a foliage actor and PCG use anyway.
+Place one more instance of an InstancedStaticMeshComponent's mesh at a world transform -- the cheap way to scatter many copies of a mesh (rocks, props, vegetation) without spawning an actor each. Pair it with add_instanced_static_mesh_component to create the component first. Prefer this route over the foliage tools: scatter_foliage_in_box and add_foliage_instances both CRASH the editor in this build, and an ISM is the same code path a foliage actor and PCG use anyway. The instance count and the new instance's transform are read back; the call fails when no instance was added or it holds another transform.
 
 | Parameter | Type | Required | Description |
 |---|---|---|---|
@@ -102,7 +102,7 @@ Place one more instance of an InstancedStaticMeshComponent's mesh at a world tra
 
 *Additive.*
 
-Add a body for one bone to a UPhysicsAsset (FPhysicsAssetUtils::CreateNewBody) with ONE collision primitive, in one undo step, then save the asset. Without radius, length or extent the primitive is FITTED to the preview mesh's vertices weighted to that bone, as the Physics Asset editor's Add Body does (FPhysicsAssetUtils::CreateCollisionsFromBones): a capsule, sphere, box or convex hull. With any of them it is a primitive of that size centred on the bone instead -- a capsule (radius, length), a sphere (radius) or a box (extent [x,y,z]); a convex hull is fitted only, so it refuses sizes. A bone with no vertices weighted to it cannot be fitted: that is an error naming the explicit-size way, and nothing is kept; so is a convex without a preview mesh. With no preview mesh and no sizes the primitive gets the default sizes (fitted=false, and a note says so). No constraint is made: joint it with add_physics_asset_constraint, tune it with set_physics_body_properties. A bone that already has a body is a success with already_existed=true and nothing changed or saved; a bone the preview mesh's skeleton does not have is an error. Inverse: remove_physics_asset_body; read: get_physics_asset_info. A failed save makes success false with save_error.
+Add a body for one bone to a UPhysicsAsset (FPhysicsAssetUtils::CreateNewBody) with ONE collision primitive, in one undo step, then save the asset. Without radius, length or extent the primitive is FITTED to the preview mesh's vertices weighted to that bone, as the Physics Asset editor's Add Body does (FPhysicsAssetUtils::CreateCollisionsFromBones): a capsule, sphere, box or convex hull. With any of them it is a primitive of that size centred on the bone instead -- a capsule (radius, length), a sphere (radius) or a box (extent [x,y,z]); a convex hull is fitted only, so it refuses sizes. A bone with no vertices weighted to it cannot be fitted: that is an error naming the explicit-size way, and nothing is kept; so is a convex without a preview mesh. With no preview mesh and no sizes the primitive gets the default sizes (fitted=false, and a note says so). No constraint is made: joint it with add_physics_asset_constraint, tune it with set_physics_body_properties. A bone that already has a body is a success with already_existed=true and nothing changed or saved; a bone the preview mesh's skeleton does not have is an error, and so is a bone that resolves to no body when read back after the add (added false). Inverse: remove_physics_asset_body; read: get_physics_asset_info. A failed save makes success false with save_error.
 
 | Parameter | Type | Required | Description |
 |---|---|---|---|
@@ -113,7 +113,7 @@ Add a body for one bone to a UPhysicsAsset (FPhysicsAssetUtils::CreateNewBody) w
 | `length` | number | no | Capsule length in cm between the two sphere centres; giving it makes an explicit-size primitive (default 20). |
 | `extent` | array | no | Box size [x, y, z] in cm; giving it makes an explicit-size primitive (default [20, 20, 20]). |
 
-**Returns:** `{ physics_asset_path: string, bone_name: string, body_index: int, primitive: string, fitted: bool, added: bool, already_existed: bool, primitive_count: int, body_count: int, bone_in_skeleton: bool, saved: bool, save_error?: string, note?: string }`
+**Returns:** `{ physics_asset_path: string, bone_name: string, body_index: int, primitive: string, fitted: bool, added: bool, already_existed: bool, primitive_count: int, body_count: int, bone_in_skeleton: bool, saved: bool, save_error?: string, note?: string, changed?: bool }`
 
 ## `add_physics_asset_constraint`
 
@@ -162,13 +162,13 @@ Runs auto-clustering on all transforms of a UGeometryCollection asset, targeting
 
 *Destructive.*
 
-Rebuilds the proximity (adjacency) graph of a UGeometryCollection asset in place and saves it; undoable. Returns proximity_pairs (unordered pairs of neighboring pieces, from a precise proximity pass), transform_count, success and saved; fails when the save fails. Afterwards get_geometry_collection_hierarchy reports proximity_computed true.
+Rebuilds the proximity (adjacency) graph of a UGeometryCollection asset in place and saves it; undoable. Returns proximity_pairs (unordered pairs of neighboring pieces, from a precise proximity pass), transform_count, proximity_computed (the collection's Proximity attribute read back after the update), success and saved; fails when proximity_computed is false or the save fails. get_geometry_collection_hierarchy reads proximity_computed the same way.
 
 | Parameter | Type | Required | Description |
 |---|---|---|---|
 | `geometry_collection_path` | string | yes | Asset path of the UGeometryCollection |
 
-**Returns:** `{ geometry_collection_path: string, proximity_pairs: int, transform_count: int, success: bool, saved: bool }`
+**Returns:** `{ geometry_collection_path: string, proximity_pairs: int, transform_count: int, proximity_computed: bool, success: bool, saved: bool }`
 
 ## `create_field_system_asset`
 
@@ -181,7 +181,7 @@ Create a UFieldSystem asset -- an empty list of Chaos field commands -- at packa
 | `field_system_name` | string | yes | Asset name (e.g. "FS_Example") |
 | `package_path` | string | no | Optional content folder; defaults to /Game/MCP |
 
-**Returns:** `{ field_system_path: string, field_system_name: string, command_count: int, success: bool, saved: bool, save_error?: string, message?: string }`
+**Returns:** `{ field_system_path: string, field_system_name: string, command_count: int, success: bool, changed?: bool, saved: bool, save_error?: string, message?: string }`
 
 ## `create_geometry_collection`
 
@@ -201,7 +201,7 @@ Creates a UGeometryCollection asset at package_path/name, optionally filled from
 
 *Additive, idempotent.*
 
-Create and save a UPhysicalMaterial asset, optionally setting surface/object properties.  Idempotent: if the asset already exists it is loaded, any provided values are re-applied, and a stable payload is returned.
+Create and save a UPhysicalMaterial asset, optionally setting surface/object properties.  Idempotent: if the asset already exists it is loaded, any provided values are re-applied, and a stable payload is returned. The values are read back off the asset (applied) and the package file is looked up on disk after the save; a value that differs, or a failed save, makes success false with saved=false and save_error for the latter. created is true only for a new asset whose package reached disk.
 
 | Parameter | Type | Required | Description |
 |---|---|---|---|
@@ -211,7 +211,7 @@ Create and save a UPhysicalMaterial asset, optionally setting surface/object pro
 | `restitution` | number | no | Optional Restitution value to set on creation |
 | `density` | number | no | Optional Density value (g/cm^3) to set on creation |
 
-**Returns:** `{ name: string, asset_path: string, package_path: string, friction: number, restitution: number, density: number, already_existed: bool, created: bool }`
+**Returns:** `{ name: string, asset_path: string, package_path: string, friction: number, restitution: number, density: number, already_existed: bool, created: bool, applied: bool, saved: bool, save_error?: string }`
 
 ## `create_physics_asset`
 
@@ -225,7 +225,7 @@ Create a UPhysicsAsset at package_path/name by generating bodies and constraints
 | `package_path` | string | no | Content folder for the new asset (default /Game/Physics; an empty string also uses it) |
 | `skeletal_mesh_path` | string | no | Skeletal mesh to generate the bodies from (default /Engine/EngineMeshes/SkeletalCube); read only for a new asset, which fails when it does not load |
 
-**Returns:** `{ asset_path: string, asset_name: string, package_path: string, body_count: number, constraint_count: number, skeletal_mesh_path: string, bodies: [{ index: number, bone_name: string, object_path: string, primitive_count?: number }], skeleton_bones: [string], constraints: [object], already_existed: bool, created: bool, saved: bool, bodies_generated?: bool, generation_message?: string, save_error?: string, note?: string }`
+**Returns:** `{ asset_path: string, asset_name: string, package_path: string, body_count: number, constraint_count: number, skeletal_mesh_path: string, bodies: [{ index: number, bone_name: string, object_path: string, primitive_count?: number }], skeleton_bones: [string], constraints: [object], already_existed: bool, created: bool, saved: bool, bodies_generated?: bool, generation_message?: string, save_error?: string, note?: string, changed?: bool }`
 
 ## `cut_geometry_collection_with_planes`
 
@@ -426,20 +426,20 @@ Line trace / raycast the world and get a REAL JSON hit result -- what actor and 
 
 *Destructive, idempotent.*
 
-Remove a field command node from a UFieldSystem by index and persist.  Inverse of add_field_node: selects the FFieldSystemCommand at the given index in UFieldSystem.Commands, removes it (RemoveAt frees the command's owned RootNode graph), and saves the asset.  Idempotent: an out-of-range index is a clean no-op (removed:false, note:"index out of range") so re-running after the node is already gone is safe.
+Remove a field command node from a UFieldSystem by index and persist.  Inverse of add_field_node: selects the FFieldSystemCommand at the given index in UFieldSystem.Commands, removes it (RemoveAt frees the command's owned RootNode graph), and saves the asset.  Idempotent: an out-of-range index is a clean no-op (removed:false, changed:false, note:"index out of range") so re-running after the node is already gone is safe. The command count is read back after the removal: a list that is not one shorter fails the call and nothing is saved.
 
 | Parameter | Type | Required | Description |
 |---|---|---|---|
 | `field_system_path` | string | yes | Asset path of the UFieldSystem (e.g. "/Game/MyGame/FS_Example") |
 | `index` | integer | yes | Zero-based index of the field command to remove |
 
-**Returns:** `{ field_system_path: string, removed: bool, removed_index?: int, removed_target?: string, command_count: int, success: bool, saved?: bool, save_error?: string, note?: string }`
+**Returns:** `{ field_system_path: string, removed: bool, changed?: bool, removed_index?: int, removed_target?: string, command_count: int, success: bool, saved?: bool, save_error?: string, note?: string }`
 
 ## `remove_geometry_collection_source`
 
 *Destructive.*
 
-Remove a StaticMesh source reference from an existing geometry collection (inverse of add_geometry_collection_source; drops the GeometrySource entry only, does NOT re-fracture the core geometry)
+Remove a StaticMesh source reference from an existing geometry collection (inverse of add_geometry_collection_source; drops the GeometrySource entry only, does NOT re-fracture the core geometry), in one undo step, then save it. An index out of range or a source_mesh_path no entry holds changes and saves nothing (already_absent true, saved false); a removal that does not read back as one entry fewer fails, unsaved.
 
 | Parameter | Type | Required | Description |
 |---|---|---|---|
@@ -453,7 +453,7 @@ Remove a StaticMesh source reference from an existing geometry collection (inver
 
 *Destructive.*
 
-Delete ONE instance from an InstancedStaticMeshComponent by index, or, with all=true, wipe every instance in one call (the component itself stays) -- e.g. to reset a scatter before re-running it. Indices shift after a removal, so remove from the highest index down when deleting several one by one. Re-read num_instances from the reply (or get_instanced_static_mesh_instance_info) as the oracle -- removed:true alone is not proof of the final count.
+Delete ONE instance from an InstancedStaticMeshComponent by index, or, with all=true, wipe every instance in one call (the component itself stays) -- e.g. to reset a scatter before re-running it. Indices shift after a removal, so remove from the highest index down when deleting several one by one. The instance count is read back: the call fails when one removal did not drop it by exactly one (an index out of range included), or all=true left an instance.
 
 | Parameter | Type | Required | Description |
 |---|---|---|---|
@@ -476,7 +476,7 @@ Remove the body of one bone from a UPhysicsAsset (FPhysicsAssetUtils::DestroyBod
 | `bone_name` | string | no | Bone whose body to remove; preferred over body_index when both are given. |
 | `body_index` | integer | no | Index of the body to remove (get_physics_asset_info lists them), used when bone_name is absent. |
 
-**Returns:** `{ physics_asset_path: string, bone_name: string, body_index: int, removed: bool, already_absent: bool, constraints_removed: int, body_count: int, constraint_count: int, saved: bool, save_error?: string }`
+**Returns:** `{ physics_asset_path: string, bone_name: string, body_index: int, removed: bool, already_absent: bool, constraints_removed: int, body_count: int, constraint_count: int, saved: bool, save_error?: string, changed?: bool }`
 
 ## `remove_physics_asset_constraint`
 
@@ -490,26 +490,26 @@ Remove a ragdoll constraint (joint) from a UPhysicsAsset — the inverse of add_
 | `constraint_name` | string | no | Optional joint name (JointName) of the constraint to remove; preferred over constraint_index when both are given (see get_physics_asset_info). |
 | `constraint_index` | integer | no | Optional constraint index to remove (used when constraint_name is absent). |
 
-**Returns:** `{ physics_asset_path: string, constraint_name: string, constraint_index: int, child_bone: string, parent_bone: string, removed: bool, already_absent: bool, constraint_count: int, saved: bool, save_error?: string }`
+**Returns:** `{ physics_asset_path: string, constraint_name: string, constraint_index: int, child_bone: string, parent_bone: string, removed: bool, already_absent: bool, constraint_count: int, saved: bool, save_error?: string, changed?: bool }`
 
 ## `remove_static_mesh_collision`
 
 *Destructive, idempotent.*
 
-Clear ALL simple/convex collision primitives from a UStaticMesh's BodySetup (the 'clear' half of the collision CRUD).  Calls UBodySetup::RemoveSimpleCollision (InvalidatePhysicsData + AggGeom.EmptyElements), rebuilds the physics meshes and saves; a failed save makes success false with save_error.  Reuses the same duplicate-first logic as add_static_mesh_simple_collision so a read-only /Engine source is copied into dest_path first (an existing copy there is reused); duplicated is true when this call created that copy.  Idempotent: clearing an already-empty BodySetup (or a mesh with no BodySetup) is a no-op reported via already_empty:true, where saved reports only the save of a copy this call created and is false, with nothing saved, when there is none.
+Clear ALL simple/convex collision primitives from a UStaticMesh's BodySetup (the 'clear' half of the collision CRUD).  Calls UBodySetup::RemoveSimpleCollision (InvalidatePhysicsData + AggGeom.EmptyElements), rebuilds the physics meshes and saves; a failed save makes success false with save_error, and so does any element still on the BodySetup afterwards (collision_removed false: element_count is what was read back).  Reuses the same duplicate-first logic as add_static_mesh_simple_collision so a read-only /Engine source is copied into dest_path first (an existing copy there is reused); duplicated is true when this call created that copy.  Idempotent: clearing an already-empty BodySetup (or a mesh with no BodySetup) is a no-op reported via already_empty:true, where saved reports only the save of a copy this call created and is false, with nothing saved, when there is none.
 
 | Parameter | Type | Required | Description |
 |---|---|---|---|
 | `static_mesh_path` | string | yes | Path to the source UStaticMesh. |
 | `dest_path` | string | no | /Game path to duplicate a read-only /Engine source mesh into first (required only when the source is not under /Game). |
 
-**Returns:** `{ static_mesh_path, removed_count, element_count, collision_removed, already_empty, duplicated_to_game, duplicated, saved, save_error?, note? }`
+**Returns:** `{ static_mesh_path, removed_count, element_count, collision_removed, already_empty, duplicated_to_game, duplicated, saved, save_error?, note?, changed?: bool }`
 
 ## `set_actor_physical_material`
 
 *Destructive, idempotent.*
 
-Override the physical material (friction, restitution, surface type) of one placed actor's collision body in the editor world, through UPrimitiveComponent::SetPhysMaterialOverride on a single component: the StaticMeshComponent of a StaticMeshActor, otherwise the actor's first primitive component. One undo step; the level is marked dirty but not saved (save_level), and neither the mesh asset nor other actors change. verified is true when the override read back from the component's body is that material. Create the material with create_physical_material; for another component of the actor set its BodyInstance through set_component_property; read the actor's components with get_actor_components. Idempotent: the same material again changes nothing new. There is no way to clear the override here. A missing actor, an actor with no primitive component, or a path that does not load as a UPhysicalMaterial is an error and nothing changes.
+Override the physical material (friction, restitution, surface type) of one placed actor's collision body in the editor world, through UPrimitiveComponent::SetPhysMaterialOverride on a single component: the StaticMeshComponent of a StaticMeshActor, otherwise the actor's first primitive component. One undo step; the level is marked dirty but not saved (save_level), and neither the mesh asset nor other actors change. verified (and applied) is true when the override read back from the component's body is that material; otherwise success is false. Create the material with create_physical_material; for another component of the actor set its BodyInstance through set_component_property; read the actor's components with get_actor_components. Idempotent: the same material again changes nothing new. There is no way to clear the override here. A missing actor, an actor with no primitive component, or a path that does not load as a UPhysicalMaterial is an error and nothing changes.
 
 | Parameter | Type | Required | Description |
 |---|---|---|---|
@@ -552,7 +552,7 @@ Writes the mass settings of a UGeometryCollection asset (mass, mass_as_density, 
 
 *Destructive, idempotent.*
 
-Move, rotate or rescale ONE existing instance of an InstancedStaticMeshComponent in place, by index -- cheaper than remove + re-add and it keeps the index stable. Leave mark_render_state_dirty at its default true or the viewport keeps drawing the old transform.
+Move, rotate or rescale ONE existing instance of an InstancedStaticMeshComponent in place, by index -- cheaper than remove + re-add and it keeps the index stable. Leave mark_render_state_dirty at its default true or the viewport keeps drawing the old transform. The instance's transform is read back: the call fails when the engine refused the update (an index out of range) or the instance holds another transform.
 
 | Parameter | Type | Required | Description |
 |---|---|---|---|
@@ -631,7 +631,7 @@ Set the linear/angular motion types and limits of an existing constraint inside 
 
 *Destructive, idempotent.*
 
-Set the physics type, a mass override and/or the advanced FBodyInstance fields (damping, mass scale, inertia scale, centre-of-mass nudge, gravity, mass update on scale) of one body of a UPhysicsAsset, chosen by body_index or else bone_name, then save the asset. Use it rather than set_properties, which needs the body setup's object path and the nested DefaultInstance struct: this picks the body by bone, goes through the engine setters for mass (which also switches the override on), mass scale and gravity, and saves. Only the fields you pass change; passing none is an error and nothing is written. An asset with no bodies, no body found, an unknown physics_type, a mass_scale below 0.001 or a vector that is not 3 numbers is an error, checked before any write. Every field is read back from the authored body (not the live physics actor, which is absent headless). success is false, with save_error, when the save fails (during PIE, for one).
+Set the physics type, a mass override and/or the advanced FBodyInstance fields (damping, mass scale, inertia scale, centre-of-mass nudge, gravity, mass update on scale) of one body of a UPhysicsAsset, chosen by body_index or else bone_name, then save the asset. Use it rather than set_properties, which needs the body setup's object path and the nested DefaultInstance struct: this picks the body by bone, goes through the engine setters for mass (which also switches the override on), mass scale and gravity, and saves. Only the fields you pass change; passing none is an error and nothing is written. An asset with no bodies, no body found, an unknown physics_type, a mass_scale below 0.001 or a vector that is not 3 numbers is an error, checked before any write. Every field is read back from the authored body (not the live physics actor, which is absent headless); updated is false, failing the call, when a field given does not read back as written (an engine setter that clamps it, say). success is false, with save_error, when the save fails (during PIE, for one).
 
 | Parameter | Type | Required | Description |
 |---|---|---|---|
@@ -654,7 +654,7 @@ Set the physics type, a mass override and/or the advanced FBodyInstance fields (
 
 *Destructive, idempotent.*
 
-Set linear/angular drives (motors), breakable thresholds, projection, and collision/dominance on a world APhysicsConstraintActor's UPhysicsConstraintComponent — the "behavior beyond limits" (read-modify-write; only provided fields change; idempotent set-to-fixed-value).  Authoring-only: the values are written into the component's serialized ConstraintInstance template and persist; the live motor torque is only applied while simulating (PIE).  Distinct from the UPhysicsAsset constraint drives (set_physics_asset_constraint_drives), which author a ragdoll joint inside an asset.
+Set linear/angular drives (motors), breakable thresholds, projection, and collision/dominance on a world APhysicsConstraintActor's UPhysicsConstraintComponent — the "behavior beyond limits" (read-modify-write; only provided fields change; idempotent set-to-fixed-value).  Authoring-only: the values are written into the component's serialized ConstraintInstance template and persist; the live motor torque is only applied while simulating (PIE).  updated is read back: every given setting is compared with the constraint instance, and one that differs is listed in mismatched and makes success false; constraint_broken is read from the component (only a live joint breaks). Distinct from the UPhysicsAsset constraint drives (set_physics_asset_constraint_drives), which author a ragdoll joint inside an asset.
 
 | Parameter | Type | Required | Description |
 |---|---|---|---|
@@ -685,7 +685,7 @@ Set linear/angular drives (motors), breakable thresholds, projection, and collis
 | `disable_collision` | boolean | no | Optional: disable collision between the two constrained bodies. |
 | `break_constraint` | boolean | no | Optional: if true, immediately break the (live) constraint via BreakConstraint(). |
 
-**Returns:** `{ constraint_actor_name: string, constraint_component: string, applied_count: int, angular_drive_mode: string, angular_orientation_drive: bool, angular_velocity_drive: bool, angular_drive_spring: number, angular_drive_damping: number, angular_drive_force_limit: number, angular_orientation_target: [number], linear_position_drive: bool, linear_velocity_drive: bool, linear_drive_spring: number, linear_drive_damping: number, linear_drive_force_limit: number, linear_position_target: [number], linear_breakable: bool, linear_break_threshold: number, angular_breakable: bool, angular_break_threshold: number, projection_enabled: bool, projection_linear_alpha: number, projection_angular_alpha: number, projection_linear_tolerance: number, projection_angular_tolerance: number, parent_dominates: bool, disable_collision: bool, constraint_broken: bool, note: string, updated: bool }`
+**Returns:** `{ constraint_actor_name: string, constraint_component: string, applied_count: int, angular_drive_mode: string, angular_orientation_drive: bool, angular_velocity_drive: bool, angular_drive_spring: number, angular_drive_damping: number, angular_drive_force_limit: number, angular_orientation_target: [number], linear_position_drive: bool, linear_velocity_drive: bool, linear_drive_spring: number, linear_drive_damping: number, linear_drive_force_limit: number, linear_position_target: [number], linear_breakable: bool, linear_break_threshold: number, angular_breakable: bool, angular_break_threshold: number, projection_enabled: bool, projection_linear_alpha: number, projection_angular_alpha: number, projection_linear_tolerance: number, projection_angular_tolerance: number, parent_dominates: bool, disable_collision: bool, constraint_broken: bool, note: string, updated: bool, mismatched?: [string] }`
 
 ## `set_physics_constraint_limits`
 
@@ -723,7 +723,7 @@ Replace the simple collision of a UStaticMesh asset, found by path, with a V-HAC
 
 *Destructive, idempotent.*
 
-Configure ONE entry of a UChaosWheeledVehicleMovementComponent's WheelSetups array (wheel class, bone, offset) by index. USE THIS RATHER THAN the generic set_properties, which cannot reliably write the wheel class: it is a TSubclassOf nested in a struct nested in an array, and the generic path only FINDS an already-loaded class instead of loading it. This tool resolves the class explicitly and writes the whole struct element, growing the array to fit if wheel_index is past the end. READING them back needs no special tool -- the generic get_properties already resolves nested object refs correctly.
+Configure ONE entry of a UChaosWheeledVehicleMovementComponent's WheelSetups array (wheel class, bone, offset) by index. USE THIS RATHER THAN the generic set_properties, which cannot reliably write the wheel class: it is a TSubclassOf nested in a struct nested in an array, and the generic path only FINDS an already-loaded class instead of loading it. This tool resolves the class explicitly and writes the whole struct element, growing the array to fit if wheel_index is past the end. READING them back needs no special tool -- the generic get_properties already resolves nested object refs correctly. The element is re-read after the write: applied is false, and the call fails, when the class, bone or offset given does not hold.
 
 | Parameter | Type | Required | Description |
 |---|---|---|---|
@@ -733,7 +733,7 @@ Configure ONE entry of a UChaosWheeledVehicleMovementComponent's WheelSetups arr
 | `bone_name` | string | no | Skeletal bone this wheel is attached to. Optional. |
 | `additional_offset` | array | no | [x, y, z] additional offset applied to the wheel. Optional. |
 
-**Returns:** `{ actor_name: string, wheel_index: int, wheel_class: string, bone_name: string, additional_offset: {x,y,z}, num_wheels: int }`
+**Returns:** `{ actor_name: string, wheel_index: int, wheel_class: string, bone_name: string, additional_offset: {x,y,z}, num_wheels: int, applied: bool }`
 
 ## `slice_geometry_collection`
 
@@ -756,7 +756,7 @@ Slices all transforms of a UGeometryCollection asset with a regular grid of slic
 
 *Additive.*
 
-Spawns an APhysicsConstraintActor in the editor world at location (zero rotation) in an undo transaction and optionally sets the two actors it constrains, found by object name or label (first match), then recomputes the joint frames; spawn_actor has no constraint type. A name that matches no actor is skipped, not an error: check actor1_wired and actor2_wired. Each call adds a new actor; the level is not saved. Tune it with set_physics_constraint_limits and set_physics_constraint_drives, read it with get_physics_constraint_info; for joints inside a Physics Asset use add_physics_asset_constraint.
+Spawns an APhysicsConstraintActor in the editor world at location (zero rotation) in an undo transaction and optionally sets the two actors it constrains, found by object name or label (first match), then recomputes the joint frames; spawn_actor has no constraint type. A name that matches no actor is skipped, not an error: check actor1_wired and actor2_wired. The spawned actor (alive in the editor world at location) and each wired actor are read back; a mismatch fails the call. Each call adds a new actor; the level is not saved. Tune it with set_physics_constraint_limits and set_physics_constraint_drives, read it with get_physics_constraint_info; for joints inside a Physics Asset use add_physics_asset_constraint.
 
 | Parameter | Type | Required | Description |
 |---|---|---|---|

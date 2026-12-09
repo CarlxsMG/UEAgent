@@ -344,6 +344,38 @@ namespace
         Asset->MarkPackageDirty();
         return mcp_common::SaveAssetPackage(Package, Asset, OutSaveError);
     }
+
+    // The reply of a creator. created is the new asset read back as asked: Mismatch is empty then, else it says what
+    // the asset holds instead, and the call fails (the asset stays where it is). A created asset answers its save.
+    TSharedPtr<FJsonObject> Texture_CreatedReply(const TSharedPtr<FJsonObject>& Data, const FString& Mismatch, bool bSaved,
+        const FString& SaveError, const TCHAR* ToolName)
+    {
+        const bool bCreated = Mismatch.IsEmpty();
+        Data->SetBoolField(TEXT("created"), bCreated);
+        if (!bCreated)
+        {
+            mcp_common::AddSaveOutcome(Data, bSaved, SaveError);
+            return mcp_common::MakeOutcomeReply(Data, false, FString::Printf(
+                TEXT("%s: the new asset was read back and %s; it stays at asset_path"), ToolName, *Mismatch));
+        }
+        return mcp_common::MakeSavedReply(Data, bSaved, ToolName, SaveError);
+    }
+
+    // Empty when the editor source of Texture is valid and Width x Height with NumSlices slices, else what it holds.
+    FString Texture_SourceMismatch(const UTexture* Texture, int32 Width, int32 Height, int32 NumSlices)
+    {
+        const FTextureSource& Source = Texture->Source;
+        if (!Source.IsValid())
+        {
+            return TEXT("has no valid editor source");
+        }
+        if (Source.GetSizeX() != Width || Source.GetSizeY() != Height || Source.GetNumSlices() != NumSlices)
+        {
+            return FString::Printf(TEXT("its source is %dx%d with %d slice(s), not %dx%d with %d"),
+                (int32)Source.GetSizeX(), (int32)Source.GetSizeY(), (int32)Source.GetNumSlices(), Width, Height, NumSlices);
+        }
+        return FString();
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -353,7 +385,7 @@ namespace
 // AssetRegistry::AssetCreated, save. Verified by reading width/height/format back.
 // An asset already at the path is refused, never deleted: it was not made by this call.
 // ---------------------------------------------------------------------------
-// MCP:create_texture_2d_from_data - Create a UTexture2D asset filled with one solid color, with no source file: it allocates a BGRA8 editor source of width x height, fills every pixel with fill_color, sets sRGB with default compression, builds the resource and saves the asset to disk; no undo step. Use it for placeholder or mask textures; to bring in an image file use import_texture_file, to bake a render target create_static_texture_from_render_target, to change compression or sRGB afterwards set_properties, and get_texture_info to read it back. It only creates: an asset already at package_path/name, of any class, is refused with success=false, its existing_class named, and nothing is deleted or created; to rebuild a texture, delete it first with delete_asset or pick a new name. An invalid package path is an error. A failed save (always while PIE runs) makes success false, with saved=false and save_error, the texture kept in memory.
+// MCP:create_texture_2d_from_data - Create a UTexture2D asset filled with one solid color, with no source file: it allocates a BGRA8 editor source of width x height, fills every pixel with fill_color, sets sRGB with default compression, builds the resource and saves the asset to disk; no undo step. Use it for placeholder or mask textures; to bring in an image file use import_texture_file, to bake a render target create_static_texture_from_render_target, to change compression or sRGB afterwards set_properties, and get_texture_info to read it back. It only creates: an asset already at package_path/name, of any class, is refused with success=false, its existing_class named, and nothing is deleted or created; to rebuild a texture, delete it first with delete_asset or pick a new name. An invalid package path is an error. created is the editor source read back at width x height; a failed save (always while PIE runs) makes success false, with saved=false and save_error, the texture kept in memory.
 //   @param name - Asset name of the texture, no folder, e.g. "T_Mask_White".
 //   @param package_path - Content folder as a long package path, e.g. "/Game/Textures/Placeholders" (default /Game/Textures; one trailing slash is dropped).
 //   @param width - Width in pixels, a whole number clamped to 1..8192 (default 64).
@@ -420,14 +452,14 @@ TSharedPtr<FJsonObject> HandleCreateTexture2DFromData(const TSharedPtr<FJsonObje
     TSharedPtr<FJsonObject> Data = MakeShared<FJsonObject>();
     Data->SetStringField(TEXT("texture_name"), NewTex->GetName());
     Data->SetStringField(TEXT("asset_path"), ObjectPath);
-    Data->SetBoolField(TEXT("created"), true);
     // Read-back verification straight off the asset.
     Data->SetNumberField(TEXT("width"), NewTex->GetSizeX());
     Data->SetNumberField(TEXT("height"), NewTex->GetSizeY());
     Data->SetStringField(TEXT("format"), GetPixelFormatString(NewTex->GetPixelFormat()));
     Data->SetBoolField(TEXT("has_source"), NewTex->Source.IsValid());
     Data->SetArrayField(TEXT("fill_color"), mcp_common::ColorToJsonArray(FColor(R, G, B, A)));
-    return mcp_common::MakeSavedReply(Data, bSaved, TEXT("create_texture_2d_from_data"), SaveError);
+    return Texture_CreatedReply(Data, Texture_SourceMismatch(NewTex, Width, Height, 1), bSaved, SaveError,
+        TEXT("create_texture_2d_from_data"));
 }
 
 // ---------------------------------------------------------------------------
@@ -437,7 +469,7 @@ TSharedPtr<FJsonObject> HandleCreateTexture2DFromData(const TSharedPtr<FJsonObje
 // lands exactly where requested. An asset already at the path is refused, never deleted
 // (the helper's CreateUniqueAssetName then keeps the exact name); we then save to disk.
 // ---------------------------------------------------------------------------
-// MCP:create_static_texture_from_render_target - Bakes a UTexture2D from an existing UTextureRenderTarget2D (editor only).  Wraps UKismetRenderingLibrary::RenderTargetCreateStaticTexture2DEditorOnly and saves the resulting static texture to disk. An asset already at package_path/name, of any class, is refused with success=false, its existing_class named, and nothing is deleted or created; to rebuild one, delete it first with delete_asset or pick a new name.  render_target_path accepts either short "/Game/MyGame/RT_Example" or fully-qualified "...RT_Example.RT_Example" asset paths.
+// MCP:create_static_texture_from_render_target - Bakes a UTexture2D from an existing UTextureRenderTarget2D (editor only).  Wraps UKismetRenderingLibrary::RenderTargetCreateStaticTexture2DEditorOnly and saves the resulting static texture to disk; created is the texture read back at package_path/name with a source of the render target's size, and the call fails when it is not. An asset already at package_path/name, of any class, is refused with success=false, its existing_class named, and nothing is deleted or created; to rebuild one, delete it first with delete_asset or pick a new name.  render_target_path accepts either short "/Game/MyGame/RT_Example" or fully-qualified "...RT_Example.RT_Example" asset paths.
 //   @param render_target_path - Asset path of the source render target (e.g. "/Game/MyGame/RT_Example" or fully-qualified "...RT_Example.RT_Example")
 //   @param name - Name of the static texture asset to create
 //   @param package_path - Content folder; defaults to /Game/Textures
@@ -484,15 +516,19 @@ TSharedPtr<FJsonObject> HandleCreateStaticTextureFromRenderTarget(const TSharedP
     FString SaveError;
     const bool bSaved = mcp_common::SaveAssetPackage(Package, NewTex, SaveError);
 
+    // The bake read back: the texture sits at the path asked for and its source has the render target's size.
+    const FString Mismatch = NewTex->GetPathName() != ObjectPath
+        ? FString::Printf(TEXT("it landed at %s, not %s"), *NewTex->GetPathName(), *ObjectPath)
+        : Texture_SourceMismatch(NewTex, RT->SizeX, RT->SizeY, 1);
+
     TSharedPtr<FJsonObject> Data = MakeShared<FJsonObject>();
     Data->SetStringField(TEXT("texture_name"), NewTex->GetName());
     Data->SetStringField(TEXT("asset_path"), NewTex->GetPathName());
     Data->SetStringField(TEXT("render_target_path"), RT->GetPathName());
-    Data->SetBoolField(TEXT("created"), true);
     Data->SetNumberField(TEXT("width"), NewTex->GetSizeX());
     Data->SetNumberField(TEXT("height"), NewTex->GetSizeY());
     Data->SetStringField(TEXT("format"), GetPixelFormatString(NewTex->GetPixelFormat()));
-    return mcp_common::MakeSavedReply(Data, bSaved, TEXT("create_static_texture_from_render_target"), SaveError);
+    return Texture_CreatedReply(Data, Mismatch, bSaved, SaveError, TEXT("create_static_texture_from_render_target"));
 }
 
 // ---------------------------------------------------------------------------
@@ -678,7 +714,7 @@ TSharedPtr<FJsonObject> HandleGetTextureInfo(const TSharedPtr<FJsonObject>& Para
 // the cov test loads the saved asset back to confirm num_slices persisted.
 // An asset already at the path is refused, never deleted.
 // ---------------------------------------------------------------------------
-// MCP:create_texture_2d_array - Creates a persisted UTexture2DArray from slices (no external file import).  If ``source_texture_paths`` is given, those UTexture2D assets are loaded into the array's SourceTextures; otherwise ``slice_count`` small solid-color slices of ``size`` x ``size`` are generated. The array Source is then built via UTexture2DArray::UpdateSourceFromSourceTextures(true) and the asset is saved. An asset already at package_path/name, of any class, is refused with success=false, its existing_class named, and nothing is deleted or created; to rebuild one, delete it first with delete_asset or pick a new name.  source_texture_paths is an optional array of UTexture2D asset paths used as the array's slices. Each must have a valid editor source. If omitted, slices are generated.  size is the per-slice pixel size (clamped 1..2048).
+// MCP:create_texture_2d_array - Creates a persisted UTexture2DArray from slices (no external file import).  If ``source_texture_paths`` is given, those UTexture2D assets are loaded into the array's SourceTextures; otherwise ``slice_count`` small solid-color slices of ``size`` x ``size`` are generated. The array Source is then built via UTexture2DArray::UpdateSourceFromSourceTextures(true) and the asset is saved; created is that source read back with one slice per texture at the first slice's size, and the call fails when it is not. An asset already at package_path/name, of any class, is refused with success=false, its existing_class named, and nothing is deleted or created; to rebuild one, delete it first with delete_asset or pick a new name.  source_texture_paths is an optional array of UTexture2D asset paths used as the array's slices. Each must have a valid editor source. If omitted, slices are generated.  size is the per-slice pixel size (clamped 1..2048).
 //   @param name - Name of the texture-array asset to create
 //   @param package_path - Content folder; defaults to /Game/Textures
 //   @param slice_count - Optional number of generated slices when source_texture_paths is omitted; clamped 1..64; defaults to 2
@@ -790,14 +826,17 @@ TSharedPtr<FJsonObject> HandleCreateTexture2DArray(const TSharedPtr<FJsonObject>
     TSharedPtr<FJsonObject> Data = MakeShared<FJsonObject>();
     Data->SetStringField(TEXT("name"), NewArray->GetName());
     Data->SetStringField(TEXT("asset_path"), ObjectPath);
-    Data->SetBoolField(TEXT("created"), true);
     // Read-back verification straight off the built array.
     Data->SetNumberField(TEXT("slice_count"), NewArray->GetArraySize());
     Data->SetNumberField(TEXT("size_x"), NewArray->GetSizeX());
     Data->SetNumberField(TEXT("size_y"), NewArray->GetSizeY());
     Data->SetStringField(TEXT("format"), GetPixelFormatString(NewArray->GetPixelFormat()));
     Data->SetNumberField(TEXT("source_texture_count"), NewArray->SourceTextures.Num());
-    return mcp_common::MakeSavedReply(Data, bSaved, TEXT("create_texture_2d_array"), SaveError);
+    // The array source is built from the first slice's size, with one slice per source texture.
+    const FTextureSource& FirstSlice = Slices[0]->Source;
+    return Texture_CreatedReply(Data,
+        Texture_SourceMismatch(NewArray, (int32)FirstSlice.GetSizeX(), (int32)FirstSlice.GetSizeY(), Slices.Num()),
+        bSaved, SaveError, TEXT("create_texture_2d_array"));
 }
 
 // ---------------------------------------------------------------------------
@@ -806,7 +845,7 @@ TSharedPtr<FJsonObject> HandleCreateTexture2DArray(const TSharedPtr<FJsonObject>
 // Init(SizeX, SizeY, Slices, Format). Verified by reading SizeX/SizeY/Slices back.
 // An asset already at the path is refused, never deleted.
 // ---------------------------------------------------------------------------
-// MCP:create_render_target_2d_array - Creates a persisted UTextureRenderTarget2DArray.  Wraps UTextureRenderTarget2DArray::Init(SizeX, SizeY, Slices, Format) and saves the asset to disk. An asset already at package_path/name, of any class, is refused with success=false, its existing_class named, and nothing is deleted or created; to rebuild one, delete it first with delete_asset or pick a new name.  format accepts one of "B8G8R8A8"/"BGRA8" (default), "FloatRGBA"/"RGBA16F", "RGBA32F", "R16F".
+// MCP:create_render_target_2d_array - Creates a persisted UTextureRenderTarget2DArray.  Wraps UTextureRenderTarget2DArray::Init(SizeX, SizeY, Slices, Format) and saves the asset to disk; created is the size, slices and format read back as asked, and the call fails when they are not. An asset already at package_path/name, of any class, is refused with success=false, its existing_class named, and nothing is deleted or created; to rebuild one, delete it first with delete_asset or pick a new name.  format accepts one of "B8G8R8A8"/"BGRA8" (default), "FloatRGBA"/"RGBA16F", "RGBA32F", "R16F".
 //   @param name - Name of the render-target-array asset to create
 //   @param package_path - Content folder; defaults to /Game/Textures
 //   @param size - Optional square edge in pixels; clamped 1..8192
@@ -852,7 +891,6 @@ TSharedPtr<FJsonObject> HandleCreateRenderTarget2DArray(const TSharedPtr<FJsonOb
     TSharedPtr<FJsonObject> Data = MakeShared<FJsonObject>();
     Data->SetStringField(TEXT("name"), NewRT->GetName());
     Data->SetStringField(TEXT("asset_path"), ObjectPath);
-    Data->SetBoolField(TEXT("created"), true);
     // Read-back verification straight off the asset.
     Data->SetNumberField(TEXT("size"), NewRT->SizeX);
     Data->SetNumberField(TEXT("size_x"), NewRT->SizeX);
@@ -863,7 +901,12 @@ TSharedPtr<FJsonObject> HandleCreateRenderTarget2DArray(const TSharedPtr<FJsonOb
     {
         Data->SetStringField(TEXT("format_warning"), FormatWarning);
     }
-    return mcp_common::MakeSavedReply(Data, bSaved, TEXT("create_render_target_2d_array"), SaveError);
+    const bool bShapeHeld = NewRT->SizeX == SizeVal && NewRT->SizeY == SizeVal && NewRT->Slices == SliceVal
+        && NewRT->GetFormat() == Format;
+    return Texture_CreatedReply(Data, bShapeHeld ? FString() : FString::Printf(TEXT("is %dx%d with %d slice(s) in %s, not %dx%d with %d in %s"),
+            (int32)NewRT->SizeX, (int32)NewRT->SizeY, (int32)NewRT->Slices, GetPixelFormatString(NewRT->GetFormat()),
+            SizeVal, SizeVal, SliceVal, GetPixelFormatString(Format)),
+        bSaved, SaveError, TEXT("create_render_target_2d_array"));
 }
 
 // ---------------------------------------------------------------------------
@@ -872,7 +915,7 @@ TSharedPtr<FJsonObject> HandleCreateRenderTarget2DArray(const TSharedPtr<FJsonOb
 // Init(SizeX, Format); otherwise InitAutoFormat(SizeX). Verified by reading SizeX
 // back. An asset already at the path is refused, never deleted.
 // ---------------------------------------------------------------------------
-// MCP:create_render_target_cube - Creates a persisted UTextureRenderTargetCube (6-face cube render target).  Wraps UTextureRenderTargetCube::Init(SizeX, Format) when a format is given, or InitAutoFormat(SizeX) otherwise, and saves the asset to disk. An asset already at package_path/name, of any class, is refused with success=false, its existing_class named, and nothing is deleted or created; to rebuild one, delete it first with delete_asset or pick a new name.  format accepts one of "B8G8R8A8"/"BGRA8", "FloatRGBA"/"RGBA16F", "RGBA32F". When omitted the format is auto-derived (InitAutoFormat).
+// MCP:create_render_target_cube - Creates a persisted UTextureRenderTargetCube (6-face cube render target).  Wraps UTextureRenderTargetCube::Init(SizeX, Format) when a format is given, or InitAutoFormat(SizeX) otherwise, and saves the asset to disk; created is the size (and a given format) read back as asked, and the call fails when it is not. An asset already at package_path/name, of any class, is refused with success=false, its existing_class named, and nothing is deleted or created; to rebuild one, delete it first with delete_asset or pick a new name.  format accepts one of "B8G8R8A8"/"BGRA8", "FloatRGBA"/"RGBA16F", "RGBA32F". When omitted the format is auto-derived (InitAutoFormat).
 //   @param name - Name of the cube render-target asset to create
 //   @param package_path - Content folder; defaults to /Game/Textures
 //   @param size - Optional cube edge in pixels; clamped 1..8192
@@ -922,7 +965,6 @@ TSharedPtr<FJsonObject> HandleCreateRenderTargetCube(const TSharedPtr<FJsonObjec
     TSharedPtr<FJsonObject> Data = MakeShared<FJsonObject>();
     Data->SetStringField(TEXT("name"), NewRT->GetName());
     Data->SetStringField(TEXT("asset_path"), ObjectPath);
-    Data->SetBoolField(TEXT("created"), true);
     // Read-back verification straight off the asset (cube width == SizeX, 6 faces).
     Data->SetNumberField(TEXT("size"), NewRT->SizeX);
     Data->SetStringField(TEXT("format"), GetPixelFormatString(NewRT->GetFormat()));
@@ -930,7 +972,12 @@ TSharedPtr<FJsonObject> HandleCreateRenderTargetCube(const TSharedPtr<FJsonObjec
     {
         Data->SetStringField(TEXT("format_warning"), FormatWarning);
     }
-    return mcp_common::MakeSavedReply(Data, bSaved, TEXT("create_render_target_cube"), SaveError);
+    // An auto format is the engine's to pick, so only a format given is compared.
+    const bool bShapeHeld = NewRT->SizeX == SizeVal && (!bHaveFormat || NewRT->GetFormat() == Format);
+    return Texture_CreatedReply(Data, bShapeHeld ? FString() : FString::Printf(TEXT("is %d wide in %s, not %d%s%s"),
+            (int32)NewRT->SizeX, GetPixelFormatString(NewRT->GetFormat()), SizeVal,
+            bHaveFormat ? TEXT(" in ") : TEXT(""), bHaveFormat ? GetPixelFormatString(Format) : TEXT("")),
+        bSaved, SaveError, TEXT("create_render_target_cube"));
 }
 
 const McpCommandFamilies::FRegistrar Registration =

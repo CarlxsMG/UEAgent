@@ -3346,6 +3346,78 @@ namespace mcp_common
             ErrorMessage);
     }
 
+    bool PropertyHoldsJson(FProperty* Property, const void* Container, const FString& PropertyName,
+                           const TSharedPtr<FJsonValue>& Value)
+    {
+        if (Property == nullptr || Container == nullptr)
+        {
+            return false;
+        }
+
+        // A JSON object written to an object property builds a subobject, a new one with its own name on every
+        // conversion (FJsonObjectConverter), and the write strips the request's _ClassName: a second conversion would
+        // never compare equal. The held subobject is checked field by field against the request instead.
+        const FObjectPropertyBase* ObjectProperty = CastField<FObjectPropertyBase>(Property);
+        if (ObjectProperty != nullptr && Property->ArrayDim == 1 && Value.IsValid() && Value->Type == EJson::Object)
+        {
+            const UObject* Held = ObjectProperty->GetObjectPropertyValue(Property->ContainerPtrToValuePtr<void>(Container));
+            if (Held == nullptr)
+            {
+                return false;
+            }
+            for (const TPair<FString, TSharedPtr<FJsonValue>>& Field : Value->AsObject()->Values)
+            {
+                if (Field.Key == TEXT("_ClassName"))
+                {
+                    const FString ClassName = Field.Value.IsValid() ? Field.Value->AsString() : FString();
+                    if (!ClassName.Equals(Held->GetClass()->GetPathName()) && !ClassName.Equals(Held->GetClass()->GetName()))
+                    {
+                        return false;
+                    }
+                    continue;
+                }
+                // A key the class has no property for is skipped, as the converter that wrote the subobject skips it.
+                FProperty* FieldProperty = Held->GetClass()->FindPropertyByName(*Field.Key);
+                if (FieldProperty != nullptr && !PropertyHoldsJson(FieldProperty, Held, Field.Key, Field.Value))
+                {
+                    return false;
+                }
+            }
+            return true;
+        }
+
+        void* Expected = Property->AllocateAndInitializeValue();
+        Property->CopyCompleteValue(Expected, Property->ContainerPtrToValuePtr<void>(Container));
+        FString ConvertError;
+        bool bHolds = SetPropertyValueFromJson(Property, Expected, PropertyName, Value, ConvertError);
+        for (int32 Element = 0; bHolds && Element < Property->ArrayDim; ++Element)
+        {
+            bHolds = Property->Identical(Property->ContainerPtrToValuePtr<void>(Container, Element),
+                static_cast<const uint8*>(Expected) + Element * Property->GetElementSize(), PPF_DeepComparison);
+        }
+        Property->DestroyAndFreeValue(Expected);
+        return bHolds;
+    }
+
+    TSharedPtr<FJsonObject> MakeNoChangeReply(
+        const TSharedPtr<FJsonObject>& Data,
+        const FString& ReadMethod,
+        const FString& Detail)
+    {
+        // Copy, as MakeVerifiedReply does, so the caller's object is left as it was.
+        TSharedPtr<FJsonObject> Payload = MakeShared<FJsonObject>();
+        if (Data.IsValid())
+        {
+            Payload->Values = Data->Values;
+        }
+        if (!Payload->HasField(TEXT("changed")))
+        {
+            Payload->SetBoolField(TEXT("changed"), false);
+        }
+        return MakeVerifiedReply(Payload, true, EMcpVerification::Verified, ReadMethod,
+            Detail.IsEmpty() ? FString(TEXT("The target already held what was requested; nothing was changed")) : Detail);
+    }
+
     // =====================================================================
     // RECURSIVE FGameplayTag GUARDRAIL -- see header for the contract.
     // =====================================================================

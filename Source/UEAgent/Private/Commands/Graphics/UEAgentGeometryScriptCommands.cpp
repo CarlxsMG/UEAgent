@@ -41,6 +41,8 @@
 #include "GeometryScript/MeshSelectionFunctions.h" // UGeometryScriptLibrary_MeshSelectionFunctions::SelectMeshElements{InBox,InSphere,WithPlane,ByNormalAngle,ByMaterialID,ByPolygroup}
 #include "GeometryScript/GeometryScriptSelectionTypes.h" // FGeometryScriptMeshSelection::{GetNumSelected,ConvertToMeshIndexArray}
 #include "DynamicMesh/DynamicMesh3.h"             // FDynamicMesh3 (GeometryCore) — needed by ConvertToMeshIndexArray via UDynamicMesh::ProcessMesh
+#include "DynamicMesh/DynamicMeshAttributeSet.h"  // FDynamicMeshAttributeSet::GetUVLayer / FDynamicMeshUVOverlay: the UV read-backs of the UV edits
+#include "MeshDescription.h"                      // FMeshDescription::Triangles(): the read-back of copy_dynamic_mesh_to_static_mesh
 #include "VectorTypes.h"                          // UE::Geometry::Normalized / IsNormalized (GeometryCore): the ray direction check of find_nearest_ray_intersection_with_mesh
 // Mesh map ("what is this piece?") + UV unwrapping.
 #include "Selections/MeshConnectedComponents.h"   // UE::Geometry::FMeshConnectedComponents::FindConnectedTriangles (per-island triangle lists; READ-ONLY, unlike SplitMeshByComponents)
@@ -328,16 +330,22 @@ namespace
         return Transform.Equals(FTransform::Identity, UE_SMALL_NUMBER);
     }
 
-    // The reply of a whole-mesh transform: applied says whether it moved the vertices. An identity transform is a
-    // valid request that changes nothing, so it succeeds with applied false and a note.
-    TSharedPtr<FJsonObject> GeometryScript_TransformReply(const TSharedPtr<FJsonObject>& Data, bool bApplied)
+    // The reply of a whole-mesh transform. An identity transform is a valid request that changes nothing, so it
+    // succeeds with applied false and a note; any other succeeds only when every vertex was read back where the
+    // transform puts it (VerticesOff counts the ones that are not), and applied says so.
+    TSharedPtr<FJsonObject> GeometryScript_TransformReply(const TSharedPtr<FJsonObject>& Data, bool bIdentity,
+        int32 VerticesOff, int32 VertexCount)
     {
+        const bool bApplied = !bIdentity && VerticesOff == 0;
         Data->SetBoolField(TEXT("applied"), bApplied);
-        if (!bApplied)
+        if (bIdentity)
         {
             Data->SetStringField(TEXT("note"), TEXT("identity transform: the mesh is unchanged"));
         }
-        return mcp_common::MakeOkReply(Data);
+        const bool bOk = bIdentity || bApplied;
+        return mcp_common::MakeOutcomeReply(Data, bOk, bOk ? FString() : FString::Printf(
+            TEXT("transform_dynamic_mesh: %d of %d vertices are not where the transform puts them after TransformMesh; the mesh was put back as it was"),
+            VerticesOff, VertexCount));
     }
 
     // Triangle and vertex counts of a dynamic mesh.
@@ -400,6 +408,12 @@ namespace
                 GUndo->StoreUndo(Mesh, MakeUnique<FMeshReplacementChange>(Before, After));
             }
             return true;
+        }
+
+        // The mesh as it was when the edit began: what a read-back compares the edited mesh with.
+        const UE::Geometry::FDynamicMesh3& MeshBefore() const
+        {
+            return *Before;
         }
 
         // Puts the mesh back as it was before the edit, so a failed call leaves nothing half-written.
@@ -711,6 +725,97 @@ namespace
         OutDistinctCount = DistinctIDs.Num();
     }
 
+    // How many vertices of DynMesh no triangle uses.
+    int32 GeometryScript_CountUnusedVertices(UDynamicMesh* DynMesh)
+    {
+        int32 Unused = 0;
+        DynMesh->ProcessMesh([&Unused](const UE::Geometry::FDynamicMesh3& ReadMesh)
+        {
+            TBitArray<> Used(false, ReadMesh.MaxVertexID());
+            for (const int32 TriangleID : ReadMesh.TriangleIndicesItr())
+            {
+                const UE::Geometry::FIndex3i Corners = ReadMesh.GetTriangle(TriangleID);
+                Used[Corners.A] = true;
+                Used[Corners.B] = true;
+                Used[Corners.C] = true;
+            }
+            for (const int32 VertexID : ReadMesh.VertexIndicesItr())
+            {
+                Unused += Used[VertexID] ? 0 : 1;
+            }
+        });
+        return Unused;
+    }
+
+    // The ID of a UV element of channel UVChannel on DynMesh that a triangle uses (a corner of the first triangle with
+    // UVs set), or INDEX_NONE when the mesh has no such channel or no triangle has UVs in it: the probe the
+    // whole-channel UV edits read back.
+    int32 GeometryScript_FirstUVElementID(UDynamicMesh* DynMesh, int32 UVChannel)
+    {
+        int32 FirstID = INDEX_NONE;
+        DynMesh->ProcessMesh([UVChannel, &FirstID](const UE::Geometry::FDynamicMesh3& ReadMesh)
+        {
+            if (!ReadMesh.HasAttributes() || UVChannel < 0 || UVChannel >= ReadMesh.Attributes()->NumUVLayers())
+            {
+                return;
+            }
+            const UE::Geometry::FDynamicMeshUVOverlay* UVs = ReadMesh.Attributes()->GetUVLayer(UVChannel);
+            for (const int32 TriangleID : ReadMesh.TriangleIndicesItr())
+            {
+                if (UVs->IsSetTriangle(TriangleID))
+                {
+                    FirstID = UVs->GetTriangle(TriangleID).A;
+                    return;
+                }
+            }
+        });
+        return FirstID;
+    }
+
+    // The position of element ElementID of UV channel UVChannel on DynMesh, read into OutUV; false when there is no
+    // such channel or element.
+    bool GeometryScript_ReadUVElement(UDynamicMesh* DynMesh, int32 UVChannel, int32 ElementID, FVector2f& OutUV)
+    {
+        bool bFound = false;
+        DynMesh->ProcessMesh([UVChannel, ElementID, &OutUV, &bFound](const UE::Geometry::FDynamicMesh3& ReadMesh)
+        {
+            if (!ReadMesh.HasAttributes() || UVChannel < 0 || UVChannel >= ReadMesh.Attributes()->NumUVLayers())
+            {
+                return;
+            }
+            const UE::Geometry::FDynamicMeshUVOverlay* UVs = ReadMesh.Attributes()->GetUVLayer(UVChannel);
+            if (UVs->IsElement(ElementID))
+            {
+                OutUV = UVs->GetElement(ElementID);
+                bFound = true;
+            }
+        });
+        return bFound;
+    }
+
+    // The tolerance a UV read back is compared with: float precision around Expected, never below 1e-4.
+    float GeometryScript_UVTolerance(const FVector2f& Expected)
+    {
+        return 1e-4f * FMath::Max(1.0f, Expected.GetAbsMax());
+    }
+
+    // The reason a mesh edit whose geometry was read back is refused: the engine's error when it reported one, else
+    // that the edit erased every triangle of a mesh that had some (TrianglesBefore), which no successful run of these
+    // operations does. Empty when neither happened.
+    FString GeometryScript_EmptiedOrEngineError(const FString& EngineError, int32 TrianglesBefore, int32 TrianglesAfter)
+    {
+        if (!EngineError.IsEmpty())
+        {
+            return EngineError;
+        }
+        if (TrianglesBefore > 0 && TrianglesAfter == 0)
+        {
+            return FString::Printf(TEXT("the mesh read back with no triangles of the %d it had; it was put back as it was"),
+                TrianglesBefore);
+        }
+        return FString();
+    }
+
     // A local-space box as { min_x, min_y, min_z, max_x, max_y, max_z, center_x.., size_x.. }.
     TSharedPtr<FJsonObject> GeometryScript_BoundsToJson(const FBox& Bounds, const FVector& Center, const FVector& Size)
     {
@@ -734,7 +839,7 @@ namespace
 // Dynamic-mesh actor commands: spawn an ADynamicMeshActor, then build and edit its live UDynamicMesh. Every
 // mutation here is verified by reading the triangle / vertex count back off the live mesh.
 
-// MCP:spawn_dynamic_mesh_actor - Spawn an empty ADynamicMeshActor into the editor world (not PIE) at an optional location and rotation, ignoring collisions, in one undo step -- the editable-mesh actor the GeometryScript tools (add_mesh_primitive, apply_mesh_boolean...) work on; spawn_actor has no such type. Each call adds another actor. Returns its label as actor_name, its internal name and triangle_count (0). Keep a result with copy_dynamic_mesh_to_static_mesh; remove it with remove_dynamic_mesh_actor.
+// MCP:spawn_dynamic_mesh_actor - Spawn an empty ADynamicMeshActor into the editor world (not PIE) at an optional location and rotation, ignoring collisions, in one undo step -- the editable-mesh actor the GeometryScript tools (add_mesh_primitive, apply_mesh_boolean...) work on; spawn_actor has no such type. Each call adds another actor. Returns its label as actor_name, its internal name and triangle_count (0). spawned is read back (the actor is alive in the editor world); the call fails when it is not, or when the actor has no dynamic mesh component and mesh for the GeometryScript tools to edit. Keep a result with copy_dynamic_mesh_to_static_mesh; remove it with remove_dynamic_mesh_actor.
 //   @retired spawn_actor - type="DynamicMeshActor", name, location
 //   @param location - World location [x, y, z] in cm (default the world origin).
 //   @param rotation - World rotation in degrees as [pitch, yaw, roll] (default no rotation).
@@ -766,17 +871,25 @@ TSharedPtr<FJsonObject> HandleSpawnDynamicMeshActor(const TSharedPtr<FJsonObject
     UDynamicMeshComponent* MeshComp = Spawned->GetDynamicMeshComponent();
     UDynamicMesh* DynMesh = MeshComp != nullptr ? MeshComp->GetDynamicMesh() : nullptr;
 
+    // Read back: the actor is alive in the editor world, and carries the mesh the GeometryScript tools edit.
+    const bool bInWorld = IsValid(Spawned) && !Spawned->IsActorBeingDestroyed() && Spawned->GetWorld() == World;
+    const bool bHasMesh = MeshComp != nullptr && DynMesh != nullptr;
+
     TSharedPtr<FJsonObject> Result = GeometryScript_NewActorData(Spawned);
     Result->SetStringField(TEXT("actor_internal_name"), Spawned->GetName());
     Result->SetStringField(TEXT("actor_class"), Spawned->GetClass()->GetName());
     Result->SetBoolField(TEXT("has_dynamic_mesh_component"), MeshComp != nullptr);
     Result->SetBoolField(TEXT("has_dynamic_mesh"), DynMesh != nullptr);
     Result->SetNumberField(TEXT("triangle_count"), DynMesh != nullptr ? DynMesh->GetTriangleCount() : 0);
-    Result->SetBoolField(TEXT("spawned"), true);
-    return mcp_common::MakeOkReply(Result);
+    Result->SetBoolField(TEXT("spawned"), bInWorld);
+    const bool bOk = bInWorld && bHasMesh;
+    return mcp_common::MakeOutcomeReply(Result, bOk, bOk ? FString() : FString::Printf(
+        TEXT("spawn_dynamic_mesh_actor: '%s' reads back %s after the spawn"), *Spawned->GetName(),
+        !bInWorld ? TEXT("outside the editor world (destroyed or in another world)")
+                  : TEXT("without a dynamic mesh component and mesh, so no GeometryScript tool can edit it")));
 }
 
-// MCP:add_mesh_primitive - Append a Box, Sphere, Cylinder or Cone to the live dynamic mesh of a DynamicMeshActor in the editor world, keeping the geometry already there: size is the box edge or the diameter and height of the round shapes, centred at location in mesh-local space. Each call adds another copy as one undo step: undo puts the mesh back as it was. Nothing is saved to an asset. An unknown actor or primitive is an error that leaves the mesh as it was; appended is true when the triangle count grew. To merge another actor's mesh use add_mesh_to_dynamic_mesh; to persist the result, copy_dynamic_mesh_to_static_mesh.
+// MCP:add_mesh_primitive - Append a Box, Sphere, Cylinder or Cone to the live dynamic mesh of a DynamicMeshActor in the editor world, keeping the geometry already there: size is the box edge or the diameter and height of the round shapes, centred at location in mesh-local space. Each call adds another copy as one undo step: undo puts the mesh back as it was. Nothing is saved to an asset. An unknown actor or primitive is an error that leaves the mesh as it was. The mesh is read back: appended is true when the triangle count grew and every added triangle carries material_id; otherwise the call fails and the mesh is put back as it was. To merge another actor's mesh use add_mesh_to_dynamic_mesh; to persist the result, copy_dynamic_mesh_to_static_mesh.
 //   @renamed-from append_mesh_primitive
 //   @param actor_name - Label or name of the target DynamicMeshActor
 //   @param primitive - Box, Sphere, Cylinder, or Cone, default Box
@@ -784,7 +897,7 @@ TSharedPtr<FJsonObject> HandleSpawnDynamicMeshActor(const TSharedPtr<FJsonObject
 //   @param location - Optional local [x, y, z] offset for the primitive
 //   @param dimensions - Fallback alias for size when size is omitted (cm)
 //   @param material_id - Optional MaterialID stamped on the appended triangles (default 0). Non-zero enables the mesh MaterialID attribute first, so a later copy_dynamic_mesh_to_static_mesh (bUseSectionMaterials=true) emits this piece as its own section/material slot. This is how one dynamic mesh becomes a multi-slot static mesh.
-//   @returns { actor_name: string, primitive: string, size: number, material_id: int, triangle_count: int, triangles_added: int, vertex_count: int, appended: bool }
+//   @returns { actor_name: string, primitive: string, size: number, material_id: int, triangle_count: int, triangles_added: int, material_id_triangles_added: int, vertex_count: int, appended: bool }
 TSharedPtr<FJsonObject> HandleAppendMeshPrimitive(const TSharedPtr<FJsonObject>& Params)
 {
     FGeometryScriptMeshActor Target;
@@ -824,6 +937,7 @@ TSharedPtr<FJsonObject> HandleAppendMeshPrimitive(const TSharedPtr<FJsonObject>&
     }
 
     const int32 TrisBefore = Target.Mesh->GetTriangleCount();
+    const int32 TaggedBefore = GeometryScript_CountMaterialID(Target.Mesh, MaterialID);
 
     const FScopedTransaction Transaction(LOCTEXT("AppendMeshPrimitive", "MCP: Append Mesh Primitive"));
     Target.Actor->Modify();
@@ -842,7 +956,20 @@ TSharedPtr<FJsonObject> HandleAppendMeshPrimitive(const TSharedPtr<FJsonObject>&
         MeshEdit.Revert();
         return mcp_common::MakeErrorReply(AppendError);
     }
-    MeshEdit.Commit();
+
+    // Read back before keeping the edit: the primitive added triangles, and each of them carries MaterialID (the
+    // engine drops the ID without a word when the attribute is missing).
+    const int32 TrisAdded = Target.Mesh->GetTriangleCount() - TrisBefore;
+    const int32 TaggedAdded = GeometryScript_CountMaterialID(Target.Mesh, MaterialID) - TaggedBefore;
+    const bool bAppended = TrisAdded > 0 && TaggedAdded == TrisAdded;
+    if (bAppended)
+    {
+        MeshEdit.Commit();
+    }
+    else
+    {
+        MeshEdit.Revert();
+    }
 
     // Refresh render data so the appended geometry is visible in the editor.
     const FGeometryScriptMeshCounts After = GeometryScript_NotifyAndCount(Target.Component, Target.Mesh);
@@ -853,9 +980,12 @@ TSharedPtr<FJsonObject> HandleAppendMeshPrimitive(const TSharedPtr<FJsonObject>&
     Result->SetNumberField(TEXT("material_id"), MaterialID);
     Result->SetNumberField(TEXT("triangle_count"), After.Triangles);
     Result->SetNumberField(TEXT("triangles_added"), After.Triangles - TrisBefore);
+    Result->SetNumberField(TEXT("material_id_triangles_added"), bAppended ? TaggedAdded : 0);
     Result->SetNumberField(TEXT("vertex_count"), After.Vertices);
-    Result->SetBoolField(TEXT("appended"), After.Triangles > TrisBefore);
-    return mcp_common::MakeOkReply(Result);
+    Result->SetBoolField(TEXT("appended"), bAppended);
+    return GeometryScript_OutcomeReply(Result, bAppended, TEXT("add_mesh_primitive"), TEXT("appended"), FString::Printf(
+        TEXT("the append added %d triangle(s), %d of them with material_id %d; the mesh was put back as it was"),
+        TrisAdded, TaggedAdded, MaterialID));
 }
 
 // MCP:apply_mesh_boolean - Apply a CSG boolean (Subtract by default, Union or Intersect) between the live dynamic mesh of a DynamicMeshActor in the editor world and a temporary primitive tool: other_primitive (Sphere by default) of size cm, offset by location in mesh-local space. The target is changed in place as one undo step that restores it, nothing is saved, and each call cuts or merges again. An unknown actor, operation or primitive is an error. When the engine refuses the result (an empty one, such as subtracting from an empty mesh) the mesh is left unchanged, boolean_applied is false and the call fails. To use another actor's mesh as the tool call apply_mesh_boolean_actor_to_actor.
@@ -1103,7 +1233,7 @@ TSharedPtr<FJsonObject> HandleApplyMeshSolidify(const TSharedPtr<FJsonObject>& P
     return GeometryScript_OutcomeReply(Result, bSucceeded, TEXT("apply_mesh_solidify"), TEXT("solidified"), SolidifyError);
 }
 
-// MCP:repair_mesh_self_intersections - Boolean-union a DynamicMeshActor's dynamic mesh with itself to repair self-intersections, remove internal/floating geometry and resolve non-manifold overlaps (UGeometryScriptLibrary_MeshBooleanFunctions::ApplyMeshSelfUnion). Convergent: the first pass mutates the mesh, but a second pass on the already-cleaned mesh is a no-op (repaired reports false). One undo step restores the mesh, and a pass that changes nothing adds no undo step. NOTE: the engine impl ignores its internal success flag and always returns the target mesh, so success is measured by comparing the triangle count, not by the return value.
+// MCP:repair_mesh_self_intersections - Boolean-union a DynamicMeshActor's dynamic mesh with itself to repair self-intersections, remove internal/floating geometry and resolve non-manifold overlaps (UGeometryScriptLibrary_MeshBooleanFunctions::ApplyMeshSelfUnion). Convergent: the first pass mutates the mesh, but a second pass on the already-cleaned mesh is a no-op (repaired reports false). One undo step restores the mesh, and a pass that changes nothing adds no undo step. NOTE: the engine impl ignores its internal success flag and always returns the target mesh, so the mesh is read back instead: an error the engine reports, or a result with no triangles from a mesh that had some (an open or flat mesh has no inside to keep), fails the call and puts the mesh back as it was.
 //   @param actor_name - Label or name of the target DynamicMeshActor (mutated in place)
 //   @param fill_holes - Optional bool override for FGeometryScriptMeshSelfUnionOptions.bFillHoles (default true)
 //   @param trim_flaps - Optional bool override for FGeometryScriptMeshSelfUnionOptions.bTrimFlaps (default true)
@@ -1135,10 +1265,21 @@ TSharedPtr<FJsonObject> HandleRepairMeshSelfIntersections(const TSharedPtr<FJson
     FGeometryScriptMeshEdit MeshEdit(Target.Mesh);
 
     // NOTE: ApplyMeshSelfUnion always returns TargetMesh (the impl ignores its internal
-    // bSuccess), so we cannot use the return value as a success signal — measure by tris.
+    // bSuccess), so we cannot use the return value as a success signal — the mesh is read back.
+    UGeometryScriptDebug* Debug = GeometryScript_NewDebug();
     UGeometryScriptLibrary_MeshBooleanFunctions::ApplyMeshSelfUnion(
-        Target.Mesh, Options, /*Debug*/ nullptr);
-    MeshEdit.Commit();
+        Target.Mesh, Options, Debug);
+    const FString RepairError = GeometryScript_EmptiedOrEngineError(
+        GeometryScript_FirstError(Debug), TrisBefore, Target.Mesh->GetTriangleCount());
+    const bool bOk = RepairError.IsEmpty();
+    if (bOk)
+    {
+        MeshEdit.Commit();
+    }
+    else
+    {
+        MeshEdit.Revert();
+    }
 
     const FGeometryScriptMeshCounts After = GeometryScript_NotifyAndCount(Target.Component, Target.Mesh);
     const bool bIsClosed = UGeometryScriptLibrary_MeshQueryFunctions::GetIsClosedMesh(Target.Mesh);
@@ -1148,8 +1289,8 @@ TSharedPtr<FJsonObject> HandleRepairMeshSelfIntersections(const TSharedPtr<FJson
     Result->SetNumberField(TEXT("triangle_count_before"), TrisBefore);
     Result->SetNumberField(TEXT("vertex_count"), After.Vertices);
     Result->SetBoolField(TEXT("is_closed"), bIsClosed);
-    Result->SetBoolField(TEXT("repaired"), After.Triangles != TrisBefore);
-    return mcp_common::MakeOkReply(Result);
+    Result->SetBoolField(TEXT("repaired"), bOk && After.Triangles != TrisBefore);
+    return GeometryScript_OutcomeReply(Result, bOk, TEXT("repair_mesh_self_intersections"), TEXT("repaired"), RepairError);
 }
 
 // MCP:apply_mesh_morphology - Apply an SDF-based morphology op (dilate/contract/close/open) to the live dynamic mesh of a DynamicMeshActor in the editor world, found by label or name, replacing the mesh with an SDF-based offset mesh approximation as one undo step that restores the original mesh; nothing is saved. distance is the offset in cm and must be > 0; a missing or unknown operation, a missing distance or an unknown actor is an error checked before anything changes. When the engine reports an error (a result with no triangles, as when a contract erases the whole mesh, or from an empty mesh), morphed is false, the call fails and the mesh is left as it was. Wrap into a solid instead with apply_mesh_solidify; persist the result with copy_dynamic_mesh_to_static_mesh.
@@ -1351,7 +1492,7 @@ TSharedPtr<FJsonObject> HandleRecomputeMeshNormals(const TSharedPtr<FJsonObject>
         NormalsError);
 }
 
-// MCP:simplify_mesh - Simplifies the live dynamic mesh of a DynamicMeshActor in the editor world down toward target_triangle_count with attribute-aware QEM edge collapse, the shape kept as close as the count allows; the engine stops early when no further collapse is allowed, so triangle_count_after can stay above the target. A target at or above the current count, or an empty mesh, changes nothing (simplified false) and adds no undo step; otherwise one undo step restores the mesh. The level is marked dirty, nothing is saved to an asset. An unknown actor or a target of 0 or less is an error. For evenly sized triangles use apply_uniform_remesh, for density driven by a weight map apply_adaptive_remesh; read counts with get_dynamic_mesh_info and keep the result with copy_dynamic_mesh_to_static_mesh.
+// MCP:simplify_mesh - Simplifies the live dynamic mesh of a DynamicMeshActor in the editor world down toward target_triangle_count with attribute-aware QEM edge collapse, the shape kept as close as the count allows; the engine stops early when no further collapse is allowed, so triangle_count_after can stay above the target. A target at or above the current count, or an empty mesh, changes nothing (simplified false) and adds no undo step; otherwise one undo step restores the mesh. The counts are read back: an error the engine reports, more triangles than before, or none left of a mesh that had some fails the call and puts the mesh back as it was. The level is marked dirty, nothing is saved to an asset. An unknown actor or a target of 0 or less is an error. For evenly sized triangles use apply_uniform_remesh, for density driven by a weight map apply_adaptive_remesh; read counts with get_dynamic_mesh_info and keep the result with copy_dynamic_mesh_to_static_mesh.
 //   @param actor_name [!] - Label or object name of the DynamicMeshActor in the editor world (case-insensitive); create one with spawn_actor.
 //   @param target_triangle_count [int!] - Triangle count to simplify down to, greater than 0 (e.g. half of the triangle_count get_dynamic_mesh_info reports); at or above the current count nothing changes.
 //   @returns { actor_name: string, target_triangle_count: int, triangle_count_before: int, triangle_count_after: int, vertex_count: int, simplified: bool }
@@ -1378,9 +1519,26 @@ TSharedPtr<FJsonObject> HandleSimplifyMesh(const TSharedPtr<FJsonObject>& Params
     // WITH_EDITOR ApplyEditorSimplify* path). If target >= current the mesh does not
     // grow (no-op); an empty mesh is a silent no-op.
     FGeometryScriptSimplifyMeshOptions SimplifyOptions;
+    UGeometryScriptDebug* Debug = GeometryScript_NewDebug();
     UGeometryScriptLibrary_MeshSimplifyFunctions::ApplySimplifyToTriangleCount(
-        Target.Mesh, TargetTriangleCount, SimplifyOptions, /*Debug*/ nullptr);
-    MeshEdit.Commit();
+        Target.Mesh, TargetTriangleCount, SimplifyOptions, Debug);
+    // Read back: a simplify never adds triangles, and a positive target never erases the mesh.
+    const int32 TrisSimplified = Target.Mesh->GetTriangleCount();
+    FString SimplifyError = GeometryScript_EmptiedOrEngineError(GeometryScript_FirstError(Debug), TrisBefore, TrisSimplified);
+    if (SimplifyError.IsEmpty() && TrisSimplified > TrisBefore)
+    {
+        SimplifyError = FString::Printf(TEXT("the mesh read back with %d triangles, more than the %d it had; it was put back as it was"),
+            TrisSimplified, TrisBefore);
+    }
+    const bool bOk = SimplifyError.IsEmpty();
+    if (bOk)
+    {
+        MeshEdit.Commit();
+    }
+    else
+    {
+        MeshEdit.Revert();
+    }
 
     const FGeometryScriptMeshCounts After = GeometryScript_NotifyAndCount(Target.Component, Target.Mesh);
 
@@ -1392,8 +1550,8 @@ TSharedPtr<FJsonObject> HandleSimplifyMesh(const TSharedPtr<FJsonObject>& Params
     Result->SetNumberField(TEXT("triangle_count_before"), TrisBefore);
     Result->SetNumberField(TEXT("triangle_count_after"), After.Triangles);
     Result->SetNumberField(TEXT("vertex_count"), After.Vertices);
-    Result->SetBoolField(TEXT("simplified"), After.Triangles < TrisBefore);
-    return mcp_common::MakeOkReply(Result);
+    Result->SetBoolField(TEXT("simplified"), bOk && After.Triangles < TrisBefore);
+    return GeometryScript_OutcomeReply(Result, bOk, TEXT("simplify_mesh"), TEXT("simplified"), SimplifyError);
 }
 
 // MCP:weld_mesh_edges - Weld the coincident open boundary edges of a DynamicMeshActor's live dynamic mesh in the editor world (actor found by label or object name), merging boundary edge pairs whose endpoints lie within tolerance so cracks and duplicated seams close. The mesh changes in place as one undo step that restores it, and nothing is saved; a mesh with nothing to weld (closed, or no pair within tolerance) is a success with welded=false and adds no undo step. welded is true when the vertex or triangle count dropped; a failure the engine's welder reports makes success false and leaves the mesh as it was. A negative tolerance or an unknown actor is an error. Count open edges first with get_dynamic_mesh_info (num_open_border_edges); self-intersections: repair_mesh_self_intersections; orphan vertices: remove_unused_vertices; persist the result with copy_dynamic_mesh_to_static_mesh.
@@ -1457,19 +1615,16 @@ TSharedPtr<FJsonObject> HandleWeldMeshEdges(const TSharedPtr<FJsonObject>& Param
     Result->SetBoolField(TEXT("only_unique_pairs"), WeldOptions.bOnlyUniquePairs);
     Result->SetNumberField(TEXT("triangle_count"), After.Triangles);
     Result->SetNumberField(TEXT("vertex_count"), After.Vertices);
-    Result->SetBoolField(TEXT("welded"), WeldError.IsEmpty()
+    // The engine's verdict decides: a mesh with nothing to weld is a valid no-op (success, with welded false).
+    const bool bWeldRan = WeldError.IsEmpty();
+    Result->SetBoolField(TEXT("welded"), bWeldRan
         && (After.Triangles < TriCountBefore || After.Vertices < VertCountBefore));
-    if (!WeldError.IsEmpty())
-    {
-        return GeometryScript_OutcomeReply(Result, false, TEXT("weld_mesh_edges"), TEXT("welded"), WeldError);
-    }
-    // A mesh with nothing to weld is a valid no-op: success, with welded false.
-    return mcp_common::MakeOkReply(Result);
+    return GeometryScript_OutcomeReply(Result, bWeldRan, TEXT("weld_mesh_edges"), TEXT("welded"), WeldError);
 }
 
-// MCP:remove_unused_vertices - Deletes the orphan vertices (those no triangle uses) of a DynamicMeshActor's live dynamic mesh in the editor world and refreshes its render data; triangles and their shape are untouched. Remaining vertex IDs are not renumbered: run compact_mesh afterwards for dense IDs. A mesh without orphan vertices is a success with removed false and adds no undo step; otherwise one undo step restores the mesh. The level is marked dirty, nothing is saved to an asset; an unknown actor or one without a dynamic mesh is an error. Typical after remove_mesh_triangles or apply_mesh_boolean; open seams are closed by weld_mesh_edges, overlaps by repair_mesh_self_intersections, and get_dynamic_mesh_info reads the counts.
+// MCP:remove_unused_vertices - Deletes the orphan vertices (those no triangle uses) of a DynamicMeshActor's live dynamic mesh in the editor world and refreshes its render data; triangles and their shape are untouched. Remaining vertex IDs are not renumbered: run compact_mesh afterwards for dense IDs. A mesh without orphan vertices is a success with removed false and adds no undo step; otherwise one undo step restores the mesh. The mesh is read back: an orphan vertex left over, or a changed triangle count, fails the call and puts the mesh back as it was. The level is marked dirty, nothing is saved to an asset; an unknown actor or one without a dynamic mesh is an error. Typical after remove_mesh_triangles or apply_mesh_boolean; open seams are closed by weld_mesh_edges, overlaps by repair_mesh_self_intersections, and get_dynamic_mesh_info reads the counts.
 //   @param actor_name [!] - Label or object name (case-insensitive) of the target DynamicMeshActor in the editor world; create one with spawn_actor.
-//   @returns { actor_name: string, triangle_count: int, vertex_count: int, vertex_count_before: int, vertices_removed: int, removed: bool }
+//   @returns { actor_name: string, triangle_count: int, vertex_count: int, vertex_count_before: int, vertices_removed: int, unused_vertices_left: int, removed: bool }
 TSharedPtr<FJsonObject> HandleRemoveUnusedVertices(const TSharedPtr<FJsonObject>& Params)
 {
     FGeometryScriptMeshActor Target;
@@ -1479,6 +1634,7 @@ TSharedPtr<FJsonObject> HandleRemoveUnusedVertices(const TSharedPtr<FJsonObject>
     }
 
     const int32 VertCountBefore = UGeometryScriptLibrary_MeshQueryFunctions::GetVertexCount(Target.Mesh);
+    const int32 TriCountBefore = Target.Mesh->GetTriangleCount();
 
     const FScopedTransaction Transaction(LOCTEXT("RemoveUnusedVertices", "MCP: Remove Unused Vertices"));
     Target.Actor->Modify();
@@ -1488,7 +1644,18 @@ TSharedPtr<FJsonObject> HandleRemoveUnusedVertices(const TSharedPtr<FJsonObject>
     // Note: does NOT renumber remaining vertex IDs — that's CompactMesh's job.
     UGeometryScriptLibrary_MeshRepairFunctions::RemoveUnusedVertices(
         Target.Mesh, /*Debug*/ nullptr);
-    MeshEdit.Commit();
+    // Read back: no orphan vertex is left, and the triangles are the ones the mesh had.
+    const int32 UnusedLeft = GeometryScript_CountUnusedVertices(Target.Mesh);
+    const int32 TrisKept = Target.Mesh->GetTriangleCount();
+    const bool bOk = UnusedLeft == 0 && TrisKept == TriCountBefore;
+    if (bOk)
+    {
+        MeshEdit.Commit();
+    }
+    else
+    {
+        MeshEdit.Revert();
+    }
 
     const FGeometryScriptMeshCounts After = GeometryScript_NotifyAndCount(Target.Component, Target.Mesh);
 
@@ -1500,11 +1667,14 @@ TSharedPtr<FJsonObject> HandleRemoveUnusedVertices(const TSharedPtr<FJsonObject>
     Result->SetNumberField(TEXT("vertex_count"), After.Vertices);
     Result->SetNumberField(TEXT("vertex_count_before"), VertCountBefore);
     Result->SetNumberField(TEXT("vertices_removed"), VertCountBefore - After.Vertices);
-    Result->SetBoolField(TEXT("removed"), After.Vertices < VertCountBefore);
-    return mcp_common::MakeOkReply(Result);
+    Result->SetNumberField(TEXT("unused_vertices_left"), UnusedLeft);
+    Result->SetBoolField(TEXT("removed"), bOk && After.Vertices < VertCountBefore);
+    return mcp_common::MakeOutcomeReply(Result, bOk, bOk ? FString() : FString::Printf(
+        TEXT("remove_unused_vertices: the mesh read back with %d unused vertices and %d triangles (it had %d) after the removal; it was put back as it was"),
+        UnusedLeft, TrisKept, TriCountBefore));
 }
 
-// MCP:compact_mesh - Compact a DynamicMeshActor's live dynamic mesh in the editor world (actor found by label or object name): renumber its vertex, triangle and edge IDs into dense ranges, dropping the free ID slots that deletions leave. Geometry and the vertex and triangle counts stay the same, but IDs move, so vertex or triangle IDs read before (select_mesh_triangles, get_mesh_components_detail) are stale afterwards. Idempotent: compacted is true when any ID moved, and one undo step restores the old IDs; an already compact mesh is a success with compacted=false and adds no undo step. Nothing is saved; an unknown actor is an error. Run it after remove_mesh_triangles or remove_unused_vertices, and before the xatlas method of unwrap_mesh_uvs.
+// MCP:compact_mesh - Compact a DynamicMeshActor's live dynamic mesh in the editor world (actor found by label or object name): renumber its vertex, triangle and edge IDs into dense ranges, dropping the free ID slots that deletions leave. Geometry and the vertex and triangle counts stay the same, but IDs move, so vertex or triangle IDs read before (select_mesh_triangles, get_mesh_components_detail) are stale afterwards. Idempotent: compacted is true when any ID moved, and one undo step restores the old IDs; an already compact mesh is a success with compacted=false and adds no undo step. The mesh is read back: an ID gap left over, or a changed vertex or triangle count, fails the call and puts the mesh back as it was. Nothing is saved; an unknown actor is an error. Run it after remove_mesh_triangles or remove_unused_vertices, and before the xatlas method of unwrap_mesh_uvs.
 //   @param actor_name [!] - Label or object name of the DynamicMeshActor in the editor world (case-insensitive).
 //   @returns { actor_name: string, triangle_count: int, vertex_count: int, compacted: bool }
 TSharedPtr<FJsonObject> HandleCompactMesh(const TSharedPtr<FJsonObject>& Params)
@@ -1526,9 +1696,23 @@ TSharedPtr<FJsonObject> HandleCompactMesh(const TSharedPtr<FJsonObject>& Params)
     // (idempotent). This is the canonical step after RemoveUnusedVertices.
     UGeometryScriptLibrary_MeshRepairFunctions::CompactMesh(
         Target.Mesh, /*Debug*/ nullptr);
+    // Read back: the vertex and triangle IDs are dense now, and the live counts are the ones the mesh had.
+    const bool bDense = !UGeometryScriptLibrary_MeshQueryFunctions::GetHasTriangleIDGaps(Target.Mesh)
+        && !UGeometryScriptLibrary_MeshQueryFunctions::GetHasVertexIDGaps(Target.Mesh);
+    const bool bCountsKept = Target.Mesh->GetTriangleCount() == TriCountBefore
+        && UGeometryScriptLibrary_MeshQueryFunctions::GetVertexCount(Target.Mesh) == VertCountBefore;
+    const bool bOk = bDense && bCountsKept;
     // Compaction renumbers IDs and keeps the live vertex and triangle counts, so only the mesh comparison of the
     // commit tells whether any ID moved.
-    const bool bCompacted = MeshEdit.Commit();
+    bool bCompacted = false;
+    if (bOk)
+    {
+        bCompacted = MeshEdit.Commit();
+    }
+    else
+    {
+        MeshEdit.Revert();
+    }
 
     const FGeometryScriptMeshCounts After = GeometryScript_NotifyAndCount(Target.Component, Target.Mesh);
 
@@ -1539,10 +1723,12 @@ TSharedPtr<FJsonObject> HandleCompactMesh(const TSharedPtr<FJsonObject>& Params)
     Result->SetNumberField(TEXT("triangle_count"), After.Triangles);
     Result->SetNumberField(TEXT("vertex_count"), After.Vertices);
     Result->SetBoolField(TEXT("compacted"), bCompacted);
-    return mcp_common::MakeOkReply(Result);
+    return mcp_common::MakeOutcomeReply(Result, bOk, bOk ? FString() : FString::Printf(
+        TEXT("compact_mesh: the mesh read back %s after the compaction; it was put back as it was"),
+        !bDense ? TEXT("with ID gaps left") : TEXT("with other vertex or triangle counts than it had")));
 }
 
-// MCP:apply_uniform_remesh - Remesh the live dynamic mesh of a DynamicMeshActor in the editor world into evenly sized triangles, aiming at target_edge_length (cm) or target_tri_count: exactly one is required, else an error. The mesh changes in place as one undo step that restores it, and the actor's package is marked dirty, not saved. smoothing_type picks uniform, UV-preserving or mixed smoothing; an unknown value is an error. The reply echoes the settings the engine was given. remeshed is true when the triangle or vertex count changed. For variable density use apply_adaptive_remesh; to only reduce triangles, simplify_mesh.
+// MCP:apply_uniform_remesh - Remesh the live dynamic mesh of a DynamicMeshActor in the editor world into evenly sized triangles, aiming at target_edge_length (cm) or target_tri_count: exactly one is required, else an error. The mesh changes in place as one undo step that restores it, and the actor's package is marked dirty, not saved. smoothing_type picks uniform, UV-preserving or mixed smoothing; an unknown value is an error. The reply echoes the settings the engine was given. remeshed is true when the triangle or vertex count changed. The mesh is read back: an error the engine reports, or no triangles left of a mesh that had some, fails the call and puts the mesh back as it was. For variable density use apply_adaptive_remesh; to only reduce triangles, simplify_mesh.
 //   @param actor_name [!] - Label or name of the target DynamicMeshActor
 //   @param target_edge_length [float] - Target uniform edge length in mesh units (sets TargetType=TargetEdgeLength). Mutually exclusive with target_tri_count; at least one is required.
 //   @param target_tri_count [int] - Approximate target triangle count (sets TargetType=TriangleCount). Mutually exclusive with target_edge_length.
@@ -1634,12 +1820,23 @@ TSharedPtr<FJsonObject> HandleApplyUniformRemesh(const TSharedPtr<FJsonObject>& 
     Target.Actor->Modify();
     FGeometryScriptMeshEdit MeshEdit(Target.Mesh);
 
-    // Pure-CPU isotropic remesh (default options are headless-safe; Debug=nullptr).
+    // Pure-CPU isotropic remesh (default options are headless-safe).
     // Re-applying with the same params is convergent (target-driven, not query-driven) —
     // not strictly idempotent on intermediate states, but converges to the same target.
+    UGeometryScriptDebug* Debug = GeometryScript_NewDebug();
     UGeometryScriptLibrary_RemeshingFunctions::ApplyUniformRemesh(
-        Target.Mesh, RemeshOptions, UniformOptions, /*Debug*/ nullptr);
-    MeshEdit.Commit();
+        Target.Mesh, RemeshOptions, UniformOptions, Debug);
+    const FString RemeshError = GeometryScript_EmptiedOrEngineError(
+        GeometryScript_FirstError(Debug), TrisBefore, Target.Mesh->GetTriangleCount());
+    const bool bOk = RemeshError.IsEmpty();
+    if (bOk)
+    {
+        MeshEdit.Commit();
+    }
+    else
+    {
+        MeshEdit.Revert();
+    }
 
     const FGeometryScriptMeshCounts After = GeometryScript_NotifyAndCount(Target.Component, Target.Mesh);
     if (UPackage* Pkg = Target.Actor->GetPackage())
@@ -1666,11 +1863,11 @@ TSharedPtr<FJsonObject> HandleApplyUniformRemesh(const TSharedPtr<FJsonObject>& 
     Result->SetNumberField(TEXT("triangle_count"), After.Triangles);
     Result->SetNumberField(TEXT("triangle_count_before"), TrisBefore);
     Result->SetNumberField(TEXT("vertex_count"), After.Vertices);
-    Result->SetBoolField(TEXT("remeshed"), After.Triangles != TrisBefore || After.Vertices != VertCountBefore);
-    return mcp_common::MakeOkReply(Result);
+    Result->SetBoolField(TEXT("remeshed"), bOk && (After.Triangles != TrisBefore || After.Vertices != VertCountBefore));
+    return GeometryScript_OutcomeReply(Result, bOk, TEXT("apply_uniform_remesh"), TEXT("remeshed"), RemeshError);
 }
 
-// MCP:apply_adaptive_remesh - Adaptive-remesh the live dynamic mesh of a DynamicMeshActor in the editor world, found by label or name, toward max_edge_length, with the edge length scaled per vertex by a weight map and relative_density, as one undo step that restores the mesh; nothing is saved. The engine needs that weight map: without weight_map_name, or with a name the mesh has no weight layer for, it reports an error, remeshed is false and the call fails with the mesh unchanged (weight_map_resolved says whether the name was found). A missing or non-positive max_edge_length or an unknown actor is an error. remeshed is true when the triangle or vertex count changed. For uniform density use apply_uniform_remesh; to only reduce triangles, simplify_mesh. Needs Unreal Engine 5.8 or later.
+// MCP:apply_adaptive_remesh - Adaptive-remesh the live dynamic mesh of a DynamicMeshActor in the editor world, found by label or name, toward max_edge_length, with the edge length scaled per vertex by a weight map and relative_density, as one undo step that restores the mesh; nothing is saved. The engine needs that weight map: without weight_map_name, or with a name the mesh has no weight layer for, it reports an error, remeshed is false and the call fails with the mesh unchanged (weight_map_resolved says whether the name was found); a result with no triangles from a mesh that had some fails the same way. A missing or non-positive max_edge_length or an unknown actor is an error. remeshed is true when the triangle or vertex count changed. For uniform density use apply_uniform_remesh; to only reduce triangles, simplify_mesh. Needs Unreal Engine 5.8 or later.
 //   @param actor_name [!] - Label or name of the target DynamicMeshActor
 //   @param min_edge_length [float] - Soft floor for adaptive edge length (default 1.0). NOTE: FGeometryScriptAdaptiveRemeshOptions has no explicit min field — this is echoed back in the result for traceability but is NOT consulted by the engine call.
 //   @param max_edge_length [float!] - Target edge length for adaptive remesh (sets TargetType=TargetEdgeLength + TargetEdgeLength). Required.
@@ -1751,8 +1948,10 @@ TSharedPtr<FJsonObject> HandleApplyAdaptiveRemesh(const TSharedPtr<FJsonObject>&
     UGeometryScriptDebug* Debug = GeometryScript_NewDebug();
     UGeometryScriptLibrary_RemeshingFunctions::ApplyAdaptiveRemesh(
         Target.Mesh, RemeshOptions, AdaptiveOptions, WeightMapHandle, Debug);
-    const FString RemeshError = GeometryScript_FirstError(Debug);
-    if (RemeshError.IsEmpty())
+    const FString RemeshError = GeometryScript_EmptiedOrEngineError(
+        GeometryScript_FirstError(Debug), TrisBefore, Target.Mesh->GetTriangleCount());
+    const bool bOk = RemeshError.IsEmpty();
+    if (bOk)
     {
         MeshEdit.Commit();
     }
@@ -1782,13 +1981,9 @@ TSharedPtr<FJsonObject> HandleApplyAdaptiveRemesh(const TSharedPtr<FJsonObject>&
     Result->SetNumberField(TEXT("triangle_count"), After.Triangles);
     Result->SetNumberField(TEXT("triangle_count_before"), TrisBefore);
     Result->SetNumberField(TEXT("vertex_count"), After.Vertices);
-    Result->SetBoolField(TEXT("remeshed"), RemeshError.IsEmpty()
+    Result->SetBoolField(TEXT("remeshed"), bOk
         && (After.Triangles != TrisBefore || After.Vertices != VertCountBefore));
-    if (!RemeshError.IsEmpty())
-    {
-        return GeometryScript_OutcomeReply(Result, false, TEXT("apply_adaptive_remesh"), TEXT("remeshed"), RemeshError);
-    }
-    return mcp_common::MakeOkReply(Result);
+    return GeometryScript_OutcomeReply(Result, bOk, TEXT("apply_adaptive_remesh"), TEXT("remeshed"), RemeshError);
 #endif
 }
 
@@ -1899,7 +2094,7 @@ TSharedPtr<FJsonObject> HandleGetMeshVolumeAreaCenter(
 // All operate on the live UDynamicMesh* of an ADynamicMeshActor (mutations).
 // ===========================================================================
 
-// MCP:add_mesh_to_dynamic_mesh - Appends a copy of another DynamicMeshActor's live dynamic mesh to the live dynamic mesh of a target DynamicMeshActor in the editor world, keeping the geometry already there: the source vertices, shifted by append_transform, land in the target's mesh-local space, and neither actor's world transform is applied. One undo step puts the target back as it was; the source is not changed, the level is marked dirty and nothing is saved to an asset. Each call adds another copy. An empty source is a success with appended false and a note; an unknown actor, or one without a dynamic mesh, is an error. For a primitive shape use add_mesh_primitive, for a Static Mesh asset copy_static_mesh_to_dynamic_mesh, for a boolean union apply_mesh_boolean_actor_to_actor; keep the result with copy_dynamic_mesh_to_static_mesh.
+// MCP:add_mesh_to_dynamic_mesh - Appends a copy of another DynamicMeshActor's live dynamic mesh to the live dynamic mesh of a target DynamicMeshActor in the editor world, keeping the geometry already there: the source vertices, shifted by append_transform, land in the target's mesh-local space, and neither actor's world transform is applied. One undo step puts the target back as it was; the source is not changed, the level is marked dirty and nothing is saved to an asset. Each call adds another copy. appended is the target having gained every source triangle; when it did not, the call fails and the target is put back. An empty source is a success with appended false and a note; an unknown actor, or one without a dynamic mesh, is an error. For a primitive shape use add_mesh_primitive, for a Static Mesh asset copy_static_mesh_to_dynamic_mesh, for a boolean union apply_mesh_boolean_actor_to_actor; keep the result with copy_dynamic_mesh_to_static_mesh.
 //   @renamed-from append_mesh_to_dynamic_mesh
 //   @param actor_name - Label or object name (case-insensitive) of the DynamicMeshActor that receives the geometry, in the editor world.
 //   @param source_actor_name - Label or object name (case-insensitive) of the DynamicMeshActor whose dynamic mesh is copied in; it is read, not changed.
@@ -1957,7 +2152,17 @@ TSharedPtr<FJsonObject> HandleAppendMeshToDynamicMesh(
     UGeometryScriptLibrary_MeshBasicEditFunctions::AppendMesh(
         TargetMesh, SourceMesh, AppendTransform, /*bDeferChangeNotifications*/ false,
         FGeometryScriptAppendMeshOptions(), /*Debug*/ nullptr);
-    MeshEdit.Commit();
+    // AppendMesh reports nothing: the copy is complete when the target gained every source triangle.
+    const int32 TrisAdded = TargetMesh->GetTriangleCount() - TrisBefore;
+    const bool bAppended = TrisAdded == SourceTris;
+    if (bAppended)
+    {
+        MeshEdit.Commit();
+    }
+    else
+    {
+        MeshEdit.Revert();
+    }
 
     const FGeometryScriptMeshCounts After = GeometryScript_NotifyAndCount(MeshComp, TargetMesh);
 
@@ -1971,11 +2176,12 @@ TSharedPtr<FJsonObject> HandleAppendMeshToDynamicMesh(
     Result->SetNumberField(TEXT("triangles_after"), After.Triangles);
     Result->SetNumberField(TEXT("triangles_added"), After.Triangles - TrisBefore);
     Result->SetNumberField(TEXT("vertex_count_after"), After.Vertices);
-    Result->SetBoolField(TEXT("appended"), After.Triangles > TrisBefore);
-    return mcp_common::MakeOkReply(Result);
+    Result->SetBoolField(TEXT("appended"), bAppended);
+    return GeometryScript_OutcomeReply(Result, bAppended, TEXT("add_mesh_to_dynamic_mesh"), TEXT("appended"),
+        FString::Printf(TEXT("AppendMesh added %d triangles, not the source's %d; the target was put back as it was"), TrisAdded, SourceTris));
 }
 
-// MCP:transform_dynamic_mesh - Move, rotate and/or scale every vertex of the live dynamic mesh of a DynamicMeshActor in the editor world about the mesh-local origin with one FTransform via UGeometryScriptLibrary_MeshTransformFunctions::TransformMesh, baking it into the geometry (the actor transform is not touched; calls accumulate), as one undo step that restores the mesh; pass only location (or translation), rotation or scale to apply just that part. A location, translation or scale that is not three numbers, a rotation that is neither three numbers nor a {pitch, yaw, roll} object, or an empty mesh, is an error. An identity transform succeeds with applied false and a note, leaving the mesh unchanged.
+// MCP:transform_dynamic_mesh - Move, rotate and/or scale every vertex of the live dynamic mesh of a DynamicMeshActor in the editor world about the mesh-local origin with one FTransform via UGeometryScriptLibrary_MeshTransformFunctions::TransformMesh, baking it into the geometry (the actor transform is not touched; calls accumulate), as one undo step that restores the mesh; pass only location (or translation), rotation or scale to apply just that part. Every vertex is read back: applied is true only when each sits where the transform puts it, else the call fails and the mesh is put back. A location, translation or scale that is not three numbers, a rotation that is neither three numbers nor a {pitch, yaw, roll} object, or an empty mesh, is an error. An identity transform succeeds with applied false and a note, leaving the mesh unchanged.
 //   @param actor_name - Label or name of the target DynamicMeshActor
 //   @param location - Optional [x, y, z] translation; default (0,0,0)
 //   @param translation - Optional alias of location, read only when location is absent.
@@ -2041,15 +2247,40 @@ TSharedPtr<FJsonObject> HandleTransformDynamicMesh(
     }
 
     const FTransform Transform(Rotation, Location, Scale);
-    const bool bApplied = !GeometryScript_IsIdentityTransform(Transform);
-    if (bApplied)
+    const bool bIdentity = GeometryScript_IsIdentityTransform(Transform);
+    int32 VerticesOff = 0;
+    int32 VertexCount = 0;
+    if (!bIdentity)
     {
         const FScopedTransaction Transaction(LOCTEXT("TransformDynamicMesh", "MCP: Transform Dynamic Mesh"));
         Target.Actor->Modify();
         FGeometryScriptMeshEdit MeshEdit(Target.Mesh);
 
         UGeometryScriptLibrary_MeshTransformFunctions::TransformMesh(Target.Mesh, Transform, /*bFixOrientationForNegativeScale*/ false, /*Debug*/ nullptr);
-        MeshEdit.Commit();
+
+        // TransformMesh reports nothing, so every vertex is read back against the transform of where it was.
+        const UE::Geometry::FDynamicMesh3& Before = MeshEdit.MeshBefore();
+        Target.Mesh->ProcessMesh([&Before, &Transform, &VerticesOff, &VertexCount](const UE::Geometry::FDynamicMesh3& Current)
+        {
+            for (const int32 VertexID : Before.VertexIndicesItr())
+            {
+                ++VertexCount;
+                const FVector Expected = Transform.TransformPosition(Before.GetVertex(VertexID));
+                const double Tolerance = 1.0e-3 * FMath::Max(1.0, Expected.GetAbsMax());
+                if (!Current.IsVertex(VertexID) || !Current.GetVertex(VertexID).Equals(Expected, Tolerance))
+                {
+                    ++VerticesOff;
+                }
+            }
+        });
+        if (VerticesOff == 0)
+        {
+            MeshEdit.Commit();
+        }
+        else
+        {
+            MeshEdit.Revert();
+        }
 
         if (Target.Component)
         {
@@ -2057,8 +2288,8 @@ TSharedPtr<FJsonObject> HandleTransformDynamicMesh(
         }
     }
 
-    UE_LOG(LogTemp, Verbose, TEXT("transform_dynamic_mesh: '%s' transform=%s applied=%d"),
-        *Target.Name, *Transform.ToString(), bApplied ? 1 : 0);
+    UE_LOG(LogTemp, Verbose, TEXT("transform_dynamic_mesh: '%s' transform=%s identity=%d vertices_off=%d"),
+        *Target.Name, *Transform.ToString(), bIdentity ? 1 : 0, VerticesOff);
 
     TSharedPtr<FJsonObject> Result = GeometryScript_NewActorData(Target.Actor);
     Result->SetNumberField(TEXT("location_x"), Location.X);
@@ -2070,7 +2301,7 @@ TSharedPtr<FJsonObject> HandleTransformDynamicMesh(
     Result->SetNumberField(TEXT("scale_x"), Scale.X);
     Result->SetNumberField(TEXT("scale_y"), Scale.Y);
     Result->SetNumberField(TEXT("scale_z"), Scale.Z);
-    return GeometryScript_TransformReply(Result, bApplied);
+    return GeometryScript_TransformReply(Result, bIdentity, VerticesOff, VertexCount);
 }
 
 // ===========================================================================
@@ -2385,13 +2616,14 @@ TSharedPtr<FJsonObject> HandleSetNumUVChannels(
     // UDynamicMesh* arg (no bIsValidUVSet out-param -- unlike GetMeshUVArea).
     const int32 Previous = UGeometryScriptLibrary_MeshQueryFunctions::GetNumUVSets(DynMesh);
 
+    // The count just read is already the one asked for: nothing to change.
     if (Previous == NumChannels)
     {
         TSharedPtr<FJsonObject> ResultObj = GeometryScript_NewMeshData(DynMesh);
         ResultObj->SetNumberField(TEXT("num_uv_channels"), NumChannels);
         ResultObj->SetNumberField(TEXT("previous_num_uv_channels"), Previous);
         ResultObj->SetBoolField(TEXT("changed"), false);
-        return mcp_common::MakeOkReply(ResultObj);
+        return mcp_common::MakeNoChangeReply(ResultObj, TEXT("UGeometryScriptLibrary_MeshQueryFunctions::GetNumUVSets equals the requested count"));
     }
 
     const FScopedTransaction Transaction(LOCTEXT("SetNumUVChannels", "MCP: Set Num UV Channels"));
@@ -2422,7 +2654,7 @@ TSharedPtr<FJsonObject> HandleSetNumUVChannels(
         : FString::Printf(TEXT("set_num_uv_channels: the mesh has %d UV channels after the call, not the %d requested"), Current, NumChannels));
 }
 
-// MCP:translate_mesh_uvs - Offset every UV of one channel on a DynamicMeshActor's live dynamic mesh in the editor world by (translate_u, translate_v), as one undo step that restores the UVs; the level is marked dirty and nothing is saved. Each call adds its offset again, so a retry shifts twice. A zero offset changes nothing (translated false) and adds no undo step. An unknown actor or a channel the mesh lacks is an error and nothing changes. The reply's actor_name is the component name, not the actor label. Scale or rotate the same channel with scale_mesh_uvs or rotate_mesh_uvs; to lay new UVs instead use set_mesh_uvs_from_projection or unwrap_mesh_uvs; get_dynamic_mesh_info shows the channels the mesh has.
+// MCP:translate_mesh_uvs - Offset every UV of one channel on a DynamicMeshActor's live dynamic mesh in the editor world by (translate_u, translate_v), as one undo step that restores the UVs; the level is marked dirty and nothing is saved. Each call adds its offset again, so a retry shifts twice. A zero offset, or a channel that holds no UVs, changes nothing (translated false) and adds no undo step. The first UV of the channel is read back: when it did not move by the offset, the call fails and the UVs are put back as they were. An unknown actor or a channel the mesh lacks is an error and nothing changes. The reply's actor_name is the component name, not the actor label. Scale or rotate the same channel with scale_mesh_uvs or rotate_mesh_uvs; to lay new UVs instead use set_mesh_uvs_from_projection or unwrap_mesh_uvs; get_dynamic_mesh_info shows the channels the mesh has.
 //   @param actor_name [string!] - Label or object name (case-insensitive) of the target DynamicMeshActor in the editor world, e.g. 'DynamicMeshActor_0'; spawn_actor with type DynamicMeshActor creates one.
 //   @param uv_channel [number!] - 0-based UV channel index, e.g. 0; a channel the mesh does not have fails the call.
 //   @param translate_u [number!] - Offset added to every U coordinate, in UV units: 1.0 shifts by one full tile, 0.5 by half, negative moves left.
@@ -2453,27 +2685,47 @@ TSharedPtr<FJsonObject> HandleTranslateMeshUVs(
         return Failure;
     }
 
-    const bool Translated = (TU != 0.0) || (TV != 0.0);
-    if (Translated)
+    // The probe read back after the edit: the channel's first UV element, which a whole-channel offset moves too.
+    const int32 ProbeID = GeometryScript_FirstUVElementID(DynMesh, UVChannel);
+    bool bTranslated = false;
+    bool bOk = true;
+    FVector2f ProbeExpected = FVector2f::ZeroVector;
+    FVector2f ProbeRead = FVector2f::ZeroVector;
+    if ((TU != 0.0 || TV != 0.0) && ProbeID != INDEX_NONE)
     {
+        FVector2f ProbeBefore = FVector2f::ZeroVector;
+        GeometryScript_ReadUVElement(DynMesh, UVChannel, ProbeID, ProbeBefore);
+        ProbeExpected = ProbeBefore + FVector2f(FVector2D(TU, TV));
+
         const FScopedTransaction Transaction(LOCTEXT("TranslateMeshUVs", "MCP: Translate Mesh UVs"));
         FGeometryScriptMeshEdit MeshEdit(DynMesh);
         UGeometryScriptLibrary_MeshUVFunctions::TranslateMeshUVs(
             DynMesh, UVChannel, FVector2D(TU, TV),
             FGeometryScriptMeshSelection(),
             /*Debug*/ nullptr);
-        MeshEdit.Commit();
+        bOk = GeometryScript_ReadUVElement(DynMesh, UVChannel, ProbeID, ProbeRead)
+            && ProbeRead.Equals(ProbeExpected, GeometryScript_UVTolerance(ProbeExpected));
+        if (bOk)
+        {
+            bTranslated = MeshEdit.Commit();
+        }
+        else
+        {
+            MeshEdit.Revert();
+        }
     }
 
     TSharedPtr<FJsonObject> ResultObj = GeometryScript_NewMeshData(DynMesh);
     ResultObj->SetNumberField(TEXT("uv_channel"), UVChannel);
     ResultObj->SetNumberField(TEXT("translate_u"), TU);
     ResultObj->SetNumberField(TEXT("translate_v"), TV);
-    ResultObj->SetBoolField(TEXT("translated"), Translated);
-    return mcp_common::MakeOkReply(ResultObj);
+    ResultObj->SetBoolField(TEXT("translated"), bTranslated);
+    return mcp_common::MakeOutcomeReply(ResultObj, bOk, bOk ? FString() : FString::Printf(
+        TEXT("translate_mesh_uvs: UV element %d of channel %d reads (%g, %g) after the offset, not (%g, %g); the UVs were put back as they were"),
+        ProbeID, UVChannel, ProbeRead.X, ProbeRead.Y, ProbeExpected.X, ProbeExpected.Y));
 }
 
-// MCP:scale_mesh_uvs - Scale all UVs of one channel on a DynamicMeshActor's live dynamic mesh in the editor world by separate U and V factors around the scale origin, as one undo step that restores the UVs; nothing is saved. The factors are checked as the floats the engine uses: a zero factor, or a scale shorter than 0.0001, which the engine would silently replace with 1, 1, is an error and nothing changes. A scale of 1, 1 changes nothing: scaled is false with a note, and no undo step is added. A channel the mesh lacks or an unknown actor is an error. Reply actor_name is the component name, not the actor label. Offset UVs: translate_mesh_uvs; rotate them: rotate_mesh_uvs; copy a channel: copy_mesh_uv_channel.
+// MCP:scale_mesh_uvs - Scale all UVs of one channel on a DynamicMeshActor's live dynamic mesh in the editor world by separate U and V factors around the scale origin, as one undo step that restores the UVs; nothing is saved. The factors are checked as the floats the engine uses: a zero factor, or a scale shorter than 0.0001, which the engine would silently replace with 1, 1, is an error and nothing changes. A scale of 1, 1 changes nothing: scaled is false with a note, and no undo step is added. Every UV of the channel is read back: when one is not where the scale puts it, the call fails and the UVs are put back. A channel the mesh lacks or an unknown actor is an error. Reply actor_name is the component name, not the actor label. Offset UVs: translate_mesh_uvs; rotate them: rotate_mesh_uvs; copy a channel: copy_mesh_uv_channel.
 //   @param actor_name [string!] - Label or object name (case-insensitive) of the target DynamicMeshActor in the editor world.
 //   @param uv_channel [number!] - 0-based UV channel index; a channel the mesh does not have fails the call.
 //   @param scale_u [number!] - Scale factor along U; must be non-zero (1 keeps U unchanged).
@@ -2527,6 +2779,8 @@ TSharedPtr<FJsonObject> HandleScaleMeshUVs(
 
     // The engine scales by the float factors, so a factor that rounds to 1 in float leaves that axis unchanged.
     const bool Scaled = (EngineScale.X != 1.0f) || (EngineScale.Y != 1.0f);
+    int32 UVsOff = 0;
+    int32 UVCount = 0;
     if (Scaled)
     {
         const FScopedTransaction Transaction(LOCTEXT("ScaleMeshUVs", "MCP: Scale Mesh UVs"));
@@ -2535,7 +2789,33 @@ TSharedPtr<FJsonObject> HandleScaleMeshUVs(
             DynMesh, UVChannel, FVector2D(SU, SV), FVector2D(SOU, SOV),
             FGeometryScriptMeshSelection(),
             /*Debug*/ nullptr);
-        MeshEdit.Commit();
+
+        // ScaleMeshUVs reports nothing, so every UV of the channel is read back against (UV - origin) * scale + origin
+        // of the UV it was, in the floats the engine computes with.
+        const FVector2f EngineOrigin = FVector2f(FVector2D(SOU, SOV));
+        const UE::Geometry::FDynamicMesh3& Before = MeshEdit.MeshBefore();
+        DynMesh->ProcessMesh([&Before, UVChannel, EngineScale, EngineOrigin, &UVsOff, &UVCount](const UE::Geometry::FDynamicMesh3& Current)
+        {
+            const UE::Geometry::FDynamicMeshUVOverlay* OldUVs = Before.Attributes()->GetUVLayer(UVChannel);
+            const UE::Geometry::FDynamicMeshUVOverlay* NewUVs = Current.Attributes()->GetUVLayer(UVChannel);
+            for (const int32 ElementID : OldUVs->ElementIndicesItr())
+            {
+                ++UVCount;
+                const FVector2f Expected = (OldUVs->GetElement(ElementID) - EngineOrigin) * EngineScale + EngineOrigin;
+                if (!NewUVs->IsElement(ElementID) || !NewUVs->GetElement(ElementID).Equals(Expected, GeometryScript_UVTolerance(Expected)))
+                {
+                    ++UVsOff;
+                }
+            }
+        });
+        if (UVsOff == 0)
+        {
+            MeshEdit.Commit();
+        }
+        else
+        {
+            MeshEdit.Revert();
+        }
     }
 
     TSharedPtr<FJsonObject> ResultObj = GeometryScript_NewMeshData(DynMesh);
@@ -2546,12 +2826,14 @@ TSharedPtr<FJsonObject> HandleScaleMeshUVs(
     OriginObj->SetNumberField(TEXT("u"), SOU);
     OriginObj->SetNumberField(TEXT("v"), SOV);
     ResultObj->SetObjectField(TEXT("scale_origin"), OriginObj);
-    ResultObj->SetBoolField(TEXT("scaled"), Scaled);
+    ResultObj->SetBoolField(TEXT("scaled"), Scaled && UVsOff == 0);
     if (!Scaled)
     {
         ResultObj->SetStringField(TEXT("note"), TEXT("A scale of (1, 1) leaves the UVs as they are; nothing was changed"));
     }
-    return mcp_common::MakeOkReply(ResultObj);
+    return mcp_common::MakeOutcomeReply(ResultObj, UVsOff == 0, UVsOff == 0 ? FString() : FString::Printf(
+        TEXT("scale_mesh_uvs: %d of the %d UVs of channel %d are not where the scale puts them after ScaleMeshUVs; the UVs were put back as they were"),
+        UVsOff, UVCount, UVChannel));
 }
 
 // MCP:copy_mesh_uv_channel - Copy UV data from one UV channel to another on the same mesh. A dest_channel the mesh does not have yet is added first (the channel count only grows, and channels added in between have no UVs set); a source_channel the mesh does not have, or a dest_channel of 8 or more, is an error checked before anything changes. copied is false, and the call fails, when the engine reports an error; the same channel for both is a no-op that succeeds with copied false and a note. One undo step restores the channels, a failed copy leaves the mesh as it was, and nothing is saved.
@@ -2651,7 +2933,7 @@ TSharedPtr<FJsonObject> HandleCopyMeshUVChannel(
 // Typed actor remove + material set + clear mesh
 // ===========================================================================
 
-// MCP:remove_dynamic_mesh_actor - Destroy a DynamicMeshActor in the editor world, found by label or object name, inside an undoable transaction. Returns the label, internal name and triangle_count_before of the destroyed actor; fails if the name matches no DynamicMeshActor. Create one with spawn_actor.
+// MCP:remove_dynamic_mesh_actor - Destroy a DynamicMeshActor in the editor world, found by label or object name, inside an undoable transaction. Returns the label, internal name and triangle_count_before of the destroyed actor; destroyed is the actor read back as gone or being destroyed, and the call fails when it is not. Fails if the name matches no DynamicMeshActor. Create one with spawn_actor.
 //   @param actor_name [string!] - Label or object name (case-insensitive) of the DynamicMeshActor to destroy.
 //   @returns { actor_name: string, actor_internal_name: string, destroyed: bool, triangle_count_before: int, note?: string }
 TSharedPtr<FJsonObject> HandleRemoveDynamicMeshActor(const TSharedPtr<FJsonObject>& Params)
@@ -2677,19 +2959,26 @@ TSharedPtr<FJsonObject> HandleRemoveDynamicMeshActor(const TSharedPtr<FJsonObjec
 
     const FScopedTransaction Transaction(LOCTEXT("RemoveDynamicMeshActor", "MCP: Remove Dynamic Mesh Actor"));
     MeshActor->Modify();
+    const TWeakObjectPtr<ADynamicMeshActor> Doomed(MeshActor);
     if (!World->DestroyActor(MeshActor))
     {
         return mcp_common::MakeErrorReply(
             FString::Printf(TEXT("World->DestroyActor returned false for DynamicMeshActor '%s'"), *TargetLabel));
     }
+    // The actor read back: destroyed when it is gone or marked as being destroyed.
+    const bool bDestroyed = !Doomed.IsValid() || Doomed->IsActorBeingDestroyed();
 
     TSharedPtr<FJsonObject> Removal = MakeShared<FJsonObject>();
     Removal->SetStringField(TEXT("actor_name"), LabelName);
     Removal->SetStringField(TEXT("actor_internal_name"), InternalName);
-    Removal->SetBoolField(TEXT("destroyed"), true);
+    Removal->SetBoolField(TEXT("destroyed"), bDestroyed);
     Removal->SetNumberField(TEXT("triangle_count_before"), TrianglesBefore);
-    Removal->SetStringField(TEXT("note"), TEXT("DynamicMeshActor removed from editor world; underlying UDynamicMesh was GC-eligible."));
-    return mcp_common::MakeOkReply(Removal);
+    if (bDestroyed)
+    {
+        Removal->SetStringField(TEXT("note"), TEXT("DynamicMeshActor removed from editor world; underlying UDynamicMesh was GC-eligible."));
+    }
+    return GeometryScript_OutcomeReply(Removal, bDestroyed, TEXT("remove_dynamic_mesh_actor"), TEXT("destroyed"),
+        FString::Printf(TEXT("DestroyActor returned true but '%s' is still alive and not being destroyed"), *LabelName));
 }
 
 // MCP:set_dynamic_mesh_material - Sets the material of one slot on a DynamicMeshActor's DynamicMeshComponent in the editor world, in one undo step, and refreshes its render state; the level is marked dirty, not saved. applied is the slot read back; the call fails when the slot does not hold the material. Setting the material a slot already has succeeds again (applied true). A missing actor, component or material, or a slot_index outside the component's slots, is an error and nothing changes. Which triangles use a slot is their MaterialID: paint it with set_mesh_material_id and read it with get_mesh_material_ids. For static mesh actors use set_actor_material; get_available_materials lists material paths.
@@ -2762,7 +3051,7 @@ TSharedPtr<FJsonObject> HandleSetDynamicMeshMaterial(const TSharedPtr<FJsonObjec
         TEXT("the slot does not hold the material after SetMaterial"));
 }
 
-// MCP:clear_dynamic_mesh - Empty a DynamicMeshActor's live UDynamicMesh in place (keep the actor, drop the geometry). One undo step restores the geometry; an already empty mesh adds no undo step.
+// MCP:clear_dynamic_mesh - Empty a DynamicMeshActor's live UDynamicMesh in place (keep the actor, drop the geometry). One undo step restores the geometry; an already empty mesh adds no undo step. cleared is read back (no triangle or vertex left); the call fails when it is false.
 //   @param actor_name [string!] - Label or name of the DynamicMeshActor to clear (required).
 //   @returns { actor_name: string, triangle_count_before: int, triangle_count_after: int, vertex_count_before: int, vertex_count_after: int, cleared: bool }
 TSharedPtr<FJsonObject> HandleClearDynamicMesh(const TSharedPtr<FJsonObject>& Params)
@@ -2773,8 +3062,7 @@ TSharedPtr<FJsonObject> HandleClearDynamicMesh(const TSharedPtr<FJsonObject>& Pa
     UWorld* World = nullptr;
     if (TSharedPtr<FJsonObject> NoWorld = mcp_common::RequireEditorWorld(World, TEXT("Failed to get editor world"))) { return NoWorld; }
     FGeometryScriptMeshActor Target;
-    TSharedPtr<FJsonObject> Failure = GeometryScript_FindMeshActor(World, TargetLabel, Target);
-    if (Failure.IsValid())
+    if (TSharedPtr<FJsonObject> Failure = GeometryScript_FindMeshActor(World, TargetLabel, Target))
     {
         return Failure;
     }
@@ -2798,8 +3086,10 @@ TSharedPtr<FJsonObject> HandleClearDynamicMesh(const TSharedPtr<FJsonObject>& Pa
     Cleared->SetNumberField(TEXT("triangle_count_after"), TrianglesAfter);
     Cleared->SetNumberField(TEXT("vertex_count_before"), VerticesBefore);
     Cleared->SetNumberField(TEXT("vertex_count_after"), VerticesAfter);
-    Cleared->SetBoolField(TEXT("cleared"), TrianglesAfter == 0 && VerticesAfter == 0);
-    return mcp_common::MakeOkReply(Cleared);
+    const bool bCleared = TrianglesAfter == 0 && VerticesAfter == 0;
+    Cleared->SetBoolField(TEXT("cleared"), bCleared);
+    return GeometryScript_OutcomeReply(Cleared, bCleared, TEXT("clear_dynamic_mesh"), TEXT("cleared"), FString::Printf(
+        TEXT("the mesh still reads %d triangles and %d vertices after Reset"), TrianglesAfter, VerticesAfter));
 }
 
 // ---------------------------------------------------------------------------
@@ -2807,7 +3097,7 @@ TSharedPtr<FJsonObject> HandleClearDynamicMesh(const TSharedPtr<FJsonObject>& Pa
 // of an ADynamicMeshActor (same resolution path as the UV setters and spatial queries).
 // ---------------------------------------------------------------------------
 
-// MCP:rotate_mesh_uvs - Rotate all UVs of one channel on a DynamicMeshActor's live dynamic mesh in the editor world by an angle in degrees around a UV-space pivot; 0 degrees changes nothing (rotated false) and adds no undo step. One undo step restores the UVs; reply actor_name is the component name, not the actor label.
+// MCP:rotate_mesh_uvs - Rotate all UVs of one channel on a DynamicMeshActor's live dynamic mesh in the editor world by an angle in degrees around a UV-space pivot; 0 degrees, or a channel that holds no UVs, changes nothing (rotated false) and adds no undo step. The first UV of the channel is read back: when it is not where the rotation puts it, the call fails and the UVs are put back as they were. One undo step restores the UVs; reply actor_name is the component name, not the actor label.
 //   @param actor_name [string!] - Label or object name (case-insensitive) of the target DynamicMeshActor in the editor world.
 //   @param uv_channel [number!] - 0-based UV channel index; a channel the mesh does not have fails the call.
 //   @param rotation_angle_deg [number!] - Rotation angle in degrees; 0 leaves the UVs untouched.
@@ -2836,9 +3126,16 @@ TSharedPtr<FJsonObject> HandleRotateMeshUVs(const TSharedPtr<FJsonObject>& Param
         return Failure;
     }
 
-    const bool Rotated = AngleDeg != 0.0;
-    if (Rotated)
+    // The probe read back after the edit: the channel's first UV element, which a whole-channel rotation moves too.
+    const int32 ProbeID = GeometryScript_FirstUVElementID(DynMesh, UVChannel);
+    bool bRotated = false;
+    bool bOk = true;
+    FVector2f ProbeRead = FVector2f::ZeroVector;
+    if (AngleDeg != 0.0 && ProbeID != INDEX_NONE)
     {
+        FVector2f ProbeBefore = FVector2f::ZeroVector;
+        GeometryScript_ReadUVElement(DynMesh, UVChannel, ProbeID, ProbeBefore);
+
         const FScopedTransaction Transaction(LOCTEXT("RotateMeshUVs", "MCP: Rotate Mesh UVs"));
         FGeometryScriptMeshEdit MeshEdit(DynMesh);
         UGeometryScriptLibrary_MeshUVFunctions::RotateMeshUVs(
@@ -2846,7 +3143,27 @@ TSharedPtr<FJsonObject> HandleRotateMeshUVs(const TSharedPtr<FJsonObject>& Param
             FVector2D(OriginU, OriginV),
             FGeometryScriptMeshSelection(),
             /*Debug*/ nullptr);
-        MeshEdit.Commit();
+
+        // Where the rotation puts the probe around the pivot, in either turning direction: the check is that the probe
+        // was rotated by the angle, not which way the engine counts it.
+        const FVector2f Pivot(FVector2D(OriginU, OriginV));
+        const FVector2f Arm = ProbeBefore - Pivot;
+        const float Radians = FMath::DegreesToRadians(static_cast<float>(AngleDeg));
+        const float Cos = FMath::Cos(Radians);
+        const float Sin = FMath::Sin(Radians);
+        const FVector2f TurnedOneWay(Pivot.X + Arm.X * Cos - Arm.Y * Sin, Pivot.Y + Arm.X * Sin + Arm.Y * Cos);
+        const FVector2f TurnedOtherWay(Pivot.X + Arm.X * Cos + Arm.Y * Sin, Pivot.Y - Arm.X * Sin + Arm.Y * Cos);
+        const float Tolerance = GeometryScript_UVTolerance(TurnedOneWay);
+        bOk = GeometryScript_ReadUVElement(DynMesh, UVChannel, ProbeID, ProbeRead)
+            && (ProbeRead.Equals(TurnedOneWay, Tolerance) || ProbeRead.Equals(TurnedOtherWay, Tolerance));
+        if (bOk)
+        {
+            bRotated = MeshEdit.Commit();
+        }
+        else
+        {
+            MeshEdit.Revert();
+        }
     }
 
     TSharedPtr<FJsonObject> ResultObj = GeometryScript_NewMeshData(DynMesh);
@@ -2856,17 +3173,19 @@ TSharedPtr<FJsonObject> HandleRotateMeshUVs(const TSharedPtr<FJsonObject>& Param
     OriginObj->SetNumberField(TEXT("u"), OriginU);
     OriginObj->SetNumberField(TEXT("v"), OriginV);
     ResultObj->SetObjectField(TEXT("rotation_origin"), OriginObj);
-    ResultObj->SetBoolField(TEXT("rotated"), Rotated);
-    return mcp_common::MakeOkReply(ResultObj);
+    ResultObj->SetBoolField(TEXT("rotated"), bRotated);
+    return mcp_common::MakeOutcomeReply(ResultObj, bOk, bOk ? FString() : FString::Printf(
+        TEXT("rotate_mesh_uvs: UV element %d of channel %d reads (%g, %g) after the rotation, which is not the element turned by %g degrees around (%g, %g); the UVs were put back as they were"),
+        ProbeID, UVChannel, ProbeRead.X, ProbeRead.Y, AngleDeg, OriginU, OriginV));
 }
 
-// MCP:set_mesh_uv_element_position - Set the (u, v) of one element of a UV channel overlay on a DynamicMeshActor's live dynamic mesh in the editor world; an invalid element ID writes nothing, adds no undo step and returns is_valid_element false, not an error. One undo step restores the element; reply actor_name is the component name, not the actor label.
+// MCP:set_mesh_uv_element_position - Set the (u, v) of one element of a UV channel overlay on a DynamicMeshActor's live dynamic mesh in the editor world; an invalid element ID writes nothing, adds no undo step and returns is_valid_element false, not an error. The element is read back into new_position: when it does not hold the requested (u, v), set is false, the call fails and the element is put back as it was. One undo step restores the element; reply actor_name is the component name, not the actor label.
 //   @param actor_name [string!] - Label or object name (case-insensitive) of the target DynamicMeshActor in the editor world.
 //   @param uv_channel [number!] - 0-based UV channel index; a channel the mesh does not have fails the call.
 //   @param element_id [number!] - ID of the element in the UV overlay of that channel, not a vertex, edge or triangle ID.
 //   @param u [number!] - New U coordinate of the element.
 //   @param v [number!] - New V coordinate of the element.
-//   @returns { actor_name, uv_channel, element_id, new_position: {u, v}, is_valid_element, set: bool }
+//   @returns { actor_name, uv_channel, element_id, new_position?: {u, v}, requested_position: {u, v}, is_valid_element, set: bool } -- new_position is read back, absent when the element is invalid
 TSharedPtr<FJsonObject> HandleSetMeshUVElementPosition(const TSharedPtr<FJsonObject>& Params)
 {
     FString Error;
@@ -2898,18 +3217,42 @@ TSharedPtr<FJsonObject> HandleSetMeshUVElementPosition(const TSharedPtr<FJsonObj
     bool bIsValidElement = false;
     UGeometryScriptLibrary_MeshUVFunctions::SetMeshUVElementPosition(
         DynMesh, UVChannel, ElementId, FVector2D(U, V), bIsValidElement, /*bDeferChangeNotifications*/ false);
-    MeshEdit.Commit();
+
+    // Read the element back: it holds the requested position as the float the overlay stores. An invalid element
+    // wrote nothing, which the reply reports as is_valid_element false, not as a failure.
+    const FVector2f Requested(FVector2D(U, V));
+    FVector2f ReadBack = FVector2f::ZeroVector;
+    const bool bReadable = bIsValidElement && GeometryScript_ReadUVElement(DynMesh, UVChannel, ElementId, ReadBack);
+    const bool bSet = bReadable && ReadBack.Equals(Requested, GeometryScript_UVTolerance(Requested));
+    const bool bOk = !bIsValidElement || bSet;
+    if (bOk)
+    {
+        MeshEdit.Commit();
+    }
+    else
+    {
+        MeshEdit.Revert();
+    }
 
     TSharedPtr<FJsonObject> ResultObj = GeometryScript_NewMeshData(DynMesh);
     ResultObj->SetNumberField(TEXT("uv_channel"), UVChannel);
     ResultObj->SetNumberField(TEXT("element_id"), ElementId);
-    TSharedPtr<FJsonObject> PosObj = MakeShared<FJsonObject>();
-    PosObj->SetNumberField(TEXT("u"), U);
-    PosObj->SetNumberField(TEXT("v"), V);
-    ResultObj->SetObjectField(TEXT("new_position"), PosObj);
+    if (bReadable)
+    {
+        TSharedPtr<FJsonObject> PosObj = MakeShared<FJsonObject>();
+        PosObj->SetNumberField(TEXT("u"), ReadBack.X);
+        PosObj->SetNumberField(TEXT("v"), ReadBack.Y);
+        ResultObj->SetObjectField(TEXT("new_position"), PosObj);
+    }
+    TSharedPtr<FJsonObject> RequestedObj = MakeShared<FJsonObject>();
+    RequestedObj->SetNumberField(TEXT("u"), U);
+    RequestedObj->SetNumberField(TEXT("v"), V);
+    ResultObj->SetObjectField(TEXT("requested_position"), RequestedObj);
     ResultObj->SetBoolField(TEXT("is_valid_element"), bIsValidElement);
-    ResultObj->SetBoolField(TEXT("set"), bIsValidElement);
-    return mcp_common::MakeOkReply(ResultObj);
+    ResultObj->SetBoolField(TEXT("set"), bSet);
+    return mcp_common::MakeOutcomeReply(ResultObj, bOk, bOk ? FString() : FString::Printf(
+        TEXT("set_mesh_uv_element_position: UV element %d of channel %d reads (%g, %g) after asking for (%g, %g); it was put back as it was"),
+        ElementId, UVChannel, ReadBack.X, ReadBack.Y, U, V));
 }
 
 // ============================================================================
@@ -3097,7 +3440,7 @@ TSharedPtr<FJsonObject> HandleRepackMeshUVs(const TSharedPtr<FJsonObject>& Param
         RepackError);
 }
 
-// MCP:remove_mesh_triangles - Delete the listed triangle IDs (triangle_ids, or a single triangle_id) from a DynamicMeshActor's live dynamic mesh in the editor world; IDs that do not exist are skipped, so compare num_deleted with requested_count (a missing ID is not an error: deleted just comes back false). One undo step restores the triangles, and a call that deletes none adds no undo step; reply actor_name is the component name, not the actor label.
+// MCP:remove_mesh_triangles - Delete the listed triangle IDs (triangle_ids, or a single triangle_id) from a DynamicMeshActor's live dynamic mesh in the editor world; IDs that do not exist are skipped, so compare num_deleted with requested_count (a missing ID is not an error: deleted just comes back false). The mesh is read back: when a live listed triangle is still there, or the triangle count did not drop by exactly those, the call fails and the mesh is put back as it was. One undo step restores the triangles, and a call that deletes none adds no undo step; reply actor_name is the component name, not the actor label.
 //   @renamed-from delete_mesh_triangles
 //   @param actor_name [string!] - Label or object name (case-insensitive) of the target DynamicMeshActor in the editor world.
 //   @param triangle_ids [array] - Non-empty array of non-negative integer triangle IDs, e.g. [0, 5, 12]; any negative or non-numeric entry fails the call. Required unless triangle_id is given.
@@ -3179,21 +3522,42 @@ TSharedPtr<FJsonObject> HandleDeleteSelectedTrianglesFromMesh(const TSharedPtr<F
         UGeometryScriptLibrary_MeshBasicEditFunctions::DeleteTrianglesFromMesh(
             DynMesh, LiveIndices, NumDeleted, /*bDeferChangeNotifications*/ false);
     }
-    MeshEdit.Commit();
+
+    // Read back: none of the live listed triangles is left, and the count dropped by exactly those.
+    int32 StillPresent = 0;
+    DynMesh->ProcessMesh([&LiveIndices, &StillPresent](const UE::Geometry::FDynamicMesh3& ReadMesh)
+    {
+        for (const int32 Id : *LiveIndices.List)
+        {
+            StillPresent += ReadMesh.IsTriangle(Id) ? 1 : 0;
+        }
+    });
+    const int32 CountAfterDelete = DynMesh->GetTriangleCount();
+    const bool bOk = StillPresent == 0 && CountAfterDelete == PreviousCount - LiveIndices.List->Num();
+    if (bOk)
+    {
+        MeshEdit.Commit();
+    }
+    else
+    {
+        MeshEdit.Revert();
+    }
 
     const int32 NewCount = DynMesh->GetTriangleCount();
 
     TSharedPtr<FJsonObject> ResultObj = GeometryScript_NewMeshData(DynMesh);
     ResultObj->SetNumberField(TEXT("requested_count"), Indices.List->Num());
     ResultObj->SetNumberField(TEXT("num_deleted"), NumDeleted);
-    ResultObj->SetBoolField(TEXT("deleted"), NumDeleted > 0);
+    ResultObj->SetBoolField(TEXT("deleted"), bOk && NumDeleted > 0);
     if (!bHasIdList)
     {
         ResultObj->SetNumberField(TEXT("triangle_id"), Indices.List->Num() > 0 ? (*Indices.List)[0] : -1);
     }
     ResultObj->SetNumberField(TEXT("triangle_count"), NewCount);
     ResultObj->SetNumberField(TEXT("previous_triangle_count"), PreviousCount);
-    return mcp_common::MakeOkReply(ResultObj);
+    return mcp_common::MakeOutcomeReply(ResultObj, bOk, bOk ? FString() : FString::Printf(
+        TEXT("remove_mesh_triangles: %d of the %d live listed triangles are still in the mesh and it reads %d triangles (it had %d) after the delete; it was put back as it was"),
+        StillPresent, LiveIndices.List->Num(), CountAfterDelete, PreviousCount));
 }
 
 // ===========================================================================
@@ -3206,7 +3570,7 @@ TSharedPtr<FJsonObject> HandleDeleteSelectedTrianglesFromMesh(const TSharedPtr<F
 // (MeshAssetFunctions.cpp) — that must not be issued off the game thread.
 // ===========================================================================
 
-// MCP:copy_static_mesh_to_dynamic_mesh - Copy the geometry of a UStaticMesh asset INTO the live dynamic mesh of a DynamicMeshActor via UGeometryScriptLibrary_StaticMeshFunctions::CopyMeshFromStaticMesh (engine-default options: build settings applied, tangents on). Destructive replace of the actor's current mesh. Idempotent-ish: re-running re-extracts the same source geometry. It reads LOD lod_index (default 0) from its source model, or from its render data when that LOD has no source geometry, as a reduced one (read_render_data); a LOD the mesh does not have, or a mesh with no geometry to read, is an error checked before the actor is touched. One undo step restores the previous mesh, a failed copy leaves it as it was, and nothing is saved. Write back to an asset: copy_dynamic_mesh_to_static_mesh; query an asset without a copy: get_static_mesh_geometry_stats.
+// MCP:copy_static_mesh_to_dynamic_mesh - Copy the geometry of a UStaticMesh asset INTO the live dynamic mesh of a DynamicMeshActor via UGeometryScriptLibrary_StaticMeshFunctions::CopyMeshFromStaticMesh (engine-default options: build settings applied, tangents on). Destructive replace of the actor's current mesh. Idempotent-ish: re-running re-extracts the same source geometry. It reads LOD lod_index (default 0) from its source model, or from its render data when that LOD has no source geometry, as a reduced one (read_render_data); a LOD the mesh does not have, or a mesh with no geometry to read, is an error checked before the actor is touched. copied is read back (the actor's mesh holds triangles after the copy); a copy the engine refuses, or one that leaves the mesh empty, fails the call. One undo step restores the previous mesh, a failed copy leaves it as it was, and nothing is saved. Write back to an asset: copy_dynamic_mesh_to_static_mesh; query an asset without a copy: get_static_mesh_geometry_stats.
 //   @param source_static_mesh_path [string!] - Content path of the source UStaticMesh (e.g. "/Engine/BasicShapes/Cube").
 //   @param actor_name [string!] - Label or name of the target DynamicMeshActor whose GetDynamicMesh() receives the geometry.
 //   @param lod_index [int] - Optional source LOD to read (default 0), from 0 to the mesh's last LOD, echoed as requested_lod_index; a negative one or one the mesh does not have is an error.
@@ -3277,7 +3641,16 @@ TSharedPtr<FJsonObject> HandleCopyStaticMeshToDynamicMesh(const TSharedPtr<FJson
             TEXT("CopyMeshFromStaticMesh failed for source '%s' (LOD %d, outcome=%d): %s; the mesh was left as it was"),
             *SourcePath, LODIndex, static_cast<int32>(Outcome), *GeometryScript_FirstError(Debug)));
     }
-    MeshEdit.Commit();
+    // Read back: the actor's mesh now holds the copied triangles.
+    const bool bCopied = Target.Mesh->GetTriangleCount() > 0;
+    if (bCopied)
+    {
+        MeshEdit.Commit();
+    }
+    else
+    {
+        MeshEdit.Revert();
+    }
 
     // Push the new geometry to the render proxy.
     const FGeometryScriptMeshCounts After = GeometryScript_NotifyAndCount(Target.Component, Target.Mesh);
@@ -3293,17 +3666,19 @@ TSharedPtr<FJsonObject> HandleCopyStaticMeshToDynamicMesh(const TSharedPtr<FJson
     ResultObj->SetBoolField(TEXT("outcome_success"), bSuccess);
     ResultObj->SetNumberField(TEXT("triangle_count"), After.Triangles);
     ResultObj->SetNumberField(TEXT("vertex_count"), After.Vertices);
-    ResultObj->SetBoolField(TEXT("copied"), true);
-    return mcp_common::MakeOkReply(ResultObj);
+    ResultObj->SetBoolField(TEXT("copied"), bCopied);
+    return GeometryScript_OutcomeReply(ResultObj, bCopied, TEXT("copy_static_mesh_to_dynamic_mesh"), TEXT("copied"),
+        FString::Printf(TEXT("the engine reported success but the actor's mesh read back with no triangles after copying '%s'; it was put back as it was"),
+            *SourcePath));
 }
 
-// MCP:copy_dynamic_mesh_to_static_mesh - Write the live dynamic mesh of a DynamicMeshActor INTO an EXISTING /Game UStaticMesh asset's LOD via UGeometryScriptLibrary_StaticMeshFunctions::CopyMeshToStaticMesh (7-arg V2, bUseSectionMaterials=true; engine-default options). Editor-only (the engine function is WITH_EDITOR-gated and touches GEditor + FlushRenderingCommands). Idempotent: overwrites the target LOD in place, no duplication. HONEST GATES: the target asset must already exist (create it first, e.g. duplicate_asset of /Engine/BasicShapes/Cube into /Game) and must NOT live under /Engine/ (the engine refuses to modify built-in engine assets). A lod_index outside 0 to 7 (a static mesh has at most 8 LODs) is an error checked before anything changes; one past the asset's last LOD adds the LODs in between, which the engine sets up to be reduced from an earlier LOD.
+// MCP:copy_dynamic_mesh_to_static_mesh - Write the live dynamic mesh of a DynamicMeshActor INTO an EXISTING /Game UStaticMesh asset's LOD via UGeometryScriptLibrary_StaticMeshFunctions::CopyMeshToStaticMesh (7-arg V2, bUseSectionMaterials=true; engine-default options). Editor-only (the engine function is WITH_EDITOR-gated and touches GEditor + FlushRenderingCommands). Idempotent: overwrites the target LOD in place, no duplication. HONEST GATES: the target asset must already exist (create it first, e.g. duplicate_asset of /Engine/BasicShapes/Cube into /Game) and must NOT live under /Engine/ (the engine refuses to modify built-in engine assets). A lod_index outside 0 to 7 (a static mesh has at most 8 LODs) is an error checked before anything changes; one past the asset's last LOD adds the LODs in between, which the engine sets up to be reduced from an earlier LOD. wrote is read back from the asset: the target LOD exists and its mesh description holds triangles exactly when the source mesh has some (written_triangle_count); the call fails otherwise.
 //   @param actor_name [string!] - Label or name of the source DynamicMeshActor.
 //   @param target_static_mesh_path [string!] - Content path of an EXISTING /Game UStaticMesh to overwrite.
 //   @param lod_index [int] - Optional target LOD index, 0 to 7 (default 0); a negative index or one of 8 or more is refused.
 //   @param materials [array] - Optional ordered list of UMaterialInterface content paths, one per MaterialID (index 0 = MaterialID 0). Supplying it flips bReplaceMaterials on, so the target asset gets exactly these material slots. WITHOUT this the asset keeps its existing slots and a multi-MaterialID mesh collapses into whatever slots already existed — this is the parameter that makes per-triangle MaterialIDs visible on the saved asset.
 //   @param material_slot_names [array] - Optional slot names matching materials 1:1 (default: the engine names them). Ignored when materials is absent.
-//   @returns { actor_name, target_static_mesh_path, lod_index, outcome_success: bool, source_triangle_count, material_count: int, replaced_materials: bool, wrote: bool }. NOTE: this marks the target package dirty (transaction) but does NOT save to disk — persistence requires a separate save (e.g. via save_asset).
+//   @returns { actor_name, target_static_mesh_path, lod_index, outcome_success: bool, source_triangle_count, written_triangle_count: int, material_count: int, replaced_materials: bool, wrote: bool }. NOTE: this marks the target package dirty (transaction) but does NOT save to disk — persistence requires a separate save (e.g. via save_asset).
 TSharedPtr<FJsonObject> HandleCopyDynamicMeshToStaticMesh(const TSharedPtr<FJsonObject>& Params)
 {
     UWorld* World = nullptr;
@@ -3423,19 +3798,29 @@ TSharedPtr<FJsonObject> HandleCopyDynamicMeshToStaticMesh(const TSharedPtr<FJson
             *TargetPath, LODIndex, static_cast<int32>(Outcome), *GeometryScript_FirstError(Debug)));
     }
 
+    // Read back from the asset: the target LOD exists, and its mesh description holds triangles exactly when the
+    // source mesh has some (-1 when the LOD or its description is missing).
+    const FMeshDescription* WrittenDescription = LODIndex < ToStaticMeshAsset->GetNumSourceModels()
+        ? ToStaticMeshAsset->GetMeshDescription(LODIndex) : nullptr;
+    const int32 WrittenTriCount = WrittenDescription != nullptr ? WrittenDescription->Triangles().Num() : -1;
+    const bool bWrote = WrittenDescription != nullptr && (WrittenTriCount > 0) == (SourceTriCount > 0);
+
     UE_LOG(LogTemp, Verbose,
-        TEXT("[MCP] copy_dynamic_mesh_to_static_mesh: OK wrote %d source tris into '%s' LOD %d (package dirty; not saved)"),
-        SourceTriCount, *TargetPath, LODIndex);
+        TEXT("[MCP] copy_dynamic_mesh_to_static_mesh: wrote %d source tris into '%s' LOD %d, %d read back (package dirty; not saved)"),
+        SourceTriCount, *TargetPath, LODIndex, WrittenTriCount);
 
     TSharedPtr<FJsonObject> ResultObj = GeometryScript_NewActorData(Source.Actor);
     ResultObj->SetStringField(TEXT("target_static_mesh_path"), TargetPath);
     ResultObj->SetNumberField(TEXT("lod_index"), LODIndex);
     ResultObj->SetBoolField(TEXT("outcome_success"), bSuccess);
     ResultObj->SetNumberField(TEXT("source_triangle_count"), SourceTriCount);
+    ResultObj->SetNumberField(TEXT("written_triangle_count"), WrittenTriCount);
     ResultObj->SetNumberField(TEXT("material_count"), MaterialCount);
     ResultObj->SetBoolField(TEXT("replaced_materials"), Options.bReplaceMaterials);
-    ResultObj->SetBoolField(TEXT("wrote"), true);
-    return mcp_common::MakeOkReply(ResultObj);
+    ResultObj->SetBoolField(TEXT("wrote"), bWrote);
+    return GeometryScript_OutcomeReply(ResultObj, bWrote, TEXT("copy_dynamic_mesh_to_static_mesh"), TEXT("wrote"),
+        FString::Printf(TEXT("the engine reported success but LOD %d of '%s' reads back %d triangles (-1: no such LOD) for a source of %d"),
+            LODIndex, *TargetPath, WrittenTriCount, SourceTriCount));
 }
 
 // MCP:set_num_extended_polygroup_layers - Set the number of extended polygroup layers on the live dynamic mesh of a DynamicMeshActor via UGeometryScriptLibrary_MeshPolygroupFunctions::SetNumExtendedPolygroupLayers. Idempotent: the engine dedups (only reshapes attributes when the count actually differs from the current one), so re-setting the same count is a no-op. The layer count is read back AFTER the set via GetNumExtendedPolygroupLayers: applied is true when it equals the request, and the call fails, leaving the mesh as it was, when it does not. One undo step restores the previous layers.
@@ -4427,7 +4812,7 @@ TSharedPtr<FJsonObject> HandleGetMeshComponentsDetail(const TSharedPtr<FJsonObje
 // material reads STRETCHED on every face that is not facing the projection plane. The engine ships three projections and two auto-unwrappers; these expose them.
 // ============================================================================
 
-// MCP:set_mesh_uvs_from_projection - Replace the UVs of one channel on a DynamicMeshActor's live dynamic mesh in the editor world with a box, plane or cylinder projection, optionally only inside a region. Box suits plank-and-post geometry (each face takes the axis it faces), plane only flat pieces, cylinder wrapped shapes; projection 'plane' with scale [1,1,1] is a planar projection down mesh-local Z at 1 UV unit per cm. A uv_channel the mesh does not have yet is added first (the channel count only grows, so higher channels such as a lightmap UV1 are kept); uv_channel 8 or more is an error. One undo step restores the previous UVs and channel count. Returns triangles_affected and applied; when the engine reports an error, applied is false, the call fails and the mesh is left as it was.
+// MCP:set_mesh_uvs_from_projection - Replace the UVs of one channel on a DynamicMeshActor's live dynamic mesh in the editor world with a box, plane or cylinder projection, optionally only inside a region. Box suits plank-and-post geometry (each face takes the axis it faces), plane only flat pieces, cylinder wrapped shapes; projection 'plane' with scale [1,1,1] is a planar projection down mesh-local Z at 1 UV unit per cm. A uv_channel the mesh does not have yet is added first (the channel count only grows, so higher channels such as a lightmap UV1 are kept); uv_channel 8 or more is an error. One undo step restores the previous UVs and channel count. Returns triangles_affected, triangles_with_uvs (read back) and applied: when the engine reports an error, or an affected triangle carries no UVs in the channel afterwards, applied is false, the call fails and the mesh is left as it was.
 //   @param actor_name [string!] - Label or name of the target DynamicMeshActor.
 //   @param projection [string] - 'box' (default) | 'plane' | 'cylinder'; planar is accepted as plane.
 //   @param uv_channel [int] - UV channel to write, 0 to 7 (default 0); a channel the mesh lacks is added.
@@ -4448,7 +4833,7 @@ TSharedPtr<FJsonObject> HandleGetMeshComponentsDetail(const TSharedPtr<FJsonObje
 //   @param polygroup_layer [int] - Region parameter for region='polygroup': extended polygroup layer index (default the mesh's default polygroup layer).
 //   @param min_triangle_points [int] - Region parameter, 1-3.
 //   @param invert [bool] - Select the complement of a box, sphere, plane or normal_angle region (default false); the other regions ignore it.
-//   @returns { actor_name, projection, uv_channel, region, triangles_affected: int, uv_channel_count: int, uv_channels_added: int, triangle_count: int, vertex_count: int, applied: bool, note?: string } -- applied false with a note, and nothing changed, when no triangle is selected.
+//   @returns { actor_name, projection, uv_channel, region, triangles_affected: int, triangles_with_uvs: int, uv_channel_count: int, uv_channels_added: int, triangle_count: int, vertex_count: int, applied: bool, note?: string } -- applied false with a note, and nothing changed, when no triangle is selected.
 TSharedPtr<FJsonObject> HandleSetMeshUVsFromProjection(const TSharedPtr<FJsonObject>& Params)
 {
     FString Projection;
@@ -4504,8 +4889,8 @@ TSharedPtr<FJsonObject> HandleSetMeshUVsFromProjection(const TSharedPtr<FJsonObj
         return mcp_common::MakeErrorReply(Error);
     }
     // An empty selection means "whole mesh" to the engine, which is what region='all' resolves to.
-    const int32 TrianglesAffected = Region.Equals(TEXT("all"), ESearchCase::IgnoreCase)
-        ? Target.Mesh->GetTriangleCount() : Selection.GetNumSelected();
+    const bool bWholeMesh = Region.Equals(TEXT("all"), ESearchCase::IgnoreCase);
+    const int32 TrianglesAffected = bWholeMesh ? Target.Mesh->GetTriangleCount() : Selection.GetNumSelected();
 
     const int32 ChannelsBefore = UGeometryScriptLibrary_MeshQueryFunctions::GetNumUVSets(Target.Mesh);
 
@@ -4566,7 +4951,39 @@ TSharedPtr<FJsonObject> HandleSetMeshUVsFromProjection(const TSharedPtr<FJsonObj
             Target.Mesh, UVChannel, ShapeTransform, Selection, Debug);
     }
     const FString ProjectionError = GeometryScript_FirstError(Debug);
+
+    // The projection's effect read back: how many of the affected triangles now carry UVs in the channel. The UV
+    // values themselves are the projection's to compute, so they are not compared.
+    int32 TrianglesWithUVs = 0;
     if (ProjectionError.IsEmpty())
+    {
+        Target.Mesh->ProcessMesh([&Selection, bWholeMesh, UVChannel, &TrianglesWithUVs](const UE::Geometry::FDynamicMesh3& ReadMesh)
+        {
+            if (!ReadMesh.HasAttributes() || UVChannel >= ReadMesh.Attributes()->NumUVLayers())
+            {
+                return;
+            }
+            const UE::Geometry::FDynamicMeshUVOverlay* UVs = ReadMesh.Attributes()->GetUVLayer(UVChannel);
+            TArray<int32> TriangleIDs;
+            if (bWholeMesh)
+            {
+                for (const int32 TriangleID : ReadMesh.TriangleIndicesItr())
+                {
+                    TriangleIDs.Add(TriangleID);
+                }
+            }
+            else
+            {
+                Selection.ConvertToMeshIndexArray(ReadMesh, TriangleIDs, EGeometryScriptIndexType::Triangle);
+            }
+            for (const int32 TriangleID : TriangleIDs)
+            {
+                TrianglesWithUVs += UVs->IsSetTriangle(TriangleID) ? 1 : 0;
+            }
+        });
+    }
+    const bool bApplied = ProjectionError.IsEmpty() && TrianglesWithUVs == TrianglesAffected;
+    if (bApplied)
     {
         MeshEdit.Commit();
     }
@@ -4592,12 +5009,13 @@ TSharedPtr<FJsonObject> HandleSetMeshUVsFromProjection(const TSharedPtr<FJsonObj
     ResultObj->SetNumberField(TEXT("uv_channels_added"), FMath::Max(0, UVChannelCount - ChannelsBefore));
     ResultObj->SetNumberField(TEXT("triangle_count"), Target.Mesh->GetTriangleCount());
     ResultObj->SetNumberField(TEXT("vertex_count"), UGeometryScriptLibrary_MeshQueryFunctions::GetVertexCount(Target.Mesh));
-    ResultObj->SetBoolField(TEXT("applied"), ProjectionError.IsEmpty() && TrianglesAffected > 0);
-    if (!ProjectionError.IsEmpty())
-    {
-        return GeometryScript_OutcomeReply(ResultObj, false, TEXT("set_mesh_uvs_from_projection"), TEXT("applied"), ProjectionError);
-    }
-    return mcp_common::MakeOkReply(ResultObj);
+    ResultObj->SetNumberField(TEXT("triangles_with_uvs"), TrianglesWithUVs);
+    ResultObj->SetBoolField(TEXT("applied"), bApplied);
+    return GeometryScript_OutcomeReply(ResultObj, bApplied, TEXT("set_mesh_uvs_from_projection"), TEXT("applied"),
+        ProjectionError.IsEmpty()
+            ? FString::Printf(TEXT("only %d of the %d affected triangles carry UVs in channel %d after the projection; the mesh was put back as it was"),
+                TrianglesWithUVs, TrianglesAffected, UVChannel)
+            : ProjectionError);
 }
 
 // MCP:unwrap_mesh_uvs - Compute a real UV UNWRAP for the whole mesh via UGeometryScriptLibrary_MeshUVFunctions::AutoGeneratePatchBuilderMeshUVs or AutoGenerateXAtlasMeshUVs. This is what sits behind the editor's "Auto UV" button. Use it when a projection is not enough (organic or mixed-orientation geometry); for plank-and-post shapes set_mesh_uvs_from_projection with box is usually cleaner and far cheaper. Both methods PACK the result into standard UV space by default, so island layout is handled too. SLOW on dense meshes: this is a solver, not a projection. A UV channel the mesh does not have, or an empty mesh, is an error; applied is false, and the call fails, leaving the UVs as they were, when the solver reports an error (xatlas needs a compact mesh: run compact_mesh first). One undo step restores the previous UVs.

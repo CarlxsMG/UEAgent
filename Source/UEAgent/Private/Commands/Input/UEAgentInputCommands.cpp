@@ -282,6 +282,7 @@ namespace UEAgentInputCommandsImpl
         const TSharedPtr<FJsonObject>& Reply, const TCHAR* Command)
     {
         const int32 Existing = FindMappingIndex(Context, Action, Key);
+        // Read: the context already maps Key to Action, the state asked for, so nothing is written or saved.
         if (Existing != INDEX_NONE)
         {
             Reply->SetNumberField(TEXT("index"), Existing);
@@ -289,7 +290,7 @@ namespace UEAgentInputCommandsImpl
             Reply->SetBoolField(TEXT("added"), false);
             Reply->SetBoolField(TEXT("already_mapped"), true);
             Reply->SetBoolField(TEXT("saved"), false);
-            return mcp_common::MakeOkReply(Reply);
+            return mcp_common::MakeNoChangeReply(Reply, TEXT("UInputMappingContext::GetMappings holds a mapping of the key to the action"));
         }
 
         Context->Modify();
@@ -1517,7 +1518,8 @@ TSharedPtr<FJsonObject> HandleRemoveMappingFromContext(const TSharedPtr<FJsonObj
         ResultObj->SetBoolField(TEXT("already_absent"), true);
         ResultObj->SetNumberField(TEXT("mapping_count"), CountBefore);
         ResultObj->SetBoolField(TEXT("saved"), false);
-        return mcp_common::MakeOkReply(ResultObj);
+        return mcp_common::MakeNoChangeReply(ResultObj,
+            TEXT("UInputMappingContext::GetMappings holds no mapping of the key to the action"));
     }
 
     Context->Modify();
@@ -1846,7 +1848,7 @@ TSharedPtr<FJsonObject> HandleUnregisterInputKeyMapping(const TSharedPtr<FJsonOb
         TEXT("unregister_input_key_mapping: the engine refused to reset the mapping (%s)."), *FailureReason.ToStringSimple()));
 }
 
-// MCP:trigger_input_action - Inject a value for an Enhanced Input action into a local player's UEnhancedInputLocalPlayerSubsystem in a running PIE or game session, so the real bound handlers run with the action's own modifiers and triggers (headless key injection never reaches Enhanced Input). dispatched true does not prove a handler fired: compare get_input_action_state before and after.
+// MCP:trigger_input_action - Inject a value for an Enhanced Input action into a local player's UEnhancedInputLocalPlayerSubsystem in a running PIE or game session, so the real bound handlers run with the action's own modifiers and triggers (headless key injection never reaches Enhanced Input). dispatched true does not prove a handler fired (verification not_verifiable): compare get_input_action_state before and after. A PlayerController without a UEnhancedPlayerInput, which would drop the value, fails the call with dispatched false.
 //   @param action - Full object path of a UInputAction, or its short asset name (required).
 //   @param value_json - The value to inject, coerced to the action's ValueType: bool (Boolean), number (Axis1D), or a [x,y]/[x,y,z] array or {x,y,z} object (Axis2D/Axis3D). If omitted, Boolean actions default to true (pressed) and axis actions default to zero.
 //   @param player_index - Local player index used to resolve the PlayerController (default 0).
@@ -1944,11 +1946,18 @@ TSharedPtr<FJsonObject> HandleTriggerInputAction(const TSharedPtr<FJsonObject>& 
     // match the type, so a bool/Axis1D action ignores Y/Z automatically.
     const FInputActionValue InjectedValue(ValueType, RawVec);
 
+    // The subsystem queues an injection on the controller's UEnhancedPlayerInput and silently drops it when there is
+    // none, so that is what decides whether the value was dispatched at all.
+    const bool bDispatched = Cast<UEnhancedPlayerInput>(PC->PlayerInput) != nullptr;
+
     // Empty modifier/trigger arrays: the action's own asset-level modifiers and
     // triggers are still applied by the injection pipeline.
-    const TArray<UInputModifier*> NoModifiers;
-    const TArray<UInputTrigger*> NoTriggers;
-    Subsystem->InjectInputForAction(Action, InjectedValue, NoModifiers, NoTriggers);
+    if (bDispatched)
+    {
+        const TArray<UInputModifier*> NoModifiers;
+        const TArray<UInputTrigger*> NoTriggers;
+        Subsystem->InjectInputForAction(Action, InjectedValue, NoModifiers, NoTriggers);
+    }
 
     // Optional sustained hold: a single injection is one value sample, so a movement axis won't
     // move the pawn. When hold_seconds > 0, re-inject the same value every tick against the LIVE
@@ -1956,7 +1965,7 @@ TSharedPtr<FJsonObject> HandleTriggerInputAction(const TSharedPtr<FJsonObject>& 
     // by weak pointers each tick so a mid-hold PIE stop just unregisters the ticker safely.
     double HoldSeconds = 0.0;
     Params->TryGetNumberField(TEXT("hold_seconds"), HoldSeconds);
-    if (HoldSeconds > 0.0)
+    if (bDispatched && HoldSeconds > 0.0)
     {
         TWeakObjectPtr<ULocalPlayer> WeakLP(LP);
         TWeakObjectPtr<UInputAction> WeakAction(Action);
@@ -1994,7 +2003,7 @@ TSharedPtr<FJsonObject> HandleTriggerInputAction(const TSharedPtr<FJsonObject>& 
     TArray<TSharedPtr<FJsonValue>> ValueArr = mcp_common::VectorToJsonArray(RawVec);
 
     TSharedPtr<FJsonObject> Result = MakeShared<FJsonObject>();
-    Result->SetBoolField(TEXT("dispatched"), true);
+    Result->SetBoolField(TEXT("dispatched"), bDispatched);
     Result->SetStringField(TEXT("action_path"), Action->GetPathName());
     Result->SetStringField(TEXT("value_type"), Impl::ValueTypeLabel(ValueType, TEXT("Boolean")));
     Result->SetArrayField(TEXT("injected_value"), ValueArr);
@@ -2005,10 +2014,19 @@ TSharedPtr<FJsonObject> HandleTriggerInputAction(const TSharedPtr<FJsonObject>& 
     Result->SetStringField(TEXT("world"), WorldSelector);
     mcp_common::AddWorldEvidence(Result, PC ? PC->GetWorld() : ResolvedWorld);
     Result->SetStringField(TEXT("note"),
-        HoldSeconds > 0.0
+        !bDispatched
+        ? TEXT("Nothing was injected: the PlayerController has no UEnhancedPlayerInput to queue the value on.")
+        : HoldSeconds > 0.0
         ? TEXT("Injected via UEnhancedInputLocalPlayerSubsystem::InjectInputForAction, then SUSTAINED: the value is re-injected every tick for hold_seconds against the live PIE subsystem, then a zero value is injected to release. Fire-and-forget -- the command returned immediately and the hold runs across the next hold_seconds of PIE (a mid-hold PIE stop unregisters the ticker safely).")
         : TEXT("Injected via UEnhancedInputLocalPlayerSubsystem::InjectInputForAction. This runs the action's modifiers/triggers and fires the real bound handlers on the next input processing tick. Injection only affects an active PIE/game session; a single call delivers one value sample (for a movement axis or a Hold/press-and-release, pass hold_seconds to sustain the value across ticks, then it auto-releases)."));
-    return mcp_common::MakeOkReply(Result);
+    // The value is only queued here: the handlers run on a later input tick, which this call does not wait for.
+    return mcp_common::MakeVerifiedReply(Result, bDispatched,
+        bDispatched ? mcp_common::EMcpVerification::NotVerifiable : mcp_common::EMcpVerification::Failed,
+        TEXT("UEnhancedPlayerInput present on the PlayerController (InjectInputForAction queues on it)"),
+        TEXT("trigger_input_action: the dispatch is measured; whether a handler fired is not -- compare get_input_action_state before and after."),
+        bDispatched ? FString() : FString::Printf(
+            TEXT("trigger_input_action: PlayerController '%s' has no UEnhancedPlayerInput, so InjectInputForAction would drop the value; nothing was injected"),
+            *PC->GetName()));
 }
 
 // get_input_action_state
@@ -2160,7 +2178,7 @@ TSharedPtr<FJsonObject> HandleGetInputActionState(const TSharedPtr<FJsonObject>&
 
 // create_force_feedback_effect
 // ---------------------------------------------------------------------------- //
-// MCP:create_force_feedback_effect - Create a force feedback effect asset (the controller rumble a Play Force Feedback call plays) at package_path/name, with one default channel (all four motors affected, an intensity curve with no keys, so it does not vibrate until the curve is keyed), then save it; there is no undo step. Idempotent: when a force feedback effect already exists at that path it is loaded and returned as it is, with already_existed true, and nothing is saved. An asset of another type at the path, or an invalid name, is an error and nothing changes; a failed save is an error, the new asset staying only in memory. Edit its channels and curves with set_properties (ChannelDetails) on the asset path and read them back with get_properties.
+// MCP:create_force_feedback_effect - Create a force feedback effect asset (the controller rumble a Play Force Feedback call plays) at package_path/name, with one default channel (all four motors affected, an intensity curve with no keys, so it does not vibrate until the curve is keyed), then save it; there is no undo step. Idempotent: when a force feedback effect already exists at that path it is loaded and returned as it is, with already_existed true, and nothing is saved. An asset of another type at the path, or an invalid name, is an error and nothing changes; a failed save is an error, the new asset staying only in memory. The asset is found again by path afterwards (created is true only for a new one that resolves back with its channel), and the call fails when it does not. Edit its channels and curves with set_properties (ChannelDetails) on the asset path and read them back with get_properties.
 //   @param name - Asset name without folder, e.g. "FFE_Rumble".
 //   @param package_path - Content folder for the asset, e.g. "/Game/Input/Feedback" (optional, default "/Game/Gameplay"); a trailing slash is ignored.
 //   @returns { name: string, asset_path: string, asset_class: string, channel_detail_count: number, is_force_feedback_effect: bool, already_existed: bool, created: bool }
@@ -2221,6 +2239,11 @@ TSharedPtr<FJsonObject> HandleCreateForceFeedbackEffect(const TSharedPtr<FJsonOb
     }
 
     const bool bIsForceFeedbackEffect = Effect->IsA(UForceFeedbackEffect::StaticClass());
+    // Found again by path: the registry knows the asset and the path resolves to this effect; a new one holds its
+    // seeded channel.
+    const bool bFoundAgain = UEditorAssetLibrary::DoesAssetExist(FullPath)
+        && mcp_common::ResolveAsset<UForceFeedbackEffect>(FullPath) == Effect;
+    const bool bOk = bFoundAgain && (bAlreadyExisted || Effect->ChannelDetails.Num() == 1);
 
     TSharedPtr<FJsonObject> Result = MakeShared<FJsonObject>();
     Result->SetStringField(TEXT("name"), Name);
@@ -2229,8 +2252,10 @@ TSharedPtr<FJsonObject> HandleCreateForceFeedbackEffect(const TSharedPtr<FJsonOb
     Result->SetNumberField(TEXT("channel_detail_count"), Effect->ChannelDetails.Num());
     Result->SetBoolField(TEXT("is_force_feedback_effect"), bIsForceFeedbackEffect);
     Result->SetBoolField(TEXT("already_existed"), bAlreadyExisted);
-    Result->SetBoolField(TEXT("created"), true);
-    return mcp_common::MakeOkReply(Result);
+    Result->SetBoolField(TEXT("created"), !bAlreadyExisted && bOk);
+    return mcp_common::MakeOutcomeReply(Result, bOk, bOk ? FString() : FString::Printf(
+        TEXT("create_force_feedback_effect: %s does not resolve back to the effect (found_again=%s, %d channel(s))."),
+        *FullPath, bFoundAgain ? TEXT("true") : TEXT("false"), Effect->ChannelDetails.Num()));
 }
 
 // ============================================================================

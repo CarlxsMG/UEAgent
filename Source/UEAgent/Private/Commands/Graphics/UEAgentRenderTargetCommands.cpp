@@ -205,7 +205,7 @@ namespace
 // requested) / InitAutoFormat, which both create the FTextureResource. The asset
 // is a real saveable /Game asset (NOT a transient render target).
 // ---------------------------------------------------------------------------
-// MCP:create_render_target_2d - Create a UTextureRenderTarget2D asset at package_path/name with the given size and format, black clear color, and save it. An existing one there is returned as is: width, height and format are then ignored (already_exists:true). Returns asset_path, width, height, format and pixel_format.
+// MCP:create_render_target_2d - Create a UTextureRenderTarget2D asset at package_path/name with the given size and format, black clear color, and save it. An existing one there is returned as is: width, height and format are then ignored (already_exists:true). Returns asset_path, width, height, format and pixel_format read back; a new one that does not hold the size and format asked for fails the call (created:false).
 //   @param name - Name of the render target asset to create
 //   @param package_path - Target content path, defaults to /Game/RenderTargets
 //   @param width - Render target width in pixels, default 256
@@ -243,7 +243,8 @@ TSharedPtr<FJsonObject> HandleCreateRenderTarget2D(const TSharedPtr<FJsonObject>
     if (TSharedPtr<FJsonObject> Invalid = mcp_common::InvalidPackageNameReply(PackageName)) { return Invalid; }
     const FString ObjectPath = FString::Printf(TEXT("%s.%s"), *PackageName, *Name);
 
-    // Idempotent: if it already exists, load and return a stable payload shape.
+    // Idempotent: if it already exists, load and return a stable payload shape. The render target loaded from the
+    // path is what the call asks to exist, so reporting it is a read, not a claim.
     if (UTextureRenderTarget2D* Existing = LoadObject<UTextureRenderTarget2D>(nullptr, *ObjectPath))
     {
         TSharedPtr<FJsonObject> Data = MakeShared<FJsonObject>();
@@ -255,7 +256,8 @@ TSharedPtr<FJsonObject> HandleCreateRenderTarget2D(const TSharedPtr<FJsonObject>
         Data->SetNumberField(TEXT("height"), Existing->SizeY);
         Data->SetStringField(TEXT("format"), RenderTargetFormatToString(Existing->RenderTargetFormat.GetValue()));
         Data->SetStringField(TEXT("pixel_format"), GetPixelFormatString(Existing->GetFormat()));
-        return mcp_common::MakeOkReply(Data);
+        Data->SetBoolField(TEXT("saved"), false);
+        return mcp_common::MakeNoChangeReply(Data, TEXT("LoadObject loaded a UTextureRenderTarget2D at that path"));
     }
 
     FString CreateError;
@@ -283,10 +285,14 @@ TSharedPtr<FJsonObject> HandleCreateRenderTarget2D(const TSharedPtr<FJsonObject>
     FString SaveError;
     const bool bSaved = mcp_common::SaveAssetPackage(NewRT->GetPackage(), NewRT, SaveError);
 
+    // The new render target read back: created only when it holds the size and format asked for.
+    const bool bCreated = NewRT->SizeX == Width && NewRT->SizeY == Height
+        && NewRT->RenderTargetFormat == Format && NewRT->GetFormat() == PixelFormat;
+
     TSharedPtr<FJsonObject> Data = MakeShared<FJsonObject>();
     Data->SetStringField(TEXT("render_target_name"), NewRT->GetName());
     Data->SetStringField(TEXT("asset_path"), ObjectPath);
-    Data->SetBoolField(TEXT("created"), true);
+    Data->SetBoolField(TEXT("created"), bCreated);
     Data->SetNumberField(TEXT("width"), NewRT->SizeX);
     Data->SetNumberField(TEXT("height"), NewRT->SizeY);
     Data->SetStringField(TEXT("format"), RenderTargetFormatToString(NewRT->RenderTargetFormat.GetValue()));
@@ -295,6 +301,14 @@ TSharedPtr<FJsonObject> HandleCreateRenderTarget2D(const TSharedPtr<FJsonObject>
     {
         Data->SetStringField(TEXT("format_warning"),
             FString::Printf(TEXT("Unrecognized format '%s'; defaulted to RTF_RGBA8"), *FormatStr));
+    }
+    if (!bCreated)
+    {
+        mcp_common::AddSaveOutcome(Data, bSaved, SaveError);
+        return mcp_common::MakeOutcomeReply(Data, false, FString::Printf(
+            TEXT("create_render_target_2d: the new render target reads %dx%d %s (%s), not the %dx%d %s asked for; it stays at asset_path"),
+            NewRT->SizeX, NewRT->SizeY, RenderTargetFormatToString(NewRT->RenderTargetFormat.GetValue()),
+            GetPixelFormatString(NewRT->GetFormat()), Width, Height, RenderTargetFormatToString(Format)));
     }
     return mcp_common::MakeSavedReply(Data, bSaved, TEXT("create_render_target_2d"), SaveError);
 }

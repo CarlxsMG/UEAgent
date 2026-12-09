@@ -184,9 +184,9 @@ namespace
 }
 
 // ---------------------------------------------------------------------------
-// MCP:create_soundfield_submix - Create a USoundfieldSubmix asset at submix_path and save it, with its default encoding format and an empty effect chain; a new one succeeds only when it reaches disk. An existing one there is returned unchanged and not re-saved (already_existed true, saved false). Returns soundfield_encoding_format, effect_chain_length and saved; inspect it with get_soundfield_submix_info.
+// MCP:create_soundfield_submix - Create a USoundfieldSubmix asset at submix_path and save it, with its default encoding format and an empty effect chain; a new one succeeds only when submix_path resolves to it (created) and it reaches disk. An existing one there is returned unchanged and not re-saved (already_existed true, saved false). Returns soundfield_encoding_format, effect_chain_length and saved; inspect it with get_soundfield_submix_info.
 //   @param submix_path - Full asset path like "/Game/Audio/MySFSubmix" (required).
-//   @returns { submix_path, asset_path, soundfield_encoding_format, encoding_settings_class, created, already_existed, saved }
+//   @returns { submix_path, asset_path, soundfield_encoding_format, encoding_settings_class, created, already_existed, saved, save_error? }
 // ---------------------------------------------------------------------------
 // 1. create_soundfield_submix — CreatePackage + NewObject<USoundfieldSubmix> + SaveAssetPackage.
 TSharedPtr<FJsonObject> HandleCreateSoundfieldSubmix(const TSharedPtr<FJsonObject>& Params)
@@ -206,7 +206,7 @@ TSharedPtr<FJsonObject> HandleCreateSoundfieldSubmix(const TSharedPtr<FJsonObjec
         ResultObj->SetBoolField(TEXT("already_existed"), true);
         ResultObj->SetBoolField(TEXT("saved"), false);
         ResultObj->SetNumberField(TEXT("effect_chain_length"), Existing->SoundfieldEffectChain.Num());
-        return mcp_common::MakeOkReply(ResultObj);
+        return mcp_common::MakeNoChangeReply(ResultObj, TEXT("mcp_common::ResolveAsset loads a USoundfieldSubmix at the path"));
     }
 
     // Create package + asset
@@ -231,22 +231,31 @@ TSharedPtr<FJsonObject> HandleCreateSoundfieldSubmix(const TSharedPtr<FJsonObjec
     // Save
     FString SaveError;
     const bool bSaved = mcp_common::SaveAssetPackage(NewSubmix->GetOutermost(), NewSubmix, SaveError);
+    // Re-read: the path now resolves to the new submix.
+    const bool bCreated = mcp_common::ResolveAsset<USoundfieldSubmix>(SubmixPath) == NewSubmix;
 
     TSharedPtr<FJsonObject> ResultObj = MakeShared<FJsonObject>();
     ResultObj->SetStringField(TEXT("submix_path"), NewSubmix->GetPathName());
     ResultObj->SetStringField(TEXT("soundfield_encoding_format"), NewSubmix->SoundfieldEncodingFormat.ToString());
-    ResultObj->SetStringField(TEXT("encoding_settings_class"), TEXT(""));
-    ResultObj->SetBoolField(TEXT("created"), true);
+    ResultObj->SetStringField(TEXT("encoding_settings_class"),
+        NewSubmix->EncodingSettings ? NewSubmix->EncodingSettings->GetClass()->GetName() : TEXT(""));
+    ResultObj->SetBoolField(TEXT("created"), bCreated);
     ResultObj->SetBoolField(TEXT("already_existed"), false);
     ResultObj->SetNumberField(TEXT("effect_chain_length"), NewSubmix->SoundfieldEffectChain.Num());
+    if (!bCreated)
+    {
+        mcp_common::AddSaveOutcome(ResultObj, bSaved, SaveError);
+        return mcp_common::MakeOutcomeReply(ResultObj, false,
+            mcp_common::MeasuredOutcomeError(TEXT("create_soundfield_submix"), TEXT("created")));
+    }
     return mcp_common::MakeSavedReply(ResultObj, bSaved, TEXT("create_soundfield_submix"), SaveError);
 }
 
 // ---------------------------------------------------------------------------
-// MCP:add_soundfield_effect_to_submix - Append a new effect of a concrete USoundfieldEffectBase class to a USoundfieldSubmix effect chain and save it; an addition succeeds only when the submix reaches disk. A class already in the chain is skipped (added false, already_present true, not saved). When no concrete subclass is loaded (stock UE 5.8 ships none) nothing changes and the call fails, with added false and a note.
+// MCP:add_soundfield_effect_to_submix - Append a new effect of a concrete USoundfieldEffectBase class to a USoundfieldSubmix effect chain and save it; an addition succeeds only when the chain reads the new effect back (added) and the submix reaches disk. A class already in the chain is skipped (added false, already_present true, not saved). When no concrete subclass is loaded (stock UE 5.8 ships none) nothing changes and the call fails, with added false and a note.
 //   @param submix_path - Full path to the USoundfieldSubmix (required).
 //   @param effect_class_name - Full class path of a concrete USoundfieldEffectBase subclass, e.g. "/Script/MyAudioPlugin.MySoundfieldEffect"; it is looked up with no outer, so a bare class name does not resolve
-//   @returns { submix_path, effect_path, effect_class, chain_length, added, already_present, saved, note? }
+//   @returns { submix_path, effect_path, effect_class, chain_length, added, already_present, saved, save_error?, note? }
 // ---------------------------------------------------------------------------
 // 2. add_soundfield_effect_to_submix — Resolve effect_class_name -> UClass*, validate
 //    !CLASS_Abstract && IsChildOf(USoundfieldEffectBase), NewObject in package, append
@@ -304,7 +313,7 @@ TSharedPtr<FJsonObject> HandleAddSoundfieldEffectToSubmix(const TSharedPtr<FJson
         ResultObj->SetBoolField(TEXT("already_present"), true);
         ResultObj->SetBoolField(TEXT("saved"), false);
         ResultObj->SetNumberField(TEXT("chain_length"), Submix->SoundfieldEffectChain.Num());
-        return mcp_common::MakeOkReply(ResultObj);
+        return mcp_common::MakeNoChangeReply(ResultObj, TEXT("USoundfieldSubmix::SoundfieldEffectChain holds an effect of that class"));
     }
 
     // Create the effect asset inside the submix's package so it lives with the submix.
@@ -322,6 +331,8 @@ TSharedPtr<FJsonObject> HandleAddSoundfieldEffectToSubmix(const TSharedPtr<FJson
     FAssetRegistryModule::AssetCreated(NewEffect);
 
     Submix->SoundfieldEffectChain.Add(NewEffect);
+    // Read the chain back: the new effect is in it.
+    const bool bAdded = Submix->SoundfieldEffectChain.Contains(NewEffect);
 
     FString SaveError;
     const bool bSaved = mcp_common::SaveAssetPackage(Submix->GetOutermost(), Submix, SaveError);
@@ -330,10 +341,13 @@ TSharedPtr<FJsonObject> HandleAddSoundfieldEffectToSubmix(const TSharedPtr<FJson
     ResultObj->SetStringField(TEXT("submix_path"), Submix->GetPathName());
     ResultObj->SetStringField(TEXT("effect_path"), NewEffect->GetPathName());
     ResultObj->SetStringField(TEXT("effect_class"), EffectClass->GetName());
-    ResultObj->SetBoolField(TEXT("added"), true);
+    ResultObj->SetBoolField(TEXT("added"), bAdded);
     ResultObj->SetBoolField(TEXT("already_present"), false);
     ResultObj->SetNumberField(TEXT("chain_length"), Submix->SoundfieldEffectChain.Num());
-    return mcp_common::MakeSavedReply(ResultObj, bSaved, TEXT("add_soundfield_effect_to_submix"), SaveError);
+    mcp_common::AddSaveOutcome(ResultObj, bSaved, SaveError);
+    return mcp_common::MakeOutcomeReply(ResultObj, bAdded && bSaved, !bAdded
+        ? mcp_common::MeasuredOutcomeError(TEXT("add_soundfield_effect_to_submix"), TEXT("added"))
+        : mcp_common::SavedOutcomeError(TEXT("add_soundfield_effect_to_submix")));
 }
 
 // ---------------------------------------------------------------------------
@@ -397,10 +411,10 @@ TSharedPtr<FJsonObject> HandleGetSoundfieldSubmixInfo(const TSharedPtr<FJsonObje
 }
 
 // ---------------------------------------------------------------------------
-// MCP:remove_soundfield_effect - Detach the effect at effect_index from the effect chain of a soundfield submix asset, in one undo step, then save the submix; later effects shift down one index and the effect object itself stays in the package. The inverse of add_soundfield_effect_to_submix; find the index with get_soundfield_submix_info. The same index again removes the next effect, and an index past the end of the chain is an error with nothing changed. Success needs the save: a failed save makes success false, with saved false, save_error and the change only in memory. It works whether or not a concrete soundfield effect class is loaded (stock Unreal ships none; a spatial audio plugin adds them): any entry of the chain, a null slot included, is detached. A path that does not load as a soundfield submix is an error. For an ordinary submix use remove_submix_effect_from_chain.
+// MCP:remove_soundfield_effect - Detach the effect at effect_index from the effect chain of a soundfield submix asset, in one undo step, then save the submix; later effects shift down one index and the effect object itself stays in the package. The inverse of add_soundfield_effect_to_submix; find the index with get_soundfield_submix_info. The same index again removes the next effect, and an index past the end of the chain is an error with nothing changed. Success needs the save: a failed save makes success false, with saved false, save_error and the change only in memory; so does a chain that does not read back one entry shorter (removed false). It works whether or not a concrete soundfield effect class is loaded (stock Unreal ships none; a spatial audio plugin adds them): any entry of the chain, a null slot included, is detached. A path that does not load as a soundfield submix is an error. For an ordinary submix use remove_submix_effect_from_chain.
 //   @param submix_path - Asset path of the soundfield submix, e.g. "/Game/Audio/SFS_Ambisonics", as create_soundfield_submix returns it (submix_path).
 //   @param effect_index - 0-based position in the effect chain, as get_soundfield_submix_info returns it (effect_chain[].index); a negative value is an error.
-//   @returns { submix_path, effect_index, removed_effect_class, removed_effect_path, removed: true, already_absent: false, chain_length, saved, save_error? } -- success only when saved; removed_effect_class and removed_effect_path are empty for a null slot.
+//   @returns { submix_path, effect_index, removed_effect_class, removed_effect_path, removed: bool, already_absent: false, chain_length, saved, save_error? } -- success only when removed and saved; removed_effect_class and removed_effect_path are empty for a null slot.
 // ---------------------------------------------------------------------------
 // 5. remove_soundfield_effect — RemoveAt on SoundfieldEffectChain[effect_index] (soft remove:
 //    only detaches from chain, leaves the asset on disk for reversibility). Needs no
@@ -427,9 +441,13 @@ TSharedPtr<FJsonObject> HandleRemoveSoundfieldEffect(const TSharedPtr<FJsonObjec
     const FString RemovedClass = Removed ? Removed->GetClass()->GetName() : TEXT("");
     const FString RemovedPath = Removed ? Removed->GetPathName() : TEXT("");
 
+    const int32 ChainBefore = Submix->SoundfieldEffectChain.Num();
+
     FScopedTransaction Tx(NSLOCTEXT("UEAgent", "RemoveSoundfieldEffect", "MCP Remove Soundfield Effect"));
     Submix->Modify();
     Submix->SoundfieldEffectChain.RemoveAt(EffectIndex);
+    // Read the chain back: it is one entry shorter.
+    const bool bRemoved = Submix->SoundfieldEffectChain.Num() == ChainBefore - 1;
 
     FString SaveError;
     const bool bSaved = mcp_common::SaveAssetPackage(Submix->GetOutermost(), Submix, SaveError);
@@ -439,10 +457,13 @@ TSharedPtr<FJsonObject> HandleRemoveSoundfieldEffect(const TSharedPtr<FJsonObjec
     ResultObj->SetNumberField(TEXT("effect_index"), EffectIndex);
     ResultObj->SetStringField(TEXT("removed_effect_class"), RemovedClass);
     ResultObj->SetStringField(TEXT("removed_effect_path"), RemovedPath);
-    ResultObj->SetBoolField(TEXT("removed"), true);
+    ResultObj->SetBoolField(TEXT("removed"), bRemoved);
     ResultObj->SetBoolField(TEXT("already_absent"), false);
     ResultObj->SetNumberField(TEXT("chain_length"), Submix->SoundfieldEffectChain.Num());
-    return mcp_common::MakeSavedReply(ResultObj, bSaved, TEXT("remove_soundfield_effect"), SaveError);
+    mcp_common::AddSaveOutcome(ResultObj, bSaved, SaveError);
+    return mcp_common::MakeOutcomeReply(ResultObj, bRemoved && bSaved, !bRemoved
+        ? mcp_common::MeasuredOutcomeError(TEXT("remove_soundfield_effect"), TEXT("removed"))
+        : mcp_common::SavedOutcomeError(TEXT("remove_soundfield_effect")));
 }
 
 const McpCommandFamilies::FRegistrar Registration =

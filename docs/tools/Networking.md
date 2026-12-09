@@ -32,7 +32,7 @@ Read a network snapshot of the editor world, never a PIE world: its net mode (wi
 
 *Destructive.*
 
-Relaunches the CURRENT editor binary with "-server -log": a real, non-rendering, network-listening game instance (GIsServer=true/GIsClient=false/GIsEditor=false -- confirmed via UE 5.8 source: StaticDedicatedServerCheck/SetIsRunningAsDedicatedServer in LaunchEngineLoop.cpp, FApp::CanEverRender()==false whenever IsRunningDedicatedServer()). This is honestly NOT a Server.Target.cs shipping build (still the full editor binary, WITH_EDITOR=1) -- it closes only the TESTABLE half of the dedicated-server gap; real server packaging is out of scope. Async, like start_package_build: returns immediately once the process is launched, poll get_dedicated_server_status for output/exit; the server never exits on its own, so call stop_dedicated_server to terminate it. Refuses to launch a second server while one is already running (honest, not silently queued/clobbered).
+Relaunches the CURRENT editor binary with "-server -log": a real, non-rendering, network-listening game instance (GIsServer=true/GIsClient=false/GIsEditor=false -- confirmed via UE 5.8 source: StaticDedicatedServerCheck/SetIsRunningAsDedicatedServer in LaunchEngineLoop.cpp, FApp::CanEverRender()==false whenever IsRunningDedicatedServer()). This is honestly NOT a Server.Target.cs shipping build (still the full editor binary, WITH_EDITOR=1) -- it closes only the TESTABLE half of the dedicated-server gap; real server packaging is out of scope. Async, like start_package_build: returns immediately once the process is launched, poll get_dedicated_server_status for output/exit; the server never exits on its own, so call stop_dedicated_server to terminate it. Refuses to launch a second server while one is already running (not silently queued/clobbered): success false, server_started false, already_running true. A process that has already exited when the call returns makes success false; that the server finished booting is not verifiable here.
 
 | Parameter | Type | Required | Description |
 |---|---|---|---|
@@ -44,7 +44,7 @@ Relaunches the CURRENT editor binary with "-server -log": a real, non-rendering,
 
 *Destructive, idempotent.*
 
-Set the local net role (AActor::SetRole) of an editor-world actor, found by object name rather than label, to Authority, SimulatedProxy, AutonomousProxy or None (case-insensitive; any other value is an error before anything changes). Only that placed instance's in-memory Role changes: RemoteRole and replication settings stay as they are, there is no undo entry and the level is not marked dirty. authority_set compares the role read back with the request. Read roles with get_actor_replication_info (one actor) or get_network_info (every replicated actor, filterable by role); choose what replicates with set_properties.
+Set the local net role (AActor::SetRole) of an editor-world actor, found by object name rather than label, to Authority, SimulatedProxy, AutonomousProxy or None (case-insensitive; any other value is an error before anything changes). Only that placed instance's in-memory Role changes: RemoteRole and replication settings stay as they are, there is no undo entry and the level is not marked dirty. authority_set compares the role read back with the request, and the call fails when they differ. Read roles with get_actor_replication_info (one actor) or get_network_info (every replicated actor, filterable by role); choose what replicates with set_properties.
 
 | Parameter | Type | Required | Description |
 |---|---|---|---|
@@ -57,8 +57,8 @@ Set the local net role (AActor::SetRole) of an editor-world actor, found by obje
 
 *Destructive.*
 
-Terminates the in-progress dedicated server, if one is running (honest no-op otherwise). FMonitoredProcess::Cancel(true) kills the whole process tree.
+Terminates the in-progress dedicated server, if one is running (honest no-op otherwise: stopped and was_running false). FMonitoredProcess::Cancel(true) kills the whole process tree from its monitor thread, so the end usually comes after the reply: stopped is the job read back as finished, cancel_requested says the kill was asked, and a server not yet ended is reported not verifiable -- confirm with get_dedicated_server_status (canceled true, running false).
 
 No parameters.
 
-**Returns:** `{ stopped: bool, was_running: bool }`
+**Returns:** `{ stopped: bool, was_running: bool, cancel_requested: bool }`

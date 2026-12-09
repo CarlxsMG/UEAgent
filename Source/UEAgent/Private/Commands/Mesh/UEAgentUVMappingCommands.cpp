@@ -27,6 +27,7 @@
 #include "Engine/StaticMesh.h"
 #include "Engine/Engine.h"
 #include "StaticMeshDescription.h"
+#include "StaticMeshAttributes.h"
 #include "MeshDescription.h"
 #include "StaticMeshResources.h"
 #include "RawIndexBuffer.h"
@@ -613,7 +614,7 @@ TSharedPtr<FJsonObject> HandleClearUVChannel(const TSharedPtr<FJsonObject>& Para
     return mcp_common::MakeSavedReply(Data, bSaved, TEXT("clear_uv_channel"));
 }
 
-// MCP:set_triangle_uvs - Set the three UV corners of one triangle in one UV channel of LOD 0 of a UStaticMesh asset, a granular edit without a repack: LOD 0 (its source model, or its render data when it has none) is copied to a transient dynamic mesh, the triangle gets three new UV elements there, so it becomes its own UV island, and the copy is written back over LOD 0 in one undo step and the package saved. triangle_id counts the copy's triangles from 0. A negative uv_channel, a triangle or channel the copy lacks, a missing corner, a path that does not load or a mesh under /Engine is an error and nothing changes; a failed save makes success false. Whole channel: clear_uv_channel; check the result: get_uv_health_report.
+// MCP:set_triangle_uvs - Set the three UV corners of one triangle in one UV channel of LOD 0 of a UStaticMesh asset, a granular edit without a repack: LOD 0 (its source model, or its render data when it has none) is copied to a transient dynamic mesh, the triangle gets three new UV elements there, so it becomes its own UV island, and the copy is written back over LOD 0 in one undo step and the package saved. triangle_id counts the copy's triangles from 0. A negative uv_channel, a triangle or channel the copy lacks, a missing corner, a path that does not load or a mesh under /Engine is an error and nothing changes. modified is read back from LOD 0's mesh description after the write (the triangle's three corners carry the requested UVs, in any corner order); false there, or a failed save, makes success false. Whole channel: clear_uv_channel; check the result: get_uv_health_report.
 //   @param static_mesh_path - Asset path to the UStaticMesh
 //   @param uv_channel - UV channel index (default 0); a negative one, or one LOD 0 does not have, is an error
 //   @param triangle_id - Triangle ID to update (0-based; default 0)
@@ -678,12 +679,44 @@ TSharedPtr<FJsonObject> HandleSetTriangleUVs(const TSharedPtr<FJsonObject>& Para
     StaticMesh->Modify();
     const bool bSaved = mcp_common::SaveAssetPackage(StaticMesh->GetPackage(), StaticMesh);
 
+    // Re-read the triangle from LOD 0's mesh description, which the write rebuilt triangle for triangle from the copy.
+    // The corners are matched in any order, so a conversion that rotates or rewinds them is not taken as a failure.
+    bool bModified = false;
+    if (const FMeshDescription* Written = StaticMesh->GetMeshDescription(0))
+    {
+        const FTriangleID WrittenTriangle(TriangleID);
+        const FStaticMeshConstAttributes WrittenAttributes(*Written);
+        const TVertexInstanceAttributesConstRef<FVector2f> WrittenUVs = WrittenAttributes.GetVertexInstanceUVs();
+        if (Written->IsTriangleValid(WrittenTriangle) && UVChannel < WrittenUVs.GetNumChannels())
+        {
+            const TArrayView<const FVertexInstanceID> Corners = Written->GetTriangleVertexInstances(WrittenTriangle);
+            const FVector2D WantedCorners[3] = { UV0, UV1, UV2 };
+            bModified = true;
+            for (const FVector2D& Wanted : WantedCorners)
+            {
+                bool bCornerFound = false;
+                for (const FVertexInstanceID Corner : Corners)
+                {
+                    bCornerFound |= FVector2D(WrittenUVs.Get(Corner, UVChannel)).Equals(Wanted, 1e-4);
+                }
+                bModified &= bCornerFound;
+            }
+        }
+    }
+
     TSharedPtr<FJsonObject> Data = MakeShared<FJsonObject>();
     Data->SetStringField(TEXT("static_mesh_path"), StaticMesh->GetPathName());
     Data->SetNumberField(TEXT("uv_channel"), UVChannel);
     Data->SetNumberField(TEXT("triangle_id"), TriangleID);
     Data->SetBoolField(TEXT("is_valid_triangle"), bIsValidTriangle);
-    Data->SetBoolField(TEXT("modified"), true);
+    Data->SetBoolField(TEXT("modified"), bModified);
+    if (!bModified)
+    {
+        Data->SetBoolField(TEXT("saved"), bSaved);
+        return mcp_common::MakeOutcomeReply(Data, false, FString::Printf(
+            TEXT("set_triangle_uvs: LOD 0 of '%s' re-read after the write does not carry the requested UVs on triangle %d of channel %d"),
+            *StaticMesh->GetPathName(), TriangleID, UVChannel));
+    }
     return mcp_common::MakeSavedReply(Data, bSaved, TEXT("set_triangle_uvs"));
 }
 

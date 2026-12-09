@@ -82,7 +82,7 @@ Destroy a volume ACTOR in the world -- any AVolume subclass: BlockingVolume, Pai
 
 *Destructive, idempotent.*
 
-Resize a TriggerBox in the editor world by setting the unscaled half-extent of its box collision component and updating its overlaps, in one undo step; the level is marked dirty, not saved (save_level). For a TriggerSphere use set_trigger_sphere_radius; a brush volume such as a TriggerVolume has no resize tool. Read the result with get_trigger_info (bounds, which include the actor scale) and what now overlaps with get_actors_in_trigger. Idempotent: the same extent again reports changed=false, though the level is still marked dirty. An extent of 0 or less or a missing one, an unknown name, an actor that is not a TriggerBox, or one without a box collision component is an error and nothing changes.
+Resize a TriggerBox in the editor world by setting the unscaled half-extent of its box collision component and updating its overlaps, in one undo step; the level is marked dirty, not saved (save_level). For a TriggerSphere use set_trigger_sphere_radius; a brush volume such as a TriggerVolume has no resize tool. Read the result with get_trigger_info (bounds, which include the actor scale) and what now overlaps with get_actors_in_trigger. Idempotent: the same extent again reports changed=false, though the level is still marked dirty. An extent of 0 or less or a missing one, an unknown name, an actor that is not a TriggerBox, or one without a box collision component is an error and nothing changes. new_extent is read back off the component; the call fails when it differs from the request.
 
 | Parameter | Type | Required | Description |
 |---|---|---|---|
@@ -91,13 +91,13 @@ Resize a TriggerBox in the editor world by setting the unscaled half-extent of i
 | `extent_y` | number | yes | Half-extent along local Y in cm, greater than 0. |
 | `extent_z` | number | yes | Half-extent along local Z in cm, greater than 0. |
 
-**Returns:** `{ actor_name, component_name, previous_extent: {x, y, z}, new_extent: {x, y, z}, changed }`
+**Returns:** `{ actor_name, component_name, previous_extent: {x, y, z}, new_extent: {x, y, z} (re-read), requested_extent: {x, y, z}, changed }`
 
 ## `set_trigger_events`
 
 *Destructive, idempotent.*
 
-Configure overlap-event generation on a trigger/volume's root primitive component: applies the built-in 'Trigger' collision profile (QueryOnly with overlap responses) and toggles SetGenerateOverlapEvents. Honesty note: this configures the component to FIRE overlap events, but binding an actual OnComponentBeginOverlap / OnActorBeginOverlap callback requires a Blueprint or native C++ class on the actor -- the cmd reports callback_bound=false to make that explicit.
+Configure overlap-event generation on a trigger/volume's root primitive component: applies the built-in 'Trigger' collision profile (QueryOnly with overlap responses) and toggles SetGenerateOverlapEvents. Honesty note: this configures the component to FIRE overlap events, but binding an actual OnComponentBeginOverlap / OnActorBeginOverlap callback requires a Blueprint or native C++ class on the actor -- the cmd reports callback_bound=false to make that explicit. success is read back: the call fails when the component does not keep the Trigger profile or the requested overlap flag.
 
 | Parameter | Type | Required | Description |
 |---|---|---|---|
@@ -110,14 +110,14 @@ Configure overlap-event generation on a trigger/volume's root primitive componen
 
 *Destructive, idempotent.*
 
-Resize a TriggerSphere in the editor world by setting the unscaled radius of its sphere collision component and updating its overlaps, in one undo step; the level is marked dirty, not saved (save_level). Returns previous_radius, new_radius and changed. For a TriggerBox use set_trigger_box_extent; for a brush volume such as a TriggerVolume there is no resize tool. Read the result with get_trigger_info (bounds, which include the actor scale) and what now overlaps with get_actors_in_trigger. Idempotent: the same radius again reports changed=false, though the level is still marked dirty. A radius of 0 or less, an unknown name, an actor that is not a TriggerSphere, or one without a sphere collision component is an error and nothing changes.
+Resize a TriggerSphere in the editor world by setting the unscaled radius of its sphere collision component and updating its overlaps, in one undo step; the level is marked dirty, not saved (save_level). Returns previous_radius, new_radius and changed. For a TriggerBox use set_trigger_box_extent; for a brush volume such as a TriggerVolume there is no resize tool. Read the result with get_trigger_info (bounds, which include the actor scale) and what now overlaps with get_actors_in_trigger. Idempotent: the same radius again reports changed=false, though the level is still marked dirty. A radius of 0 or less, an unknown name, an actor that is not a TriggerSphere, or one without a sphere collision component is an error and nothing changes. new_radius is read back off the component; the call fails when it differs from the request.
 
 | Parameter | Type | Required | Description |
 |---|---|---|---|
 | `actor_name` | string | yes | Object name of the TriggerSphere actor in the editor world, e.g. "TriggerSphere_0", as spawn_actor returns it; its editor label is not matched. |
 | `radius` | number | yes | New unscaled sphere radius in cm, greater than 0, e.g. 250; the actor scale multiplies it in the world. |
 
-**Returns:** `{ actor_name, component_name, previous_radius, new_radius, changed }`
+**Returns:** `{ actor_name, component_name, previous_radius, new_radius (re-read), requested_radius, changed }`
 
 ## `spawn_box_volume`
 

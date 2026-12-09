@@ -340,7 +340,7 @@ TSharedPtr<FJsonObject> HandleSetUsdPrimSpecifier(const TSharedPtr<FJsonObject>&
 	return mcp_common::MakeOutcomeReply(Data, SetOk, mcp_common::MeasuredOutcomeError(TEXT("set_usd_prim_specifier"), TEXT("set")));
 }
 
-// MCP:set_usd_prim_metadata - Author one metadata field (e.g. "comment", "kind", "customData", "apiSchemas", or the well-known "active" (bool; false deactivates the prim and its subtree, the reversible alternative to remove_usd_prim), "instanceable" (bool, USD native instancing), "displayName" (string UI label; the prim name does not change) and "typeName" (token, written as given, not checked against the schema registry)) on an existing prim of a registered USD stage, at the current edit target. The value is converted to the field's type, read from its resolved value or, for a standard field resolving to nothing (kind, comment, hidden, customData, apiSchemas, references...), the type Sdf registers: scalars, vectors, matrices and arrays as set_usd_attribute_value converts them; a dictionary from an object of entries; a list op from {explicit} or {prepended, appended, deleted, ordered, added} arrays of item texts, or of whole numbers for an integer list op such as inactiveIds. Any other field takes the type value names, else its JSON type. A value that does not fit writes nothing; if USD refuses the write, success is false with set=false and its errors. In memory: save_usd_stage writes it; get_usd_prim_metadata reads it back as USD resolves it.
+// MCP:set_usd_prim_metadata - Author one metadata field (e.g. "comment", "kind", "customData", "apiSchemas", or the well-known "active" (bool; false deactivates the prim and its subtree, the reversible alternative to remove_usd_prim), "instanceable" (bool, USD native instancing), "displayName" (string UI label; the prim name does not change) and "typeName" (token, written as given, not checked against the schema registry)) on an existing prim of a registered USD stage, at the current edit target. The value is converted to the field's type, read from its resolved value or, for a standard field resolving to nothing (kind, comment, hidden, customData, apiSchemas, references...), the type Sdf registers: scalars, vectors, matrices and arrays as set_usd_attribute_value converts them; a dictionary from an object of entries; a list op from {explicit} or {prepended, appended, deleted, ordered, added} arrays of item texts, or of whole numbers for an integer list op such as inactiveIds. Any other field takes the type value names, else its JSON type. A value that does not fit writes nothing; if USD refuses the write, or the prim does not resolve the field afterwards, success is false with set=false and its errors. In memory: save_usd_stage writes it; get_usd_prim_metadata reads it back as USD resolves it.
 //   @param stage_name [string!] - Name the stage was registered under by create_usd_stage or open_usd_stage; a stage already in the USD cache also matches by the end of its root layer identifier.
 //   @param prim_path [string!] - Absolute SdfPath of an existing prim, e.g. "/World/Cube".
 //   @param key [string!] - Registered USD prim metadata field, e.g. "comment", "kind", "customData" or "apiSchemas"; a key USD does not register as prim metadata fails with success false and set=false.
@@ -425,7 +425,12 @@ TSharedPtr<FJsonObject> HandleSetUsdPrimMetadata(const TSharedPtr<FJsonObject>& 
 	{
 		Data->SetStringField(TEXT("declared_type"), DeclaredType);
 	}
-	Data->SetBoolField(TEXT("set"), SetOk);
+	// Read back: the prim resolves the field after the write. Its composed value can differ from the one written
+	// (a list op or dictionary composes with other opinions), so presence is what is required.
+	UE::FVtValue ReadBack;
+	const bool bPresent = SetOk && Prim.GetMetadata(*Key, ReadBack);
+	Data->SetBoolField(TEXT("set"), bPresent);
+	FString Failure;
 	if (!SetOk)
 	{
 		FString Reason = TEXT("an unregistered key, a value of another type than the field's, or an edit target that cannot be edited");
@@ -434,11 +439,16 @@ TSharedPtr<FJsonObject> HandleSetUsdPrimMetadata(const TSharedPtr<FJsonObject>& 
 		{
 			Reason = (*Errors)[0]->AsString();
 		}
-		return mcp_common::MakeOutcomeReply(Data, false, FString::Printf(
+		Failure = FString::Printf(
 			TEXT("set_usd_prim_metadata: USD did not author metadata '%s' on %s (UsdPrim::SetMetadata returned false: %s). Nothing was written."),
-			*Key, *PrimPath, *Reason));
+			*Key, *PrimPath, *Reason);
 	}
-	return mcp_common::MakeOkReply(Data);
+	else if (!bPresent)
+	{
+		Failure = FString::Printf(
+			TEXT("set_usd_prim_metadata: UsdPrim::SetMetadata returned true, but %s does not resolve metadata '%s' afterwards."), *PrimPath, *Key);
+	}
+	return mcp_common::MakeOutcomeReply(Data, bPresent, Failure);
 }
 
 // MCP:get_usd_prim_metadata - Read the metadata of a prim on a registered USD stage as USD resolves it: one key (present plus value as {type, value}) or, with no key, all entries (authored and fallback) plus count; composition arcs such as references are read by key only, as their strongest opinion. Values read as get_usd_attribute_value reads them, an Sdf enum such as specifier as its number; a dictionary (customData, with the schema's fallback entries) as an object of {type, value} entries; a list op as {explicit} or {prepended, appended, deleted, ordered?, added?} arrays of item texts (numbers for an integer list op), apiSchemas, inactiveIds and other non-arc list ops composed into one explicit list; both with length and truncated. One reply holds about 30000 characters of values: past that, values are cut and further entries listed in omitted_keys. Above 100 entries only count and a note return. Read-only. Author with set_usd_prim_metadata; prim summary: get_usd_prim_info.
@@ -665,11 +675,11 @@ TSharedPtr<FJsonObject> HandleGetUsdPrimInfo(const TSharedPtr<FJsonObject>& Para
 	return mcp_common::MakeOkReply(Data);
 }
 
-// MCP:apply_usd_prim_schema - Apply a USD API schema (e.g. "MaterialBindingAPI") to an existing prim of a registered USD stage, on the current edit target. Checks CanApplyAPI first: a schema that cannot apply returns applied=false with the USD reason in why_not instead of an error. Not saved to disk. When ApplyAPI fails, or the prim does not then report the schema (HasAPI), applied=false fails the call.
+// MCP:apply_usd_prim_schema - Apply a USD API schema (e.g. "MaterialBindingAPI") to an existing prim of a registered USD stage, on the current edit target. Checks CanApplyAPI first: a schema that cannot apply fails the call (applied=false) with the USD reason in why_not, unless the prim already has it (already_applied=true, a no-op). Not saved to disk. applied is the prim re-read with HasAPI after the call: when ApplyAPI fails, or the prim does not then report the schema, applied=false fails the call.
 //   @param stage_name [string!] - Name the stage was registered under by create_usd_stage or open_usd_stage; a stage already in the USD cache also matches by the end of its root layer identifier.
 //   @param prim_path [string!] - Absolute SdfPath of an existing prim, e.g. "/World/Cube".
 //   @param schema_name [string!] - Schema identifier (not the C++ class name), e.g. "MaterialBindingAPI", "GeomModelAPI"
-//   @returns { applied: bool, schema_name: string, why_not?: string }
+//   @returns { applied: bool, already_applied: bool, schema_name: string, why_not?: string }
 TSharedPtr<FJsonObject> HandleApplyUsdPrimSchema(const TSharedPtr<FJsonObject>& Params)
 {
 	UE::FUsdStage Stage;
@@ -689,35 +699,31 @@ TSharedPtr<FJsonObject> HandleApplyUsdPrimSchema(const TSharedPtr<FJsonObject>& 
 		return Error;
 	}
 
+	const FName Schema(*SchemaName);
+	const bool bWasApplied = Prim.HasAPI(Schema);
 	FString WhyNot;
-	const bool CanApply = Prim.CanApplyAPI(FName(*SchemaName), &WhyNot);
-	if (!CanApply)
-	{
-		// Surface the pxr:: reason instead of failing silently — caller decides
-		// whether to retype the prim or pick a different schema.
-		TSharedPtr<FJsonObject> Data = MakeShared<FJsonObject>();
-		Data->SetStringField(TEXT("schema_name"), SchemaName);
-		Data->SetBoolField(TEXT("applied"), false);
-		Data->SetStringField(TEXT("why_not"), WhyNot.IsEmpty()
-			? FString(TEXT("CanApplyAPI returned false with no reason"))
-			: WhyNot);
-		return mcp_common::MakeOkReply(Data);
-	}
-
-	const bool bApplyOk = Prim.ApplyAPI(FName(*SchemaName));
-	// The re-read: the prim lists the schema among its applied API schemas.
-	const bool Applied = bApplyOk && Prim.HasAPI(FName(*SchemaName));
+	const bool CanApply = Prim.CanApplyAPI(Schema, &WhyNot);
+	const bool bApplyOk = CanApply && Prim.ApplyAPI(Schema);
+	// The re-read: the prim lists the schema among its applied API schemas. One already applied that CanApplyAPI
+	// refuses again is an honest no-op: the prim was read as having it before the call.
+	const bool Applied = Prim.HasAPI(Schema);
 
 	TSharedPtr<FJsonObject> Data = MakeShared<FJsonObject>();
 	Data->SetStringField(TEXT("schema_name"), SchemaName);
 	Data->SetBoolField(TEXT("applied"), Applied);
-	if (!Applied)
+	Data->SetBoolField(TEXT("already_applied"), bWasApplied);
+	if (!CanApply)
+	{
+		Data->SetStringField(TEXT("why_not"), WhyNot.IsEmpty() ? FString(TEXT("CanApplyAPI returned false with no reason")) : WhyNot);
+	}
+	else if (!Applied)
 	{
 		Data->SetStringField(TEXT("why_not"), bApplyOk
 			? TEXT("ApplyAPI returned true but the prim does not report the schema with HasAPI")
 			: TEXT("ApplyAPI returned false after CanApplyAPI succeeded (race or schema-registry mismatch)"));
 	}
-	return mcp_common::MakeOutcomeReply(Data, Applied, mcp_common::MeasuredOutcomeError(TEXT("apply_usd_prim_schema"), TEXT("applied")));
+	return mcp_common::MakeOutcomeReply(Data, Applied, Applied ? FString() : FString::Printf(
+		TEXT("apply_usd_prim_schema: %s does not have %s after the call: %s"), *PrimPath, *SchemaName, *Data->GetStringField(TEXT("why_not"))));
 }
 
 // MCP:remove_usd_prim_schema - Remove an applied API schema (e.g. "MaterialBindingAPI") from an existing prim of a registered USD stage, on the current edit target. A schema the prim does not have returns removed=false and was_applied=false instead of an error. Not saved to disk; inverse of apply_usd_prim_schema. An applied schema the prim still reports afterwards (still_applied) fails the call.

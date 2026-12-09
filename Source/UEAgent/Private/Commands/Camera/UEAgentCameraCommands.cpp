@@ -138,7 +138,7 @@ namespace
         {
             Data->SetBoolField(TEXT("saved"), false);
             Data->SetStringField(TEXT("note"), TEXT("An asset of this class was already at that path; it was returned unchanged and nothing was saved."));
-            return mcp_common::MakeOkReply(Data);
+            return mcp_common::MakeNoChangeReply(Data, TEXT("mcp_common::ResolveObjectByPath finds an asset of the class at the path"));
         }
         return mcp_common::MakeSavedReply(Data, bSaved, Command, SaveError);
     }
@@ -161,7 +161,7 @@ namespace
 // MCP:create_camera_rig_asset - Create an empty camera rig asset (UCameraRigAsset, from the Experimental Gameplay Cameras plugin) at package_path/name and save it; it has no root node yet. Idempotent: a camera rig already at that path is returned unchanged with created=false, already_existed=true and saved=false, since nothing is written; an asset of another class there is an error. Not an undo step. Then give it a root node with set_camera_rig_root_node, tune it with add_camera_node_child or set_properties on a node path from get_camera_rig_nodes, build it with build_camera_rig, and run it from a camera asset (create_camera_asset) through set_camera_asset_director; get_camera_rig_nodes reads it back. A failed save of a new rig makes success false, with saved=false and save_error, and the rig left in memory.
 //   @param name - Asset name, e.g. 'CR_Player'; package_path/name must form a valid long package name.
 //   @param package_path - Content folder as a long package path, e.g. '/Game/Cameras/Rigs' (default "/Game/Cameras").
-//   @returns { name, asset_path, asset_class, created, already_existed, saved, save_error?, note? }
+//   @returns { name, asset_path, asset_class, created, already_existed, saved, save_error?, note?, changed?: bool }
 TSharedPtr<FJsonObject> HandleCreateCameraRigAsset(const TSharedPtr<FJsonObject>& Params)
 {
     bool bCreated = false;
@@ -180,7 +180,7 @@ TSharedPtr<FJsonObject> HandleCreateCameraRigAsset(const TSharedPtr<FJsonObject>
 // MCP:create_camera_asset - Create a UCameraAsset (Gameplay Camera System, Experimental plugin) at package_path/name and save it; one already there is returned unchanged with created=false, already_existed=true and saved=false (nothing is written), another asset class there is an error. A failed save of a new asset makes success false, with saved=false and save_error. Returns asset_path and saved. Next: set_camera_asset_director, then add_gameplay_camera_component.
 //   @param name - Name of the UCameraAsset to create, e.g. "CA_Player"; also the last segment of its path
 //   @param package_path - Target content folder (default "/Game/Cameras")
-//   @returns { name, asset_path, asset_class, created, already_existed, saved, save_error?, note? }
+//   @returns { name, asset_path, asset_class, created, already_existed, saved, save_error?, note?, changed?: bool }
 TSharedPtr<FJsonObject> HandleCreateCameraAsset(const TSharedPtr<FJsonObject>& Params)
 {
     bool bCreated = false;
@@ -291,7 +291,7 @@ TSharedPtr<FJsonObject> HandleBuildCameraRig(const TSharedPtr<FJsonObject>& Para
         ErrorTexts.Num() > 0 ? *FString::Join(ErrorTexts, TEXT("; ")) : TEXT("see messages in this payload")));
 }
 
-// MCP:add_gameplay_camera_component - Add a UGameplayCameraComponent to an editor-world actor (name or label) and point it at a UCameraAsset via SetCameraAsset, which also rebuilds its parameter overrides; add_component_to_actor does neither. A new one is an instance component attached to the actor's root (an actor without a root takes it as its root), in one undo step; parent_component and is_root say where it went. Idempotent: an actor that already has one has that first one re-pointed, its attachment kept, and when it already points at the asset nothing is written (changed false). A camera asset that does not load is an error and nothing changes. The level is marked dirty, not saved (save_level). Activation needs a running game or PIE.
+// MCP:add_gameplay_camera_component - Add a UGameplayCameraComponent to an editor-world actor (name or label) and point it at a UCameraAsset via SetCameraAsset, which also rebuilds its parameter overrides; add_component_to_actor does neither. A new one is an instance component attached to the actor's root (an actor without a root takes it as its root), in one undo step; parent_component and is_root say where it went. Idempotent: an actor that already has one has that first one re-pointed, its attachment kept, and when it already points at the asset nothing is written (changed false). A camera asset that does not load is an error and nothing changes. The level is marked dirty, not saved (save_level). Activation needs a running game or PIE. camera_set and the component's place on the actor are read back; success is false when either does not hold.
 //   @param actor_name - Display label or internal name of the target editor-world actor (required)
 //   @param camera_asset_path - /Game/... path to the UCameraAsset to reference (required)
 //   @returns { actor_name, component_name, already_existed, camera_asset_path, camera_set, changed: bool (false when the component already pointed at the asset: nothing written), parent_component: string (what the component is attached to; empty when it is the root or unattached), is_root: bool }
@@ -343,6 +343,10 @@ TSharedPtr<FJsonObject> HandleAddGameplayCameraComponent(const TSharedPtr<FJsonO
         Comp->CameraReference.SetCameraAsset(Cam);
     }
     const bool bCamSet = (Comp->CameraReference.GetCameraAsset() == Cam);
+    // Read back: the component belongs to the actor and, when added here, is a registered instance component.
+    const bool bOnActor = Comp->GetOwner() == Actor
+        && (bAE || (Comp->IsRegistered() && Actor->GetInstanceComponents().Contains(Comp)));
+    const bool bOk = bOnActor && bCamSet;
 
     TSharedPtr<FJsonObject> Data = MakeShared<FJsonObject>();
     Data->SetStringField(TEXT("actor_name"), Actor->GetName());
@@ -353,7 +357,11 @@ TSharedPtr<FJsonObject> HandleAddGameplayCameraComponent(const TSharedPtr<FJsonO
     Data->SetBoolField(TEXT("changed"), bChanged);
     Data->SetStringField(TEXT("parent_component"), Comp->GetAttachParent() ? Comp->GetAttachParent()->GetName() : FString());
     Data->SetBoolField(TEXT("is_root"), Actor->GetRootComponent() == Comp);
-    return mcp_common::MakeOkReply(Data);
+    return mcp_common::MakeOutcomeReply(Data, bOk, bOk ? FString() : FString::Printf(
+        TEXT("add_gameplay_camera_component: '%s' on '%s' reads back %s after asking for camera asset '%s'"),
+        *Comp->GetName(), *Actor->GetName(),
+        !bOnActor ? TEXT("not as a registered instance component of the actor") : TEXT("another camera asset (camera_set false)"),
+        *Cam->GetPathName()));
 }
 
 // MCP:get_camera_asset_info - Reports which camera director a Gameplay Cameras camera asset (UCameraAsset) uses and, for a SingleCameraDirector (the one-rig director), the camera rig asset it runs. Read-only: loads the asset, changes and saves nothing; a path that does not load a UCameraAsset is an error. An asset without a director gives has_director false and director_class "None"; any director other than SingleCameraDirector gives an empty camera_rig_path, as does one whose rig is unset. To give the asset a one-rig director use set_camera_asset_director; to look inside the rig, get_camera_rig_nodes; to create an asset, create_camera_asset; to use it on an actor, add_gameplay_camera_component.
@@ -524,7 +532,7 @@ TSharedPtr<FJsonObject> HandleSetCameraRigRootNode(const TSharedPtr<FJsonObject>
     return mcp_common::MakeOutcomeReply(Data, bSet && bSaved, mcp_common::SavedOutcomeError(TEXT("set_camera_rig_root_node")));
 }
 
-// MCP:set_camera_node_parameters - Sets parameters on a camera rig's RootNode by reflection, all or nothing: every property is parsed first, and an unknown property or a value that does not fit fails the call, naming each one in failed, with nothing written or saved. FXxxCameraParameter props take the raw value, a bool or a number (a whole one for an integer), written to the nested .Value; other props set directly. Otherwise all of them are written in one undo step and the rig is saved; applied reads the stored values back. Values the node already holds are a success with changed false, saved false and a note, and nothing is written or saved. A failed save fails the call, with saved false and save_error, and leaves the change in memory. With child_index the node edited is that child of a composite ArrayCameraNode root (add_camera_node_child); an index out of range, or a root that is not an ArrayCameraNode, is an error. Read the values back with get_camera_rig_nodes.
+// MCP:set_camera_node_parameters - Sets parameters on a camera rig's RootNode by reflection, all or nothing: every property is parsed first, and an unknown property or a value that does not fit fails the call, naming each one in failed, with nothing written or saved. FXxxCameraParameter props take the raw value, a bool or a number (a whole one for an integer), written to the nested .Value; other props set directly. Otherwise all of them are written in one undo step and the rig is saved; applied reads the stored values back, and changed is false and the call fails when the node does not hold every parsed value after the write. Values the node already holds are a success with changed false, saved false and a note, and nothing is written or saved. A failed save fails the call, with saved false and save_error, and leaves the change in memory. With child_index the node edited is that child of a composite ArrayCameraNode root (add_camera_node_child); an index out of range, or a root that is not an ArrayCameraNode, is an error. Read the values back with get_camera_rig_nodes.
 //   @retired set_properties - object_path=<root_node_path, or a child's object_path, from get_camera_rig_nodes>, properties={"FieldOfView":{"Value":90}}, save=true
 //   @param camera_rig_path - /Game/... path to the UCameraRigAsset whose RootNode is edited (required)
 //   @param properties - JSON object { PropertyName: value, ... } (e.g. {"FieldOfView": 90})
@@ -638,10 +646,15 @@ TSharedPtr<FJsonObject> HandleSetCameraNodeParameters(const TSharedPtr<FJsonObje
         Data->SetArrayField(TEXT("set"), TArray<TSharedPtr<FJsonValue>>());
         ReadBack();
         Data->SetBoolField(TEXT("saved"), false);
-        Data->SetStringField(TEXT("note"), Parsed.Num() == 0
-            ? TEXT("properties is empty; nothing was written or saved")
-            : TEXT("The node already holds every requested value; nothing was written or saved"));
-        return mcp_common::MakeOkReply(Data);
+        if (Parsed.Num() == 0)
+        {
+            // Nothing was asked for, so nothing was compared.
+            Data->SetStringField(TEXT("note"), TEXT("properties is empty; nothing was written or saved"));
+            return mcp_common::MakeVerifiedReply(Data, true, mcp_common::EMcpVerification::NotAttempted,
+                TEXT("empty properties"), TEXT("no property was requested"));
+        }
+        Data->SetStringField(TEXT("note"), TEXT("The node already holds every requested value; nothing was written or saved"));
+        return mcp_common::MakeNoChangeReply(Data, TEXT("FProperty::Identical_InContainer of each parsed value against the node"));
     }
 
     // Same undo rule as set_camera_rig_root_node: Modify() before the writes, inside an open
@@ -653,13 +666,25 @@ TSharedPtr<FJsonObject> HandleSetCameraNodeParameters(const TSharedPtr<FJsonObje
     {
         Prop->CopyCompleteValue_InContainer(Node, Scratch);
     }
+    // Read the node back: it holds every parsed value now (they differed before, so it changed).
+    bool bHeld = true;
+    for (FProperty* Prop : Parsed)
+    {
+        for (int32 Index = 0; Index < Prop->ArrayDim && bHeld; ++Index)
+        {
+            bHeld = Prop->Identical_InContainer(Scratch, Node, Index);
+        }
+    }
     FString SaveError;
     const bool bSaved = GC_MarkDirtyAndSave(Rig, SaveError);
 
-    Data->SetBoolField(TEXT("changed"), true);
+    Data->SetBoolField(TEXT("changed"), bHeld);
     Data->SetArrayField(TEXT("set"), Names);
     ReadBack();
-    return mcp_common::MakeSavedReply(Data, bSaved, TEXT("set_camera_node_parameters"), SaveError);
+    mcp_common::AddSaveOutcome(Data, bSaved, SaveError);
+    return mcp_common::MakeOutcomeReply(Data, bHeld && bSaved, !bHeld
+        ? FString::Printf(TEXT("set_camera_node_parameters: the %s node does not hold every requested value after the write; applied says what it stores."), *NodeClass->GetName())
+        : mcp_common::SavedOutcomeError(TEXT("set_camera_node_parameters")));
 }
 
 // MCP:add_camera_node_child - Populates the Children of a composite rig node (the rig RootNode must be a UArrayCameraNode ("Sequence"); set it via set_camera_rig_root_node node_type=ArrayCameraNode). Creates a new UCameraNode of child_node_type outered to the rig and appends it, in one undo step, then saves the rig. Idempotent via optional index: index<Children.Num() REPLACES that slot instead of appending. added is the read-back of the new child in its slot; a failed save fails the call, with saved false and save_error, and leaves the change in memory. Gameplay Camera System is EXPERIMENTAL (plugin GameplayCameras). Set its parameters with set_properties on its object_path from get_camera_rig_nodes; inverse: remove_camera_node_child.
@@ -746,7 +771,7 @@ TSharedPtr<FJsonObject> HandleAddCameraNodeChild(const TSharedPtr<FJsonObject>& 
     return mcp_common::MakeOutcomeReply(Data, bAdded && bSaved, mcp_common::SavedOutcomeError(TEXT("add_camera_node_child")));
 }
 
-// MCP:remove_camera_node_child - Remove the child at index from the composite ArrayCameraNode root of a camera rig, in one undo step, then save the rig. Inverse of add_camera_node_child; the children after it move down one index. A root that is not an ArrayCameraNode or an index out of range is an error and nothing changes; a failed save fails the call, with saved false and save_error, and leaves the change in memory. The reply re-reads the children (children). Gameplay Camera System is EXPERIMENTAL (plugin GameplayCameras). Read: get_camera_rig_nodes.
+// MCP:remove_camera_node_child - Remove the child at index from the composite ArrayCameraNode root of a camera rig, in one undo step, then save the rig. Inverse of add_camera_node_child; the children after it move down one index. A root that is not an ArrayCameraNode or an index out of range is an error and nothing changes; a failed save fails the call, with saved false and save_error, and leaves the change in memory; so does a root that does not read back one child fewer (removed false). The reply re-reads the children (children). Gameplay Camera System is EXPERIMENTAL (plugin GameplayCameras). Read: get_camera_rig_nodes.
 //   @param camera_rig_path - /Game/... path to the UCameraRigAsset whose composite RootNode is edited (required)
 //   @param index [int] - Index of the child to remove (get_camera_rig_nodes lists them) (required)
 //   @returns { camera_rig_path, index, removed_class, removed, children_count, children:[string], saved, save_error }
@@ -769,11 +794,14 @@ TSharedPtr<FJsonObject> HandleRemoveCameraNodeChild(const TSharedPtr<FJsonObject
 
     const UCameraNode* Removed = ArrayNode->Children[Index];
     const FString RemovedClass = Removed ? Removed->GetClass()->GetName() : FString(TEXT("None"));
+    const int32 CountBefore = ArrayNode->Children.Num();
 
     const FScopedTransaction Transaction(NSLOCTEXT("UEAgent", "RemoveCameraNodeChild", "Remove Camera Node Child (MCP)"));
     ArrayNode->Modify();
     Rig->Modify();
     ArrayNode->Children.RemoveAt(Index);
+    // Read the root back: it holds one child fewer.
+    const bool bRemoved = ArrayNode->Children.Num() == CountBefore - 1;
 
     FString SaveError;
     const bool bSaved = GC_MarkDirtyAndSave(Rig, SaveError);
@@ -787,11 +815,13 @@ TSharedPtr<FJsonObject> HandleRemoveCameraNodeChild(const TSharedPtr<FJsonObject
     Data->SetStringField(TEXT("camera_rig_path"), Rig->GetPathName());
     Data->SetNumberField(TEXT("index"), Index);
     Data->SetStringField(TEXT("removed_class"), RemovedClass);
-    Data->SetBoolField(TEXT("removed"), true);
+    Data->SetBoolField(TEXT("removed"), bRemoved);
     Data->SetNumberField(TEXT("children_count"), ArrayNode->Children.Num());
     Data->SetArrayField(TEXT("children"), mcp_common::StringsToJson(Children));
     mcp_common::AddSaveOutcome(Data, bSaved, SaveError);
-    return mcp_common::MakeOutcomeReply(Data, bSaved, mcp_common::SavedOutcomeError(TEXT("remove_camera_node_child")));
+    return mcp_common::MakeOutcomeReply(Data, bRemoved && bSaved, !bRemoved
+        ? mcp_common::MeasuredOutcomeError(TEXT("remove_camera_node_child"), TEXT("removed"))
+        : mcp_common::SavedOutcomeError(TEXT("remove_camera_node_child")));
 }
 
 // MCP:get_camera_rig_nodes - Reports a camera rig's RootNode class and its camera-parameter fields (name + value), plus, for a composite ArrayCameraNode root, its Children (index, class and their own camera-parameter fields). Read-only. It gives the node paths set_properties writes, and reads what add_camera_node_child adds and remove_camera_node_child removes.
@@ -933,7 +963,9 @@ namespace UEAgentCameraImpl
         return bHolds ? FString() : mcp_common::MeasuredOutcomeError(Command, Outcome);
     }
 
-    // Read-back tolerances: a position within 0.1 units, every rotation axis within 0.1 degrees.
+    // Read-back tolerances: a position within 0.1 units, every rotation axis within 0.1 degrees. A facing the engine
+    // stores under other angles (yaw 270 read back as -90, pitch past 90 decomposed into another pitch/yaw/roll) is
+    // the same orientation, so it is compared as a quaternion too.
     bool SameSpot(const FVector& Actual, const FVector& Wanted)
     {
         return FVector::Dist(Actual, Wanted) < 0.1f;
@@ -941,9 +973,7 @@ namespace UEAgentCameraImpl
 
     bool SameFacing(const FRotator& Actual, const FRotator& Wanted)
     {
-        return FMath::IsNearlyEqual(Actual.Pitch, Wanted.Pitch, 0.1f)
-            && FMath::IsNearlyEqual(Actual.Yaw, Wanted.Yaw, 0.1f)
-            && FMath::IsNearlyEqual(Actual.Roll, Wanted.Roll, 0.1f);
+        return Actual.Equals(Wanted, 0.1f) || Actual.Quaternion().Equals(Wanted.Quaternion(), 1e-3f);
     }
 
     // Object name first, then editor label; FString equality ignores case.
@@ -972,7 +1002,7 @@ namespace UEAgentCameraImpl
     }
 }
 
-// MCP:create_camera - Spawn a new ACameraActor in the editor world (never in PIE) at an optional location and rotation, with camera_name as its outliner label. Labels need not be unique, so address the camera later by the returned actor_name. Each location axis must be within +-100000, otherwise an error. The level is marked dirty, not saved. location_set, rotation_set and label_set compare what the spawned actor reports with the request. Move or re-aim it with set_camera_transform; spawn_actor places a CameraActor in PIE too; add_camera_component puts a camera on an existing actor.
+// MCP:create_camera - Spawn a new ACameraActor in the editor world (never in PIE) at an optional location and rotation, with camera_name as its outliner label. Labels need not be unique, so address the camera later by the returned actor_name. Each location axis must be within +-100000, otherwise an error. The level is marked dirty, not saved. location_set, rotation_set and label_set compare what the spawned actor reports with the request; success is false when any of them, or the actor's presence in the editor world, does not hold. Move or re-aim it with set_camera_transform; spawn_actor places a CameraActor in PIE too; add_camera_component puts a camera on an existing actor.
 //   @retired spawn_actor - type="CameraActor", name, location, rotation
 //   @param camera_name - Name to assign to the new camera actor.
 //   @param location - Optional [X, Y, Z] world location for the new camera (defaults to origin)
@@ -1019,18 +1049,26 @@ TSharedPtr<FJsonObject> HandleCreateCamera(const TSharedPtr<FJsonObject>& Params
 
     // Everything below is read back from the spawned actor, not echoed from the request.
     const FVector LandedAt = Spawned->GetActorLocation();
+    const FRotator FacingNow = Spawned->GetActorRotation();
     const FString LabelNow = Spawned->GetActorLabel();
+    const bool bLocationSet = UEAgentCameraImpl::SameSpot(LandedAt, SpawnAt);
+    const bool bRotationSet = UEAgentCameraImpl::SameFacing(FacingNow, SpawnFacing);
+    const bool bLabelSet = LabelNow == Label;
+    const bool bInWorld = IsValid(Spawned) && Spawned->GetWorld() == EditorWorld;
+    const bool bCreated = bInWorld && bLocationSet && bRotationSet && bLabelSet;
 
     TSharedPtr<FJsonObject> Data = MakeShared<FJsonObject>();
     Data->SetStringField(TEXT("camera_name"), Label);
-    Data->SetBoolField(TEXT("camera_created"), true);
+    Data->SetBoolField(TEXT("camera_created"), bInWorld);
     Data->SetStringField(TEXT("actor_name"), Spawned->GetName());
-    Data->SetBoolField(TEXT("location_set"), UEAgentCameraImpl::SameSpot(LandedAt, SpawnAt));
-    Data->SetBoolField(TEXT("rotation_set"), UEAgentCameraImpl::SameFacing(Spawned->GetActorRotation(), SpawnFacing));
-    Data->SetBoolField(TEXT("label_set"), LabelNow == Label);
+    Data->SetBoolField(TEXT("location_set"), bLocationSet);
+    Data->SetBoolField(TEXT("rotation_set"), bRotationSet);
+    Data->SetBoolField(TEXT("label_set"), bLabelSet);
     Data->SetStringField(TEXT("actual_label"), LabelNow);
     Data->SetArrayField(TEXT("actual_location"), UEAgentCameraImpl::JsonTriple(LandedAt.X, LandedAt.Y, LandedAt.Z));
-    return mcp_common::MakeOkReply(Data);
+    return mcp_common::MakeOutcomeReply(Data, bCreated, bCreated ? FString() : FString::Printf(
+        TEXT("create_camera: the spawned camera '%s' reads back label '%s' at %s facing %s after asking for label '%s' at %s facing %s"),
+        *Spawned->GetName(), *LabelNow, *LandedAt.ToString(), *FacingNow.ToString(), *Label, *SpawnAt.ToString(), *SpawnFacing.ToString()));
 }
 
 // Lookup helper shared by get_cameras and the handlers below: matches the object name or the editor label of a camera
@@ -1124,7 +1162,7 @@ TSharedPtr<FJsonObject> HandleGetCameras(const TSharedPtr<FJsonObject>& Params)
     return mcp_common::MakeOkReply(Data);
 }
 
-// MCP:set_camera_transform - Update the location and/or rotation of an existing camera.
+// MCP:set_camera_transform - Update the location and/or rotation of an existing camera. The transform is read back: transform_set (and success) is false when the camera does not hold the requested location and rotation.
 //   @retired set_actor_transform - actor_name=<camera>, location, rotation
 //   @param camera_name - Name of the camera to modify (matches actor name or label).
 //   @param location - Optional new [X, Y, Z] world location; if omitted, location is preserved
@@ -1165,17 +1203,22 @@ TSharedPtr<FJsonObject> HandleSetCameraTransform(const TSharedPtr<FJsonObject>& 
 
     const FVector Now = Camera->GetActorLocation();
     const FRotator FacingNow = Camera->GetActorRotation();
+    const bool bLocationSet = UEAgentCameraImpl::SameSpot(Now, Target);
+    const bool bRotationSet = UEAgentCameraImpl::SameFacing(FacingNow, TargetFacing);
+    const bool bTransformSet = bLocationSet && bRotationSet;
     TSharedPtr<FJsonObject> Data = MakeShared<FJsonObject>();
     Data->SetStringField(TEXT("camera_name"), Wanted);
-    Data->SetBoolField(TEXT("transform_set"), true);
-    Data->SetBoolField(TEXT("location_set"), UEAgentCameraImpl::SameSpot(Now, Target));
-    Data->SetBoolField(TEXT("rotation_set"), UEAgentCameraImpl::SameFacing(FacingNow, TargetFacing));
+    Data->SetBoolField(TEXT("transform_set"), bTransformSet);
+    Data->SetBoolField(TEXT("location_set"), bLocationSet);
+    Data->SetBoolField(TEXT("rotation_set"), bRotationSet);
     Data->SetArrayField(TEXT("actual_location"), UEAgentCameraImpl::JsonTriple(Now.X, Now.Y, Now.Z));
     Data->SetArrayField(TEXT("actual_rotation"), UEAgentCameraImpl::JsonTriple(FacingNow.Pitch, FacingNow.Yaw, FacingNow.Roll));
-    return mcp_common::MakeOkReply(Data);
+    return mcp_common::MakeOutcomeReply(Data, bTransformSet, bTransformSet ? FString() : FString::Printf(
+        TEXT("set_camera_transform: '%s' reads back location %s rotation %s after asking for location %s rotation %s (a parent or a static root can refuse the move)"),
+        *Camera->GetName(), *Now.ToString(), *FacingNow.ToString(), *Target.ToString(), *TargetFacing.ToString()));
 }
 
-// MCP:set_camera_fov - Set the field of view (degrees, above 0 up to 180) of the camera component of an ACameraActor or CineCameraActor in the editor world, found by object name or label. No undo transaction and nothing is saved. Returns previous_fov, actual_fov and fov_set; get_cameras with camera_name reads it.
+// MCP:set_camera_fov - Set the field of view (degrees, above 0 up to 180) of the camera component of an ACameraActor or CineCameraActor in the editor world, found by object name or label. No undo transaction and nothing is saved. Returns previous_fov, actual_fov and fov_set, read back; success is false when fov_set is. get_cameras with camera_name reads it.
 //   @retired set_properties - object_path="<camera>.CameraComponent", properties={"FieldOfView":..}
 //   @param camera_name - Name of the camera to modify (matches actor name or label).
 //   @param fov - Field of view in degrees. Must be between 0.0 and 180.0.
@@ -1213,14 +1256,17 @@ TSharedPtr<FJsonObject> HandleSetCameraFOV(const TSharedPtr<FJsonObject>& Params
     Lens->MarkRenderStateDirty();
     const float FovNow = Lens->FieldOfView;
 
+    const bool bFovSet = FMath::IsNearlyEqual(FovNow, FovApplied, 0.1f);
+
     TSharedPtr<FJsonObject> Data = MakeShared<FJsonObject>();
     Data->SetStringField(TEXT("camera_name"), Wanted);
     Data->SetNumberField(TEXT("requested_fov"), RequestedFov);
     Data->SetNumberField(TEXT("previous_fov"), FovBefore);
     Data->SetNumberField(TEXT("actual_fov"), FovNow);
-    Data->SetBoolField(TEXT("fov_set"), FMath::IsNearlyEqual(FovNow, FovApplied, 0.1f));
+    Data->SetBoolField(TEXT("fov_set"), bFovSet);
     Data->SetBoolField(TEXT("camera_valid"), IsValid(Lens));
-    return mcp_common::MakeOkReply(Data);
+    return mcp_common::MakeOutcomeReply(Data, bFovSet, bFovSet ? FString() : FString::Printf(
+        TEXT("set_camera_fov: '%s' reads back FieldOfView %g after asking for %g"), *Camera->GetName(), FovNow, RequestedFov));
 }
 
 // ============================================================================
@@ -1960,6 +2006,51 @@ namespace
         return nullptr;
     }
 
+    // Whether ReadBack (from ReadPPValue) holds what Wanted asked ApplyPPValue to write, at what Prop stores: a float
+    // within its precision, an int as the truncation ApplyPPValue writes, a bool as is, a color or vector per element.
+    bool PPValueMatches(const FProperty* Prop, const TSharedPtr<FJsonValue>& ReadBack, const TSharedPtr<FJsonValue>& Wanted)
+    {
+        if (!ReadBack.IsValid() || !Wanted.IsValid())
+        {
+            return false;
+        }
+        auto NumbersMatch = [](double Got, double Asked)
+        {
+            return FMath::IsNearlyEqual(Got, Asked, FMath::Max(1e-4, FMath::Abs(Asked) * 1e-6));
+        };
+        double ReadNumber = 0.0;
+        double WantedNumber = 0.0;
+        if (ReadBack->TryGetNumber(ReadNumber) && Wanted->TryGetNumber(WantedNumber))
+        {
+            if (CastField<FIntProperty>(Prop) != nullptr)
+            {
+                return static_cast<int32>(ReadNumber) == static_cast<int32>(WantedNumber);
+            }
+            return NumbersMatch(ReadNumber, WantedNumber);
+        }
+        bool bReadBool = false;
+        bool bWantedBool = false;
+        if (ReadBack->TryGetBool(bReadBool) && Wanted->TryGetBool(bWantedBool))
+        {
+            return bReadBool == bWantedBool;
+        }
+        const TArray<TSharedPtr<FJsonValue>>* ReadArray = nullptr;
+        const TArray<TSharedPtr<FJsonValue>>* WantedArray = nullptr;
+        if (ReadBack->TryGetArray(ReadArray) && Wanted->TryGetArray(WantedArray) && ReadArray && WantedArray
+            && WantedArray->Num() >= ReadArray->Num())
+        {
+            for (int32 Index = 0; Index < ReadArray->Num(); ++Index)
+            {
+                if (!NumbersMatch((*ReadArray)[Index]->AsNumber(), (*WantedArray)[Index]->AsNumber()))
+                {
+                    return false;
+                }
+            }
+            return true;
+        }
+        return false;
+    }
+
     // String name for an ECameraFocusMethod value.
     FString FocusMethodToString(ECameraFocusMethod Method)
     {
@@ -2078,7 +2169,7 @@ TSharedPtr<FJsonObject> HandleGetCineCameraSettings(const TSharedPtr<FJsonObject
 //   @param white_tint - Optional white balance tint (number).
 //   @param depth_of_field_fstop - Optional depth-of-field f-stop (number).
 //   @param depth_of_field_focal_distance - Optional depth-of-field focal distance in cm (number).
-//   @returns { actor_name: string, applied_count: int, applied: object (field -> value read back), post_process_blend_weight: number, success: bool }
+//   @returns { actor_name: string, applied_count: int (fields that read back as written), applied: object (field -> value read back), not_applied?: [string], post_process_blend_weight: number, success: bool (every field and its bOverride_ read back, blend weight above 0) }
 TSharedPtr<FJsonObject> HandleSetCameraPostProcess(const TSharedPtr<FJsonObject>& Params)
 {
     FString ActorName;
@@ -2123,7 +2214,6 @@ TSharedPtr<FJsonObject> HandleSetCameraPostProcess(const TSharedPtr<FJsonObject>
         {
             OverrideProp->SetPropertyValue_InContainer(PPData, true);
         }
-        Applied->SetField(Field.Json, ReadPPValue(ValueProp, PPData));
         ++AppliedCount;
     }
 
@@ -2141,14 +2231,43 @@ TSharedPtr<FJsonObject> HandleSetCameraPostProcess(const TSharedPtr<FJsonObject>
 
     CineComp->MarkRenderStateDirty();
 
-    // Response (values read back from the struct = verified)
+    // Read every supplied field back off the component once all are written: the value, at the property's
+    // precision, and its bOverride_* companion must both hold.
+    TArray<FString> NotHeld;
+    for (const FPPFieldMap& Field : GPPFields)
+    {
+        const TSharedPtr<FJsonValue> Wanted = Params->TryGetField(Field.Json);
+        if (!Wanted.IsValid() || Wanted->IsNull())
+        {
+            continue;
+        }
+        FProperty* ValueProp = PPStruct->FindPropertyByName(Field.Prop);
+        const TSharedPtr<FJsonValue> ReadBack = ReadPPValue(ValueProp, PPData);
+        Applied->SetField(Field.Json, ReadBack);
+        const FBoolProperty* OverrideProp = FindOverrideProperty(PPStruct, ValueProp);
+        const bool bOverrideOn = OverrideProp == nullptr || OverrideProp->GetPropertyValue_InContainer(PPData);
+        if (!bOverrideOn || !PPValueMatches(ValueProp, ReadBack, Wanted))
+        {
+            NotHeld.Add(Field.Json);
+        }
+    }
+    const bool bWeighted = CineComp->PostProcessBlendWeight > 0.0f;
+    const bool bOk = NotHeld.Num() == 0 && bWeighted;
+
+    // Response (values read back from the struct)
     TSharedPtr<FJsonObject> Response = MakeShared<FJsonObject>();
     Response->SetStringField(TEXT("actor_name"), ActorName);
-    Response->SetNumberField(TEXT("applied_count"), AppliedCount);
+    Response->SetNumberField(TEXT("applied_count"), AppliedCount - NotHeld.Num());
     Response->SetObjectField(TEXT("applied"), Applied);
     Response->SetNumberField(TEXT("post_process_blend_weight"), CineComp->PostProcessBlendWeight);
-    Response->SetBoolField(TEXT("success"), true);
-    return mcp_common::MakeOkReply(Response);
+    Response->SetBoolField(TEXT("success"), bOk);
+    if (NotHeld.Num() > 0)
+    {
+        Response->SetArrayField(TEXT("not_applied"), mcp_common::StringsToJson(NotHeld));
+    }
+    return mcp_common::MakeOutcomeReply(Response, bOk, bOk ? FString() : FString::Printf(
+        TEXT("set_camera_post_process: on '%s' %d field(s) read back another value or an override left off (%s), blend weight %g"),
+        *ActorName, NotHeld.Num(), *FString::Join(NotHeld, TEXT(", ")), CineComp->PostProcessBlendWeight));
 }
 
 // MCP:get_camera_post_process - Read the overridden PostProcessSettings off a camera actor's camera component: only the fields whose bOverride_* companion is on are returned (those actually contributing). set_properties writes them (PostProcessSettings with its bOverride_* flags). Pure reader.
@@ -2242,7 +2361,7 @@ static USceneComponent* FindSceneComponentByName(AActor* Actor, const FString& C
     return nullptr;
 }
 
-// MCP:add_spring_arm - Add a USpringArmComponent (camera boom) to an actor placed in the editor world, found by name or label; if the actor already has a spring arm, that first one is configured instead, whatever its name, overwriting only the fields you pass. A new arm becomes an instance component attached to the root. One undo step; the level is marked dirty, not saved. Negative lengths, sizes and speeds clamp to 0; an unknown probe_channel is an error and nothing is created or written. Attach a camera with add_camera_component (parent_component = the returned component_name); for a Blueprint asset use add_component_to_blueprint.
+// MCP:add_spring_arm - Add a USpringArmComponent (camera boom) to an actor placed in the editor world, found by name or label; if the actor already has a spring arm, that first one is configured instead, whatever its name, overwriting only the fields you pass. A new arm becomes an instance component attached to the root. One undo step; the level is marked dirty, not saved. Negative lengths, sizes and speeds clamp to 0; an unknown probe_channel is an error and nothing is created or written. The arm and every field written are read back: success is false, with not_applied naming the fields, when one does not hold. Attach a camera with add_camera_component (parent_component = the returned component_name); for a Blueprint asset use add_component_to_blueprint.
 //   @param actor_name - Name or label of the target actor in the editor world.
 //   @param component_name - Optional name for a new component (defaults to "SpringArm"); a name another object of the actor already has gets a unique variant, returned in component_name. Ignored when the actor already has a spring arm, which is configured whatever its name.
 //   @param target_arm_length - Optional float. Natural length of the spring arm (uu). Default 300.
@@ -2259,7 +2378,7 @@ static USceneComponent* FindSceneComponentByName(AActor* Actor, const FString& C
 //   @param b_enable_camera_rotation_lag - Optional bool. Enable rotational lag.
 //   @param camera_lag_speed - Optional float. Positional lag speed (units/sec).
 //   @param camera_rotation_lag_speed - Optional float. Rotational lag speed (deg/sec).
-//   @returns { actor_name, component_name, already_existed, applied_count, target_arm_length, socket_offset: [x,y,z], target_offset: [x,y,z], probe_size, probe_channel, b_do_collision_test, b_use_pawn_control_rotation, b_inherit_pitch, b_inherit_yaw, b_inherit_roll, b_enable_camera_lag, b_enable_camera_rotation_lag, camera_lag_speed, camera_rotation_lag_speed }
+//   @returns { actor_name, component_name, already_existed, applied_count, not_applied?: [string], target_arm_length, socket_offset: [x,y,z], target_offset: [x,y,z], probe_size, probe_channel, b_do_collision_test, b_use_pawn_control_rotation, b_inherit_pitch, b_inherit_yaw, b_inherit_roll, b_enable_camera_lag, b_enable_camera_rotation_lag, camera_lag_speed, camera_rotation_lag_speed }
 TSharedPtr<FJsonObject> HandleAddSpringArm(const TSharedPtr<FJsonObject>& Params)
 {
     FString ActorName;
@@ -2459,12 +2578,63 @@ TSharedPtr<FJsonObject> HandleAddSpringArm(const TSharedPtr<FJsonObject>& Params
         Pkg->MarkPackageDirty();
     }
 
-    // Response — values read back from the component (= verified).
+    // Read back: the arm belongs to the actor (a new one as a registered instance component), and every field this
+    // call wrote holds what was asked, after the clamp to 0 and the float the component stores.
+    const bool bOnActor = Spring->GetOwner() == Actor
+        && (bAlreadyExisted || (Spring->IsRegistered() && Actor->GetInstanceComponents().Contains(Spring)));
+    TArray<FString> NotHeld;
+    auto ExpectClampedFloat = [&Params, &NotHeld](const TCHAR* FieldKey, float ReadValue)
+    {
+        double Asked = 0.0;
+        if (Params->TryGetNumberField(FieldKey, Asked)
+            && !FMath::IsNearlyEqual(ReadValue, static_cast<float>(FMath::Max(0.0, Asked)), 1e-4f))
+        {
+            NotHeld.Add(FieldKey);
+        }
+    };
+    auto ExpectBool = [&Params, &NotHeld](const TCHAR* FieldKey, bool bReadValue)
+    {
+        bool bAsked = false;
+        if (Params->TryGetBoolField(FieldKey, bAsked) && bAsked != bReadValue)
+        {
+            NotHeld.Add(FieldKey);
+        }
+    };
+    ExpectClampedFloat(TEXT("target_arm_length"), Spring->TargetArmLength);
+    ExpectClampedFloat(TEXT("probe_size"), Spring->ProbeSize);
+    ExpectClampedFloat(TEXT("camera_lag_speed"), Spring->CameraLagSpeed);
+    ExpectClampedFloat(TEXT("camera_rotation_lag_speed"), Spring->CameraRotationLagSpeed);
+    if (Params->HasField(TEXT("socket_offset")) && !Spring->SocketOffset.Equals(SocketOffset, 1e-3))
+    {
+        NotHeld.Add(TEXT("socket_offset"));
+    }
+    if (Params->HasField(TEXT("target_offset")) && !Spring->TargetOffset.Equals(TargetOffset, 1e-3))
+    {
+        NotHeld.Add(TEXT("target_offset"));
+    }
+    if (ProbeChannel.IsSet() && Spring->ProbeChannel.GetValue() != ProbeChannel.GetValue())
+    {
+        NotHeld.Add(TEXT("probe_channel"));
+    }
+    ExpectBool(TEXT("b_do_collision_test"), Spring->bDoCollisionTest != 0);
+    ExpectBool(TEXT("b_use_pawn_control_rotation"), Spring->bUsePawnControlRotation != 0);
+    ExpectBool(TEXT("b_inherit_pitch"), Spring->bInheritPitch != 0);
+    ExpectBool(TEXT("b_inherit_yaw"), Spring->bInheritYaw != 0);
+    ExpectBool(TEXT("b_inherit_roll"), Spring->bInheritRoll != 0);
+    ExpectBool(TEXT("b_enable_camera_lag"), Spring->bEnableCameraLag != 0);
+    ExpectBool(TEXT("b_enable_camera_rotation_lag"), Spring->bEnableCameraRotationLag != 0);
+    const bool bOk = bOnActor && NotHeld.Num() == 0;
+
+    // Response — values read back from the component.
     TSharedPtr<FJsonObject> Response = MakeShared<FJsonObject>();
     Response->SetStringField(TEXT("actor_name"), ActorName);
     Response->SetStringField(TEXT("component_name"), Spring->GetName());
     Response->SetBoolField(TEXT("already_existed"), bAlreadyExisted);
-    Response->SetNumberField(TEXT("applied_count"), AppliedCount);
+    Response->SetNumberField(TEXT("applied_count"), AppliedCount - NotHeld.Num());
+    if (NotHeld.Num() > 0)
+    {
+        Response->SetArrayField(TEXT("not_applied"), mcp_common::StringsToJson(NotHeld));
+    }
     Response->SetNumberField(TEXT("target_arm_length"), Spring->TargetArmLength);
     Response->SetArrayField(TEXT("socket_offset"), mcp_common::VectorToJsonArray(Spring->SocketOffset));
     {
@@ -2482,10 +2652,14 @@ TSharedPtr<FJsonObject> HandleAddSpringArm(const TSharedPtr<FJsonObject>& Params
     Response->SetBoolField(TEXT("b_enable_camera_rotation_lag"), Spring->bEnableCameraRotationLag);
     Response->SetNumberField(TEXT("camera_lag_speed"), Spring->CameraLagSpeed);
     Response->SetNumberField(TEXT("camera_rotation_lag_speed"), Spring->CameraRotationLagSpeed);
-    return mcp_common::MakeOkReply(Response);
+    const FString Mismatch = !bOnActor
+        ? FString(TEXT("not as a registered instance component of the actor"))
+        : FString::Printf(TEXT("other values than written for: %s"), *FString::Join(NotHeld, TEXT(", ")));
+    return mcp_common::MakeOutcomeReply(Response, bOk, bOk ? FString() : FString::Printf(
+        TEXT("add_spring_arm: '%s' on '%s' reads back %s"), *Spring->GetName(), *Actor->GetName(), *Mismatch));
 }
 
-// MCP:add_camera_component - Add a UCameraComponent to an actor placed in the editor world, found by name or label, attached to its root or to parent_component (e.g. a boom from add_spring_arm), and set FOV, projection, aspect, transform, rotation flags and post-process in one undo step. Pick it over add_component_to_actor for a non-root parent or for post_process_settings: each value it sets also turns on its bOverride_ flag, which a plain property write does not, so it takes effect; for a Blueprint's camera use add_component_to_blueprint. If the actor already has a camera component, that first one is configured instead, whatever its name, overwriting only the fields you pass. The level is marked dirty, not saved. An invalid projection_mode or a post_process_settings key that names no property is an error and nothing is created or written.
+// MCP:add_camera_component - Add a UCameraComponent to an actor placed in the editor world, found by name or label, attached to its root or to parent_component (e.g. a boom from add_spring_arm), and set FOV, projection, aspect, transform, rotation flags and post-process in one undo step. Pick it over add_component_to_actor for a non-root parent or for post_process_settings: each value it sets also turns on its bOverride_ flag, which a plain property write does not, so it takes effect; for a Blueprint's camera use add_component_to_blueprint. If the actor already has a camera component, that first one is configured instead, whatever its name, overwriting only the fields you pass. The level is marked dirty, not saved. An invalid projection_mode or a post_process_settings key that names no property is an error and nothing is created or written. The component, its parent and every field written are read back: success is false, with not_applied naming the fields, when one does not hold.
 //   @param actor_name - Name or label of the target actor.
 //   @param component_name - Optional name for a new component (defaults to "Camera"); a name another object of the actor already has gets a unique variant, returned in component_name. Ignored when the actor already has a camera component, which is configured whatever its name.
 //   @param parent_component - Optional name of a USceneComponent on the same actor to attach to (e.g. "SpringArm"). Default = actor root component.
@@ -2500,7 +2674,7 @@ TSharedPtr<FJsonObject> HandleAddSpringArm(const TSharedPtr<FJsonObject>& Params
 //   @param b_lock_to_hmd - Optional bool. Lock orientation to the HMD.
 //   @param post_process_settings - Optional object of FPostProcessSettings fields by property name, e.g. {"BloomIntensity": 2}; each value also turns on its bOverride_ companion unless the object sets that companion itself; a key that names no property is an error.
 //   @param post_process_blend_weight - Optional float. Weight of post-process (0..1). 0 means post-process disabled.
-//   @returns { actor_name, component_name, parent_component, already_existed, applied_count, field_of_view, aspect_ratio, projection_mode, location: [x,y,z], rotation: [pitch,yaw,roll], post_process_blend_weight }
+//   @returns { actor_name, component_name, parent_component, already_existed, applied_count, not_applied?: [string], field_of_view, aspect_ratio, projection_mode, location: [x,y,z], rotation: [pitch,yaw,roll], post_process_blend_weight }
 TSharedPtr<FJsonObject> HandleAddCameraComponent(const TSharedPtr<FJsonObject>& Params)
 {
     FString ActorName;
@@ -2740,6 +2914,63 @@ TSharedPtr<FJsonObject> HandleAddCameraComponent(const TSharedPtr<FJsonObject>& 
         Pkg->MarkPackageDirty();
     }
 
+    // Read back: the camera belongs to the actor (a new one as a registered instance component), hangs under the
+    // parent asked for (unless it is that component itself, e.g. the root), and every field this call wrote holds
+    // what the component stores for the request (after its clamps).
+    const bool bOnActor = CameraComp->GetOwner() == Actor
+        && (bAlreadyExisted || (CameraComp->IsRegistered() && Actor->GetInstanceComponents().Contains(CameraComp)));
+    const bool bAttached = Parent == nullptr || Parent == CameraComp || CameraComp->GetAttachParent() == Parent;
+    TArray<FString> NotHeld;
+    if (Params->TryGetNumberField(TEXT("field_of_view"), FovVal)
+        && !FMath::IsNearlyEqual(CameraComp->FieldOfView, static_cast<float>(FMath::Clamp(FovVal, 1.0, 170.0)), 1e-4f))
+    {
+        NotHeld.Add(TEXT("field_of_view"));
+    }
+    if (Params->TryGetNumberField(TEXT("aspect_ratio"), AspectVal)
+        && !FMath::IsNearlyEqual(CameraComp->AspectRatio, static_cast<float>(FMath::Max(0.0, AspectVal)), 1e-4f))
+    {
+        NotHeld.Add(TEXT("aspect_ratio"));
+    }
+    if (Params->TryGetNumberField(TEXT("ortho_width"), OrthoWidthVal)
+        && !FMath::IsNearlyEqual(CameraComp->OrthoWidth, static_cast<float>(FMath::Max(0.0, OrthoWidthVal)), 1e-3f))
+    {
+        NotHeld.Add(TEXT("ortho_width"));
+    }
+    if (RequestedProjectionMode.IsSet() && CameraComp->ProjectionMode.GetValue() != RequestedProjectionMode.GetValue())
+    {
+        NotHeld.Add(TEXT("projection_mode"));
+    }
+    if (Params->HasField(TEXT("location")) && !CameraComp->GetRelativeLocation().Equals(Loc, 0.01))
+    {
+        NotHeld.Add(TEXT("location"));
+    }
+    if (Params->HasField(TEXT("rotation")) && !UEAgentCameraImpl::SameFacing(CameraComp->GetRelativeRotation(), Rot))
+    {
+        NotHeld.Add(TEXT("rotation"));
+    }
+    bool bAskedFlag = false;
+    if ((Params->TryGetBoolField(TEXT("b_use_controller_view_rotation"), bAskedFlag) ||
+         Params->TryGetBoolField(TEXT("b_use_pawn_control_rotation"), bAskedFlag))
+        && (CameraComp->bUsePawnControlRotation != 0) != bAskedFlag)
+    {
+        NotHeld.Add(TEXT("b_use_pawn_control_rotation"));
+    }
+    if (Params->TryGetBoolField(TEXT("b_lock_to_hmd"), bAskedFlag) && (CameraComp->bLockToHmd != 0) != bAskedFlag)
+    {
+        NotHeld.Add(TEXT("b_lock_to_hmd"));
+    }
+    if (Params->TryGetNumberField(TEXT("post_process_blend_weight"), PPWeightVal)
+        && !FMath::IsNearlyEqual(CameraComp->PostProcessBlendWeight, static_cast<float>(FMath::Clamp(PPWeightVal, 0.0, 1.0)), 1e-4f))
+    {
+        NotHeld.Add(TEXT("post_process_blend_weight"));
+    }
+    if (RequestedPostProcess.IsSet() && !FPostProcessSettings::StaticStruct()->CompareScriptStruct(
+            &CameraComp->PostProcessSettings, &RequestedPostProcess.GetValue(), PPF_None))
+    {
+        NotHeld.Add(TEXT("post_process_settings"));
+    }
+    const bool bOk = bOnActor && bAttached && NotHeld.Num() == 0;
+
     // Response — values read back.
     TSharedPtr<FJsonObject> Response = MakeShared<FJsonObject>();
     Response->SetStringField(TEXT("actor_name"), ActorName);
@@ -2747,7 +2978,11 @@ TSharedPtr<FJsonObject> HandleAddCameraComponent(const TSharedPtr<FJsonObject>& 
     Response->SetStringField(TEXT("parent_component"),
         CameraComp->GetAttachParent() ? CameraComp->GetAttachParent()->GetName() : TEXT(""));
     Response->SetBoolField(TEXT("already_existed"), bAlreadyExisted);
-    Response->SetNumberField(TEXT("applied_count"), AppliedCount);
+    Response->SetNumberField(TEXT("applied_count"), AppliedCount - NotHeld.Num());
+    if (NotHeld.Num() > 0)
+    {
+        Response->SetArrayField(TEXT("not_applied"), mcp_common::StringsToJson(NotHeld));
+    }
     Response->SetNumberField(TEXT("field_of_view"), CameraComp->FieldOfView);
     Response->SetNumberField(TEXT("aspect_ratio"), CameraComp->AspectRatio);
     Response->SetStringField(TEXT("projection_mode"),
@@ -2763,15 +2998,30 @@ TSharedPtr<FJsonObject> HandleAddCameraComponent(const TSharedPtr<FJsonObject>& 
         Response->SetArrayField(TEXT("rotation"), mcp_common::RotatorToJsonArray(RR));
     }
     Response->SetNumberField(TEXT("post_process_blend_weight"), CameraComp->PostProcessBlendWeight);
-    return mcp_common::MakeOkReply(Response);
+    FString Mismatch;
+    if (!bOnActor)
+    {
+        Mismatch = TEXT("not as a registered instance component of the actor");
+    }
+    else if (!bAttached)
+    {
+        Mismatch = FString::Printf(TEXT("attached to '%s' instead of '%s'"),
+            CameraComp->GetAttachParent() ? *CameraComp->GetAttachParent()->GetName() : TEXT("nothing"), *Parent->GetName());
+    }
+    else if (NotHeld.Num() > 0)
+    {
+        Mismatch = FString::Printf(TEXT("other values than written for: %s"), *FString::Join(NotHeld, TEXT(", ")));
+    }
+    return mcp_common::MakeOutcomeReply(Response, bOk, bOk ? FString() : FString::Printf(
+        TEXT("add_camera_component: '%s' on '%s' reads back %s"), *CameraComp->GetName(), *Actor->GetName(), *Mismatch));
 }
 
 // create_camera_shake_blueprint
 // ---------------------------------------------------------------------------- //
-// MCP:create_camera_shake_blueprint - Create a Blueprint asset parented to UCameraShakeBase, compile and save it.  UCameraShakeBase is abstract but Blueprintable; the generated Blueprint subclass is concrete. Idempotent: if the asset already exists it is loaded and returned.
+// MCP:create_camera_shake_blueprint - Create a Blueprint asset parented to UCameraShakeBase, compile and save it.  UCameraShakeBase is abstract but Blueprintable; the generated Blueprint subclass is concrete. Idempotent: if the asset already exists it is loaded and returned (created false). The asset is found again by path and its class read back: success is false when it is missing or, for a Blueprint already there, not a camera shake.
 //   @param name - Asset name (e.g. BP_ExplosionShake)
 //   @param package_path - Target /Game package path (optional, default "/Game/Blueprints")
-//   @returns { name: string, asset_path: string, parent_class: string, generated_class: string, is_camera_shake: bool, already_existed: bool, created: bool }
+//   @returns { name: string, asset_path: string, parent_class: string (read back), generated_class: string, is_camera_shake: bool, already_existed: bool, created: bool (this call created it) }
 
 TSharedPtr<FJsonObject> HandleCreateCameraShakeBlueprint(const TSharedPtr<FJsonObject>& Params)
 {
@@ -2791,17 +3041,27 @@ TSharedPtr<FJsonObject> HandleCreateCameraShakeBlueprint(const TSharedPtr<FJsonO
         return mcp_common::MakeErrorReply(Error);
     }
 
+    // Read back: the asset is found again at its path, and its generated class is a camera shake (an existing
+    // Blueprint at that path may have any other parent).
+    const FString AssetPath = FString::Printf(TEXT("%s/%s"), *PackagePath, *Name);
     const bool bIsCameraShake = Blueprint->GeneratedClass && Blueprint->GeneratedClass->IsChildOf(UCameraShakeBase::StaticClass());
+    const bool bFound = UEditorAssetLibrary::DoesAssetExist(AssetPath);
+    const bool bOk = bFound && bIsCameraShake;
+    const FString ParentName = Blueprint->ParentClass ? Blueprint->ParentClass->GetName() : FString();
 
     TSharedPtr<FJsonObject> Result = MakeShared<FJsonObject>();
     Result->SetStringField(TEXT("name"), Name);
-    Result->SetStringField(TEXT("asset_path"), FString::Printf(TEXT("%s/%s"), *PackagePath, *Name));
-    Result->SetStringField(TEXT("parent_class"), TEXT("CameraShakeBase"));
+    Result->SetStringField(TEXT("asset_path"), AssetPath);
+    Result->SetStringField(TEXT("parent_class"), ParentName);
     Result->SetStringField(TEXT("generated_class"), Blueprint->GeneratedClass ? Blueprint->GeneratedClass->GetName() : FString());
     Result->SetBoolField(TEXT("is_camera_shake"), bIsCameraShake);
     Result->SetBoolField(TEXT("already_existed"), bAlreadyExisted);
-    Result->SetBoolField(TEXT("created"), true);
-    return mcp_common::MakeOkReply(Result);
+    Result->SetBoolField(TEXT("created"), !bAlreadyExisted && bFound);
+    const FString Mismatch = !bFound
+        ? FString(TEXT("is not found again in the asset registry"))
+        : FString::Printf(TEXT("has parent class '%s', not a CameraShakeBase subclass (an existing asset of another kind)"), *ParentName);
+    return mcp_common::MakeOutcomeReply(Result, bOk, bOk ? FString() : FString::Printf(
+        TEXT("create_camera_shake_blueprint: the Blueprint at %s %s"), *AssetPath, *Mismatch));
 }
 
 const McpCommandFamilies::FRegistrar Registration =

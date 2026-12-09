@@ -10,27 +10,27 @@ Back to the [index](README.md).
 
 *Destructive, idempotent.*
 
-Load and activate a Game Feature Plugin by name or URL. ASYNC + honest-headless: the state transition runs on the subsystem's own ticker, so this fires the activation (logging the eventual result) and returns immediately with the current state -- poll get_game_feature_plugin_state until state == "Active". Idempotent: if already active, no-ops with already_active=true.
+Load and activate a Game Feature Plugin by name or URL. ASYNC + honest-headless: the state transition runs on the subsystem's own ticker, so this fires the activation (logging the eventual result) and returns immediately with the current state -- poll get_game_feature_plugin_state until state == "Active". Idempotent: if already active, no-ops with already_active=true. verification says what is known at reply time: verified when the plugin is active (no-op, or an activation that completed within the call), not_verifiable while the activation is still pending; an activation the subsystem refuses or that completes with the plugin not active makes success false.
 
 | Parameter | Type | Required | Description |
 |---|---|---|---|
 | `plugin_name` | string | no | Name of the Game Feature Plugin (resolved to a URL via the subsystem registry). Provide this OR plugin_url. |
 | `plugin_url` | string | no | The plugin URL directly (e.g. a file: protocol URL). Takes precedence over plugin_name. |
 
-**Returns:** `{ url: string, already_active: bool, state: string, is_active: bool, is_loaded: bool, is_registered: bool, note: string }`
+**Returns:** `{ url: string, already_active: bool, state: string, is_active: bool, is_loaded: bool, is_registered: bool, note?: string, verification: { status: "verified"|"failed"|"not_verifiable", ... }, verification_checks }`
 
 ## `deactivate_game_feature_plugin`
 
 *Destructive, idempotent.*
 
-Deactivate an active Game Feature Plugin by name or URL. ASYNC + honest-headless (same fire-and-return pattern as activate): returns immediately with the current state; poll get_game_feature_plugin_state. Idempotent: if not active, no-ops with already_inactive=true.
+Deactivate an active Game Feature Plugin by name or URL. ASYNC + honest-headless (same fire-and-return pattern as activate): returns immediately with the current state; poll get_game_feature_plugin_state. Idempotent: if not active, no-ops with already_inactive=true. verification says what is known at reply time: verified when the plugin is not active (no-op, or a deactivation that completed within the call), not_verifiable while the deactivation is still pending; a deactivation the subsystem refuses or that completes with the plugin still active makes success false.
 
 | Parameter | Type | Required | Description |
 |---|---|---|---|
 | `plugin_name` | string | no | Name of the Game Feature Plugin (resolved to a URL). Provide this OR plugin_url. |
 | `plugin_url` | string | no | The plugin URL directly. Takes precedence over plugin_name. |
 
-**Returns:** `{ url: string, already_inactive: bool, state: string, is_active: bool, is_loaded: bool, is_registered: bool, note: string }`
+**Returns:** `{ url: string, already_inactive: bool, state: string, is_active: bool, is_loaded: bool, is_registered: bool, note?: string, verification: { status: "verified"|"failed"|"not_verifiable", ... }, verification_checks }`
 
 ## `get_game_feature_plugin_state`
 

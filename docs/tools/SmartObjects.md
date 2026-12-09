@@ -10,7 +10,7 @@ Back to the [index](README.md).
 
 *Additive.*
 
-Add a definition-level default behavior, a new instance of the class named by behavior_class, to a USmartObjectDefinition asset, in one undo step, then save it: slots without a behavior of their own use the defaults. The private DefaultBehaviorDefinitions array is reached through reflection. The class is a short native name or a /Script path and must derive from USmartObjectBehaviorDefinition; an unknown, abstract or unrelated class is an error before anything changes. Every call adds another default. A failed save makes success false with saved=false and save_error. Inverse: remove_smart_object_definition_default_behavior; per slot: add_smart_object_slot_behavior_definition.
+Add a definition-level default behavior, a new instance of the class named by behavior_class, to a USmartObjectDefinition asset, in one undo step, then save it: slots without a behavior of their own use the defaults. The private DefaultBehaviorDefinitions array is reached through reflection. The class is a short native name or a /Script path and must derive from USmartObjectBehaviorDefinition; an unknown, abstract or unrelated class is an error before anything changes. Every call adds another default. added is read back from the array (one more entry, the new behavior in it); false, or a failed save (saved=false and save_error), makes success false. Inverse: remove_smart_object_definition_default_behavior; per slot: add_smart_object_slot_behavior_definition.
 
 | Parameter | Type | Required | Description |
 |---|---|---|---|
@@ -23,7 +23,7 @@ Add a definition-level default behavior, a new instance of the class named by be
 
 *Additive, idempotent.*
 
-Append a named activity slot, enabled, to a USmartObjectDefinition asset, in one undo step, then save it. Idempotent on name: when a slot named slot_name is already there, nothing is added, written or saved (already_existed true, changed false, saved false), and activity_tag is not applied to it. activity_tag (default Default) is added to the new slot only when it is a registered gameplay tag, though the reply echoes it either way, so read the slot back with get_smart_object_slots_detail. A missing definition is an error; a failed save makes success false with saved=false and save_error. Inverse: remove_smart_object_slot; its tags: set_smart_object_slot_activity_tags.
+Append a named activity slot, enabled, to a USmartObjectDefinition asset, in one undo step, then save it. Idempotent on name: when a slot named slot_name is already there, nothing is added, written or saved (already_existed true, changed false, saved false), and activity_tag is not applied to it. activity_tag (default Default) is added to the new slot only when it is a registered gameplay tag, though the reply echoes it either way, so read the slot back with get_smart_object_slots_detail. A missing definition is an error. added is read back (one more slot, the last one named slot_name); false, or a failed save (saved=false and save_error), makes success false. Inverse: remove_smart_object_slot; its tags: set_smart_object_slot_activity_tags.
 
 | Parameter | Type | Required | Description |
 |---|---|---|---|
@@ -88,7 +88,7 @@ Reserve the first free slot of the Smart Object component of an editor-world act
 
 *Additive, idempotent.*
 
-Create a USmartObjectDefinition asset at package_path/definition_name, or load the one already there, add default slots (enabled, no tags) until it has num_activity_slots, then save it. Slots already there are kept and never taken away; created says whether the asset is new. A definition that already has at least that many slots changes and saves nothing (changed false, saved false), so a repeat call is idempotent. A name taken by another asset class, or a path that is not an asset path, is an error; a failed save, as during PIE, makes success false with saved=false and save_error. Slots added to an existing definition are one undo step; a new asset is not undoable. Named slots: add_smart_object_slot; slot fields: set_smart_object_slot_activity_tags or set_smart_object_slot_enabled; a behavior, which register_smart_object_actor needs: add_smart_object_definition_default_behavior or add_smart_object_slot_behavior_definition; read back: get_smart_object_definition_summary.
+Create a USmartObjectDefinition asset at package_path/definition_name, or load the one already there, add default slots (enabled, no tags) until it has num_activity_slots, then save it. Slots already there are kept and never taken away; created says whether the asset is new. A definition that already has at least that many slots changes and saves nothing (changed false, saved false), so a repeat call is idempotent. A name taken by another asset class, or a path that is not an asset path, is an error; num_slots is read back, and a definition left with fewer slots than asked, or a failed save (as during PIE: saved=false and save_error), makes success false. Slots added to an existing definition are one undo step; a new asset is not undoable. Named slots: add_smart_object_slot; slot fields: set_smart_object_slot_activity_tags or set_smart_object_slot_enabled; a behavior, which register_smart_object_actor needs: add_smart_object_definition_default_behavior or add_smart_object_slot_behavior_definition; read back: get_smart_object_definition_summary.
 
 | Parameter | Type | Required | Description |
 |---|---|---|---|
@@ -166,9 +166,9 @@ List every slot of a USmartObjectDefinition asset with its index, name, enabled 
 
 ## `register_smart_object_actor`
 
-*Additive.*
+*Destructive.*
 
-Spawn an empty actor in the editor world, attach a USmartObjectComponent pointing at the given definition, and register it with USmartObjectSubsystem. Note: the definition must already have a behavior definition (per-slot or default) or the subsystem silently rejects the handle (see handle_valid).
+Spawn an empty actor in the editor world, attach a USmartObjectComponent pointing at the given definition, and register it with USmartObjectSubsystem. Note: the definition must already have a behavior definition (per-slot or default) or the subsystem silently rejects the handle (see handle_valid). registered is read back: the actor is in the editor world with that label, the component is registered on it with that definition, and its subsystem handle is valid; false makes success false, and the spawned actor stays in the level (actor_name) to delete or reuse.
 
 | Parameter | Type | Required | Description |
 |---|---|---|---|
@@ -176,7 +176,7 @@ Spawn an empty actor in the editor world, attach a USmartObjectComponent pointin
 | `definition_path` | string | yes | Path to the USmartObjectDefinition asset |
 | `location` | array | no | Optional [x, y, z] world location; defaults to (0,0,0) |
 
-**Returns:** `{ actor_label: string, actor_name: string, definition_path: string, has_component: bool, registered: bool, handle_valid: bool }`
+**Returns:** `{ actor_label: string, actor_name: string, definition_path: string, has_component: bool, registered: bool, handle_valid: bool, definition: string }`
 
 ## `release_smart_object`
 
@@ -189,13 +189,13 @@ Release a Smart Object claim. The only headless-safe path is to pass actor_label
 | `actor_label` | string | no | Optional editor label of the actor whose component to unregister (releases all its claims) |
 | `claim_handle` | string | no | Optional canonical claim string; documented limitation: round-trip is not public in 5.7 |
 
-**Returns:** `{ actor_label: string, released: bool } | (error: "release_smart_object: ...")`
+**Returns:** `{ actor_label: string, released: bool, bound_to_simulation: bool, held_slot_count: int, registered: bool } | (error: "release_smart_object: ...") -- read back after the unregister: released is true when the component is no longer bound to the simulation and none of its object's slots is still claimed or occupied; false makes success false`
 
 ## `remove_smart_object_definition_default_behavior`
 
 *Destructive.*
 
-Remove one definition-level default behavior (the ones slots without a behavior of their own use), found by its index in the private DefaultBehaviorDefinitions array, from a USmartObjectDefinition asset loaded by path, then save it. The array is reached through reflection, later entries shift down one index, and the removal is one undo step. A behavior_index outside the array is a success with removed=false, already_absent=true and saved=false, nothing touched, and an omitted one is an error; a repeat call with an index still in range removes the next default. default_behavior_count is what is left. A missing definition is an error; a failed save gives success false, saved=false and save_error, with the removal kept in memory. Add one: add_smart_object_definition_default_behavior; count them: get_smart_object_definition_summary; per-slot behaviors: remove_smart_object_slot_behavior_definition.
+Remove one definition-level default behavior (the ones slots without a behavior of their own use), found by its index in the private DefaultBehaviorDefinitions array, from a USmartObjectDefinition asset loaded by path, then save it. The array is reached through reflection, later entries shift down one index, and the removal is one undo step. A behavior_index outside the array is a success with removed=false, already_absent=true and saved=false, nothing touched, and an omitted one is an error; a repeat call with an index still in range removes the next default. default_behavior_count is what is left, read back, and removed is that count being one lower. A missing definition is an error; removed false, or a failed save (saved=false and save_error, the removal kept in memory), gives success false. Add one: add_smart_object_definition_default_behavior; count them: get_smart_object_definition_summary; per-slot behaviors: remove_smart_object_slot_behavior_definition.
 
 | Parameter | Type | Required | Description |
 |---|---|---|---|
@@ -208,7 +208,7 @@ Remove one definition-level default behavior (the ones slots without a behavior 
 
 *Destructive.*
 
-Remove the slot at slot_index from a USmartObjectDefinition asset, together with its behaviors, tags and annotations; later slots shift down one index, so re-read indices with get_smart_object_slots_detail. Saves the asset; a failed save returns an error with the removal kept in memory. An invalid slot_index is an error. Undoable (one editor transaction). To turn a slot off while keeping indices stable use set_smart_object_slot_enabled; add_smart_object_slot appends one.
+Remove the slot at slot_index from a USmartObjectDefinition asset, together with its behaviors, tags and annotations; later slots shift down one index, so re-read indices with get_smart_object_slots_detail. Saves the asset; removed is read back (one slot fewer), and false, or a failed save (the removal kept in memory), makes success false. An invalid slot_index is an error. Undoable (one editor transaction). To turn a slot off while keeping indices stable use set_smart_object_slot_enabled; add_smart_object_slot appends one.
 
 | Parameter | Type | Required | Description |
 |---|---|---|---|
@@ -221,7 +221,7 @@ Remove the slot at slot_index from a USmartObjectDefinition asset, together with
 
 *Destructive.*
 
-Remove one behavior definition, found by its position in the slot's BehaviorDefinitions, from the slot at slot_index of a USmartObjectDefinition asset loaded by path, in one undo step, then save it; later behaviors shift down one index. slot_index must name a slot: an omitted or invalid one is an error. A behavior_index outside the array is a success with removed=false, already_absent=true and saved=false, nothing touched; an omitted one is an error. Because indices shift, repeating a call with an index still in range removes the next behavior: re-read the counts with get_smart_object_slots_detail between calls. A missing definition is an error; a failed save gives success false, saved=false and save_error, with the removal kept in memory. Add one: add_smart_object_slot_behavior_definition; definition-wide defaults: remove_smart_object_definition_default_behavior; the whole slot: remove_smart_object_slot.
+Remove one behavior definition, found by its position in the slot's BehaviorDefinitions, from the slot at slot_index of a USmartObjectDefinition asset loaded by path, in one undo step, then save it; later behaviors shift down one index. slot_index must name a slot: an omitted or invalid one is an error. A behavior_index outside the array is a success with removed=false, already_absent=true and saved=false, nothing touched; an omitted one is an error. Because indices shift, repeating a call with an index still in range removes the next behavior: re-read the counts with get_smart_object_slots_detail between calls. A missing definition is an error; removed is read back from the slot, and false, or a failed save (saved=false and save_error, the removal kept in memory), gives success false. Add one: add_smart_object_slot_behavior_definition; definition-wide defaults: remove_smart_object_definition_default_behavior; the whole slot: remove_smart_object_slot.
 
 | Parameter | Type | Required | Description |
 |---|---|---|---|
@@ -235,7 +235,7 @@ Remove one behavior definition, found by its position in the slot's BehaviorDefi
 
 *Destructive.*
 
-Remove one entrance annotation (an entry or exit point) from the slot at slot_index of a USmartObjectDefinition asset loaded by path, in one undo step, then save it. entrance_index counts only the entrance annotations in the slot's DefinitionData, numbered as add_smart_object_slot_entrance_annotation and get_smart_object_slot_entrance_annotations number them; other annotations are skipped and kept. slot_index must name a slot: an omitted or invalid one is an error. An entrance_index matching no entrance is a success with removed=false, already_absent=true and saved=false, nothing touched, and an omitted one is an error; a repeat call with an index still in range removes the next entrance. entrance_count and data_count are what is left. A failed save gives success false, saved=false and save_error, with the removal kept in memory. The whole slot: remove_smart_object_slot.
+Remove one entrance annotation (an entry or exit point) from the slot at slot_index of a USmartObjectDefinition asset loaded by path, in one undo step, then save it. entrance_index counts only the entrance annotations in the slot's DefinitionData, numbered as add_smart_object_slot_entrance_annotation and get_smart_object_slot_entrance_annotations number them; other annotations are skipped and kept. slot_index must name a slot: an omitted or invalid one is an error. An entrance_index matching no entrance is a success with removed=false, already_absent=true and saved=false, nothing touched, and an omitted one is an error; a repeat call with an index still in range removes the next entrance. entrance_count and data_count are what is left, read back; removed is both being one lower, and false, or a failed save (saved=false and save_error, the removal kept in memory), gives success false. The whole slot: remove_smart_object_slot.
 
 | Parameter | Type | Required | Description |
 |---|---|---|---|
@@ -262,7 +262,7 @@ Set the USmartObjectDefinition that the USmartObjectComponent of an actor in the
 
 *Destructive, idempotent.*
 
-Replace the object-level activity tags of a USmartObjectDefinition asset with activity_tags, optionally set its activity-tag merging policy and user-tag filtering policy, in one undo step, then save it. The whole tag container is written: an omitted or empty list empties it, and names that are not registered gameplay tags are skipped silently (compare activity_tags in the reply); an omitted policy keeps its value. A missing definition or an unknown policy name is an error checked before anything is written, so the definition stays as it was. A call that leaves tags and policies as they were changes and saves nothing (changed false), and a failed save, as during PIE, makes success false. Per-slot tags: set_smart_object_slot_activity_tags; object-level user filter: set_smart_object_definition_user_tag_filter; read back: get_smart_object_definition_summary.
+Replace the object-level activity tags of a USmartObjectDefinition asset with activity_tags, optionally set its activity-tag merging policy and user-tag filtering policy, in one undo step, then save it. The whole tag container is written: an omitted or empty list empties it, and names that are not registered gameplay tags are skipped silently (compare activity_tags in the reply); an omitted policy keeps its value. A missing definition or an unknown policy name is an error checked before anything is written, so the definition stays as it was. A call that leaves tags and policies as they were changes and saves nothing (changed false); tags or policies that do not read back as asked, or a failed save (as during PIE), make success false. Per-slot tags: set_smart_object_slot_activity_tags; object-level user filter: set_smart_object_definition_user_tag_filter; read back: get_smart_object_definition_summary.
 
 | Parameter | Type | Required | Description |
 |---|---|---|---|
@@ -277,7 +277,7 @@ Replace the object-level activity tags of a USmartObjectDefinition asset with ac
 
 *Destructive, idempotent.*
 
-Replace the object-level user tag filter of a USmartObjectDefinition asset (the gameplay tag query a user must pass to use the object) with one built from user_tags and match (any, all or none of the tags), in one undo step, then save it. Unregistered tag names are skipped (the reply lists the tags kept); a list of only such names, or any other match, is an error before anything changes. An empty or omitted user_tags clears the filter (cleared true): an empty filter refuses no user. A call that leaves the filter as it was saves nothing (changed false). A missing definition is an error; a failed save, as during PIE, makes success false. How it combines with slot filters: filtering_policy of set_smart_object_definition_activity_tags; per-slot filter: set_smart_object_slot_user_tag_filter; read back: get_smart_object_definition_summary.
+Replace the object-level user tag filter of a USmartObjectDefinition asset (the gameplay tag query a user must pass to use the object) with one built from user_tags and match (any, all or none of the tags), in one undo step, then save it. Unregistered tag names are skipped (the reply lists the tags kept); a list of only such names, or any other match, is an error before anything changes. An empty or omitted user_tags clears the filter (cleared true): an empty filter refuses no user. A call that leaves the filter as it was saves nothing (changed false). A missing definition is an error; a filter that does not read back, or a failed save (as during PIE), makes success false. How it combines with slot filters: filtering_policy of set_smart_object_definition_activity_tags; per-slot filter: set_smart_object_slot_user_tag_filter; read back: get_smart_object_definition_summary.
 
 | Parameter | Type | Required | Description |
 |---|---|---|---|
@@ -291,7 +291,7 @@ Replace the object-level user tag filter of a USmartObjectDefinition asset (the 
 
 *Destructive, idempotent.*
 
-Set the activity tags of the slot at slot_index in a USmartObjectDefinition asset (which activities the slot supports), in one undo step, then save it. The list is written whole: an omitted or empty list empties the tags, and names that are not registered gameplay tags are skipped silently, so compare activity_tags in the reply. A slot that already has exactly those tags changes and saves nothing (changed false, saved false). A missing definition or an invalid slot_index is an error; a failed save makes success false with saved=false and save_error. Object-level tags: set_smart_object_definition_activity_tags; runtime tags: set_smart_object_slot_runtime_tags; read back: get_smart_object_slots_detail.
+Set the activity tags of the slot at slot_index in a USmartObjectDefinition asset (which activities the slot supports), in one undo step, then save it. The list is written whole: an omitted or empty list empties the tags, and names that are not registered gameplay tags are skipped silently, so compare activity_tags in the reply. A slot that already has exactly those tags changes and saves nothing (changed false, saved false). A missing definition or an invalid slot_index is an error. changed is read back from the slot; false, or a failed save (saved=false and save_error), makes success false. Object-level tags: set_smart_object_definition_activity_tags; runtime tags: set_smart_object_slot_runtime_tags; read back: get_smart_object_slots_detail.
 
 | Parameter | Type | Required | Description |
 |---|---|---|---|
@@ -305,7 +305,7 @@ Set the activity tags of the slot at slot_index in a USmartObjectDefinition asse
 
 *Destructive, idempotent.*
 
-Set the authored enabled flag (bEnabled) of the slot at slot_index in a USmartObjectDefinition asset, then save it: the initial state that smart objects built from this definition start with. enabled defaults to true when omitted. An invalid slot_index is an error, and a failed save returns an error with the change kept in memory. Undoable (one editor transaction); a slot that already has that flag changes and saves nothing (changed false, saved false). Use remove_smart_object_slot to delete the slot instead, and get_smart_object_slots_detail to read slots back.
+Set the authored enabled flag (bEnabled) of the slot at slot_index in a USmartObjectDefinition asset, then save it: the initial state that smart objects built from this definition start with. enabled defaults to true when omitted. An invalid slot_index is an error; enabled is read back, and a flag that did not take, or a failed save (the change kept in memory), makes success false. Undoable (one editor transaction); a slot that already has that flag changes and saves nothing (changed false, saved false). Use remove_smart_object_slot to delete the slot instead, and get_smart_object_slots_detail to read slots back.
 
 | Parameter | Type | Required | Description |
 |---|---|---|---|
@@ -319,7 +319,7 @@ Set the authored enabled flag (bEnabled) of the slot at slot_index in a USmartOb
 
 *Destructive, idempotent.*
 
-Set the initial runtime tags of the slot at slot_index in a USmartObjectDefinition asset (the tags each smart object built from it starts the slot with), in one undo step, then save it. The list is written whole: an omitted or empty list empties the tags, and names that are not registered gameplay tags are skipped silently, so compare runtime_tags in the reply. A slot that already has exactly those tags changes and saves nothing (changed false, saved false). A missing definition or an invalid slot_index is an error; a failed save makes success false with saved=false and save_error. Activity tags: set_smart_object_slot_activity_tags; read back: get_smart_object_slots_detail.
+Set the initial runtime tags of the slot at slot_index in a USmartObjectDefinition asset (the tags each smart object built from it starts the slot with), in one undo step, then save it. The list is written whole: an omitted or empty list empties the tags, and names that are not registered gameplay tags are skipped silently, so compare runtime_tags in the reply. A slot that already has exactly those tags changes and saves nothing (changed false, saved false). A missing definition or an invalid slot_index is an error. changed is read back from the slot; false, or a failed save (saved=false and save_error), makes success false. Activity tags: set_smart_object_slot_activity_tags; read back: get_smart_object_slots_detail.
 
 | Parameter | Type | Required | Description |
 |---|---|---|---|
@@ -333,7 +333,7 @@ Set the initial runtime tags of the slot at slot_index in a USmartObjectDefiniti
 
 *Destructive, idempotent.*
 
-Set the local offset and/or rotation (degrees) of the slot at slot_index in a USmartObjectDefinition asset, relative to the smart object's owner, then save it. Each of offset and rotation is written only when given with 3 numbers; otherwise it keeps its value. An invalid slot_index is an error, and a failed save returns an error with the change kept in memory. Undoable (one editor transaction); a request that leaves both as they were changes and saves nothing (changed false, saved false). Read slots back with get_smart_object_slots_detail; set_smart_object_slot_enabled and set_smart_object_slot_activity_tags edit other slot fields.
+Set the local offset and/or rotation (degrees) of the slot at slot_index in a USmartObjectDefinition asset, relative to the smart object's owner, then save it. Each of offset and rotation is written only when given with 3 numbers; otherwise it keeps its value. An invalid slot_index is an error; offset and rotation are read back, and values that did not take, or a failed save (the change kept in memory), make success false. Undoable (one editor transaction); a request that leaves both as they were changes and saves nothing (changed false, saved false). Read slots back with get_smart_object_slots_detail; set_smart_object_slot_enabled and set_smart_object_slot_activity_tags edit other slot fields.
 
 | Parameter | Type | Required | Description |
 |---|---|---|---|
@@ -348,7 +348,7 @@ Set the local offset and/or rotation (degrees) of the slot at slot_index in a US
 
 *Destructive, idempotent.*
 
-Replace the user tag filter of the slot at slot_index in a USmartObjectDefinition asset (the gameplay tag query a user must pass to use the slot) with one built from user_tags and match (any, all or none of the tags), in one undo step, then save it. Unregistered tag names are skipped (the reply lists the tags kept); a list of only such names, or any other match, is an error before anything changes. An empty or omitted user_tags clears the filter (cleared true): an empty filter refuses no user, though under the Override policy the object-level filter then applies. A call that leaves the filter as it was saves nothing (changed false). A missing definition or an invalid slot_index is an error; a failed save, as during PIE, makes success false. Object-level filter: set_smart_object_definition_user_tag_filter; read slots back: get_smart_object_slots_detail.
+Replace the user tag filter of the slot at slot_index in a USmartObjectDefinition asset (the gameplay tag query a user must pass to use the slot) with one built from user_tags and match (any, all or none of the tags), in one undo step, then save it. Unregistered tag names are skipped (the reply lists the tags kept); a list of only such names, or any other match, is an error before anything changes. An empty or omitted user_tags clears the filter (cleared true): an empty filter refuses no user, though under the Override policy the object-level filter then applies. A call that leaves the filter as it was saves nothing (changed false). A missing definition or an invalid slot_index is an error; a filter that does not read back from the slot, or a failed save (as during PIE), makes success false. Object-level filter: set_smart_object_definition_user_tag_filter; read slots back: get_smart_object_slots_detail.
 
 | Parameter | Type | Required | Description |
 |---|---|---|---|

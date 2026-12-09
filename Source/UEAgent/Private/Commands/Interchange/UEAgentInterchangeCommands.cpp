@@ -2,6 +2,7 @@
 
 #include "Mcp/McpCommandFamilies.h"
 #include "Commands/Common/McpCommonUtils.h"
+#include "Commands/Data/DataAuthoringUtils.h"           // DataAuthoringUtils::OtherClassAtPathReply
 
 // Interchange framework.
 #include "InterchangeManager.h"                          // UInterchangeManager (INTERCHANGEENGINE_API)
@@ -297,10 +298,10 @@ TSharedPtr<FJsonObject> HandleInterchangeGetAssetImportData(const TSharedPtr<FJs
 // Idempotent (SetPipelines clears TransientPipelines before applying — impl
 // verified in InterchangeAssetImportData.cpp).
 // ---------------------------------------------------------------------------
-// MCP:set_interchange_pipelines - Replace the UInterchangePipelineBase stack on an asset's UInterchangeAssetImportData.  Loads the asset + its UInterchangeAssetImportData, resolves each path in ``pipeline_paths`` via LoadObject<UObject>, then calls ID->SetPipelines(InPipelines) (InterchangeAssetImportData.h, INTERCHANGEENGINE_API). Idempotent: SetPipelines resets TransientPipelines before applying (impl InterchangeAssetImportData.cpp). Marks the package dirty so the change persists on save.
+// MCP:set_interchange_pipelines - Replace the UInterchangePipelineBase stack on an asset's UInterchangeAssetImportData.  Loads the asset + its UInterchangeAssetImportData, resolves each path in ``pipeline_paths`` via LoadObject<UObject>, then calls ID->SetPipelines(InPipelines) (InterchangeAssetImportData.h, INTERCHANGEENGINE_API). Idempotent: SetPipelines resets TransientPipelines before applying (impl InterchangeAssetImportData.cpp). Marks the package dirty so the change persists on save. pipeline_count is read back off the import data, and the call fails when it differs from the number of resolved pipelines (requested_pipeline_count).
 //   @param asset_path [string!] - Asset path (e.g. "/Game/Foo/Foo")
 //   @param pipeline_paths [array!] - Array of fully-qualified pipeline asset paths (UObject* resolved via LoadObject). Entries that fail to resolve are reported in ``unresolved_paths`` but do not abort the call.
-//   @returns { asset_path: string, present: bool, pipeline_count: number, unresolved_paths: [string] }
+//   @returns { asset_path: string, present: bool, pipeline_count: number, requested_pipeline_count: number, unresolved_paths: [string] }
 TSharedPtr<FJsonObject> HandleInterchangeSetPipelines(const TSharedPtr<FJsonObject>& Params)
 {
     FString AssetPath;
@@ -349,12 +350,19 @@ TSharedPtr<FJsonObject> HandleInterchangeSetPipelines(const TSharedPtr<FJsonObje
         Pkg->MarkPackageDirty();
     }
 
+    // Read the import data back: it holds as many pipelines as were resolved and handed to it.
+    const int32 PipelineCountNow = ID->GetNumberOfPipelines();
+    const bool bApplied = PipelineCountNow == Resolved.Num();
+
     TSharedPtr<FJsonObject> Data = MakeShared<FJsonObject>();
     Data->SetStringField(TEXT("asset_path"), AssetPath);
     Data->SetBoolField(TEXT("present"), true);
-    Data->SetNumberField(TEXT("pipeline_count"), Resolved.Num());
+    Data->SetNumberField(TEXT("pipeline_count"), PipelineCountNow);
+    Data->SetNumberField(TEXT("requested_pipeline_count"), Resolved.Num());
     Data->SetArrayField(TEXT("unresolved_paths"), UnresolvedArr);
-    return mcp_common::MakeOkReply(Data);
+    return mcp_common::MakeOutcomeReply(Data, bApplied, bApplied ? FString() : FString::Printf(
+        TEXT("set_interchange_pipelines: the import data of '%s' holds %d pipeline(s) after setting %d resolved one(s)."),
+        *AssetPath, PipelineCountNow, Resolved.Num()));
 }
 
 // Project settings and registration.
@@ -446,7 +454,7 @@ TSharedPtr<FJsonObject> HandleInterchangeGetProjectSettings(const TSharedPtr<FJs
     return mcp_common::MakeOkReply(Data);
 }
 
-// MCP:set_interchange_pipeline_stack_default - Choose the named pipeline stack Interchange uses by default for content imports (assets) or scene imports (levels) -- the DefaultPipelineStack that Project Settings > Interchange shows -- and write it to the project's DefaultEngine.ini, so it outlives the editor session. The stack must already exist in that import path's pipeline stacks: an unknown name is refused with the list of the ones there, and so is a read-only DefaultEngine.ini, both before anything changes. The previous default is overwritten and returned in previous_stack_name; choosing the stack that is already the default changes nothing (changed=false), so a repeat call is harmless (idempotent). No undo step is recorded. The content stacks and both current defaults are read with get_properties on /Script/InterchangeEngine.Default__InterchangeProjectSettings; to choose the pipelines of one imported asset instead, use set_interchange_pipelines.
+// MCP:set_interchange_pipeline_stack_default - Choose the named pipeline stack Interchange uses by default for content imports (assets) or scene imports (levels) -- the DefaultPipelineStack that Project Settings > Interchange shows -- and write it to the project's DefaultEngine.ini, so it outlives the editor session. The stack must already exist in that import path's pipeline stacks: an unknown name is refused with the list of the ones there, and so is a read-only DefaultEngine.ini, both before anything changes. The previous default is overwritten and returned in previous_stack_name; choosing the stack that is already the default changes nothing (changed=false), so a repeat call is harmless (idempotent). stack_name and applied are read back off the settings, and the call fails when the default is not the stack asked for. No undo step is recorded. The content stacks and both current defaults are read with get_properties on /Script/InterchangeEngine.Default__InterchangeProjectSettings; to choose the pipelines of one imported asset instead, use set_interchange_pipelines.
 //   @param content_or_scene [string!] - Which default to set: "content" for asset imports (ContentImportSettings) or "scene" for level imports (SceneImportSettings). Case-insensitive.
 //   @param stack_name [string!] - Name of an existing pipeline stack of that import path, e.g. "Assets"; matched without case.
 //   @returns { content_or_scene, stack_name, previous_stack_name, changed, config_file, applied }
@@ -516,15 +524,20 @@ TSharedPtr<FJsonObject> HandleInterchangeSetPipelineStackDefault(const TSharedPt
             TEXT("Could not write %s; the default stack was put back to '%s'."), *ConfigFile, *Previous.ToString()));
     }
     Settings->PostEditChange();
+    // Read the settings back after PostEditChange: the default is the stack asked for.
+    const FName StackNow = ImportSettings->DefaultPipelineStack;
+    const bool bApplied = StackNow == StackKey;
 
     TSharedPtr<FJsonObject> Data = MakeShared<FJsonObject>();
     Data->SetStringField(TEXT("content_or_scene"), NormType);
-    Data->SetStringField(TEXT("stack_name"), StackKey.ToString());
+    Data->SetStringField(TEXT("stack_name"), StackNow.ToString());
     Data->SetStringField(TEXT("previous_stack_name"), Previous.ToString());
-    Data->SetBoolField(TEXT("changed"), Previous != StackKey);
+    Data->SetBoolField(TEXT("changed"), Previous != StackNow);
     Data->SetStringField(TEXT("config_file"), ConfigFile);
-    Data->SetBoolField(TEXT("applied"), true);
-    return mcp_common::MakeOkReply(Data);
+    Data->SetBoolField(TEXT("applied"), bApplied);
+    return mcp_common::MakeOutcomeReply(Data, bApplied, bApplied ? FString() : FString::Printf(
+        TEXT("set_interchange_pipeline_stack_default: the %s default reads '%s' after setting '%s'."),
+        *NormType, *StackNow.ToString(), *StackKey.ToString()));
 }
 
 namespace
@@ -540,9 +553,29 @@ int32 NumRegisteredTranslators(UInterchangeManager& Manager)
     FScriptSetHelper Helper(SetProp, SetProp->ContainerPtrToValuePtr<void>(&Manager));
     return Helper.Num();
 }
+
+/** Whether the manager's registered-translator set holds Translator, read by reflection like NumRegisteredTranslators. */
+bool IsTranslatorRegistered(UInterchangeManager& Manager, const UClass* Translator)
+{
+    const FSetProperty* SetProp = FindFProperty<FSetProperty>(UInterchangeManager::StaticClass(), TEXT("RegisteredTranslatorsClass"));
+    const FObjectPropertyBase* ElementProp = SetProp ? CastField<FObjectPropertyBase>(SetProp->ElementProp) : nullptr;
+    if (!ElementProp)
+    {
+        return false;
+    }
+    FScriptSetHelper Helper(SetProp, SetProp->ContainerPtrToValuePtr<void>(&Manager));
+    for (int32 Index = 0; Index < Helper.GetMaxIndex(); ++Index)
+    {
+        if (Helper.IsValidIndex(Index) && ElementProp->GetObjectPropertyValue(Helper.GetElementPtr(Index)) == Translator)
+        {
+            return true;
+        }
+    }
+    return false;
+}
 }
 
-// MCP:register_interchange_translator - Register a translator class -- the Interchange reader of one or more source file formats -- with the Interchange manager for this editor session, so imports and get_interchange_supported_formats pick up its formats. Nothing is written to disk and the registration ends when the editor closes; the engine registers its own translators on startup, so this is for a class whose plugin did not. The class must load and be a concrete UInterchangeTranslatorBase subclass: anything else is refused before it is registered, since the manager would assert on the next format query. A class already registered changes nothing and reports already_registered=true, so a repeat call is harmless (idempotent). A factory, which turns translated data into assets, registers with register_interchange_factory; whether a given file can be read: can_translate_interchange_source_data.
+// MCP:register_interchange_translator - Register a translator class -- the Interchange reader of one or more source file formats -- with the Interchange manager for this editor session, so imports and get_interchange_supported_formats pick up its formats. Nothing is written to disk and the registration ends when the editor closes; the engine registers its own translators on startup, so this is for a class whose plugin did not. The class must load and be a concrete UInterchangeTranslatorBase subclass: anything else is refused before it is registered, since the manager would assert on the next format query. A class already registered changes nothing and reports already_registered=true, so a repeat call is harmless (idempotent). registered is read back from the manager's translator set, and the call fails when the class is not in it. A factory, which turns translated data into assets, registers with register_interchange_factory; whether a given file can be read: can_translate_interchange_source_data.
 //   @param translator_class_path [string!] - Class path of the translator class, e.g. "/Script/InterchangeImport.InterchangeImageWrapperTranslator"; loaded with LoadClass.
 //   @returns { translator_class_path, class, registered, already_registered?, supported_formats: [string] }
 TSharedPtr<FJsonObject> HandleInterchangeRegisterTranslator(const TSharedPtr<FJsonObject>& Params)
@@ -566,25 +599,29 @@ TSharedPtr<FJsonObject> HandleInterchangeRegisterTranslator(const TSharedPtr<FJs
 
     UInterchangeManager& M = UInterchangeManager::GetInterchangeManager();
     const int32 Before = NumRegisteredTranslators(M);
-    const bool Registered = M.RegisterTranslator(Cls);
+    const bool bAccepted = M.RegisterTranslator(Cls);
     const int32 After = NumRegisteredTranslators(M);
+    // Read the manager's set back: the class is in it.
+    const bool bRegistered = bAccepted && IsTranslatorRegistered(M, Cls);
 
     TSharedPtr<FJsonObject> Data = MakeShared<FJsonObject>();
     Data->SetStringField(TEXT("translator_class_path"), ClassPath);
     Data->SetStringField(TEXT("class"), Cls->GetName());
-    Data->SetBoolField(TEXT("registered"), Registered);
+    Data->SetBoolField(TEXT("registered"), bRegistered);
     if (Before != INDEX_NONE)
     {
         Data->SetBoolField(TEXT("already_registered"), After == Before);
     }
     Data->SetArrayField(TEXT("supported_formats"),
         mcp_common::StringsToJson(Cls->GetDefaultObject<UInterchangeTranslatorBase>()->GetSupportedFormats()));
-    return mcp_common::MakeOkReply(Data);
+    return mcp_common::MakeOutcomeReply(Data, bRegistered, bRegistered ? FString() : FString::Printf(
+        TEXT("register_interchange_translator: '%s' is not in the manager's registered translators after RegisterTranslator (returned %s)."),
+        *Cls->GetPathName(), bAccepted ? TEXT("true") : TEXT("false")));
 }
 
 // MCP:register_interchange_factory - Register a factory class -- the Interchange step that creates one kind of asset, such as a texture or a static mesh, from translated data -- with the Interchange manager for this editor session. Nothing is written to disk and the registration ends when the editor closes; the engine registers its own factories on startup, so this is for a class whose plugin did not. The manager keeps one factory per asset class and the first one registered stays: when another factory already makes that asset class the call is refused and names it. Registering the factory that is already active changes nothing and reports already_registered=true, so a repeat call is harmless (idempotent). A class that does not load, is abstract or is not a UInterchangeFactoryBase subclass is refused. The reader of a source file format registers with register_interchange_translator.
 //   @param factory_class_path [string!] - Class path of the factory class, e.g. "/Script/InterchangeImport.InterchangeTextureFactory"; loaded with LoadClass.
-//   @returns { factory_class_path, class, asset_class, registered, already_registered }
+//   @returns { factory_class_path, class, asset_class, registered, already_registered, active_factory? } -- registered is the factory the manager resolves for asset_class, read back; on a refusal the payload names the active one
 TSharedPtr<FJsonObject> HandleInterchangeRegisterFactory(const TSharedPtr<FJsonObject>& Params)
 {
     FString ClassPath;
@@ -615,25 +652,26 @@ TSharedPtr<FJsonObject> HandleInterchangeRegisterFactory(const TSharedPtr<FJsonO
     const bool bAlready = M.GetRegisteredFactoryClass(AssetClass) == Cls;
     M.RegisterFactory(Cls);
     const UClass* Active = M.GetRegisteredFactoryClass(AssetClass);
-    if (Active != Cls)
-    {
-        return mcp_common::MakeErrorReply(FString::Printf(
-            TEXT("%s already makes %s and the Interchange manager keeps the first factory of an asset class; '%s' was not registered."),
-            Active ? *Active->GetPathName() : TEXT("another factory"), *AssetClass->GetName(), *Cls->GetPathName()));
-    }
+    const bool bRegistered = Active == Cls;
 
     TSharedPtr<FJsonObject> Data = MakeShared<FJsonObject>();
     Data->SetStringField(TEXT("factory_class_path"), ClassPath);
     Data->SetStringField(TEXT("class"), Cls->GetName());
     Data->SetStringField(TEXT("asset_class"), AssetClass->GetPathName());
-    Data->SetBoolField(TEXT("registered"), true);
+    Data->SetBoolField(TEXT("registered"), bRegistered);
     Data->SetBoolField(TEXT("already_registered"), bAlready);
-    return mcp_common::MakeOkReply(Data);
+    if (!bRegistered)
+    {
+        Data->SetStringField(TEXT("active_factory"), Active ? Active->GetPathName() : FString());
+    }
+    return mcp_common::MakeOutcomeReply(Data, bRegistered, bRegistered ? FString() : FString::Printf(
+        TEXT("%s already makes %s and the Interchange manager keeps the first factory of an asset class; '%s' was not registered."),
+        Active ? *Active->GetPathName() : TEXT("another factory"), *AssetClass->GetName(), *Cls->GetPathName()));
 }
 
 // Pipeline asset authoring: create pipeline / reflection set+get / save
 
-// MCP:create_interchange_pipeline_asset - Create an Interchange pipeline asset of a concrete pipeline class (the generic texture, mesh, material, animation, audio, scenes, groom or assets pipelines, glTF, sparse volume texture, MaterialX). Idempotent: an object of that name already in package_path is returned with already_existed:true.
+// MCP:create_interchange_pipeline_asset - Create an Interchange pipeline asset of a concrete pipeline class (the generic texture, mesh, material, animation, audio, scenes, groom or assets pipelines, glTF, sparse volume texture, MaterialX). Idempotent: a pipeline of that class already at package_path/asset_name is returned with already_existed:true; an object of another class there is an error. A new pipeline is created in memory; either way the pipeline is found again at its path (save_interchange_pipeline writes it).
 //   @param pipeline_class_path [string!] - Class path of the concrete (non-abstract) UInterchangePipelineBase subclass to instantiate (e.g. "/Script/InterchangePipelines.InterchangeGenericAssetsPipeline"), loaded via LoadClass.
 //   @param package_path [string] - Destination UE content folder for the new pipeline asset (e.g. "/Game/Pipelines"). Defaults to "/Game".
 //   @param asset_name [string!] - Name of the new pipeline asset (the object/package name under package_path).
@@ -648,17 +686,8 @@ TSharedPtr<FJsonObject> HandleInterchangeCreatePipelineAsset(const TSharedPtr<FJ
     }
     if (TSharedPtr<FJsonObject> Missing = mcp_common::ReadRequiredString(Params, TEXT("asset_name"), AssetName)) { return Missing; }
 
-    // Idempotency: if it already exists, return it.
     const FString FullPath = PackagePath / AssetName + TEXT(".") + AssetName;
     if (TSharedPtr<FJsonObject> Invalid = mcp_common::InvalidPackageNameReply(FullPath)) { return Invalid; }
-    if (UObject* Existing = LoadObject<UObject>(nullptr, *FullPath))
-    {
-        TSharedPtr<FJsonObject> Data = MakeShared<FJsonObject>();
-        Data->SetStringField(TEXT("pipeline_path"), Existing->GetPathName());
-        Data->SetStringField(TEXT("class"), Existing->GetClass()->GetName());
-        Data->SetBoolField(TEXT("already_existed"), true);
-        return mcp_common::MakeOkReply(Data);
-    }
 
     UClass* PipelineClass = LoadClass<UObject>(nullptr, *ClassPath);
     if (!PipelineClass)
@@ -671,39 +700,64 @@ TSharedPtr<FJsonObject> HandleInterchangeCreatePipelineAsset(const TSharedPtr<FJ
         return mcp_common::MakeErrorReply(
             FString::Printf(TEXT("pipeline class '%s' is abstract; pick a concrete MinimalAPI subclass"), *ClassPath));
     }
-
-    FString PackageError;
-    UPackage* Package = mcp_common::CreateAssetPackage(*(PackagePath / AssetName), FName(*AssetName), PipelineClass, PackageError);
-    if (!Package)
-    {
-        return mcp_common::MakeErrorReply(PackageError);
-    }
-    Package->FullyLoad();
-
-    UInterchangePipelineBase* Pipeline = NewObject<UInterchangePipelineBase>(
-        Package, PipelineClass, FName(*AssetName), RF_Public | RF_Standalone);
-    if (!Pipeline)
+    if (!PipelineClass->IsChildOf(UInterchangePipelineBase::StaticClass()))
     {
         return mcp_common::MakeErrorReply(
-            TEXT("NewObject<UInterchangePipelineBase> returned null"));
+            FString::Printf(TEXT("class '%s' is not a UInterchangePipelineBase subclass"), *ClassPath));
     }
 
-    FAssetRegistryModule::AssetCreated(Pipeline);
-    Package->MarkPackageDirty();
+    // Idempotency: a pipeline of that class already at the path is the asset asked for and is returned as it is;
+    // an object of another class there is not, and is refused.
+    UInterchangePipelineBase* Pipeline = nullptr;
+    UObject* Existing = LoadObject<UObject>(nullptr, *FullPath);
+    if (Existing)
+    {
+        if (Existing->GetClass() != PipelineClass)
+        {
+            return DataAuthoringUtils::OtherClassAtPathReply(FullPath, Existing, PipelineClass);
+        }
+        Pipeline = CastChecked<UInterchangePipelineBase>(Existing);
+    }
+    else
+    {
+        FString PackageError;
+        UPackage* Package = mcp_common::CreateAssetPackage(*(PackagePath / AssetName), FName(*AssetName), PipelineClass, PackageError);
+        if (!Package)
+        {
+            return mcp_common::MakeErrorReply(PackageError);
+        }
+        Package->FullyLoad();
+
+        Pipeline = NewObject<UInterchangePipelineBase>(Package, PipelineClass, FName(*AssetName), RF_Public | RF_Standalone);
+        if (!Pipeline)
+        {
+            return mcp_common::MakeErrorReply(
+                TEXT("NewObject<UInterchangePipelineBase> returned null"));
+        }
+
+        FAssetRegistryModule::AssetCreated(Pipeline);
+        Package->MarkPackageDirty();
+    }
+
+    // Read back: the path asked for resolves to this pipeline.
+    const bool bAtPath = FindObject<UInterchangePipelineBase>(nullptr, *FullPath) == Pipeline;
 
     TSharedPtr<FJsonObject> Data = MakeShared<FJsonObject>();
     Data->SetStringField(TEXT("pipeline_path"), Pipeline->GetPathName());
     Data->SetStringField(TEXT("class"), Pipeline->GetClass()->GetName());
-    Data->SetBoolField(TEXT("already_existed"), false);
-    Data->SetStringField(TEXT("note"), TEXT("Pipeline asset created; call save_interchange_pipeline to persist"));
-    return mcp_common::MakeOkReply(Data);
+    Data->SetBoolField(TEXT("already_existed"), Existing != nullptr);
+    Data->SetStringField(TEXT("note"), Existing != nullptr
+        ? TEXT("A pipeline of that class was already at the path; it is returned as it is")
+        : TEXT("Pipeline asset created; call save_interchange_pipeline to persist"));
+    return mcp_common::MakeOutcomeReply(Data, bAtPath, bAtPath ? FString() : FString::Printf(
+        TEXT("create_interchange_pipeline_asset: the pipeline is at '%s', and '%s' does not resolve to it"), *Pipeline->GetPathName(), *FullPath));
 }
 
-// MCP:set_interchange_pipeline_properties - Write settings of an Interchange pipeline asset -- what a pipeline does at import, such as whether it imports materials or how it names the assets -- by reflection, from a {name: value} object (a scalar, an object for a struct, an array for a TArray). It is close to set_properties on the same asset path (editable properties only, JSON values); the difference is that it records no undo step and runs one PostEditChange for the whole batch. Values change in memory only: save_interchange_pipeline writes the asset to disk. A name that does not exist, is not editable or does not convert is listed in skipped with the reason, and the others are still written. An empty properties object is refused. Idempotent. Names, types and current values: get_interchange_pipeline_properties; which pipelines an imported asset uses: set_interchange_pipelines.
+// MCP:set_interchange_pipeline_properties - Write settings of an Interchange pipeline asset -- what a pipeline does at import, such as whether it imports materials or how it names the assets -- by reflection, from a {name: value} object (a scalar, an object for a struct, an array for a TArray). It is close to set_properties on the same asset path (editable properties only, JSON values); the difference is that it records no undo step and runs one PostEditChange for the whole batch. Values change in memory only: save_interchange_pipeline writes the asset to disk. A name that does not exist, is not editable or does not convert is listed in skipped with the reason, and the others are still written; every value written is read back after PostEditChange, and one it changed is listed in not_held. The call fails when nothing was written or a value is not held. An empty properties object is refused. Idempotent. Names, types and current values: get_interchange_pipeline_properties; which pipelines an imported asset uses: set_interchange_pipelines.
 //   @retired set_properties - object_path=<pipeline asset>, properties with the engine names
 //   @param pipeline_path [string!] - Object path of the pipeline asset, e.g. "/Game/Pipelines/MyMeshPipeline.MyMeshPipeline"; it must load as a UInterchangePipelineBase.
 //   @param properties [object!] - {property_name: value}, with names as get_interchange_pipeline_properties lists them; a struct takes an object of its fields and a TArray an array.
-//   @returns { pipeline_path, applied_count, skipped_count, skipped?: [string], note }
+//   @returns { pipeline_path, applied_count, skipped_count, skipped?: [string], not_held?: [string], note }
 TSharedPtr<FJsonObject> HandleInterchangeSetPipelineProperties(const TSharedPtr<FJsonObject>& Params)
 {
     FString PipelinePath;
@@ -732,6 +786,8 @@ TSharedPtr<FJsonObject> HandleInterchangeSetPipelineProperties(const TSharedPtr<
     int32 AppliedCount = 0;
     int32 SkippedCount = 0;
     TArray<FString> SkippedNames;
+    // Each value written, as text, to read back once PostEditChange has run (it may reset or clamp a value).
+    TArray<TPair<FProperty*, FString>> Written;
     for (const TPair<FString, TSharedPtr<FJsonValue>>& Pair : (*PropsJson)->Values)
     {
         const FString& PropName = Pair.Key;
@@ -765,6 +821,9 @@ TSharedPtr<FJsonObject> HandleInterchangeSetPipelineProperties(const TSharedPtr<
         if (bConverted)
         {
             ++AppliedCount;
+            FString WrittenText;
+            Prop->ExportText_Direct(WrittenText, ValuePtr, /*Delta*/ nullptr, /*Parent*/ nullptr, PPF_None, /*ExportRootScope*/ nullptr);
+            Written.Emplace(Prop, MoveTemp(WrittenText));
         }
         else
         {
@@ -774,16 +833,35 @@ TSharedPtr<FJsonObject> HandleInterchangeSetPipelineProperties(const TSharedPtr<
     }
     Pipeline->PostEditChange();
 
+    // Read back: every value written still holds after PostEditChange.
+    TArray<FString> NotHeld;
+    for (const TPair<FProperty*, FString>& Entry : Written)
+    {
+        FString HeldText;
+        Entry.Key->ExportText_Direct(HeldText, Entry.Key->ContainerPtrToValuePtr<void>(Pipeline), nullptr, nullptr, PPF_None, nullptr);
+        if (HeldText != Entry.Value)
+        {
+            NotHeld.Add(FString::Printf(TEXT("%s holds %s"), *Entry.Key->GetName(), *HeldText));
+        }
+    }
+
     TSharedPtr<FJsonObject> Data = MakeShared<FJsonObject>();
     Data->SetStringField(TEXT("pipeline_path"), PipelinePath);
-    Data->SetNumberField(TEXT("applied_count"), AppliedCount);
+    Data->SetNumberField(TEXT("applied_count"), AppliedCount - NotHeld.Num());
     Data->SetNumberField(TEXT("skipped_count"), SkippedCount);
     if (SkippedNames.Num() > 0)
     {
         Data->SetArrayField(TEXT("skipped"), mcp_common::StringsToJson(SkippedNames));
     }
+    if (NotHeld.Num() > 0)
+    {
+        Data->SetArrayField(TEXT("not_held"), mcp_common::StringsToJson(NotHeld));
+    }
     Data->SetStringField(TEXT("note"), TEXT("Call save_interchange_pipeline to persist the new values"));
-    return mcp_common::MakeOkReply(Data);
+    const bool bOk = AppliedCount > 0 && NotHeld.Num() == 0;
+    return mcp_common::MakeOutcomeReply(Data, bOk, bOk ? FString()
+        : AppliedCount == 0 ? FString::Printf(TEXT("set_interchange_pipeline_properties: no property of '%s' was written; skipped says why"), *PipelinePath)
+        : FString::Printf(TEXT("set_interchange_pipeline_properties: after PostEditChange %s (not_held)"), *FString::Join(NotHeld, TEXT("; "))));
 }
 
 // MCP:get_interchange_pipeline_properties - Read the editable (EditAnywhere) properties of an Interchange pipeline asset by reflection, inherited ones included: each entry gives name, C++ type and, unless class_only is true, the current value as JSON (left out when it cannot be converted). It narrows get_object_info to the EditAnywhere properties and adds a names-only discovery mode; get_properties reads any other UPROPERTY. The values are the in-memory ones, so edits made with set_interchange_pipeline_properties and not yet saved already show. Read-only: it writes nothing and needs no PIE. A path that does not load as a UInterchangePipelineBase is an error. Discover the names with class_only=true, write them with set_interchange_pipeline_properties and persist with save_interchange_pipeline; the pipelines an imported asset used: get_interchange_asset_import_data; a new pipeline asset: create_interchange_pipeline_asset.
@@ -899,7 +977,7 @@ TSharedPtr<FJsonObject> HandleInterchangeCanTranslateSourceData(const TSharedPtr
     return mcp_common::MakeOkReply(Data);
 }
 
-// MCP:import_interchange_asset - Import a source file synchronously through the Interchange manager: unattended, no dialogs, replacing existing assets unless replace_existing is false. When the InterchangeImport plugin is not loaded the note says so.
+// MCP:import_interchange_asset - Import a source file synchronously through the Interchange manager: unattended, no dialogs, replacing existing assets unless replace_existing is false. imported is the manager's verdict AND at least one object handed back; an import that brings nothing back fails the call. When the InterchangeImport plugin is not loaded the note says so.
 //   @param file_path [string!] - Path of the source file to import on disk (e.g. "C:/Assets/Mesh.fbx"). Passed to UInterchangeManager::CreateSourceData.
 //   @param destination_path [string] - Destination UE content folder for the imported asset(s) (e.g. "/Game/Meshes"). Defaults to "/Game/Imported".
 //   @param replace_existing [bool] - When true, overwrite an existing asset at the destination (bReplaceExisting). Defaults to true.
@@ -948,17 +1026,23 @@ TSharedPtr<FJsonObject> HandleInterchangeImportAsset(const TSharedPtr<FJsonObjec
         if (Obj) { ImportedPaths.Add(MakeShared<FJsonValueString>(Obj->GetPathName())); }
     }
 
+    // The objects the import handed back are the measure: ImportAsset can return true and bring back nothing.
+    const bool bBroughtBack = bImported && ImportedPaths.Num() > 0;
+
     TSharedPtr<FJsonObject> Data = MakeShared<FJsonObject>();
     Data->SetStringField(TEXT("file_path"), FilePath);
     Data->SetStringField(TEXT("destination_path"), DestinationPath);
-    Data->SetBoolField(TEXT("imported"), bImported);
+    Data->SetBoolField(TEXT("imported"), bBroughtBack);
     Data->SetNumberField(TEXT("count"), ImportedPaths.Num());
     Data->SetArrayField(TEXT("imported_objects"), ImportedPaths);
     Data->SetStringField(TEXT("note"),
         FString::Printf(TEXT("Interchange manager %s. Imported %d object(s) under %s."),
             bImported ? TEXT("succeeded") : TEXT("returned false (check Interchange logs for asset-class translator failures)"),
             ImportedPaths.Num(), *DestinationPath));
-    return mcp_common::MakeOkReply(Data);
+    return mcp_common::MakeOutcomeReply(Data, bBroughtBack, bBroughtBack ? FString() : FString::Printf(
+        TEXT("import_interchange_asset: '%s' imported nothing -- the Interchange manager %s and handed back %d object(s); ")
+        TEXT("can_translate_interchange_source_data checks the file, and the editor log has the translator's reason."),
+        *FilePath, bImported ? TEXT("returned true") : TEXT("returned false"), ImportedPaths.Num()));
 }
 
 // MCP:reimport_interchange_asset - Reimports an asset that was imported through Interchange, from the source file and pipeline stack stored on its Interchange import data, synchronously and without dialogs: the asset's content in memory is overwritten with the file's current content. This tool does not save it (save_asset writes it). An asset without Interchange import data -- a legacy-importer asset, or one never imported -- is an error and nothing changes: use reimport_asset for those. Check which kind an asset has, and its source file, with get_interchange_asset_import_data; change the stored pipelines first with set_interchange_pipelines. A reimport that brings nothing back -- the stored source file is gone, does not translate, or has an extension no registered translator reads -- makes success false, with reimported false, count 0 and an error naming the stored source file; the editor log has the translator's reason.

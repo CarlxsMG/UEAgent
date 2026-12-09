@@ -335,7 +335,7 @@ TSharedPtr<FJsonObject> HandleAddMotionWarpingComponent(
         Data->SetStringField(TEXT("component_name"), Existing->GetName());
         Data->SetStringField(TEXT("component_path"), Existing->GetPathName());
         Data->SetBoolField(TEXT("already_existed"), true);
-        return mcp_common::MakeOkReply(Data);
+        return mcp_common::MakeNoChangeReply(Data, TEXT("AActor::FindComponentByClass<UMotionWarpingComponent> found one"));
     }
 
     // One undo step: Modify() records the actor (and marks its package dirty) before the component joins it.
@@ -711,7 +711,7 @@ TSharedPtr<FJsonObject> HandleRemoveMotionWarpingComponent(
         Data->SetBoolField(TEXT("removed"), false);
         Data->SetStringField(TEXT("note"),
             TEXT("No UMotionWarpingComponent attached to this actor; nothing to remove (idempotent)."));
-        return mcp_common::MakeOkReply(Data);
+        return mcp_common::MakeNoChangeReply(Data, TEXT("AActor::FindComponentByClass<UMotionWarpingComponent> found none"));
     }
 
     const FString ComponentPath = Existing->GetPathName();
@@ -731,14 +731,12 @@ TSharedPtr<FJsonObject> HandleRemoveMotionWarpingComponent(
     Data->SetStringField(TEXT("component_path"), ComponentPath);
     Data->SetBoolField(TEXT("already_existed"), true);
     Data->SetBoolField(TEXT("removed"), bDestroyed);
-    if (!bDestroyed)
-    {
-        return mcp_common::MakeOutcomeReply(Data, false, FString::Printf(
-            TEXT("remove_motion_warping_component: %s is still a component of the actor after DestroyComponent; it was not removed."),
-            *ComponentPath));
-    }
-    return mcp_common::MakeOkReply(Data);
-}// ---------------------------------------------------------------------------
+    return mcp_common::MakeOutcomeReply(Data, bDestroyed, bDestroyed ? FString() : FString::Printf(
+        TEXT("remove_motion_warping_component: %s is still a component of the actor after DestroyComponent; it was not removed."),
+        *ComponentPath));
+}
+
+// ---------------------------------------------------------------------------
 // Typed setters on FMotionWarpingTarget fields and the
 // bSearchForWindowsInAnimsWithinMontages component-level toggle.
 //

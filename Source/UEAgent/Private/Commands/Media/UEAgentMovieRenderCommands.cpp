@@ -139,7 +139,7 @@ UMoviePipelineExecutorJob* FindJobByName(const FString& JobName)
 // ---------------------------------------------------------------------------
 // create_render_job
 // ---------------------------------------------------------------------------
-// MCP:create_render_job - Adds a new job for a Level Sequence to this editor session's Movie Render Queue, without rendering: the job points at the sequence, renders in map_path or, without it, in the level open in the editor (as the Movie Render Queue window does), and has its default primary configuration. A map that is not the package path of a saved map (an unsaved level included) is refused before the job is added, since the renderer would stop the whole queue at once. One undo step; the queue lives in memory, so nothing is saved to disk and the job is gone when the editor closes. Works headless. Each call adds another job, even with a job_name the queue already has (tools that take job_name then act on the first match). Next, set resolution, folder and image format with set_render_job_output and render with render_sequence_to_movie, which renders every job in the queue; get_render_queue lists the jobs and delete_render_job takes one out. For a quick render with default PNG output, render_sequence_to_movie alone is enough.
+// MCP:create_render_job - Adds a new job for a Level Sequence to this editor session's Movie Render Queue, without rendering: the job points at the sequence, renders in map_path or, without it, in the level open in the editor (as the Movie Render Queue window does), and has its default primary configuration. A map that is not the package path of a saved map (an unsaved level included) is refused before the job is added, since the renderer would stop the whole queue at once. One undo step; the queue lives in memory, so nothing is saved to disk and the job is gone when the editor closes. Works headless. job_created is read back (the job is in the queue with the sequence, map and a configuration), and the call fails when it is false. Each call adds another job, even with a job_name the queue already has (tools that take job_name then act on the first match). Next, set resolution, folder and image format with set_render_job_output and render with render_sequence_to_movie, which renders every job in the queue; get_render_queue lists the jobs and delete_render_job takes one out. For a quick render with default PNG output, render_sequence_to_movie alone is enough.
 //   @param sequence_name - Asset name of the Level Sequence, not a path (e.g. "Intro"): the first Level Sequence under /Game with that name, case-insensitive; get_level_sequences lists them.
 //   @param job_name - Optional job name (default "RenderJob_<sequence_name>"), the name set_render_job_output and delete_render_job take; not checked for uniqueness.
 //   @param map_path - Optional object path of the map the job renders in (e.g. "/Game/Maps/MyMap.MyMap"); without it the job takes the level open in the editor. A map that is not the package path of a saved map (a long package name under a writable root; an unsaved level is under /Temp) is an error and no job is added.
@@ -201,23 +201,30 @@ TSharedPtr<FJsonObject> HandleCreateRenderJob(const TSharedPtr<FJsonObject>& Par
     UMoviePipelinePrimaryConfig* Config = Job->GetConfiguration();
     const bool bHasConfig = (Config != nullptr);
 
-    const int32 JobCount = Queue->GetJobs().Num();
+    // Read the queue and the job back: the job is in the queue, points at the sequence and map, and has a configuration.
+    const TArray<UMoviePipelineExecutorJob*> JobsNow = Queue->GetJobs();
+    const int32 JobCount = JobsNow.Num();
+    const bool bInQueue = JobsNow.Contains(Job);
+    const bool bCreated = bInQueue && bHasConfig && Job->Sequence == FSoftObjectPath(SequencePath) && Job->Map == JobMap;
 
     TSharedPtr<FJsonObject> Data = MakeShared<FJsonObject>();
     Data->SetStringField(TEXT("job_name"), Job->JobName);
     Data->SetStringField(TEXT("sequence_name"), SequenceName);
-    Data->SetStringField(TEXT("sequence_path"), SequencePath);
+    Data->SetStringField(TEXT("sequence_path"), Job->Sequence.ToString());
     Data->SetStringField(TEXT("map"), Job->Map.ToString());
     Data->SetBoolField(TEXT("has_configuration"), bHasConfig);
-    Data->SetBoolField(TEXT("job_created"), true);
+    Data->SetBoolField(TEXT("job_created"), bCreated);
     Data->SetNumberField(TEXT("queue_job_count"), JobCount);
-    return mcp_common::MakeOkReply(Data);
+    return mcp_common::MakeOutcomeReply(Data, bCreated, bCreated ? FString() : FString::Printf(
+        TEXT("create_render_job: job '%s' reads back in_queue=%s, configuration=%s, sequence '%s', map '%s' after asking for sequence '%s' in map '%s'."),
+        *Job->JobName, bInQueue ? TEXT("true") : TEXT("false"), bHasConfig ? TEXT("true") : TEXT("false"),
+        *Job->Sequence.ToString(), *Job->Map.ToString(), *SequencePath, *JobMap.ToString()));
 }
 
 // ---------------------------------------------------------------------------
 // set_render_job_output
 // ---------------------------------------------------------------------------
-// MCP:set_render_job_output - Set where and how a Movie Render Queue job writes its frames: resolution, output folder and image format, on the job's configuration. Use it after create_render_job, which makes the job; the queue is rendered by render_sequence_to_movie, which adds a job of its own for a sequence and then renders every job in the queue, this one included; read the queue back with get_render_queue. Each format adds its image-sequence output to the job and none is removed, so calling it with png and then jpg writes both (delete_render_job and create_render_job start the job over). Settings that are not given keep their value; an unknown format, or a resolution with only one side or a side of 0 or less, is refused and nothing changes. exr falls back to png when the EXR output is not available, and format says which was used. The queue lives in this editor session: nothing is saved to disk, and the job is lost when the editor closes.
+// MCP:set_render_job_output - Set where and how a Movie Render Queue job writes its frames: resolution, output folder and image format, on the job's configuration. Use it after create_render_job, which makes the job; the queue is rendered by render_sequence_to_movie, which adds a job of its own for a sequence and then renders every job in the queue, this one included; read the queue back with get_render_queue. Each format adds its image-sequence output to the job and none is removed, so calling it with png and then jpg writes both (delete_render_job and create_render_job start the job over). Settings that are not given keep their value; an unknown format, or a resolution with only one side or a side of 0 or less, is refused and nothing changes. exr falls back to png when the EXR output is not available, and format says which was used. configured is read back off the configuration (both settings on it, the given resolution and folder held), and the call fails when it is false. The queue lives in this editor session: nothing is saved to disk, and the job is lost when the editor closes.
 //   @renamed-from configure_render_output
 //   @param job_name - Name of a job in the editor's render queue, as create_render_job or get_render_queue returns it.
 //   @param resolution_x - Output width in pixels, e.g. 1920; give it together with resolution_y, or neither to keep the current resolution.
@@ -270,6 +277,9 @@ TSharedPtr<FJsonObject> HandleConfigureRenderOutput(const TSharedPtr<FJsonObject
 
     TArray<TSharedPtr<FJsonValue>> SettingsArray;
 
+    FString OutputDir;
+    const bool bHasOutputDir = Params->TryGetStringField(TEXT("output_dir"), OutputDir) && !OutputDir.IsEmpty();
+
     // --- Output setting (resolution + directory + filename) ---
     UMoviePipelineOutputSetting* OutputSetting =
         Cast<UMoviePipelineOutputSetting>(Config->FindOrAddSettingByClass(UMoviePipelineOutputSetting::StaticClass()));
@@ -280,8 +290,7 @@ TSharedPtr<FJsonObject> HandleConfigureRenderOutput(const TSharedPtr<FJsonObject
             OutputSetting->OutputResolution = FIntPoint(ResX, ResY);
         }
 
-        FString OutputDir;
-        if (Params->TryGetStringField(TEXT("output_dir"), OutputDir) && !OutputDir.IsEmpty())
+        if (bHasOutputDir)
         {
             OutputSetting->OutputDirectory.Path = OutputDir;
         }
@@ -339,12 +348,18 @@ TSharedPtr<FJsonObject> HandleConfigureRenderOutput(const TSharedPtr<FJsonObject
         }
     }
 
-    const int32 SettingCount = Config->GetUserSettings().Num();
+    // Read the configuration back: both settings are on it, and the given resolution and folder are what it holds.
+    const auto& UserSettings = Config->GetUserSettings();
+    const int32 SettingCount = UserSettings.Num();
+    const bool bConfigured = OutputSetting != nullptr && OutputContainer != nullptr
+        && UserSettings.Contains(OutputSetting) && UserSettings.Contains(OutputContainer)
+        && (!bHasResX || OutputSetting->OutputResolution == FIntPoint(ResX, ResY))
+        && (!bHasOutputDir || OutputSetting->OutputDirectory.Path == OutputDir);
 
     TSharedPtr<FJsonObject> Data = MakeShared<FJsonObject>();
     Data->SetStringField(TEXT("job_name"), JobName);
     Data->SetStringField(TEXT("format"), Format);
-    Data->SetBoolField(TEXT("configured"), true);
+    Data->SetBoolField(TEXT("configured"), bConfigured);
     if (OutputSetting)
     {
         Data->SetNumberField(TEXT("resolution_x"), OutputSetting->OutputResolution.X);
@@ -354,7 +369,9 @@ TSharedPtr<FJsonObject> HandleConfigureRenderOutput(const TSharedPtr<FJsonObject
     Data->SetArrayField(TEXT("settings"), SettingsArray);
     Data->SetArrayField(TEXT("image_outputs"), ImageOutputs);
     Data->SetNumberField(TEXT("setting_count"), SettingCount);
-    return mcp_common::MakeOkReply(Data);
+    return mcp_common::MakeOutcomeReply(Data, bConfigured, bConfigured ? FString() : FString::Printf(
+        TEXT("set_render_job_output: the configuration of job '%s' does not read back as asked (output setting %s, %s output %s); compare resolution_x/y, output_dir and settings with the request."),
+        *JobName, OutputSetting ? TEXT("present") : TEXT("missing"), *Format, OutputContainer ? TEXT("present") : TEXT("missing")));
 }
 
 // ---------------------------------------------------------------------------
@@ -530,7 +547,7 @@ TSharedPtr<FJsonObject> HandleRenderSequenceToMovie(const TSharedPtr<FJsonObject
 // ---------------------------------------------------------------------------
 // delete_render_job
 // ---------------------------------------------------------------------------
-// MCP:delete_render_job - Deletes one job, by name, from this editor session's Movie Render Queue, or every job with delete_all true. Only the queued job goes: its sequence, its map and any frames already rendered stay. One undo step; nothing is saved to disk, since the queue lives in memory. Works headless. Idempotent: a job_name the queue does not have succeeds with already_absent true and nothing changes; when several jobs share the name, only the first is deleted. A call with neither job_name nor delete_all is an error. get_render_queue lists the job names, create_render_job and render_sequence_to_movie add jobs, and cancel_render_job stops a render in progress, which this tool does not do.
+// MCP:delete_render_job - Deletes one job, by name, from this editor session's Movie Render Queue, or every job with delete_all true. Only the queued job goes: its sequence, its map and any frames already rendered stay. One undo step; nothing is saved to disk, since the queue lives in memory. Works headless. Idempotent: a job_name the queue does not have succeeds with already_absent true and nothing changes; when several jobs share the name, only the first is deleted. The queue is read back afterwards, and a job still in it fails the call. A call with neither job_name nor delete_all is an error. get_render_queue lists the job names, create_render_job and render_sequence_to_movie add jobs, and cancel_render_job stops a render in progress, which this tool does not do.
 //   @param job_name - Name of the job to delete, as get_render_queue lists it (e.g. "RenderJob_Intro"), matched case-insensitively; required unless delete_all is true.
 //   @param delete_all - Optional bool, default false; true deletes every job in the queue and ignores job_name.
 //   @returns { job_name?: string, deleted?: bool, already_absent?: bool, deleted_all?: bool, queue_job_count: number }
@@ -549,11 +566,15 @@ TSharedPtr<FJsonObject> HandleDeleteRenderJob(const TSharedPtr<FJsonObject>& Par
     if (Params->TryGetBoolField(TEXT("delete_all"), bDeleteAll) && bDeleteAll)
     {
         Queue->DeleteAllJobs();
+        // Read the queue back: nothing is left in it.
+        const int32 JobsLeft = Queue->GetJobs().Num();
+        const bool bCleared = JobsLeft == 0;
 
         TSharedPtr<FJsonObject> Data = MakeShared<FJsonObject>();
-        Data->SetBoolField(TEXT("deleted_all"), true);
-        Data->SetNumberField(TEXT("queue_job_count"), Queue->GetJobs().Num());
-        return mcp_common::MakeOkReply(Data);
+        Data->SetBoolField(TEXT("deleted_all"), bCleared);
+        Data->SetNumberField(TEXT("queue_job_count"), JobsLeft);
+        return mcp_common::MakeOutcomeReply(Data, bCleared, bCleared ? FString() : FString::Printf(
+            TEXT("delete_render_job: %d job(s) are still in the queue after deleting them all."), JobsLeft));
     }
 
     // Single-job delete by name. Read into a bool, not negated in the if: job_name is needed only
@@ -572,21 +593,25 @@ TSharedPtr<FJsonObject> HandleDeleteRenderJob(const TSharedPtr<FJsonObject>& Par
     {
         Queue->DeleteJob(Job);
     }
+    // Read the queue back: the job found is no longer in it.
+    const TArray<UMoviePipelineExecutorJob*> JobsAfter = Queue->GetJobs();
+    const bool bGone = !bFound || !JobsAfter.Contains(Job);
 
     TSharedPtr<FJsonObject> Data = MakeShared<FJsonObject>();
     Data->SetStringField(TEXT("job_name"), JobName);
-    Data->SetBoolField(TEXT("deleted"), bFound);
+    Data->SetBoolField(TEXT("deleted"), bFound && bGone);
     Data->SetBoolField(TEXT("already_absent"), !bFound);
-    Data->SetNumberField(TEXT("queue_job_count"), Queue->GetJobs().Num());
-    return mcp_common::MakeOkReply(Data);
+    Data->SetNumberField(TEXT("queue_job_count"), JobsAfter.Num());
+    return mcp_common::MakeOutcomeReply(Data, bGone, bGone ? FString() : FString::Printf(
+        TEXT("delete_render_job: job '%s' is still in the queue after deleting it."), *JobName));
 }
 
 // ---------------------------------------------------------------------------
 // cancel_render_job
 // ---------------------------------------------------------------------------
-// MCP:cancel_render_job - Cancels the in-progress movie render, if one is running (honest headless gate).  Movie renders run inside a Play-In-Editor session (UMoviePipelinePIEExecutor), so in a headless / non-interactive editor there is normally no active executor. When an active render exists it is canceled via UMoviePipelineExecutorBase::CancelAllJobs; otherwise this reports was_rendering:false honestly (an expected headless state, not an error).
+// MCP:cancel_render_job - Cancels the in-progress movie render, if one is running (honest headless gate).  Movie renders run inside a Play-In-Editor session (UMoviePipelinePIEExecutor), so in a headless / non-interactive editor there is normally no active executor. When an active render exists it is canceled via UMoviePipelineExecutorBase::CancelAllJobs; otherwise this reports was_rendering:false honestly (an expected headless state, not an error). The PIE session shuts down asynchronously, so canceled re-reads whether the executor has already stopped and still_rendering says it has not yet; the stop itself is declared not_verifiable in data.verification.
 //   @param job_name - Optional job name (informational only; cancellation stops the active executor's whole render).
-//   @returns { canceled: bool, was_rendering: bool, note: string }
+//   @returns { canceled: bool, was_rendering: bool, still_rendering?: bool, note: string, verification }
 
 TSharedPtr<FJsonObject> HandleCancelRenderJob(const TSharedPtr<FJsonObject>& Params)
 {
@@ -603,17 +628,26 @@ TSharedPtr<FJsonObject> HandleCancelRenderJob(const TSharedPtr<FJsonObject>& Par
     if (Executor && Executor->IsRendering())
     {
         Executor->CancelAllJobs();
-        Data->SetBoolField(TEXT("canceled"), true);
+        // CancelAllJobs only requests the shutdown; the PIE session ends on a later frame.
+        const bool bStillRendering = Executor->IsRendering();
+        Data->SetBoolField(TEXT("canceled"), !bStillRendering);
         Data->SetBoolField(TEXT("was_rendering"), true);
-        Data->SetStringField(TEXT("note"), TEXT("Active render canceled via CancelAllJobs()."));
+        Data->SetBoolField(TEXT("still_rendering"), bStillRendering);
+        Data->SetStringField(TEXT("note"), bStillRendering
+            ? TEXT("Cancel requested via CancelAllJobs(); the render stops when its PIE session shuts down on a later frame.")
+            : TEXT("Active render canceled via CancelAllJobs(); the executor no longer reads as rendering."));
+        // The cancel request was issued to a rendering executor; whether it has finished stopping is
+        // the verification status, since nothing on this frame can fail it.
+        return mcp_common::MakeVerifiedReply(Data, true,
+            bStillRendering ? mcp_common::EMcpVerification::NotVerifiable : mcp_common::EMcpVerification::Verified,
+            TEXT("UMoviePipelineExecutorBase::IsRendering after CancelAllJobs"),
+            bStillRendering ? FString(TEXT("The executor still reads as rendering: its PIE shutdown is asynchronous and cannot be awaited here.")) : FString());
     }
-    else
-    {
-        // Expected headless state: nothing is rendering. This is NOT an error.
-        Data->SetBoolField(TEXT("canceled"), false);
-        Data->SetBoolField(TEXT("was_rendering"), false);
-        Data->SetStringField(TEXT("note"), TEXT("No active movie render to cancel (rendering runs in PIE and requires an interactive editor). Nothing was executing."));
-    }
+
+    // Expected headless state: nothing is rendering, which was read above. This is NOT an error.
+    Data->SetBoolField(TEXT("canceled"), false);
+    Data->SetBoolField(TEXT("was_rendering"), false);
+    Data->SetStringField(TEXT("note"), TEXT("No active movie render to cancel (rendering runs in PIE and requires an interactive editor). Nothing was executing."));
     return mcp_common::MakeOkReply(Data);
 }
 

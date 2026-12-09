@@ -138,7 +138,7 @@ TSharedPtr<FJsonObject> LevelInstanceToJson(ALevelInstance* LevelInstance)
 // create_level_instance
 // ---------------------------------------------------------------------------
 
-// MCP:create_level_instance - Spawns an ALevelInstance actor in the editor world and binds it to a saved map (.umap).  Uses the canonical headless-safe path: SpawnActor<ALevelInstance> + ALevelInstance::SetWorldAsset (NOT the editor-interactive ULevelInstanceSubsystem::CreateLevelInstanceFrom). The referenced .umap MUST already exist on disk; validated before binding so no actor is left with a broken WorldAsset. The sub-level is streamed in deferred/async, so loaded is always false here (binding != synchronous load). Idempotent: an existing ALevelInstance referencing the same world asset at the same location is returned with already_exists=true.
+// MCP:create_level_instance - Spawns an ALevelInstance actor in the editor world and binds it to a saved map (.umap).  Uses the canonical headless-safe path: SpawnActor<ALevelInstance> + ALevelInstance::SetWorldAsset (NOT the editor-interactive ULevelInstanceSubsystem::CreateLevelInstanceFrom). The referenced .umap MUST already exist on disk; validated before binding so no actor is left with a broken WorldAsset. The sub-level is streamed in deferred/async, so loaded (read) is normally false here (binding != synchronous load). Idempotent: an existing ALevelInstance referencing the same world asset at the same location is returned with already_exists=true. Either way the binding is read back (world_asset_set) and the call fails when the actor does not validly reference the map.
 //   @param world_asset_path - Package/object path of the saved map to reference (e.g. "/Game/Maps/Foo").
 //   @param location - Optional spawn location [x, y, z] (default [0,0,0]).
 //   @param name - Optional actor label for the spawned level instance.
@@ -179,65 +179,67 @@ TSharedPtr<FJsonObject> HandleCreateLevelInstance(const TSharedPtr<FJsonObject>&
     // Idempotent: if an ALevelInstance already references this world asset at this
     // location, return it (the engine intentionally allows N instances of the same
     // level, so we dedup by package + location).
+    ALevelInstance* LevelInstance = nullptr;
     for (TActorIterator<ALevelInstance> It(World); It; ++It)
     {
         ALevelInstance* Existing = *It;
-        if (!Existing)
+        if (Existing
+            && NormalizePackageName(Existing->GetWorldAsset().ToString()).Equals(PackageName, ESearchCase::IgnoreCase)
+            && Existing->GetActorLocation().Equals(Location))
         {
-            continue;
-        }
-        const FString ExistingPkg = NormalizePackageName(Existing->GetWorldAsset().ToString());
-        if (ExistingPkg.Equals(PackageName, ESearchCase::IgnoreCase) &&
-            Existing->GetActorLocation().Equals(Location))
-        {
-            TSharedPtr<FJsonObject> Data = LevelInstanceToJson(Existing);
-            Data->SetBoolField(TEXT("world_asset_set"), Existing->IsWorldAssetValid());
-            Data->SetBoolField(TEXT("loaded"), Existing->IsLoaded());
-            Data->SetBoolField(TEXT("already_exists"), true);
-            Data->SetStringField(TEXT("note"), TEXT("level instance already exists referencing this world asset at this location"));
-            return mcp_common::MakeOkReply(Data);
+            LevelInstance = Existing;
+            break;
         }
     }
+    const bool bAlreadyExists = LevelInstance != nullptr;
 
-    const FScopedTransaction Transaction(LOCTEXT("CreateLevelInstance", "Create Level Instance"));
-    World->Modify();
-
-    FActorSpawnParameters SpawnParams;
-    SpawnParams.ObjectFlags = RF_Transactional;
-    ALevelInstance* LevelInstance = World->SpawnActor<ALevelInstance>(Location, FRotator::ZeroRotator, SpawnParams);
-    if (!LevelInstance)
+    if (!bAlreadyExists)
     {
-        return mcp_common::MakeErrorReply(TEXT("Failed to spawn ALevelInstance actor"));
+        const FScopedTransaction Transaction(LOCTEXT("CreateLevelInstance", "Create Level Instance"));
+        World->Modify();
+
+        FActorSpawnParameters SpawnParams;
+        SpawnParams.ObjectFlags = RF_Transactional;
+        LevelInstance = World->SpawnActor<ALevelInstance>(Location, FRotator::ZeroRotator, SpawnParams);
+        if (!LevelInstance)
+        {
+            return mcp_common::MakeErrorReply(TEXT("Failed to spawn ALevelInstance actor"));
+        }
+
+        if (!ActorLabel.IsEmpty())
+        {
+            LevelInstance->SetActorLabel(ActorLabel);
+        }
+
+        // Bind the world asset. SetWorldAsset validates CanUseWorldAsset (package exists +
+        // no reference loop) and only assigns on success; it does NOT load the sub-level.
+        TSoftObjectPtr<UWorld> WorldAssetSoftPtr;
+        WorldAssetSoftPtr = FSoftObjectPath(WorldAssetPath);
+        if (!LevelInstance->SetWorldAsset(WorldAssetSoftPtr))
+        {
+            // Honest failure: do not leave an actor with no/broken WorldAsset behind.
+            LevelInstance->Destroy();
+            return mcp_common::MakeErrorReply(
+                FString::Printf(TEXT("SetWorldAsset rejected world asset '%s' (CanUseWorldAsset failed: package missing or reference loop)"), *WorldAssetPath));
+        }
+
+        World->MarkPackageDirty();
     }
 
-    if (!ActorLabel.IsEmpty())
-    {
-        LevelInstance->SetActorLabel(ActorLabel);
-    }
-
-    // Bind the world asset. SetWorldAsset validates CanUseWorldAsset (package exists +
-    // no reference loop) and only assigns on success; it does NOT load the sub-level.
-    TSoftObjectPtr<UWorld> WorldAssetSoftPtr;
-    WorldAssetSoftPtr = FSoftObjectPath(WorldAssetPath);
-    const bool bWorldAssetSet = LevelInstance->SetWorldAsset(WorldAssetSoftPtr);
-
-    if (!bWorldAssetSet)
-    {
-        // Honest failure: do not leave an actor with no/broken WorldAsset behind.
-        LevelInstance->Destroy();
-        return mcp_common::MakeErrorReply(
-            FString::Printf(TEXT("SetWorldAsset rejected world asset '%s' (CanUseWorldAsset failed: package missing or reference loop)"), *WorldAssetPath));
-    }
-
-    World->MarkPackageDirty();
+    // Read back, for a found instance and a new one alike: the actor references the map asked for, validly.
+    const bool bBound = LevelInstance->IsWorldAssetValid()
+        && NormalizePackageName(LevelInstance->GetWorldAsset().ToString()).Equals(PackageName, ESearchCase::IgnoreCase);
 
     TSharedPtr<FJsonObject> Data = LevelInstanceToJson(LevelInstance);
-    Data->SetBoolField(TEXT("world_asset_set"), true);
-    Data->SetBoolField(TEXT("loaded"), false);
-    Data->SetBoolField(TEXT("already_exists"), false);
-    Data->SetStringField(TEXT("note"),
-        TEXT("actor created and WorldAsset bound; sublevel streaming is deferred (not loaded synchronously)"));
-    return mcp_common::MakeOkReply(Data);
+    Data->SetBoolField(TEXT("world_asset_set"), bBound);
+    Data->SetBoolField(TEXT("loaded"), LevelInstance->IsLoaded());
+    Data->SetBoolField(TEXT("already_exists"), bAlreadyExists);
+    Data->SetStringField(TEXT("note"), bAlreadyExists
+        ? TEXT("level instance already exists referencing this world asset at this location")
+        : TEXT("actor created and WorldAsset bound; sublevel streaming is deferred (not loaded synchronously)"));
+    return mcp_common::MakeOutcomeReply(Data, bBound, bBound ? FString() : FString::Printf(
+        TEXT("create_level_instance: '%s' reads back world asset '%s' (valid=%d), not '%s'"),
+        *LevelInstance->GetActorNameOrLabel(), *LevelInstance->GetWorldAsset().ToString(), LevelInstance->IsWorldAssetValid() ? 1 : 0, *PackageName));
 }
 
 // ---------------------------------------------------------------------------
@@ -274,7 +276,7 @@ TSharedPtr<FJsonObject> HandleGetLevelInstanceInfo(const TSharedPtr<FJsonObject>
 // pack_level_actors
 // ---------------------------------------------------------------------------
 
-// MCP:pack_level_actors - Bakes a saved map (.umap) into a reusable APackedLevelActor Blueprint headless: the source level's static-mesh actors are merged into ISM components on the generated Blueprint so it streams as one cheap actor.  Uses FPackedLevelActorBuilder::CreateDefaultBuilder + CreateOrUpdateBlueprint with bCheckoutAndSave=false on purpose — that builder save path is silently cancelled under -unattended (FileHelpers PR_Cancelled) and would falsely report success; instead the Blueprint package is persisted explicitly via UEditorLoadingAndSavingUtils::SavePackages and its REAL result is returned as `saved`. The build runs in the builder's own FPreviewScene (no editor-world swap, no PIE, no render). Requires the editor (GEditor). Idempotent: an existing Blueprint at blueprint_path is updated in place (the engine early-outs via PackedHash when the source is unchanged), never duplicated.
+// MCP:pack_level_actors - Bakes a saved map (.umap) into a reusable APackedLevelActor Blueprint headless: the source level's static-mesh actors are merged into ISM components on the generated Blueprint so it streams as one cheap actor.  Uses FPackedLevelActorBuilder::CreateDefaultBuilder + CreateOrUpdateBlueprint with bCheckoutAndSave=false on purpose — that builder save path is silently cancelled under -unattended (FileHelpers PR_Cancelled) and would falsely report success; instead the Blueprint package is persisted explicitly via UEditorLoadingAndSavingUtils::SavePackages and its REAL result is returned as `saved`; a requested save that fails, or a generated class that is not an APackedLevelActor (packed false), fails the call. The build runs in the builder's own FPreviewScene (no editor-world swap, no PIE, no render). Requires the editor (GEditor). Idempotent: an existing Blueprint at blueprint_path is updated in place (the engine early-outs via PackedHash when the source is unchanged), never duplicated.
 //   @param world_asset_path - Package/object path of the saved source map to pack (e.g. "/Game/Maps/Foo"). Must exist on disk.
 //   @param blueprint_path - Destination package path for the APackedLevelActor Blueprint (e.g. "/Game/Maps/BPP_Foo").
 //   @param save - Optional, default true. Persist the Blueprint package to disk and report the real save result in `saved`.
@@ -369,15 +371,11 @@ TSharedPtr<FJsonObject> HandlePackLevelActors(const TSharedPtr<FJsonObject>& Par
             FString::Printf(TEXT("CreateOrUpdateBlueprint failed to pack '%s' into '%s'"), *WorldAssetPath, *BPObjectPath));
     }
 
-    // Read the packed hash off the generated CDO (GetPackedHash is inline -> link-safe).
-    uint32 PackedHash = 0;
-    if (Blueprint->GeneratedClass)
-    {
-        if (APackedLevelActor* CDO = Cast<APackedLevelActor>(Blueprint->GeneratedClass->GetDefaultObject()))
-        {
-            PackedHash = CDO->GetPackedHash();
-        }
-    }
+    // Read the packed hash off the generated CDO (GetPackedHash is inline -> link-safe): a Blueprint whose generated
+    // class is no APackedLevelActor was not packed.
+    APackedLevelActor* PackedCDO = Blueprint->GeneratedClass
+        ? Cast<APackedLevelActor>(Blueprint->GeneratedClass->GetDefaultObject()) : nullptr;
+    const uint32 PackedHash = PackedCDO ? PackedCDO->GetPackedHash() : 0;
 
     // Persist honestly: SavePackages returns the real on-disk result, never the
     // builder's cancelled-but-true save. `saved:false` is an honest write failure.
@@ -393,23 +391,26 @@ TSharedPtr<FJsonObject> HandlePackLevelActors(const TSharedPtr<FJsonObject>& Par
     Data->SetStringField(TEXT("blueprint_path"), BPObjectPath);
     Data->SetStringField(TEXT("source_world_asset"), WorldAssetPath);
     Data->SetBoolField(TEXT("blueprint_created"), bBlueprintCreated);
-    Data->SetBoolField(TEXT("packed"), bPacked);
+    Data->SetBoolField(TEXT("packed"), bPacked && PackedCDO != nullptr);
     Data->SetNumberField(TEXT("packed_hash"), static_cast<double>(PackedHash));
     Data->SetBoolField(TEXT("saved"), bSaved);
     Data->SetStringField(TEXT("note"),
         TEXT("BP packed in-memory via FPackedLevelActorBuilder (PreviewScene, headless); persisted explicitly with SavePackages -- 'saved' reflects the real disk write, not the builder's -unattended-cancelled save"));
-    return mcp_common::MakeOkReply(Data);
+    const bool bOk = PackedCDO != nullptr && (!bSave || bSaved);
+    return mcp_common::MakeOutcomeReply(Data, bOk, bOk ? FString()
+        : PackedCDO == nullptr ? FString::Printf(TEXT("pack_level_actors: the generated class of '%s' is not an APackedLevelActor after the build"), *BPObjectPath)
+        : mcp_common::SavedOutcomeError(TEXT("pack_level_actors")));
 }
 
 // ---------------------------------------------------------------------------
 // break_level_instance
 // ---------------------------------------------------------------------------
 
-// MCP:break_level_instance - Breaks an ALevelInstance actor, un-nesting its sub-level content into the current editor level as plain actors and destroying the original level-instance actor.  Canonical headless path: resolve the ALevelInstance by label/name, then ULevelInstanceSubsystem::CanBreakLevelInstance (gate) -> BlockLoadLevelInstance (synchronous load) -> BreakLevelInstance. CanBreakLevelInstance is checked BEFORE BlockLoadLevelInstance on purpose: BlockLoadLevelInstance asserts check(!IsEditing()) and CanBreakLevelInstance rejects the editing/level-script states, so this ordering prevents the assert. BreakLevelInstance returns false when nothing was moved (an empty sub-level is the honest broke=false case, NOT an error). The original actor is destroyed by the engine, so this is a one-shot destructive op: re-running with the same name reports "level instance not found". Requires the editor (GEditor); BreakLevelInstance touches GEditor->GetSelectedActors()/Trans unguarded.
+// MCP:break_level_instance - Breaks an ALevelInstance actor, un-nesting its sub-level content into the current editor level as plain actors and destroying the original level-instance actor.  Canonical headless path: resolve the ALevelInstance by label/name, then ULevelInstanceSubsystem::CanBreakLevelInstance (gate) -> BlockLoadLevelInstance (synchronous load) -> BreakLevelInstance. CanBreakLevelInstance is checked BEFORE BlockLoadLevelInstance on purpose: BlockLoadLevelInstance asserts check(!IsEditing()) and CanBreakLevelInstance rejects the editing/level-script states, so this ordering prevents the assert. BreakLevelInstance returns false when nothing was moved (an empty sub-level is the honest broke=false case, NOT an error). The original actor is read back (original_destroyed) and the call fails when it is still alive or, with levels 1, a moved actor is not valid (with levels > 1 the nested level instances it breaks are destroyed too, and destroyed_moved_count counts them). The original actor is destroyed by the engine, so this is a one-shot destructive op: re-running with the same name reports "level instance not found". Requires the editor (GEditor); BreakLevelInstance touches GEditor->GetSelectedActors()/Trans unguarded.
 //   @param actor_name - Required. Label or name of the ALevelInstance actor to break (matched via GetActorNameOrLabel).
 //   @param levels - Optional, default 1. How many nested levels deep to break (passed to BreakLevelInstance Levels).
 //   @param keep_folders - Optional, default false. When true, preserve the source actor folders (ELevelInstanceBreakFlags::KeepFolders) instead of flattening them.
-//   @returns { actor_name: string, broke: bool, moved_actor_count: number, moved_actors: [string], levels: number, keep_folders: bool, was_loaded_forced: bool, note: string }
+//   @returns { actor_name: string, broke: bool, original_destroyed: bool, moved_actor_count: number, destroyed_moved_count: number, moved_actors: [string], levels: number, keep_folders: bool, was_loaded_forced: bool, note: string }
 
 TSharedPtr<FJsonObject> HandleBreakLevelInstance(const TSharedPtr<FJsonObject>& Params)
 {
@@ -456,6 +457,8 @@ TSharedPtr<FJsonObject> HandleBreakLevelInstance(const TSharedPtr<FJsonObject>& 
     }
 
     const FScopedTransaction Transaction(LOCTEXT("BreakLevelInstance", "Break Level Instance"));
+    // Watched through the break, which destroys the original actor.
+    const TWeakObjectPtr<ALevelInstance> Original(TargetLI);
 
     // Force the sub-level fully streamed in synchronously so its actors are present
     // before the break copies them out (void; safe: editing is ruled out above).
@@ -470,7 +473,7 @@ TSharedPtr<FJsonObject> HandleBreakLevelInstance(const TSharedPtr<FJsonObject>& 
     TArray<TSharedPtr<FJsonValue>> MovedArr;
     for (AActor* Moved : OutMoved)
     {
-        if (Moved)
+        if (IsValid(Moved))
         {
             MovedArr.Add(MakeShared<FJsonValueString>(Moved->GetActorNameOrLabel()));
         }
@@ -478,10 +481,20 @@ TSharedPtr<FJsonObject> HandleBreakLevelInstance(const TSharedPtr<FJsonObject>& 
 
     World->MarkPackageDirty();
 
+    // Read back: the original level-instance actor is gone, and every actor the break reports moved is alive. With
+    // levels > 1 the break also breaks the nested level instances it moved, which destroys them, so a moved actor that
+    // is no longer valid is expected there and only counted (destroyed_moved_count).
+    const bool bOriginalGone = !Original.IsValid() || Original->IsActorBeingDestroyed();
+    const int32 DestroyedMoved = OutMoved.Num() - MovedArr.Num();
+    const bool bAllMovedAlive = DestroyedMoved == 0 || Levels > 1;
+    const bool bBroken = bOriginalGone && bAllMovedAlive;
+
     TSharedPtr<FJsonObject> Data = MakeShared<FJsonObject>();
     Data->SetStringField(TEXT("actor_name"), ResolvedName);
     Data->SetBoolField(TEXT("broke"), bBroke);
+    Data->SetBoolField(TEXT("original_destroyed"), bOriginalGone);
     Data->SetNumberField(TEXT("moved_actor_count"), OutMoved.Num());
+    Data->SetNumberField(TEXT("destroyed_moved_count"), DestroyedMoved);
     Data->SetArrayField(TEXT("moved_actors"), MovedArr);
     Data->SetNumberField(TEXT("levels"), static_cast<double>(Levels));
     Data->SetBoolField(TEXT("keep_folders"), bKeepFolders);
@@ -489,15 +502,18 @@ TSharedPtr<FJsonObject> HandleBreakLevelInstance(const TSharedPtr<FJsonObject>& 
     Data->SetStringField(TEXT("note"),
         bBroke
             ? TEXT("level instance broken; sub-level actors moved into the current level and the original level-instance actor was destroyed")
-            : TEXT("level instance broke with 0 moved actors (empty sub-level) -- honest broke:false; the original actor was still consumed by the engine"));
-    return mcp_common::MakeOkReply(Data);
+            : TEXT("level instance broke with 0 moved actors (empty sub-level) -- honest broke:false; original_destroyed says whether the engine consumed the original actor"));
+    return mcp_common::MakeOutcomeReply(Data, bBroken, bBroken ? FString() : FString::Printf(
+        TEXT("break_level_instance: after BreakLevelInstance %s"), !bOriginalGone
+            ? *FString::Printf(TEXT("the level instance '%s' is still in the level"), *ResolvedName)
+            : *FString::Printf(TEXT("%d of the %d moved actor(s) are no longer valid"), DestroyedMoved, OutMoved.Num())));
 }
 
 // ---------------------------------------------------------------------------
 // edit_level_instance
 // ---------------------------------------------------------------------------
 
-// MCP:edit_level_instance - Enters in-place edit mode on an ALevelInstance: the engine unloads the instanced sub-level and re-loads it as an editable streaming level so its actors can be modified in the current editor world, then closed by commit_level_instance.  Canonical headless path: resolve the ALevelInstance by label/name, then ULevelInstanceSubsystem::CanEditLevelInstance (gate) -> EditLevelInstance. CanEditLevelInstance is checked BEFORE EditLevelInstance on purpose: EditLevelInstanceInternal opens with check(CanEditLevelInstance(LI)) — a HARD ASSERT — so this ordering turns an un-editable instance into an honest error (with the engine's Reason) instead of a crash. Idempotent: an instance already in edit mode is a no-op (already_editing:true, editing:true). DEFENSIVE CRASH GUARD: on a World-Partitioned map the edit path calls FModuleManager::GetModuleChecked("LevelInstanceEditor") which asserts if that module is not loaded; when the world is partitioned AND the LevelInstanceEditor module is not loaded we fail honestly instead of proceeding. (create_level_instance produces non-partitioned maps, so the normal flow passes this guard.) Requires the editor (GEditor); EditLevelInstance touches GEditor->Trans / selection unguarded. The edit resets the undo stack and streams the world asynchronously (deferred world-swap), so the edit MUST be closed by a matching commit_level_instance.
+// MCP:edit_level_instance - Enters in-place edit mode on an ALevelInstance: the engine unloads the instanced sub-level and re-loads it as an editable streaming level so its actors can be modified in the current editor world, then closed by commit_level_instance.  Canonical headless path: resolve the ALevelInstance by label/name, then ULevelInstanceSubsystem::CanEditLevelInstance (gate) -> EditLevelInstance. CanEditLevelInstance is checked BEFORE EditLevelInstance on purpose: EditLevelInstanceInternal opens with check(CanEditLevelInstance(LI)) — a HARD ASSERT — so this ordering turns an un-editable instance into an honest error (with the engine's Reason) instead of a crash. Idempotent: an instance already in edit mode is a no-op (already_editing:true). editing is read back (GetEditingLevelInstance) and the call fails when it is false. DEFENSIVE CRASH GUARD: on a World-Partitioned map the edit path calls FModuleManager::GetModuleChecked("LevelInstanceEditor") which asserts if that module is not loaded; when the world is partitioned AND the LevelInstanceEditor module is not loaded we fail honestly instead of proceeding. (create_level_instance produces non-partitioned maps, so the normal flow passes this guard.) Requires the editor (GEditor); EditLevelInstance touches GEditor->Trans / selection unguarded. The edit resets the undo stack and streams the world asynchronously (deferred world-swap), so the edit MUST be closed by a matching commit_level_instance.
 //   @param actor_name - Required. Label or name of the ALevelInstance actor to open for edit (matched via GetActorNameOrLabel).
 //   @returns { actor_name: string, editing: bool, already_editing: bool, note: string }
 
@@ -525,66 +541,61 @@ TSharedPtr<FJsonObject> HandleEditLevelInstance(const TSharedPtr<FJsonObject>& P
         *ResolvedName, World->GetWorldPartition() != nullptr ? 1 : 0, Sub->IsEditingLevelInstance(LI) ? 1 : 0);
 
     // Idempotent: an instance already in edit mode is a no-op (no re-entry).
-    if (Sub->IsEditingLevelInstance(LI))
+    const bool bAlreadyEditing = Sub->IsEditingLevelInstance(LI);
+    if (!bAlreadyEditing)
     {
-        TSharedPtr<FJsonObject> Data = MakeShared<FJsonObject>();
-        Data->SetStringField(TEXT("actor_name"), ResolvedName);
-        Data->SetBoolField(TEXT("editing"), true);
-        Data->SetBoolField(TEXT("already_editing"), true);
-        Data->SetStringField(TEXT("note"),
-            TEXT("level instance was already in edit mode (no-op); close it with commit_level_instance"));
-        return mcp_common::MakeOkReply(Data);
-    }
+        // DEFENSIVE CRASH GUARD: EditLevelInstanceInternal -> CanEditLevelInstance takes a
+        // FModuleManager::GetModuleChecked("LevelInstanceEditor") path on a partitioned +
+        // streaming-enabled world, which asserts if that module is not loaded. If the world
+        // is partitioned and the module is not loaded, fail honestly rather than risk the
+        // assert. (create_level_instance produces non-partitioned maps -> guard passes.)
+        if (World->GetWorldPartition() != nullptr &&
+            !FModuleManager::Get().IsModuleLoaded(TEXT("LevelInstanceEditor")))
+        {
+            return mcp_common::MakeErrorReply(
+                FString::Printf(TEXT("cannot edit level instance '%s': level instance edit requires the LevelInstanceEditor module (this world is World-Partitioned and the module is not loaded) -- use a non-partitioned map or run with the editor UI"), *ResolvedName));
+        }
 
-    // DEFENSIVE CRASH GUARD: EditLevelInstanceInternal -> CanEditLevelInstance takes a
-    // FModuleManager::GetModuleChecked("LevelInstanceEditor") path on a partitioned +
-    // streaming-enabled world, which asserts if that module is not loaded. If the world
-    // is partitioned and the module is not loaded, fail honestly rather than risk the
-    // assert. (create_level_instance produces non-partitioned maps -> guard passes.)
-    if (World->GetWorldPartition() != nullptr &&
-        !FModuleManager::Get().IsModuleLoaded(TEXT("LevelInstanceEditor")))
-    {
-        return mcp_common::MakeErrorReply(
-            FString::Printf(TEXT("cannot edit level instance '%s': level instance edit requires the LevelInstanceEditor module (this world is World-Partitioned and the module is not loaded) -- use a non-partitioned map or run with the editor UI"), *ResolvedName));
-    }
+        // Gate FIRST: CanEditLevelInstance rejects un-editable states. This MUST run before
+        // EditLevelInstance, which opens with check(CanEditLevelInstance(LI)) — a HARD ASSERT.
+        // Return the engine's own Reason so the failure is honest and diagnosable.
+        FText EditReason;
+        if (!Sub->CanEditLevelInstance(LI, &EditReason))
+        {
+            return mcp_common::MakeErrorReply(
+                FString::Printf(TEXT("cannot edit level instance '%s': %s"), *ResolvedName, *EditReason.ToString()));
+        }
 
-    // Gate FIRST: CanEditLevelInstance rejects un-editable states. This MUST run before
-    // EditLevelInstance, which opens with check(CanEditLevelInstance(LI)) — a HARD ASSERT.
-    // Return the engine's own Reason so the failure is honest and diagnosable.
-    FText EditReason;
-    if (!Sub->CanEditLevelInstance(LI, &EditReason))
-    {
-        return mcp_common::MakeErrorReply(
-            FString::Printf(TEXT("cannot edit level instance '%s': %s"), *ResolvedName, *EditReason.ToString()));
+        // Edit resets the undo stack (GEditor->ResetTransaction) and streams the sub-level
+        // asynchronously (deferred world-swap), so do NOT wrap it in a ScopedTransaction.
+        Sub->EditLevelInstance(LI, nullptr);
     }
-
-    // Edit resets the undo stack (GEditor->ResetTransaction) and streams the sub-level
-    // asynchronously (deferred world-swap), so do NOT wrap it in a ScopedTransaction.
-    Sub->EditLevelInstance(LI, nullptr);
 
     // Read back the real edit state: GetEditingLevelInstance() is the live pointer.
     const bool bEditing = (Sub->GetEditingLevelInstance() == LI);
 
-    UE_LOG(LogTemp, Verbose, TEXT("[edit_level_instance] '%s' EditLevelInstance done; editing=%d"),
-        *ResolvedName, bEditing ? 1 : 0);
+    UE_LOG(LogTemp, Verbose, TEXT("[edit_level_instance] '%s' done; editing=%d already=%d"),
+        *ResolvedName, bEditing ? 1 : 0, bAlreadyEditing ? 1 : 0);
 
     TSharedPtr<FJsonObject> Data = MakeShared<FJsonObject>();
     Data->SetStringField(TEXT("actor_name"), ResolvedName);
     Data->SetBoolField(TEXT("editing"), bEditing);
-    Data->SetBoolField(TEXT("already_editing"), false);
-    Data->SetStringField(TEXT("note"),
-        TEXT("entered in-place edit mode; sub-level re-loads as an editable streaming level (deferred/async world-swap) and the undo stack was reset -- this edit MUST be closed by commit_level_instance"));
-    return mcp_common::MakeOkReply(Data);
+    Data->SetBoolField(TEXT("already_editing"), bAlreadyEditing);
+    Data->SetStringField(TEXT("note"), bAlreadyEditing
+        ? TEXT("level instance was already in edit mode (no-op); close it with commit_level_instance")
+        : TEXT("entered in-place edit mode; sub-level re-loads as an editable streaming level (deferred/async world-swap) and the undo stack was reset -- this edit MUST be closed by commit_level_instance"));
+    return mcp_common::MakeOutcomeReply(Data, bEditing, bEditing ? FString() : FString::Printf(
+        TEXT("edit_level_instance: '%s' is not the level instance being edited after EditLevelInstance"), *ResolvedName));
 }
 
 // ---------------------------------------------------------------------------
 // commit_level_instance
 // ---------------------------------------------------------------------------
 
-// MCP:commit_level_instance - Closes the in-place edit opened by edit_level_instance: the engine commits (or discards) the edits, saves the sub-level .umap back to disk, and re-collapses the streaming level into the instanced ALevelInstance.  Canonical headless path: resolve the ALevelInstance by label/name, then ULevelInstanceSubsystem::CanCommitLevelInstance (gate) -> CommitLevelInstance. When the instance is NOT being edited, CanCommitLevelInstance returns false with reason "not currently being edited" — that is reported honestly as { committed:false, was_editing:false } and is a SUCCESS (a no-op close), NOT an error, so this is safe to call unconditionally to guarantee no dangling edit-mode. CommitLevelInstance returns whether the sub-level package save succeeded (committed:false on an honest save failure). Optional discard (default false) throws the edits away instead of saving. Requires the editor (GEditor); CommitLevelInstance touches GEditor->Trans / selection unguarded. Under -unattended the commit's save dialogs do not block.
+// MCP:commit_level_instance - Closes the in-place edit opened by edit_level_instance: the engine commits (or discards) the edits, saves the sub-level .umap back to disk, and re-collapses the streaming level into the instanced ALevelInstance.  Canonical headless path: resolve the ALevelInstance by label/name, then ULevelInstanceSubsystem::CanCommitLevelInstance (gate) -> CommitLevelInstance. When the instance is NOT being edited (read with IsEditingLevelInstance) that is reported honestly as { committed:false, was_editing:false } and is a SUCCESS (a no-op close), NOT an error, so this is safe to call unconditionally to guarantee no dangling edit-mode. CommitLevelInstance returns whether the sub-level package save succeeded; the edit state is read back after it (still_editing), and the call fails when the edit is still open or a commit without discard did not save. Optional discard (default false) throws the edits away instead of saving. Requires the editor (GEditor); CommitLevelInstance touches GEditor->Trans / selection unguarded. Under -unattended the commit's save dialogs do not block.
 //   @param actor_name - Required. Label or name of the ALevelInstance actor whose edit to commit (matched via GetActorNameOrLabel).
 //   @param discard - Optional, default false. When true, discard the in-place edits instead of saving them back to the sub-level .umap.
-//   @returns { actor_name: string, committed: bool, was_editing: bool, discarded: bool, note: string }
+//   @returns { actor_name: string, committed: bool, was_editing: bool, still_editing: bool, discarded: bool, note: string }
 
 TSharedPtr<FJsonObject> HandleCommitLevelInstance(const TSharedPtr<FJsonObject>& Params)
 {
@@ -608,47 +619,47 @@ TSharedPtr<FJsonObject> HandleCommitLevelInstance(const TSharedPtr<FJsonObject>&
 
     ILevelInstanceInterface* LI = TargetLI;
 
-    // Gate: CanCommitLevelInstance returns false with "not currently being edited" when the
-    // instance is not in edit mode. That is an HONEST no-op close (committed:false,
-    // was_editing:false), reported as SUCCESS — NOT an error — so calling this on a
-    // not-being-edited instance is safe and idempotent.
+    // An instance that is not in edit mode is an HONEST no-op close (committed:false, was_editing:false) --
+    // NOT an error -- so calling this on a not-being-edited instance is safe and idempotent. One in edit mode
+    // goes through the gate: CanCommitLevelInstance gives the engine's reason when it cannot be closed.
+    const bool bWasEditing = Sub->IsEditingLevelInstance(LI);
     FText CommitReason;
-    if (!Sub->CanCommitLevelInstance(LI, bDiscard, &CommitReason))
+    bool bCommitted = false;
+    if (bWasEditing && Sub->CanCommitLevelInstance(LI, bDiscard, &CommitReason))
     {
-        UE_LOG(LogTemp, Verbose, TEXT("[commit_level_instance] '%s' not committable: %s"),
-            *ResolvedName, *CommitReason.ToString());
+        UE_LOG(LogTemp, Verbose, TEXT("[commit_level_instance] committing '%s' discard=%d"),
+            *ResolvedName, bDiscard ? 1 : 0);
 
-        TSharedPtr<FJsonObject> Data = MakeShared<FJsonObject>();
-        Data->SetStringField(TEXT("actor_name"), ResolvedName);
-        Data->SetBoolField(TEXT("committed"), false);
-        Data->SetBoolField(TEXT("was_editing"), false);
-        Data->SetBoolField(TEXT("discarded"), bDiscard);
-        Data->SetStringField(TEXT("note"),
-            FString::Printf(TEXT("no in-place edit to commit (honest no-op): %s"), *CommitReason.ToString()));
-        return mcp_common::MakeOkReply(Data);
+        // CommitLevelInstance returns whether the sub-level package save succeeded.
+        bCommitted = Sub->CommitLevelInstance(LI, bDiscard);
     }
 
-    UE_LOG(LogTemp, Verbose, TEXT("[commit_level_instance] committing '%s' discard=%d"),
-        *ResolvedName, bDiscard ? 1 : 0);
+    // Read back: the edit is closed now, and (unless discarded) its save went through.
+    const bool bStillEditing = Sub->IsEditingLevelInstance(LI);
+    const bool bClosed = !bStillEditing && (!bWasEditing || bDiscard || bCommitted);
 
-    // CommitLevelInstance returns whether the sub-level package save succeeded.
-    const bool bCommitted = Sub->CommitLevelInstance(LI, bDiscard);
-
-    UE_LOG(LogTemp, Verbose, TEXT("[commit_level_instance] '%s' done; committed=%d"),
-        *ResolvedName, bCommitted ? 1 : 0);
+    UE_LOG(LogTemp, Verbose, TEXT("[commit_level_instance] '%s' done; committed=%d still_editing=%d"),
+        *ResolvedName, bCommitted ? 1 : 0, bStillEditing ? 1 : 0);
 
     TSharedPtr<FJsonObject> Data = MakeShared<FJsonObject>();
     Data->SetStringField(TEXT("actor_name"), ResolvedName);
     Data->SetBoolField(TEXT("committed"), bCommitted);
-    Data->SetBoolField(TEXT("was_editing"), true);
+    Data->SetBoolField(TEXT("was_editing"), bWasEditing);
+    Data->SetBoolField(TEXT("still_editing"), bStillEditing);
     Data->SetBoolField(TEXT("discarded"), bDiscard);
     Data->SetStringField(TEXT("note"),
-        bDiscard
-            ? TEXT("in-place edit discarded and the editable streaming level re-collapsed into the level instance (no save)")
-            : (bCommitted
-                ? TEXT("in-place edit committed; the sub-level .umap was saved to disk and the streaming level re-collapsed into the level instance")
-                : TEXT("in-place edit closed but the sub-level package save reported failure (committed:false is an honest save-failure, e.g. read-only/cancelled) -- the edit mode was still exited")));
-    return mcp_common::MakeOkReply(Data);
+        !bWasEditing
+            ? TEXT("no in-place edit to commit (honest no-op)")
+            : bStillEditing
+                ? *FString::Printf(TEXT("the in-place edit is still open: %s"), *CommitReason.ToString())
+                : bDiscard
+                    ? TEXT("in-place edit discarded and the editable streaming level re-collapsed into the level instance (no save)")
+                    : (bCommitted
+                        ? TEXT("in-place edit committed; the sub-level .umap was saved to disk and the streaming level re-collapsed into the level instance")
+                        : TEXT("in-place edit closed but the sub-level package save reported failure (e.g. read-only/cancelled) -- the edit mode was still exited")));
+    return mcp_common::MakeOutcomeReply(Data, bClosed, bClosed ? FString() : bStillEditing
+        ? FString::Printf(TEXT("commit_level_instance: '%s' is still being edited after the commit (%s)"), *ResolvedName, *CommitReason.ToString())
+        : FString::Printf(TEXT("commit_level_instance: the edit of '%s' was closed but its sub-level save failed (committed false); the edits are not on disk"), *ResolvedName));
 }
 
 const McpCommandFamilies::FRegistrar Registration =

@@ -368,7 +368,7 @@ TSharedPtr<FJsonObject> HandleGetComponentProperties(const TSharedPtr<FJsonObjec
     return Report;
 }
 
-// MCP:set_component_property - Set ONE property on a component of a placed level actor, in the editor world by default or in a live PIE world (world='server' | 'client' | 'pie:N'). Pick it over set_properties when you need the running PIE actor, a property set_properties' edit gate refuses (no CPF_Edit gate here: BlueprintReadWrite-only and DisableEditOnInstance properties are reachable), or proof the value survives the construction script (verify_persistence=true); for a Blueprint's component template use set_blueprint_component_properties. It sends no PreEditChange/PostEditChange, so a component that reacts to Details-panel edits is better written with set_properties. actor_name is the OBJECT name, not the label. The reply returns old_value and final_value read back and stamps which world was written (world_package carries the UEDPIE_N prefix). WARNING: the default editor-world write does NOT reach an actor already running in PIE -- it lands in the next PIE session. Not saved: save_level keeps an editor-world change.
+// MCP:set_component_property - Set ONE property on a component of a placed level actor, in the editor world by default or in a live PIE world (world='server' | 'client' | 'pie:N'). Pick it over set_properties when you need the running PIE actor, a property set_properties' edit gate refuses (no CPF_Edit gate here: BlueprintReadWrite-only and DisableEditOnInstance properties are reachable), or proof the value survives the construction script (verify_persistence=true); for a Blueprint's component template use set_blueprint_component_properties. It sends no PreEditChange/PostEditChange, so a component that reacts to Details-panel edits is better written with set_properties. actor_name is the OBJECT name, not the label. The reply returns old_value and final_value read back and stamps which world was written (world_package carries the UEDPIE_N prefix); success compares the held value with the request converted the same way, and a mismatch fails the call. WARNING: the default editor-world write does NOT reach an actor already running in PIE -- it lands in the next PIE session. Not saved: save_level keeps an editor-world change.
 //   @param actor_name - Name of the actor containing the component. Matched against the actor's OBJECT name (GetName) only -- not its editor label.
 //   @param component_name - Name of the component
 //   @param property_name - Name of the property to set
@@ -454,6 +454,7 @@ TSharedPtr<FJsonObject> HandleSetComponentProperty(const TSharedPtr<FJsonObject>
     // Read straight back off the component; new_value and final_value both carry this reading.
     const FString FinalValue = UEAgentConfigImpl::ExportPropertyText(*Property, Component);
     const bool bValueChanged = (FinalValue != OldValue);
+    const bool bHolds = mcp_common::PropertyHoldsJson(Property, Component, TargetProperty, ValJson);
 
     TSharedPtr<FJsonObject> Report = MakeShared<FJsonObject>();
     Report->SetStringField(TEXT("actor_name"), TargetActor);
@@ -463,11 +464,9 @@ TSharedPtr<FJsonObject> HandleSetComponentProperty(const TSharedPtr<FJsonObject>
     Report->SetStringField(TEXT("old_value"), OldValue);
     Report->SetStringField(TEXT("new_value"), FinalValue);
     Report->SetStringField(TEXT("final_value"), FinalValue);
-    // This `true` is not a hardcoded optimism -- every failure path above returns
-    // MakeErrorReply and never reaches here, and final_value was read back off the live
-    // component. What it does NOT claim is durability: that answer is value_changed (did the
-    // write move anything) and, with verify_persistence, survives_construction_script.
-    Report->SetBoolField(TEXT("success"), true);
+    // success is the read-back: the component holds the requested value. It does NOT claim durability: that answer
+    // is value_changed (did the write move anything) and, with verify_persistence, survives_construction_script.
+    Report->SetBoolField(TEXT("success"), bHolds);
     Report->SetBoolField(TEXT("value_changed"), bValueChanged);
     Report->SetStringField(TEXT("component_class"), Component->GetClass()->GetName());
     Report->SetBoolField(TEXT("component_is_active"), Component->IsActive());
@@ -480,6 +479,12 @@ TSharedPtr<FJsonObject> HandleSetComponentProperty(const TSharedPtr<FJsonObject>
     // the map's name and only the package carries UEDPIE_N.
     Report->SetStringField(TEXT("world"), WorldMode);
     mcp_common::AddWorldEvidence(Report, World);
+    if (!bHolds)
+    {
+        return mcp_common::MakeOutcomeReply(Report, false, FString::Printf(
+            TEXT("set_component_property: '%s' does not hold the requested value when read back after the write; final_value says what it holds"),
+            *TargetProperty));
+    }
 
     // ------------------------------------------------------------------
     // verify_persistence -- does the value SURVIVE the User Construction Script?
@@ -500,7 +505,7 @@ TSharedPtr<FJsonObject> HandleSetComponentProperty(const TSharedPtr<FJsonObject>
     Params->TryGetBoolField(TEXT("verify_persistence"), bVerifyPersistence);
     if (!bVerifyPersistence)
     {
-        return Report;
+        return mcp_common::MakeOutcomeReply(Report, bHolds);
     }
 
     // Capture the identity keys we will re-resolve with, and the pre-rerun facts, NOW.
@@ -526,7 +531,7 @@ TSharedPtr<FJsonObject> HandleSetComponentProperty(const TSharedPtr<FJsonObject>
         Report->SetStringField(TEXT("persistence_note"), Note);
         mcp_common::AddVerificationEvidence(Report, mcp_common::EMcpVerification::NotVerifiable,
             TEXT("AActor::RerunConstructionScripts + re-read"), Note);
-        return Report;
+        return mcp_common::MakeOutcomeReply(Report, bHolds);
     }
 
     UActorComponent* PostComponent = UEAgentConfigImpl::FindNamedComponent(Actor, ResolvedComponentName);
@@ -538,7 +543,7 @@ TSharedPtr<FJsonObject> HandleSetComponentProperty(const TSharedPtr<FJsonObject>
         Report->SetStringField(TEXT("persistence_note"), Note);
         mcp_common::AddVerificationEvidence(Report, mcp_common::EMcpVerification::NotVerifiable,
             TEXT("AActor::RerunConstructionScripts + re-read"), Note);
-        return Report;
+        return mcp_common::MakeOutcomeReply(Report, bHolds);
     }
 
     FProperty* PostProperty = PostComponent->GetClass()->FindPropertyByName(FName(*TargetProperty));
@@ -550,7 +555,7 @@ TSharedPtr<FJsonObject> HandleSetComponentProperty(const TSharedPtr<FJsonObject>
         Report->SetStringField(TEXT("persistence_note"), Note);
         mcp_common::AddVerificationEvidence(Report, mcp_common::EMcpVerification::NotVerifiable,
             TEXT("AActor::RerunConstructionScripts + re-read"), Note);
-        return Report;
+        return mcp_common::MakeOutcomeReply(Report, bHolds);
     }
 
     const FString PostValue = UEAgentConfigImpl::ExportPropertyText(*PostProperty, PostComponent);
@@ -565,15 +570,15 @@ TSharedPtr<FJsonObject> HandleSetComponentProperty(const TSharedPtr<FJsonObject>
     mcp_common::AddVerificationEvidence(Report,
         bSurvives ? mcp_common::EMcpVerification::Verified : mcp_common::EMcpVerification::Failed,
         TEXT("AActor::RerunConstructionScripts + re-read"), Note);
-    // `success` stays true: the write itself DID happen and old_value/new_value are accurate.
+    // `success` stays the write's read-back: the write itself DID land and old_value/new_value are accurate.
     // Whether it survives is reported by survives_construction_script, not hidden in success.
-    return Report;
+    return mcp_common::MakeOutcomeReply(Report, bHolds);
 }
 
-// MCP:rerun_construction_scripts - Run AActor::RerunConstructionScripts() on a level actor: destroys every construction-script-generated component and rebuilds it, exactly as dragging the actor in the editor would. This is the ONLY way to reach that function from MCP -- it is ENGINE_API and public but NOT a UFUNCTION, so reflection, call_function and execute_python cannot see it. Use it to find out what a property edit really survives, or to re-apply a Blueprint's construction logic after editing the instance. Reports the before/after component sets instead of a bare success.
+// MCP:rerun_construction_scripts - Run AActor::RerunConstructionScripts() on a level actor: destroys every construction-script-generated component and rebuilds it, exactly as dragging the actor in the editor would. This is the ONLY way to reach that function from MCP -- it is ENGINE_API and public but NOT a UFUNCTION, so reflection, call_function and execute_python cannot see it. Use it to find out what a property edit really survives, or to re-apply a Blueprint's construction logic after editing the instance. Reports the before/after component sets and how many construction-script components were replaced; verification is Verified only when one was (none replaced = NotVerifiable: the rerun may have no-oped, e.g. on a non-Blueprint actor).
 //   @param actor_name - Object name (or editor label) of the actor to reconstruct
 //   @param world - Optional world selector: absent/'editor' (default) reconstructs the actor in the editor world; 'server' | 'client' | 'pie:N' | 'pie' (ambiguous) target the LIVE Play-In-Editor actor instead; 'game' is an alias of 'pie'. There is no other side effect.
-//   @returns { actor_name: string, resolved_actor_name: string, actor_label: string, actor_class: string, world: string, has_non_trivial_user_construction_script: bool, actor_survived: bool, components_before: int, components_after: int, component_names_before: [string], component_names_after: [string], destroyed_component_names: [string], created_component_names: [string], verification: object, verification_checks: [object], world_name: string|null, world_package: string|null, world_type: string|null, net_mode: string|null, pie_instance: number }
+//   @returns { actor_name: string, resolved_actor_name: string, actor_label: string, actor_class: string, world: string, has_non_trivial_user_construction_script: bool, actor_survived: bool, components_before: int, components_after: int, component_names_before: [string], component_names_after: [string], destroyed_component_names: [string], created_component_names: [string], constructed_components_before: int, constructed_components_replaced: int, verification: object, verification_checks: [object], world_name: string|null, world_package: string|null, world_type: string|null, net_mode: string|null, pie_instance: number }
 TSharedPtr<FJsonObject> HandleRerunConstructionScripts(const TSharedPtr<FJsonObject>& Params)
 {
     FString ActorName;
@@ -607,6 +612,15 @@ TSharedPtr<FJsonObject> HandleRerunConstructionScripts(const TSharedPtr<FJsonObj
     const bool bHasNonTrivialUCS = Actor->HasNonTrivialUserConstructionScript();
     TArray<FString> NamesBefore;
     UEAgentConfigImpl::UCSCollectComponentNames(Actor, NamesBefore);
+    // Identity only: these pointers are compared after the rerun, never dereferenced.
+    TArray<UActorComponent*> ConstructedBefore;
+    for (UActorComponent* const Candidate : Actor->GetComponents())
+    {
+        if (Candidate && Candidate->IsCreatedByConstructionScript())
+        {
+            ConstructedBefore.Add(Candidate);
+        }
+    }
 
     Data->SetStringField(TEXT("resolved_actor_name"), ActorObjectName);
     Data->SetStringField(TEXT("actor_label"), ActorLabel);
@@ -645,15 +659,27 @@ TSharedPtr<FJsonObject> HandleRerunConstructionScripts(const TSharedPtr<FJsonObj
     Data->SetArrayField(TEXT("destroyed_component_names"), mcp_common::StringsToJson(Destroyed));
     Data->SetArrayField(TEXT("created_component_names"), mcp_common::StringsToJson(Created));
 
-    // Honest note: RerunConstructionScripts has no return value and silently no-ops on a
-    // non-Blueprint actor (UBlueprint::GetBlueprintHierarchyFromClass fails), on an actor
-    // mid-construction, and while reruns are suspended. What we CAN prove is that the actor
-    // is still there and what its component set looks like now -- so that is what we report.
+    // A rerun destroys every construction-script component and builds a new one in its
+    // place, usually under the same name -- so the name diff cannot show it; object identity
+    // can. Old components are not collected inside this call, so no address is reused.
+    const TSet<UActorComponent*>& ComponentsAfter = Actor->GetComponents();
+    int32 ReplacedCount = 0;
+    for (UActorComponent* const Old : ConstructedBefore)
+    {
+        if (!ComponentsAfter.Contains(Old)) { ++ReplacedCount; }
+    }
+    Data->SetNumberField(TEXT("constructed_components_before"), ConstructedBefore.Num());
+    Data->SetNumberField(TEXT("constructed_components_replaced"), ReplacedCount);
+
+    // RerunConstructionScripts has no return value and silently no-ops on a non-Blueprint
+    // actor, on an actor mid-construction and while reruns are suspended. A replaced
+    // construction-script component proves it ran; with none replaced it is not provable.
     const FString Detail = FString::Printf(
-        TEXT("actor re-resolved; components %d -> %d (%d destroyed, %d created)"),
-        NamesBefore.Num(), NamesAfter.Num(), Destroyed.Num(), Created.Num());
-    return mcp_common::MakeVerifiedReply(Data, true, mcp_common::EMcpVerification::Verified,
-        TEXT("re-resolve actor by name after RerunConstructionScripts"), Detail);
+        TEXT("actor re-resolved; components %d -> %d (%d destroyed, %d created); %d of %d construction-script components replaced"),
+        NamesBefore.Num(), NamesAfter.Num(), Destroyed.Num(), Created.Num(), ReplacedCount, ConstructedBefore.Num());
+    return mcp_common::MakeVerifiedReply(Data, true,
+        ReplacedCount > 0 ? mcp_common::EMcpVerification::Verified : mcp_common::EMcpVerification::NotVerifiable,
+        TEXT("compare construction-script component identities before and after RerunConstructionScripts"), Detail);
 }
 
 // MCP:diff_project_config - Diff THIS project's Config/Default*.ini against ANOTHER project's, aligned by section+key (pure file read via FConfigFile::Read; no world, no editor state). Surfaces settings that differ or failed to migrate: custom collision channels (GameTraceChannel/ObjectChannel under [/Script/Engine.CollisionProfile]), input mappings, enabled plugins ([Plugins]/[/Script/...]), and every other key. Perspective is THIS -> OTHER: 'added' = present in OTHER but not THIS; 'removed' = present in THIS but not OTHER; 'changed' = present in both with different value(s). Multi-value keys (array-of-struct like +Channels/+ActionMappings) are compared as sorted value lists so hash-ordering never yields a false diff.

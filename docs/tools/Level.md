@@ -23,7 +23,7 @@ Place foliage instances of a UFoliageType at explicit transforms in the level's 
 
 *Additive.*
 
-Drop the nodes of an altitude mask into a material graph: a SmoothStep preset with ConstMin=min_height / ConstMax=max_height in world units, for blending a layer in by height (snow above a line, sand below one). It does NOT build a wired chain despite the name: the SmoothStep Value input is left UNCONNECTED and no world-position node is wired, so you must connect WorldPosition Z into it yourself (connect_pins) or the mask stays constant. Use the reply's expression_id and note to find the pin, then re-read the graph as the oracle.
+Drop the nodes of an altitude mask into a material graph: a SmoothStep preset with ConstMin=min_height / ConstMax=max_height in world units, for blending a layer in by height (snow above a line, sand below one). It does NOT build a wired chain despite the name: the SmoothStep Value input is left UNCONNECTED and no world-position node is wired, so you must connect WorldPosition Z into it yourself (connect_pins) or the mask stays constant. Use the reply's expression_id and note to find the pin. success comes from re-reading the graph after the save: the SmoothStep must be among the material's expressions (node_in_graph); min_height/max_height are read off the node.
 
 | Parameter | Type | Required | Description |
 |---|---|---|---|
@@ -33,7 +33,7 @@ Drop the nodes of an altitude mask into a material graph: a SmoothStep preset wi
 | `pos_x` | string | no | Editor graph X position of the SmoothStep output (default -800) |
 | `pos_y` | string | no | Editor graph Y position of the SmoothStep output (default 0) |
 
-**Returns:** `{ material_path, expression_id (the SmoothStep node), min_height, max_height }`
+**Returns:** `{ material_path, expression_id (the SmoothStep node), min_height, max_height, node_in_graph, note }`
 
 ## `add_landscape_layer`
 
@@ -96,7 +96,7 @@ Join two existing landscape spline control points with a segment -- the second h
 
 *Additive.*
 
-Drop the two nodes of a slope mask into a material graph: a SmoothStep preset with ConstMin=min_slope / ConstMax=max_slope, plus a downstream node whose output is the mask (intended 1 on flat ground, 0 on vertical walls). It does NOT build a wired chain despite the name: no VertexNormalWS node is created and both inputs are left UNCONNECTED, so until you wire VertexNormalWS.B into the SmoothStep Value pin yourself (connect_pins) the mask evaluates to a constant. The reply's expression_id and note tell you which node to wire. Verify by re-reading the graph, not by success.
+Drop the two nodes of a slope mask into a material graph: a SmoothStep preset with ConstMin=min_slope / ConstMax=max_slope, plus a downstream node whose output is the mask (intended 1 on flat ground, 0 on vertical walls). It does NOT build a wired chain despite the name: no VertexNormalWS node is created and both inputs are left UNCONNECTED, so until you wire VertexNormalWS.B into the SmoothStep Value pin yourself (connect_pins) the mask evaluates to a constant. The reply's expression_id and note tell you which node to wire. success comes from re-reading the graph after the save: both nodes must be among the material's expressions (node_in_graph); min_slope/max_slope are read off the SmoothStep. The wiring is yours to check.
 
 | Parameter | Type | Required | Description |
 |---|---|---|---|
@@ -106,7 +106,7 @@ Drop the two nodes of a slope mask into a material graph: a SmoothStep preset wi
 | `pos_x` | string | no | Editor graph X position (default -800) |
 | `pos_y` | string | no | Editor graph Y position (default 200) |
 
-**Returns:** `{ material_path, expression_id (the OneMinus output), min_slope, max_slope }`
+**Returns:** `{ material_path, expression_id (the OneMinus output), min_slope, max_slope, node_in_graph, note }`
 
 ## `add_spline_component`
 
@@ -167,7 +167,7 @@ Assigns an editor-world actor to a data layer instance.  Uses UDataLayerEditorSu
 
 *Destructive, idempotent.*
 
-Attach one editor-world actor to another, both found by internal name or outliner label (first match), optionally at a socket of the parent, keeping the child's world transform, in one undo step; the level is marked dirty, not saved. A child that already has a parent moves to the new one, and repeating the same attachment changes nothing (idempotent). attached is the engine's verdict: an attachment it refuses (to the actor itself, into a cycle, a Static child under a non-Static parent) is an error naming the reason, with attached false and no undo step left. The socket name is not checked against the parent. A missing child or parent is an error. Inverse: detach_actor; for a component inside a Blueprint use attach_blueprint_component; to attach over time in a Level Sequence use add_attach_track.
+Attach one editor-world actor to another, both found by internal name or outliner label (first match), optionally at a socket of the parent, keeping the child's world transform, in one undo step; the level is marked dirty, not saved. A child that already has a parent moves to the new one, and repeating the same attachment changes nothing (idempotent). attached is the engine's verdict: an attachment it refuses (to the actor itself, into a cycle, a Static child under a non-Static parent) is an error naming the reason, with attached false and no undo step left; attach_parent is the child's parent read back afterwards, and any other than parent fails the call. The socket name is not checked against the parent. A missing child or parent is an error. Inverse: detach_actor; for a component inside a Blueprint use attach_blueprint_component; to attach over time in a Level Sequence use add_attach_track.
 
 | Parameter | Type | Required | Description |
 |---|---|---|---|
@@ -175,13 +175,13 @@ Attach one editor-world actor to another, both found by internal name or outline
 | `parent_actor_name` | string | yes | Internal name or outliner label of the parent actor to attach to (first match in the editor world) |
 | `socket_name` | string | no | Optional socket name on the parent, not checked; omitted or empty attaches without a socket |
 
-**Returns:** `{ child: string, parent: string, attached: bool }`
+**Returns:** `{ child: string, parent: string, attached: bool, attach_parent: string }`
 
 ## `break_level_instance`
 
 *Destructive.*
 
-Breaks an ALevelInstance actor, un-nesting its sub-level content into the current editor level as plain actors and destroying the original level-instance actor.  Canonical headless path: resolve the ALevelInstance by label/name, then ULevelInstanceSubsystem::CanBreakLevelInstance (gate) -> BlockLoadLevelInstance (synchronous load) -> BreakLevelInstance. CanBreakLevelInstance is checked BEFORE BlockLoadLevelInstance on purpose: BlockLoadLevelInstance asserts check(!IsEditing()) and CanBreakLevelInstance rejects the editing/level-script states, so this ordering prevents the assert. BreakLevelInstance returns false when nothing was moved (an empty sub-level is the honest broke=false case, NOT an error). The original actor is destroyed by the engine, so this is a one-shot destructive op: re-running with the same name reports "level instance not found". Requires the editor (GEditor); BreakLevelInstance touches GEditor->GetSelectedActors()/Trans unguarded.
+Breaks an ALevelInstance actor, un-nesting its sub-level content into the current editor level as plain actors and destroying the original level-instance actor.  Canonical headless path: resolve the ALevelInstance by label/name, then ULevelInstanceSubsystem::CanBreakLevelInstance (gate) -> BlockLoadLevelInstance (synchronous load) -> BreakLevelInstance. CanBreakLevelInstance is checked BEFORE BlockLoadLevelInstance on purpose: BlockLoadLevelInstance asserts check(!IsEditing()) and CanBreakLevelInstance rejects the editing/level-script states, so this ordering prevents the assert. BreakLevelInstance returns false when nothing was moved (an empty sub-level is the honest broke=false case, NOT an error). The original actor is read back (original_destroyed) and the call fails when it is still alive or, with levels 1, a moved actor is not valid (with levels > 1 the nested level instances it breaks are destroyed too, and destroyed_moved_count counts them). The original actor is destroyed by the engine, so this is a one-shot destructive op: re-running with the same name reports "level instance not found". Requires the editor (GEditor); BreakLevelInstance touches GEditor->GetSelectedActors()/Trans unguarded.
 
 | Parameter | Type | Required | Description |
 |---|---|---|---|
@@ -189,19 +189,19 @@ Breaks an ALevelInstance actor, un-nesting its sub-level content into the curren
 | `levels` | number | no | Optional, default 1. How many nested levels deep to break (passed to BreakLevelInstance Levels). |
 | `keep_folders` | boolean | no | Optional, default false. When true, preserve the source actor folders (ELevelInstanceBreakFlags::KeepFolders) instead of flattening them. |
 
-**Returns:** `{ actor_name: string, broke: bool, moved_actor_count: number, moved_actors: [string], levels: number, keep_folders: bool, was_loaded_forced: bool, note: string }`
+**Returns:** `{ actor_name: string, broke: bool, original_destroyed: bool, moved_actor_count: number, destroyed_moved_count: number, moved_actors: [string], levels: number, keep_folders: bool, was_loaded_forced: bool, note: string }`
 
 ## `build_lighting`
 
 *Destructive.*
 
-Start an asynchronous static lighting build of all levels in the editor world (not only the current one) and return started without waiting for the result. Side effect: writes the quality and OnlyBuildCurrentLevel=false into LightingBuildOptions of the editor per-project settings.
+Start an asynchronous static lighting build of all levels in the editor world (not only the current one) and return started without waiting for the result. started is FEditorBuildUtils::EditorBuild's verdict: a build it did not start fails the call. building reads whether a lighting build is running right after; the built lighting itself is not read back (verification not_verifiable). Side effect: writes the quality and OnlyBuildCurrentLevel=false into LightingBuildOptions of the editor per-project settings.
 
 | Parameter | Type | Required | Description |
 |---|---|---|---|
 | `quality` | string | no | Preview, Medium, High or Production (case-insensitive); any other value silently builds at Preview. Default Preview. |
 
-**Returns:** `{ quality: string, started: bool, note: string }`
+**Returns:** `{ quality: string, started: bool, building: bool, note: string, verification?: { status, ... }, verification_checks? }`
 
 ## `capture_pie_screenshot`
 
@@ -221,14 +221,14 @@ Write a PNG of what the running game shows: the PIE game viewport, or the active
 
 *Destructive.*
 
-Closes the in-place edit opened by edit_level_instance: the engine commits (or discards) the edits, saves the sub-level .umap back to disk, and re-collapses the streaming level into the instanced ALevelInstance.  Canonical headless path: resolve the ALevelInstance by label/name, then ULevelInstanceSubsystem::CanCommitLevelInstance (gate) -> CommitLevelInstance. When the instance is NOT being edited, CanCommitLevelInstance returns false with reason "not currently being edited" — that is reported honestly as { committed:false, was_editing:false } and is a SUCCESS (a no-op close), NOT an error, so this is safe to call unconditionally to guarantee no dangling edit-mode. CommitLevelInstance returns whether the sub-level package save succeeded (committed:false on an honest save failure). Optional discard (default false) throws the edits away instead of saving. Requires the editor (GEditor); CommitLevelInstance touches GEditor->Trans / selection unguarded. Under -unattended the commit's save dialogs do not block.
+Closes the in-place edit opened by edit_level_instance: the engine commits (or discards) the edits, saves the sub-level .umap back to disk, and re-collapses the streaming level into the instanced ALevelInstance.  Canonical headless path: resolve the ALevelInstance by label/name, then ULevelInstanceSubsystem::CanCommitLevelInstance (gate) -> CommitLevelInstance. When the instance is NOT being edited (read with IsEditingLevelInstance) that is reported honestly as { committed:false, was_editing:false } and is a SUCCESS (a no-op close), NOT an error, so this is safe to call unconditionally to guarantee no dangling edit-mode. CommitLevelInstance returns whether the sub-level package save succeeded; the edit state is read back after it (still_editing), and the call fails when the edit is still open or a commit without discard did not save. Optional discard (default false) throws the edits away instead of saving. Requires the editor (GEditor); CommitLevelInstance touches GEditor->Trans / selection unguarded. Under -unattended the commit's save dialogs do not block.
 
 | Parameter | Type | Required | Description |
 |---|---|---|---|
 | `actor_name` | string | yes | Required. Label or name of the ALevelInstance actor whose edit to commit (matched via GetActorNameOrLabel). |
 | `discard` | boolean | no | Optional, default false. When true, discard the in-place edits instead of saving them back to the sub-level .umap. |
 
-**Returns:** `{ actor_name: string, committed: bool, was_editing: bool, discarded: bool, note: string }`
+**Returns:** `{ actor_name: string, committed: bool, was_editing: bool, still_editing: bool, discarded: bool, note: string }`
 
 ## `copy_landscape_region`
 
@@ -307,7 +307,7 @@ Create a new terrain: spawn an ALandscape actor in the editor world sized by sec
 
 *Additive, idempotent.*
 
-Create and save a LandscapeGrassType asset, optionally seeding its first grass variety with a mesh. This is landscape grass, not foliage: instances are generated by the terrain MATERIAL through a LandscapeGrassOutput node, so the asset alone renders nothing until it is wired there -- and unlike the foliage scatter tools, this path does not crash the editor. Idempotent (an existing asset comes back unchanged with already_existed=true and saved=false, nothing saved). Tune it with set_landscape_grass_type_properties; the honest check that the wiring resolved is ULandscapeComponent.get_grass_types_bp(), since counting grass instances headless reads 0 even when the player sees grass.
+Create and save a LandscapeGrassType asset, optionally seeding its first grass variety with a mesh. This is landscape grass, not foliage: instances are generated by the terrain MATERIAL through a LandscapeGrassOutput node, so the asset alone renders nothing until it is wired there -- and unlike the foliage scatter tools, this path does not crash the editor. Idempotent (an existing asset comes back unchanged with already_existed=true and saved=false, nothing saved); a new asset that does not load back from its path fails with created=false. Tune it with set_landscape_grass_type_properties; the honest check that the wiring resolved is ULandscapeComponent.get_grass_types_bp(), since counting grass instances headless reads 0 even when the player sees grass.
 
 | Parameter | Type | Required | Description |
 |---|---|---|---|
@@ -335,7 +335,7 @@ Create and save the LandscapeLayerInfo asset that a terrain paint layer needs be
 
 *Additive, idempotent.*
 
-Spawns an ALevelInstance actor in the editor world and binds it to a saved map (.umap).  Uses the canonical headless-safe path: SpawnActor&lt;ALevelInstance> + ALevelInstance::SetWorldAsset (NOT the editor-interactive ULevelInstanceSubsystem::CreateLevelInstanceFrom). The referenced .umap MUST already exist on disk; validated before binding so no actor is left with a broken WorldAsset. The sub-level is streamed in deferred/async, so loaded is always false here (binding != synchronous load). Idempotent: an existing ALevelInstance referencing the same world asset at the same location is returned with already_exists=true.
+Spawns an ALevelInstance actor in the editor world and binds it to a saved map (.umap).  Uses the canonical headless-safe path: SpawnActor&lt;ALevelInstance> + ALevelInstance::SetWorldAsset (NOT the editor-interactive ULevelInstanceSubsystem::CreateLevelInstanceFrom). The referenced .umap MUST already exist on disk; validated before binding so no actor is left with a broken WorldAsset. The sub-level is streamed in deferred/async, so loaded (read) is normally false here (binding != synchronous load). Idempotent: an existing ALevelInstance referencing the same world asset at the same location is returned with already_exists=true. Either way the binding is read back (world_asset_set) and the call fails when the actor does not validly reference the map.
 
 | Parameter | Type | Required | Description |
 |---|---|---|---|
@@ -349,7 +349,7 @@ Spawns an ALevelInstance actor in the editor world and binds it to a saved map (
 
 *Additive.*
 
-Creates and saves a new World Partition-enabled UWorld map asset on disk.  The editor world is NOT swapped: a new Inactive UWorld is created inside a /Game package with World Partition enabled and saved by the editor's map save as a .umap, with the actor files World Partition creates for it under __ExternalActors__. A map already at the path is returned unchanged with created=false, already_exists=true and saved=false, and nothing is saved; its world_partition_enabled says whether it has World Partition. An asset of another class there is an error. With Play-in-Editor running, or a path under a read-only content root, a new map is refused before anything is created: success false with save_error. A failed save makes success false with saved=false and save_error. Read a map's state with get_world_partition_info once it is open.
+Creates and saves a new World Partition-enabled UWorld map asset on disk.  The editor world is NOT swapped: a new Inactive UWorld is created inside a /Game package with World Partition enabled and saved by the editor's map save as a .umap, with the actor files World Partition creates for it under __ExternalActors__. A map already at the path is returned unchanged with created=false, already_exists=true and saved=false, and nothing is saved; its world_partition_enabled says whether it has World Partition. An asset of another class there is an error. With Play-in-Editor running, or a path under a read-only content root, a new map is refused before anything is created: success false with save_error. A failed save makes success false with saved=false and save_error, and so does a new map whose World Partition does not read back (world_partition_enabled false) or that its package does not hold afterwards (created false). Read a map's state with get_world_partition_info once it is open.
 
 | Parameter | Type | Required | Description |
 |---|---|---|---|
@@ -363,7 +363,7 @@ Creates and saves a new World Partition-enabled UWorld map asset on disk.  The e
 
 *Destructive, idempotent.*
 
-Detach an editor-world actor from the actor it is attached to, keeping its world transform (it does not move), in one undo step; the level is marked dirty, not saved (save_level keeps it). Its own attached children stay with it. The inverse of attach_actor, which also moves an actor to a new parent directly, so detaching first is not needed for that. Idempotent: an actor with no parent is a success with was_attached=false and detached=false, and nothing changes. detached is read back after the call (former_parent names the old parent), so was_attached=true with detached=false means the engine kept the attachment, still answered as a success. An actor that is not found is an error.
+Detach an editor-world actor from the actor it is attached to, keeping its world transform (it does not move), in one undo step; the level is marked dirty, not saved (save_level keeps it). Its own attached children stay with it. The inverse of attach_actor, which also moves an actor to a new parent directly, so detaching first is not needed for that. Idempotent: an actor with no parent is a success with was_attached=false and detached=false, and nothing changes. detached is read back after the call (former_parent names the old parent): was_attached=true with detached=false means the engine kept the attachment, and the call fails. An actor that is not found is an error.
 
 | Parameter | Type | Required | Description |
 |---|---|---|---|
@@ -375,7 +375,7 @@ Detach an editor-world actor from the actor it is attached to, keeping its world
 
 *Destructive, idempotent.*
 
-Enters in-place edit mode on an ALevelInstance: the engine unloads the instanced sub-level and re-loads it as an editable streaming level so its actors can be modified in the current editor world, then closed by commit_level_instance.  Canonical headless path: resolve the ALevelInstance by label/name, then ULevelInstanceSubsystem::CanEditLevelInstance (gate) -> EditLevelInstance. CanEditLevelInstance is checked BEFORE EditLevelInstance on purpose: EditLevelInstanceInternal opens with check(CanEditLevelInstance(LI)) — a HARD ASSERT — so this ordering turns an un-editable instance into an honest error (with the engine's Reason) instead of a crash. Idempotent: an instance already in edit mode is a no-op (already_editing:true, editing:true). DEFENSIVE CRASH GUARD: on a World-Partitioned map the edit path calls FModuleManager::GetModuleChecked("LevelInstanceEditor") which asserts if that module is not loaded; when the world is partitioned AND the LevelInstanceEditor module is not loaded we fail honestly instead of proceeding. (create_level_instance produces non-partitioned maps, so the normal flow passes this guard.) Requires the editor (GEditor); EditLevelInstance touches GEditor->Trans / selection unguarded. The edit resets the undo stack and streams the world asynchronously (deferred world-swap), so the edit MUST be closed by a matching commit_level_instance.
+Enters in-place edit mode on an ALevelInstance: the engine unloads the instanced sub-level and re-loads it as an editable streaming level so its actors can be modified in the current editor world, then closed by commit_level_instance.  Canonical headless path: resolve the ALevelInstance by label/name, then ULevelInstanceSubsystem::CanEditLevelInstance (gate) -> EditLevelInstance. CanEditLevelInstance is checked BEFORE EditLevelInstance on purpose: EditLevelInstanceInternal opens with check(CanEditLevelInstance(LI)) — a HARD ASSERT — so this ordering turns an un-editable instance into an honest error (with the engine's Reason) instead of a crash. Idempotent: an instance already in edit mode is a no-op (already_editing:true). editing is read back (GetEditingLevelInstance) and the call fails when it is false. DEFENSIVE CRASH GUARD: on a World-Partitioned map the edit path calls FModuleManager::GetModuleChecked("LevelInstanceEditor") which asserts if that module is not loaded; when the world is partitioned AND the LevelInstanceEditor module is not loaded we fail honestly instead of proceeding. (create_level_instance produces non-partitioned maps, so the normal flow passes this guard.) Requires the editor (GEditor); EditLevelInstance touches GEditor->Trans / selection unguarded. The edit resets the undo stack and streams the world asynchronously (deferred world-swap), so the edit MUST be closed by a matching commit_level_instance.
 
 | Parameter | Type | Required | Description |
 |---|---|---|---|
@@ -419,13 +419,13 @@ Level the terrain under a footprint: snap every heightmap vertex inside a world-
 
 *Additive, idempotent.*
 
-Move the camera of every level editor viewport to frame one actor of the editor world, found by internal name or outliner label (first match), or, when actor_name is omitted, the actors currently selected. Only the viewport cameras change: nothing in the level, no undo entry, nothing saved, and the selection stays as it is. An actor_name that matches nothing, or no actor_name with an empty selection, is an error. The reply has focused_actor (the internal name) in actor mode or focused_count in selection mode, never both. To place the camera at an exact location and rotation use set_viewport_settings, read it back with get_viewport_state, and select actors first with select_actors.
+Move the camera of every level editor viewport to frame one actor of the editor world, found by internal name or outliner label (first match), or, when actor_name is omitted, the actors currently selected. Only the viewport cameras change: nothing in the level, no undo entry, nothing saved, and the selection stays as it is. An actor_name that matches nothing, or no actor_name with an empty selection, is an error. The reply has focused_actor (the internal name) in actor mode or focused_count in selection mode, never both, and viewport_count, the level viewports reached: none open fails the call. The framing is an animated camera transition and is not read back (verification not_verifiable). To place the camera at an exact location and rotation use set_viewport_settings, read it back with get_viewport_state, and select actors first with select_actors.
 
 | Parameter | Type | Required | Description |
 |---|---|---|---|
 | `actor_name` | string | no | Optional internal name or outliner label of the actor to frame; omitted, the current selection is framed |
 
-**Returns:** `{ focused_actor?: string, focused_count?: int }`
+**Returns:** `{ focused_actor?: string, focused_count?: int, viewport_count: int, verification?: { status, ... }, verification_checks? }`
 
 ## `get_absolute_transform`
 
@@ -874,7 +874,7 @@ Lists the editor world's World Partition actors by walking their DESCRIPTORS wit
 
 *Additive.*
 
-Load the World Partition actors inside a box of the editor world into memory and keep them there, as the editor's Load Region does, so get_actors_by_class, get_properties and the other actor tools can see actors that were unloaded. Use it on a World Partition map before reading or editing actors far from what is loaded; release them with unload_world_partition_region and the same label. It edits, spawns and saves nothing, but it is not idempotent: each call registers one more region under its label (unload releases them all). A map without World Partition, or one not initialized, and a zero-volume box are errors and nothing loads; a box that touches no cell answers loaded false. num_loaded_actors counts the loaded actors of the whole world, not only this box.
+Load the World Partition actors inside a box of the editor world into memory and keep them there, as the editor's Load Region does, so get_actors_by_class, get_properties and the other actor tools can see actors that were unloaded. Use it on a World Partition map before reading or editing actors far from what is loaded; release them with unload_world_partition_region and the same label. It edits, spawns and saves nothing, but it is not idempotent: each call registers one more region under its label (unload releases them all). A map without World Partition, or one not initialized, and a zero-volume box are errors and nothing loads; so is a loader adapter that is not created or not registered with the World Partition afterwards. A box that touches no cell answers loaded false (loaded is the adapter's own verdict). num_loaded_actors counts the loaded actors of the whole world, not only this box.
 
 | Parameter | Type | Required | Description |
 |---|---|---|---|
@@ -888,7 +888,7 @@ Load the World Partition actors inside a box of the editor world into memory and
 
 *Destructive, idempotent.*
 
-Bakes a saved map (.umap) into a reusable APackedLevelActor Blueprint headless: the source level's static-mesh actors are merged into ISM components on the generated Blueprint so it streams as one cheap actor.  Uses FPackedLevelActorBuilder::CreateDefaultBuilder + CreateOrUpdateBlueprint with bCheckoutAndSave=false on purpose — that builder save path is silently cancelled under -unattended (FileHelpers PR_Cancelled) and would falsely report success; instead the Blueprint package is persisted explicitly via UEditorLoadingAndSavingUtils::SavePackages and its REAL result is returned as `saved`. The build runs in the builder's own FPreviewScene (no editor-world swap, no PIE, no render). Requires the editor (GEditor). Idempotent: an existing Blueprint at blueprint_path is updated in place (the engine early-outs via PackedHash when the source is unchanged), never duplicated.
+Bakes a saved map (.umap) into a reusable APackedLevelActor Blueprint headless: the source level's static-mesh actors are merged into ISM components on the generated Blueprint so it streams as one cheap actor.  Uses FPackedLevelActorBuilder::CreateDefaultBuilder + CreateOrUpdateBlueprint with bCheckoutAndSave=false on purpose — that builder save path is silently cancelled under -unattended (FileHelpers PR_Cancelled) and would falsely report success; instead the Blueprint package is persisted explicitly via UEditorLoadingAndSavingUtils::SavePackages and its REAL result is returned as `saved`; a requested save that fails, or a generated class that is not an APackedLevelActor (packed false), fails the call. The build runs in the builder's own FPreviewScene (no editor-world swap, no PIE, no render). Requires the editor (GEditor). Idempotent: an existing Blueprint at blueprint_path is updated in place (the engine early-outs via PackedHash when the source is unchanged), never duplicated.
 
 | Parameter | Type | Required | Description |
 |---|---|---|---|
@@ -919,7 +919,7 @@ Paint terrain texture layers headless: write ONE uniform weight (0-255) into a l
 
 **Pack `play`:** `enable_toolset` adds it to a client's list ([tool lists](../clients.md#tool-lists)).
 
-Pause the running Play-in-Editor session, as the editor's Pause button does: every play world stops ticking from its next frame, so actor state can be read at a fixed frame (get_actor_properties_by_class, capture_pie_state, execute_python). Answers paused (read back from the play world), was_paused, and pie_active false with nothing changed when no session runs; a repeated call changes nothing. Advance it with step_play_in_editor_frame, continue it with resume_play_in_editor, and check it with is_play_in_editor_active (is_paused). Pausing a session another MCP session (or a human) started needs force=true.
+Pause the running Play-in-Editor session, as the editor's Pause button does: every play world stops ticking from its next frame, so actor state can be read at a fixed frame (get_actor_properties_by_class, capture_pie_state, execute_python). Answers paused (read back from the play world) and was_paused; the call fails when paused does not read back true, and when no session runs (pie_active false, nothing changed). A repeated call changes nothing. Advance it with step_play_in_editor_frame, continue it with resume_play_in_editor, and check it with is_play_in_editor_active (is_paused). Pausing a session another MCP session (or a human) started needs force=true.
 
 | Parameter | Type | Required | Description |
 |---|---|---|---|
@@ -931,7 +931,7 @@ Pause the running Play-in-Editor session, as the editor's Pause button does: eve
 
 *Destructive.*
 
-Make the first PlayerController of a running PIE session possess a pawn of that PIE world (AController::Possess), so input and camera go to it; the pawn it controlled before is unpossessed and stays in the world. Requires PIE: start it with start_play_in_editor; with no PIE session for pie_client_index, or a name that is not a pawn in that world, it is an error and nothing changes. Then drive it with inject_key_input or inject_analog_input, or aim it with set_control_rotation. Runtime only: nothing is saved and there is no undo. A pawn the controller already has is a success with already_possessed=true and no call. The engine's authority gate silently skips the possession on a pure client's PlayerController (Standalone and ListenServer have authority): then possessed=false, had_authority=false and a note, still a success, so always read possessed.
+Make the first PlayerController of a running PIE session possess a pawn of that PIE world (AController::Possess), so input and camera go to it; the pawn it controlled before is unpossessed and stays in the world. Requires PIE: start it with start_play_in_editor; with no PIE session for pie_client_index, or a name that is not a pawn in that world, it is an error and nothing changes. Then drive it with inject_key_input or inject_analog_input, or aim it with set_control_rotation. Runtime only: nothing is saved and there is no undo. A pawn the controller already has is a success with already_possessed=true and no call. The engine's authority gate silently skips the possession on a pure client's PlayerController (Standalone and ListenServer have authority): then possessed=false, had_authority=false and a note. possessed is read back off the controller, and the call fails when it is false.
 
 | Parameter | Type | Required | Description |
 |---|---|---|---|
@@ -957,7 +957,7 @@ Removes an editor-world actor from a data layer instance (inverse of assign_acto
 
 *Destructive, idempotent.*
 
-Removes a data layer instance from the editor world's World Partition (inverse of create_data_layer_instance).  Uses UDataLayerEditorSubsystem::DeleteDataLayer (void), verified by read-back: after delete GetDataLayerInstance(asset) must be null. Requires a World Partition world; on a non-WP (default) map this returns an honest error (no editor-world swap). Idempotent: already_deleted=true when no instance referenced the asset before the call.
+Removes a data layer instance from the editor world's World Partition (inverse of create_data_layer_instance).  Uses UDataLayerEditorSubsystem::DeleteDataLayer (void), verified by read-back: after delete GetDataLayerInstance(asset) must be null, and an instance still there fails the call (note says why). Requires a World Partition world; on a non-WP (default) map this returns an honest error (no editor-world swap). Idempotent: already_deleted=true when no instance referenced the asset before the call.
 
 | Parameter | Type | Required | Description |
 |---|---|---|---|
@@ -1025,7 +1025,7 @@ Delete ONE landscape spline segment by index, unlinking its two endpoint control
 
 *Destructive.*
 
-Honest-gated deletion of __ExternalActors__ (OFPA) orphan packages. Every entry in actor_paths is RE-VERIFIED against a fresh 3-layer scan (never trusts the caller's list, e.g. from a stale list_orphaned_ofpa_actors call) -- only a definitive classification='confirmed_orphan' is eligible for deletion; anything else (candidate_unconfirmed / registered / registered_no_file / unknown) is refused regardless of dry_run/force_save. dry_run DEFAULTS TO TRUE (deliberate deviation from a delete-by-default signature: editor crashes around OFPA + World Partition actor deletion are documented, and this tool is unexercised) and is ALWAYS forced to true -- no override parameter exists for this -- when map_path is the CURRENTLY OPEN editor world; open a different map first to actually delete (the recommended cleanup procedure). Deletion (when dry_run=false) is raw file removal of the .uasset (+ sibling .uexp/.ubulk), NOT ObjectTools::ForceDeleteObjects on a bare AActor package -- that path is untested here for a standalone-loaded actor with no owning level, and is plausibly part of why in-editor OFPA actor deletion crashes; a package still loaded in memory is refused unless force_save=true.
+Honest-gated deletion of __ExternalActors__ (OFPA) orphan packages. Every entry in actor_paths is RE-VERIFIED against a fresh 3-layer scan (never trusts the caller's list, e.g. from a stale list_orphaned_ofpa_actors call) -- only a definitive classification='confirmed_orphan' is eligible for deletion; anything else (candidate_unconfirmed / registered / registered_no_file / unknown) is refused regardless of dry_run/force_save. dry_run DEFAULTS TO TRUE (deliberate deviation from a delete-by-default signature: editor crashes around OFPA + World Partition actor deletion are documented, and this tool is unexercised) and is ALWAYS forced to true -- no override parameter exists for this -- when map_path is the CURRENTLY OPEN editor world; open a different map first to actually delete (the recommended cleanup procedure). Deletion (when dry_run=false) is raw file removal of the .uasset (+ sibling .uexp/.ubulk), NOT ObjectTools::ForceDeleteObjects on a bare AActor package -- that path is untested here for a standalone-loaded actor with no owning level, and is plausibly part of why in-editor OFPA actor deletion crashes; a package still loaded in memory is refused unless force_save=true. Each deleted file is re-checked on disk; with dry_run=false the call fails unless every requested package was deleted (refused or failed entries say why). A dry run deletes nothing and succeeds.
 
 | Parameter | Type | Required | Description |
 |---|---|---|---|
@@ -1054,7 +1054,7 @@ Detach a streaming sub-level from the current editor world: a loaded one is unlo
 
 **Pack `play`:** `enable_toolset` adds it to a client's list ([tool lists](../clients.md#tool-lists)).
 
-Resume a Play-in-Editor session that pause_play_in_editor (or the editor's Pause button) paused: every play world ticks again from the next frame, and frames step_play_in_editor_frame has not advanced yet are dropped. Answers paused (read back), was_paused, and pie_active false with nothing changed when no session runs; a repeated call changes nothing. Resuming a session another MCP session (or a human) started needs force=true.
+Resume a Play-in-Editor session that pause_play_in_editor (or the editor's Pause button) paused: every play world ticks again from the next frame, and frames step_play_in_editor_frame has not advanced yet are dropped. Answers paused (read back) and was_paused; the call fails when paused does not read back false, and when no session runs (pie_active false, nothing changed). A repeated call changes nothing. Resuming a session another MCP session (or a human) started needs force=true.
 
 | Parameter | Type | Required | Description |
 |---|---|---|---|
@@ -1201,7 +1201,7 @@ Set a component-level override material on one slot of an editor-world actor (fo
 
 *Destructive, idempotent.*
 
-Sets whether an actor of the editor world is spatially loaded by World Partition: true streams it in and out with the grid cell it sits in, false keeps it always loaded. One undo step; the actor's package (its external actor file on a World Partition map) is marked dirty, not saved: persist with save_level. A value the actor already has succeeds with changed false. Actors the engine pins as always loaded (Info actors such as World Settings, directional lights, unbound post-process volumes) cannot change: the call still succeeds with applied false, can_change false and nothing changed. An unknown actor is an error. On a map without World Partition the flag is stored but has no effect. Read the flags of all actors with list_world_partition_actors (is_spatially_loaded); assign data layers with assign_actor_to_data_layer_instance, and bring unloaded actors into the editor with load_world_partition_region.
+Sets whether an actor of the editor world is spatially loaded by World Partition: true streams it in and out with the grid cell it sits in, false keeps it always loaded. One undo step; the actor's package (its external actor file on a World Partition map) is marked dirty, not saved: persist with save_level. A value the actor already has succeeds with changed false. Actors the engine pins as always loaded (Info actors such as World Settings, directional lights, unbound post-process volumes) cannot change: asking them for another value fails with applied false, can_change false and nothing changed. The flag is re-read after the call, and a value other than the requested one fails it. An unknown actor is an error. On a map without World Partition the flag is stored but has no effect. Read the flags of all actors with list_world_partition_actors (is_spatially_loaded); assign data layers with assign_actor_to_data_layer_instance, and bring unloaded actors into the editor with load_world_partition_region.
 
 | Parameter | Type | Required | Description |
 |---|---|---|---|
@@ -1257,7 +1257,7 @@ Authors the initial runtime state ("Unloaded"|"Loaded"|"Activated") of a runtime
 
 *Destructive, idempotent.*
 
-Sets (or clears) the parent of a data layer instance in the editor world's World Partition (twin of create_data_layer_instance).  Uses UDataLayerEditorSubsystem::SetParentDataLayer, verified by read-back (GetParent() must equal the requested parent). Both instances are resolved from their UDataLayerAsset paths (create the instances first via create_data_layer_instance). Pass parent_data_layer_asset_path empty/omitted to detach (reparent to root). Requires a World Partition world; on a non-WP (default) map this returns an honest error (no editor-world swap). Idempotent: already_parented=true when the instance already had the requested parent. Note: SetParentDataLayer returns false (parented=false) when the engine rejects the relationship (CanBeChildOf()==false, e.g. a runtime child under an editor parent or a cycle); the read-back reports the honest result.
+Sets (or clears) the parent of a data layer instance in the editor world's World Partition (twin of create_data_layer_instance).  Uses UDataLayerEditorSubsystem::SetParentDataLayer, verified by read-back (GetParent() must equal the requested parent). Both instances are resolved from their UDataLayerAsset paths (create the instances first via create_data_layer_instance). Pass parent_data_layer_asset_path empty/omitted to detach (reparent to root). Requires a World Partition world; on a non-WP (default) map this returns an honest error (no editor-world swap). Idempotent: already_parented=true when the instance already had the requested parent. Note: SetParentDataLayer returns false (parented=false) when the engine rejects the relationship (CanBeChildOf()==false, e.g. a runtime child under an editor parent or a cycle); the read-back reports the honest result, and a parent other than the requested one fails the call.
 
 | Parameter | Type | Required | Description |
 |---|---|---|---|
@@ -1270,7 +1270,7 @@ Sets (or clears) the parent of a data layer instance in the editor world's World
 
 *Destructive, idempotent.*
 
-Sets the LIVE runtime state ("Unloaded"|"Loaded"|"Activated") of a runtime data layer in a running World Partition game (PIE).  Requires a World Partition map; outside PIE this is an honest gate (applied:false + note pointing to set_data_layer_initial_runtime_state) rather than a failure.
+Sets the LIVE runtime state ("Unloaded"|"Loaded"|"Activated") of a runtime data layer in a running World Partition game (PIE).  Requires a World Partition map. Outside PIE nothing can be applied, so the call fails (applied:false, success false, a note pointing to set_data_layer_initial_runtime_state). In PIE the instance's runtime state is read back: no instance for the asset, a refusal (a client world) or another state makes success false; the cells then stream asynchronously (effective_runtime_state).
 
 | Parameter | Type | Required | Description |
 |---|---|---|---|
@@ -1278,7 +1278,7 @@ Sets the LIVE runtime state ("Unloaded"|"Loaded"|"Activated") of a runtime data 
 | `runtime_state` | string | yes | "Unloaded", "Loaded" or "Activated". |
 | `is_recursive` | boolean | no | Also apply to child data layers (optional, default false). |
 
-**Returns:** `{ data_layer_asset_path: string, runtime_state: string, applied: bool, success: bool, note: string }`
+**Returns:** `{ data_layer_asset_path: string, runtime_state: string (read back in PIE), requested_runtime_state?: string, effective_runtime_state?: string, applied: bool, success: bool, note: string, world_name?, world_package?, world_type?, net_mode?, pie_instance? }`
 
 ## `set_data_layer_type`
 
@@ -1356,7 +1356,7 @@ Raise or lower terrain: add delta_z world units to every heightmap vertex inside
 
 *Destructive, idempotent.*
 
-Dress the terrain: assign the landscape's render material (and optionally its hole material) by asset path. Does MORE than the name suggests and that is the point -- it PROPAGATES to every LandscapeStreamingProxy, which is what actually renders on a World-Partition map, so you do not have to walk the proxies by hand. Consequence to budget for: it dirties one package per proxy plus the landscape. Idempotent (re-assigning the same material returns already_set), and the shader recompile is async even though the assignment is immediate. Do not trust material_assigned as the oracle -- re-read with get_landscape_material and spot-check a proxy's own landscape_material.
+Dress the terrain: assign the landscape's render material (and optionally its hole material) by asset path. Does MORE than the name suggests and that is the point -- it PROPAGATES to every LandscapeStreamingProxy, which is what actually renders on a World-Partition map, so you do not have to walk the proxies by hand. Consequence to budget for: it dirties one package per proxy plus the landscape. Idempotent (already_set when the landscape and every proxy already hold it). success comes from re-reading the material off the landscape and off each streaming proxy (proxies_with_material of proxies_total); a proxy left on another material makes it false. The shader recompile is async and not measured.
 
 | Parameter | Type | Required | Description |
 |---|---|---|---|
@@ -1364,7 +1364,7 @@ Dress the terrain: assign the landscape's render material (and optionally its ho
 | `landscape_name` | string | no | Optional landscape actor name, defaults to first found |
 | `hole_material_path` | string | no | Optional asset path of the UMaterialInterface used for components with holes |
 
-**Returns:** `{ landscape_name: string, material_path: string, material_assigned: bool, already_set: bool, hole_material_path?: string, hole_material_assigned?: bool, note: string }`
+**Returns:** `{ landscape_name: string, material_path: string, material_assigned: bool, already_set: bool, hole_material_path?: string, hole_material_assigned?: bool, proxies_total: int, proxies_with_material: int, note: string }`
 
 ## `set_landscape_spline_control_point`
 
@@ -1452,7 +1452,7 @@ Set the game-time should-be-visible request flag (ULevelStreaming bShouldBeVisib
 
 *Destructive, idempotent.*
 
-Point the active PIE session's PlayerController camera at an actor (APlayerController::SetViewTargetWithBlend). blend_time=0 cuts instantly; >0 blends linearly. PIE-gated: clean error if no PIE session. Frames captures without spawning a camera by hand.
+Point the active PIE session's PlayerController camera at an actor (APlayerController::SetViewTargetWithBlend). blend_time=0 cuts instantly; >0 blends linearly. The view target is read back: applied when the camera views it now, blending_to_target when a blend toward it runs; the call fails when neither holds. PIE-gated: clean error if no PIE session. Frames captures without spawning a camera by hand.
 
 | Parameter | Type | Required | Description |
 |---|---|---|---|
@@ -1460,7 +1460,7 @@ Point the active PIE session's PlayerController camera at an actor (APlayerContr
 | `blend_time` | number | no | Optional number (default 0). Seconds to blend from the current view target. |
 | `pie_client_index` | integer | no | Optional int (default 0). |
 
-**Returns:** `{ applied: bool, view_target: string, blend_time: float, pie_client_index: int, note?: string }`
+**Returns:** `{ applied: bool, blending_to_target: bool, view_target: string, blend_time: float, pie_client_index: int, note?: string }`
 
 ## `set_world_gravity`
 
@@ -1480,7 +1480,7 @@ Set an exact global gravity on the EDITOR world's WorldSettings, or one from a n
 
 *Destructive.*
 
-Soften terrain: run a 3x3 box blur over the heightmap inside a world-space box, 1 to 5 iterations. The finisher for the other two sculpt tools -- flatten_landscape_in_box and set_landscape_height_in_box leave a hard rim, and a couple of iterations here blends it. It only averages what is there; it cannot add relief.
+Soften terrain: run a 3x3 box blur over the heightmap inside a world-space box, 1 to 5 iterations. The finisher for the other two sculpt tools -- flatten_landscape_in_box and set_landscape_height_in_box leave a hard rim, and a couple of iterations here blends it. It only averages what is there; it cannot add relief. success/applied come from re-reading the smoothed rect from the base edit layer (mismatched_vertices counts the vertices off by more than one step).
 
 | Parameter | Type | Required | Description |
 |---|---|---|---|
@@ -1491,13 +1491,13 @@ Soften terrain: run a 3x3 box blur over the heightmap inside a world-space box, 
 | `center` | array | no | Optional [x, y, z] box center (alternative to box_min/box_max) |
 | `extent` | array | no | Optional [x, y, z] box half-extents (alternative to box_min/box_max) |
 
-**Returns:** `{ landscape_actor_name: string, iterations: int, applied: bool, vertices_smoothed: int, region_width: int, region_height: int, region: [int] }`
+**Returns:** `{ landscape_actor_name: string, iterations: int, applied: bool, vertices_smoothed: int, mismatched_vertices: int, region_width: int, region_height: int, region: [int], verification_method: string }`
 
 ## `spawn_level_streaming_volume`
 
 *Additive.*
 
-Spawn an ALevelStreamingVolume in the editor world with a real box brush (half-extent extent) and bind it to an existing streaming sub-level, setting its usage, editor_pre_vis_only and disabled flags, in one undo step. Over spawn_box_volume(volume_class='LevelStreamingVolume') it adds the binding: the volume is appended to the sub-level's EditorStreamingVolumes, which no other tool writes. Each call spawns a NEW volume; an extent axis of 0 or less becomes 100; an unknown usage or sub-level is an error before anything spawns. A path matches only the sub-level with exactly that package, and a bare name only when one sub-level has it (two are refused, listing them). Not saved (save_level). The load/unload itself happens only at PIE/runtime, when a viewpoint enters the volume.
+Spawn an ALevelStreamingVolume in the editor world with a real box brush (half-extent extent) and bind it to an existing streaming sub-level, setting its usage, editor_pre_vis_only and disabled flags, in one undo step. Over spawn_box_volume(volume_class='LevelStreamingVolume') it adds the binding: the volume is appended to the sub-level's EditorStreamingVolumes, which no other tool writes. Each call spawns a NEW volume; an extent axis of 0 or less becomes 100; an unknown usage or sub-level is an error before anything spawns. A path matches only the sub-level with exactly that package, and a bare name only when one sub-level has it (two are refused, listing them). Not saved (save_level). The brush, the three flags, the label and the binding are read back, and the call fails when one disagrees. The load/unload itself happens only at PIE/runtime, when a viewpoint enters the volume, and is not verified (note).
 
 | Parameter | Type | Required | Description |
 |---|---|---|---|
@@ -1517,7 +1517,7 @@ Spawn an ALevelStreamingVolume in the editor world with a real box brush (half-e
 
 **Pack `play`:** `enable_toolset` adds it to a client's list ([tool lists](../clients.md#tool-lists)).
 
-Press Play: starts a real PlayInEditor session (a true play world with a spawned PlayerController, not SimulateInEditor), optionally multi-client and networked for co-op testing via number_of_clients + net_mode=ListenServer. WARNING: RequestPlaySession is ASYNC and this tool probes right after asking, so `pie_started` comes back FALSE on a start that is perfectly fine -- the oracle is a follow-up is_play_in_editor_active, never this field. With 2+ clients the worlds are UEDPIE_0 (server) and UEDPIE_1 (client), and later reads must be anchored with world='server'/'client' because PIE actor NAMES are swapped between them. Refuses if another MCP session (or a human) already owns PIE unless force=true, and while a test started by run_automation_test or run_functional_test_in_pie runs.
+Press Play: starts a real PlayInEditor session (a true play world with a spawned PlayerController, not SimulateInEditor), optionally multi-client and networked for co-op testing via number_of_clients + net_mode=ListenServer. WARNING: RequestPlaySession is ASYNC and this tool probes right after asking, so `pie_started` comes back FALSE on a start that is perfectly fine -- the oracle is a follow-up is_play_in_editor_active, never this field. The call succeeds when the session runs or the editor holds the request (play_session_queued), and fails when neither is read back. With 2+ clients the worlds are UEDPIE_0 (server) and UEDPIE_1 (client), and later reads must be anchored with world='server'/'client' because PIE actor NAMES are swapped between them. Refuses if another MCP session (or a human) already owns PIE unless force=true, and while a test started by run_automation_test or run_functional_test_in_pie runs.
 
 | Parameter | Type | Required | Description |
 |---|---|---|---|
@@ -1526,7 +1526,7 @@ Press Play: starts a real PlayInEditor session (a true play world with a spawned
 | `run_under_one_process` | boolean | no | Optional bool (default true). Must stay true for multi-client windows to open inside this single editor process. |
 | `force` | boolean | no | Optional bool (default false). Override the PIE-ownership guard: start even if another session (or a manually-started PIE) currently owns Play-in-Editor. Read by the server before the tool runs, so a non-owner session can seize PIE. |
 
-**Returns:** `{ pie_started: bool (probed synchronously right after an ASYNC request -- usually false even on success; confirm with is_play_in_editor_active), already_in_pie: bool, message: string, number_of_clients: int, net_mode: string, dirty_package_count: int, readonly_dirty_count: int, dirty_packages: [string] (capped at 25), dirty_packages_truncated: bool }`
+**Returns:** `{ pie_started: bool (probed synchronously right after an ASYNC request -- usually false even on success; confirm with is_play_in_editor_active), already_in_pie: bool, play_session_queued: bool, message: string, number_of_clients?: int, net_mode?: string, dirty_package_count: int, readonly_dirty_count: int, dirty_packages: [string] (capped at 25), dirty_packages_truncated: bool }`
 
 ## `step_play_in_editor_frame`
 
@@ -1534,14 +1534,14 @@ Press Play: starts a real PlayInEditor session (a true play world with a spawned
 
 **Pack `play`:** `enable_toolset` adds it to a client's list ([tool lists](../clients.md#tool-lists)).
 
-Advance a Play-in-Editor session by a number of frames and leave it paused, as the editor's Advance Frame button does; a running session is paused first. The frames are played after this reply, one per engine tick: confirm with is_play_in_editor_active, where frames_pending reaches 0 and is_paused is true, then read the state you want at that frame. Each call steps again, so it is not idempotent. Fails when no session runs. Stepping a session another MCP session (or a human) started needs force=true.
+Advance a Play-in-Editor session by a number of frames and leave it paused, as the editor's Advance Frame button does; a running session is paused first. The frames are played after this reply, one per engine tick; the reply reads back that the play world holds the first step and frames_pending the rest (paused is true while it is stepping or paused). Confirm with is_play_in_editor_active, where frames_pending reaches 0 and is_paused is true, then read the state you want at that frame. Each call steps again, so it is not idempotent. Fails when no session runs. Stepping a session another MCP session (or a human) started needs force=true.
 
 | Parameter | Type | Required | Description |
 |---|---|---|---|
 | `frames` | integer | no | Optional int (default 1, clamped 1-1000): how many frames to advance. |
 | `force` | boolean | no | Optional bool (default false). Override the PIE-ownership guard: step a session another session (or a human) started. Read by the server before the tool runs. |
 
-**Returns:** `{ frames_requested, paused, was_paused, frame_counter_before, pie_active }`
+**Returns:** `{ frames_requested, paused, was_paused, frame_counter_before, frames_pending, pie_active }`
 
 ## `stop_play_in_editor`
 
@@ -1549,13 +1549,13 @@ Advance a Play-in-Editor session by a number of frames and leave it paused, as t
 
 **Pack `play`:** `enable_toolset` adds it to a client's list ([tool lists](../clients.md#tool-lists)).
 
-Press Stop: requests the end of the Play-in-Editor session (EditorRequestEndPlay). WARNING: `pie_stopped` is HARDCODED true whenever PIE was running and teardown is async, so the only oracle is a follow-up is_play_in_editor_active. WARNING: Treat every call as an operation that CAN KILL THE EDITOR: any UWorld/UPackage handle left in an execute_python global keeps the PIE world rooted and the engine aborts with "Object ... from PIE level still referenced" -- purge the __main__ namespace and gc.collect() BEFORE calling. Refuses when another MCP session (or a human) started the PIE, and then needs force=true; refused too while a test started by run_automation_test or run_functional_test_in_pie runs (cancel_automation_test stops it).
+Press Stop: requests the end of the Play-in-Editor session (EditorRequestEndPlay). Teardown is async: `pie_stopped` is true when PIE was running and is now gone or its end is queued (end_play_queued), and the call fails when neither is read back; a follow-up is_play_in_editor_active is the oracle for the session being gone. With no session it changes nothing and succeeds. WARNING: Treat every call as an operation that CAN KILL THE EDITOR: any UWorld/UPackage handle left in an execute_python global keeps the PIE world rooted and the engine aborts with "Object ... from PIE level still referenced" -- purge the __main__ namespace and gc.collect() BEFORE calling. Refuses when another MCP session (or a human) started the PIE, and then needs force=true; refused too while a test started by run_automation_test or run_functional_test_in_pie runs (cancel_automation_test stops it).
 
 | Parameter | Type | Required | Description |
 |---|---|---|---|
 | `force` | boolean | no | Optional bool (default false). Override the PIE-ownership guard: stop even if another session (or a manually-started PIE) currently owns Play-in-Editor. Read by the server before the tool runs; without it, stopping a PIE your session does not own is refused with pie_owner/requester in the payload. |
 
-**Returns:** `{ pie_stopped: bool (hardcoded true when PIE was up -- not a measurement), was_in_pie: bool, still_in_pie: bool (read immediately, so usually still true: teardown is async), message: string }`
+**Returns:** `{ pie_stopped: bool (PIE was up and is gone or its end is queued), was_in_pie: bool, end_play_queued: bool, still_in_pie: bool (read immediately, so usually still true: teardown is async), message: string }`
 
 ## `unload_world_partition_region`
 

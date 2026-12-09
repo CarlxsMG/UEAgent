@@ -76,13 +76,13 @@ Deserialize a SaveGame from a base64 blob (the memory_base64 of save_game_to_mem
 
 *Destructive, idempotent.*
 
-Restore the transform + properties a previous serialize_actor_state wrote, addressed by the SAME key it was saved under. Idempotent: restoring twice in a row re-applies the same values both times. It restores only what was captured -- if serialize_actor_state was called without property_names, this puts back the transform and nothing else.
+Restore the transform + properties a previous serialize_actor_state wrote, addressed by the SAME key it was saved under. Idempotent: restoring twice in a row re-applies the same values both times. It restores only what was captured -- if serialize_actor_state was called without property_names, this puts back the transform and nothing else. Every write is read back: restored (and success) needs the actor's transform to equal the saved one and each saved property to hold its saved value; properties_mismatched names those that do not.
 
 | Parameter | Type | Required | Description |
 |---|---|---|---|
 | `actor_name_or_stable_key` | string | yes | Required. The stable_key used at serialize time (or the actor_name, when no explicit stable_key was passed to serialize_actor_state). The actor to restore ONTO is then resolved from the actor_name stored inside the saved payload, looked up in the current world. |
 
-**Returns:** `{ restored: bool, properties_restored: [string], transform_restored: bool }`
+**Returns:** `{ restored: bool, properties_restored: [string], properties_mismatched: [string], transform_restored: bool }`
 
 ## `save_game`
 

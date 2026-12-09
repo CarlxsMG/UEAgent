@@ -60,20 +60,20 @@ List every World Partition HLOD layer asset (UHLODLayer and subclasses) under a 
 
 *Destructive, idempotent.*
 
-Assign a UHLODLayer to a BATCH of loaded actors in the current editor world -- or clear it from them by passing hlod_layer_path="". WORLD PARTITION ONLY: on a non-WP world it returns not_applicable=true and changes nothing. Idempotent per actor: one that already has that layer is not touched at all and comes back counted as unchanged, so the changed/unchanged/cleared split tells you exactly what really moved.
+Assign a UHLODLayer to a BATCH of loaded actors in the current editor world -- or clear it from them by passing hlod_layer_path="". WORLD PARTITION ONLY: on a non-WP world it fails with not_applicable=true and changes nothing. Idempotent per actor: one that already has that layer is not touched at all and comes back counted as unchanged, so the changed/unchanged/cleared split tells you exactly what really moved. Each written actor's layer is read back: a path that does not load (not_found) or an actor that does not hold the requested layer afterwards (not_applied) fails the call, the others staying assigned.
 
 | Parameter | Type | Required | Description |
 |---|---|---|---|
 | `actor_paths` | array | yes | JSON array of actor paths (long package paths or object paths) to assign. |
 | `hlod_layer_path` | string | no | Full /Game path of the UHLODLayer asset. Pass empty string ("") to clear. |
 
-**Returns:** `{ hlod_layer_path, world, is_world_partition, not_applicable, note?, requested: int, changed: int, unchanged: int, cleared: int, not_found: [paths], changed_actors: [{actor_path, old_hlod_layer, new_hlod_layer}] }`
+**Returns:** `{ hlod_layer_path, world, is_world_partition, not_applicable, note?, requested: int, changed: int, unchanged: int, cleared: int, not_found: [paths], not_applied: [paths], changed_actors: [{actor_path, old_hlod_layer, new_hlod_layer}] }`
 
 ## `set_hlod_layer_parent`
 
 *Destructive, idempotent.*
 
-Sets (or clears) the parent UHLODLayer of a UHLODLayer and saves it.  The parent chain drives nested HLOD generation (a layer's HLOD becomes an input to its parent's HLOD). Send parent_layer_path="" to clear the parent to null; omit parent_layer_path to leave it untouched. Idempotent: if the parent is already the requested value, nothing is modified/saved (changed_parent=false, saved=false). Validates against self-parent and circular parent chains (the engine's guard is editor-only and does not run headless).
+Sets (or clears) the parent UHLODLayer of a UHLODLayer and saves it.  The parent chain drives nested HLOD generation (a layer's HLOD becomes an input to its parent's HLOD). Send parent_layer_path="" to clear the parent to null; omit parent_layer_path to leave it untouched. Idempotent: if the parent is already the requested value, nothing is modified/saved (changed_parent=false, saved=false). settings_set is the parent read back; the call fails when it is not the one asked for or the save fails. Validates against self-parent and circular parent chains (the engine's guard is editor-only and does not run headless).
 
 | Parameter | Type | Required | Description |
 |---|---|---|---|

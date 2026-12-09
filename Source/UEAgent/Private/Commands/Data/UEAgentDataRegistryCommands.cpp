@@ -283,7 +283,7 @@ namespace
 // protected authoring fields via reflection, registers + saves the package.
 // Idempotent: re-loads and returns an existing asset.
 // ---------------------------------------------------------------------------
-// MCP:create_data_registry - Create and save a UDataRegistry asset.  The registry's ItemStruct is set to the named UScriptStruct (e.g. "MirrorTableRow"); DataTable sources attached later must use a matching RowStruct. Idempotent: a registry already at the path is returned unchanged with already_exists=true and saved=false (registry_type and item_struct not applied), and nothing is saved; another asset class there is an error. A failed save makes success false with saved=false and save_error. Attach sources with add_data_registry_source, then register it with initialize_data_registry.
+// MCP:create_data_registry - Create and save a UDataRegistry asset.  The registry's ItemStruct is set to the named UScriptStruct (e.g. "MirrorTableRow"); DataTable sources attached later must use a matching RowStruct. Idempotent: a registry already at the path is returned unchanged with already_exists=true and saved=false (registry_type and item_struct not applied), and nothing is saved; another asset class there is an error. A failed save makes success false with saved=false and save_error; so does a registry_type or item_struct that does not read back as written (type_verified, struct_verified). Attach sources with add_data_registry_source, then register it with initialize_data_registry.
 //   @param registry_name - Name of the new UDataRegistry asset.
 //   @param package_path - Destination /Game folder (default /Game/DataRegistries).
 //   @param item_struct - Name of the UScriptStruct used for items (e.g. "MirrorTableRow").
@@ -324,7 +324,8 @@ TSharedPtr<FJsonObject> HandleCreateDataRegistry(
     {
         if (UDataRegistry* Existing = mcp_common::ResolveAsset<UDataRegistry>(FullPath))
         {
-            if (Existing->GetClass() != UDataRegistry::StaticClass())
+            const bool bExactClass = Existing->GetClass() == UDataRegistry::StaticClass();
+            if (!bExactClass)
             {
                 return DataAuthoringUtils::OtherClassAtPathReply(FullPath, Existing, UDataRegistry::StaticClass());
             }
@@ -333,11 +334,11 @@ TSharedPtr<FJsonObject> HandleCreateDataRegistry(
             ResultObj->SetStringField(TEXT("registry_type"), Existing->GetRegistryType().ToString());
             ResultObj->SetStringField(TEXT("item_struct"),
                 Existing->GetItemStruct() ? Existing->GetItemStruct()->GetName() : TEXT("None"));
-            ResultObj->SetBoolField(TEXT("success"), true);
-            ResultObj->SetBoolField(TEXT("already_exists"), true);
+            ResultObj->SetBoolField(TEXT("success"), bExactClass);
+            ResultObj->SetBoolField(TEXT("already_exists"), bExactClass);
             ResultObj->SetBoolField(TEXT("saved"), false);
             ResultObj->SetStringField(TEXT("message"), TEXT("DataRegistry already exists; returned the existing asset unchanged, nothing saved"));
-            return mcp_common::MakeOkReply(ResultObj);
+            return mcp_common::MakeNoChangeReply(ResultObj, TEXT("UEditorAssetLibrary::DoesAssetExist and ResolveAsset found a UDataRegistry at the path"));
         }
     }
 
@@ -367,20 +368,25 @@ TSharedPtr<FJsonObject> HandleCreateDataRegistry(
     // Read back via the public getters to verify the reflected writes landed.
     const FName VerifyType = Registry->GetRegistryType();
     const UScriptStruct* VerifyStruct = Registry->GetItemStruct();
+    const bool bTypeVerified = VerifyType == FName(*RegistryTypeStr);
+    const bool bStructVerified = VerifyStruct == ItemStruct;
 
     TSharedPtr<FJsonObject> ResultObj = MakeShared<FJsonObject>();
     ResultObj->SetStringField(TEXT("registry_path"), Registry->GetPathName());
     ResultObj->SetStringField(TEXT("registry_type"), VerifyType.ToString());
     ResultObj->SetStringField(TEXT("item_struct"),
         VerifyStruct ? VerifyStruct->GetName() : TEXT("None"));
-    ResultObj->SetBoolField(TEXT("success"), true);
-    ResultObj->SetBoolField(TEXT("type_verified"), VerifyType == FName(*RegistryTypeStr));
-    ResultObj->SetBoolField(TEXT("struct_verified"), VerifyStruct == ItemStruct);
-    if (!bSaved && !SaveError.IsEmpty())
+    ResultObj->SetBoolField(TEXT("success"), bTypeVerified && bStructVerified && bSaved);
+    ResultObj->SetBoolField(TEXT("type_verified"), bTypeVerified);
+    ResultObj->SetBoolField(TEXT("struct_verified"), bStructVerified);
+    if (!bTypeVerified || !bStructVerified)
     {
-        ResultObj->SetStringField(TEXT("save_error"), SaveError);
+        mcp_common::AddSaveOutcome(ResultObj, bSaved, SaveError);
+        return mcp_common::MakeOutcomeReply(ResultObj, false, FString::Printf(
+            TEXT("create_data_registry: the new registry reads registry_type '%s' and item_struct '%s' after writing '%s' and '%s'."),
+            *VerifyType.ToString(), VerifyStruct ? *VerifyStruct->GetName() : TEXT("None"), *RegistryTypeStr, *ItemStruct->GetName()));
     }
-    return mcp_common::MakeSavedReply(ResultObj, bSaved, TEXT("create_data_registry"));
+    return mcp_common::MakeSavedReply(ResultObj, bSaved, TEXT("create_data_registry"), SaveError);
 }
 
 // ---------------------------------------------------------------------------
@@ -389,7 +395,7 @@ TSharedPtr<FJsonObject> HandleCreateDataRegistry(
 // class is Within=DataRegistry), points it at a DataTable via SetSourceTable, and
 // appends it into the registry's protected DataSources array via reflection.
 // ---------------------------------------------------------------------------
-// MCP:add_data_registry_source - Attach a DataTable as a source of a UDataRegistry asset: a UDataRegistrySource_DataTable owned by the registry, pointing at the table, is appended to the registry's DataSources list, in one undo step, and the registry is saved. The DataTable RowStruct must match the registry's ItemStruct (create_data_registry sets it); a mismatch, or a registry or table that does not load, is an error and nothing changes. Each call appends another source, even for a table already attached, so check get_data_registry_info (DataSources) first; remove_data_registry_source is the inverse. The running subsystem does not see the new source until initialize_data_registry or refresh_data_registry_map; then get_data_registry_item reads its rows. A failed save makes success false with saved=false and save_error, the source kept in memory.
+// MCP:add_data_registry_source - Attach a DataTable as a source of a UDataRegistry asset: a UDataRegistrySource_DataTable owned by the registry, pointing at the table, is appended to the registry's DataSources list, in one undo step, and the registry is saved. The DataTable RowStruct must match the registry's ItemStruct (create_data_registry sets it); a mismatch, or a registry or table that does not load, is an error and nothing changes. Each call appends another source, even for a table already attached, so check get_data_registry_info (DataSources) first; remove_data_registry_source is the inverse. The running subsystem does not see the new source until initialize_data_registry or refresh_data_registry_map; then get_data_registry_item reads its rows. The new source is read back as the last DataSources slot pointing at the table; a failed read-back or a failed save makes success false (saved=false and save_error), the source kept in memory.
 //   @param registry_path - Content path to the UDataRegistry asset, e.g. "/Game/Data/DR_Items" (the ".DR_Items" suffix optional), as create_data_registry returns it.
 //   @param data_table_path - Content path to the source UDataTable, e.g. "/Game/Data/DT_Items"; its RowStruct must equal the registry's ItemStruct.
 //   @param precache - bool, enables synchronous cached lookups (default true): the table is loaded into the cache when the registry initializes, which get_data_registry_item needs.
@@ -457,18 +463,27 @@ TSharedPtr<FJsonObject> HandleAddDataRegistrySource(
     FString SaveError;
     const bool bSaved = mcp_common::SaveAssetPackage(Registry->GetOutermost(), Registry, SaveError);
 
+    // Read back: the registry's last DataSources[] slot is the new source, and it points at the table.
+    TArray<UDataRegistrySource*> SourcesAfter;
+    ReadDataSourcesReflective(Registry, SourcesAfter);
+    const bool bAttached = SourcesAfter.Num() == SourceCount && SourcesAfter.Num() > 0 && SourcesAfter.Last() == Source
+        && Source->SourceTable.ToSoftObjectPath() == FSoftObjectPath(Table);
+
     TSharedPtr<FJsonObject> ResultObj = MakeShared<FJsonObject>();
     ResultObj->SetStringField(TEXT("registry_path"), Registry->GetPathName());
     ResultObj->SetStringField(TEXT("data_table_path"), Table->GetPathName());
     ResultObj->SetStringField(TEXT("source_name"), Source->GetName());
-    ResultObj->SetBoolField(TEXT("success"), true);
+    ResultObj->SetBoolField(TEXT("success"), bAttached && bSaved);
     ResultObj->SetBoolField(TEXT("precache"), bPrecache);
-    ResultObj->SetNumberField(TEXT("source_count"), SourceCount);
-    if (!bSaved && !SaveError.IsEmpty())
+    ResultObj->SetNumberField(TEXT("source_count"), SourcesAfter.Num());
+    if (!bAttached)
     {
-        ResultObj->SetStringField(TEXT("save_error"), SaveError);
+        mcp_common::AddSaveOutcome(ResultObj, bSaved, SaveError);
+        return mcp_common::MakeOutcomeReply(ResultObj, false, FString::Printf(
+            TEXT("add_data_registry_source: %s does not read back the new source pointing at %s as its last DataSources slot."),
+            *Registry->GetPathName(), *Table->GetPathName()));
     }
-    return mcp_common::MakeSavedReply(ResultObj, bSaved, TEXT("add_data_registry_source"));
+    return mcp_common::MakeSavedReply(ResultObj, bSaved, TEXT("add_data_registry_source"), SaveError);
 }
 
 // ---------------------------------------------------------------------------
@@ -740,7 +755,7 @@ TSharedPtr<FJsonObject> HandleListDataRegistryTypes(
 // Idempotent: if no matching source is found (e.g. already removed), returns
 // success with removed:false and an unchanged count.
 // ---------------------------------------------------------------------------
-// MCP:remove_data_registry_source - Remove a DataTable source from a UDataRegistry asset (the true inverse of add_data_registry_source), or with all=true empty every DataSources[] slot.  Does a reflective RemoveAt (or Empty) on the registry's protected DataSources[] array and saves the asset. Select one source either by data_table_path (matched against each DataTable source's SourceTable) or by source_index. Does NOT unregister from the subsystem (there is no public UnregisterRegistry): already-cached items may stay queryable until the editor restarts; refresh_data_registry_map makes the subsystem re-read the registry map. Idempotent: a source that is not present, or all=true on a registry without sources, returns removed:false with an unchanged count.
+// MCP:remove_data_registry_source - Remove a DataTable source from a UDataRegistry asset (the true inverse of add_data_registry_source), or with all=true empty every DataSources[] slot.  Does a reflective RemoveAt (or Empty) on the registry's protected DataSources[] array and saves the asset. Select one source either by data_table_path (matched against each DataTable source's SourceTable) or by source_index. Does NOT unregister from the subsystem (there is no public UnregisterRegistry): already-cached items may stay queryable until the editor restarts; refresh_data_registry_map makes the subsystem re-read the registry map. Idempotent: a source that is not present, or all=true on a registry without sources, returns removed:false with an unchanged count. Otherwise removed is read back from DataSources[]: a source still there, or a failed save (saved=false, save_error), makes success false.
 //   @param registry_path - Content path to the UDataRegistry asset.
 //   @param data_table_path - Content path of the source DataTable to remove (matched against SourceTable). Provide this OR source_index OR all.
 //   @param source_index - Direct index into DataSources[] to remove. Provide this OR data_table_path OR all.
@@ -797,7 +812,7 @@ TSharedPtr<FJsonObject> HandleRemoveDataRegistrySource(const TSharedPtr<FJsonObj
             ResultObj->SetBoolField(TEXT("removed"), false);
             ResultObj->SetBoolField(TEXT("saved"), false);
             ResultObj->SetStringField(TEXT("note"), TEXT("no sources to remove"));
-            return mcp_common::MakeOkReply(ResultObj);
+            return mcp_common::MakeNoChangeReply(ResultObj, TEXT("DataSources[], counted through reflection, is empty"));
         }
 
         Registry->Modify();
@@ -809,11 +824,14 @@ TSharedPtr<FJsonObject> HandleRemoveDataRegistrySource(const TSharedPtr<FJsonObj
         const int32 AfterCount = CountDataSourcesReflective(Registry);
         ResultObj->SetNumberField(TEXT("source_count_after"), AfterCount);
         ResultObj->SetBoolField(TEXT("removed"), AfterCount == 0);
-        if (!bSaved && !SaveError.IsEmpty())
+        if (AfterCount != 0)
         {
-            ResultObj->SetStringField(TEXT("save_error"), SaveError);
+            mcp_common::AddSaveOutcome(ResultObj, bSaved, SaveError);
+            return mcp_common::MakeOutcomeReply(ResultObj, false, FString::Printf(
+                TEXT("remove_data_registry_source: %s still has %d source(s) after emptying DataSources."),
+                *Registry->GetPathName(), AfterCount));
         }
-        return mcp_common::MakeSavedReply(ResultObj, bSaved, TEXT("remove_data_registry_source"));
+        return mcp_common::MakeSavedReply(ResultObj, bSaved, TEXT("remove_data_registry_source"), SaveError);
     }
 
     // Resolve the target index. -1 means "no matching source" (idempotent no-op).
@@ -913,12 +931,19 @@ TSharedPtr<FJsonObject> HandleRemoveDataRegistrySource(const TSharedPtr<FJsonObj
         ResultObj->SetBoolField(TEXT("removed"), false);
         ResultObj->SetBoolField(TEXT("saved"), false);
         ResultObj->SetStringField(TEXT("note"), TEXT("source not found"));
-        return mcp_common::MakeOkReply(ResultObj);
+        return mcp_common::MakeNoChangeReply(ResultObj, bHasTablePath
+            ? TEXT("no DataTable source in DataSources[] has that SourceTable")
+            : TEXT("DataSources[] has no slot at source_index"));
     }
 
     UE_LOG(LogTemp, Verbose,
         TEXT("remove_data_registry_source: removing index %d (table '%s') from %s (count=%d)"),
         TargetIndex, *MatchedTablePath, *RegistryPath, BeforeCount);
+
+    // The source in the slot, so the re-read below can tell it is gone (a null slot is told by the count alone).
+    TArray<UDataRegistrySource*> SourcesBefore;
+    ReadDataSourcesReflective(Registry, SourcesBefore);
+    const UDataRegistrySource* Doomed = SourcesBefore.IsValidIndex(TargetIndex) ? SourcesBefore[TargetIndex] : nullptr;
 
     Registry->Modify();
 
@@ -934,18 +959,27 @@ TSharedPtr<FJsonObject> HandleRemoveDataRegistrySource(const TSharedPtr<FJsonObj
     FString SaveError;
     const bool bSaved = mcp_common::SaveAssetPackage(Registry->GetOutermost(), Registry, SaveError);
 
+    // Read back: one slot fewer, and the removed source is in none of them.
+    TArray<UDataRegistrySource*> SourcesAfter;
+    ReadDataSourcesReflective(Registry, SourcesAfter);
+    const bool bRemoved = AfterCount == BeforeCount - 1 && SourcesAfter.Num() == AfterCount
+        && (Doomed == nullptr || !SourcesAfter.Contains(Doomed));
+
     TSharedPtr<FJsonObject> ResultObj = MakeShared<FJsonObject>();
     ResultObj->SetStringField(TEXT("registry_path"), Registry->GetPathName());
     ResultObj->SetNumberField(TEXT("source_index"), TargetIndex);
     ResultObj->SetStringField(TEXT("data_table_path"), MatchedTablePath);
     ResultObj->SetNumberField(TEXT("source_count_before"), BeforeCount);
-    ResultObj->SetNumberField(TEXT("source_count_after"), AfterCount);
-    ResultObj->SetBoolField(TEXT("removed"), true);
-    if (!bSaved && !SaveError.IsEmpty())
+    ResultObj->SetNumberField(TEXT("source_count_after"), SourcesAfter.Num());
+    ResultObj->SetBoolField(TEXT("removed"), bRemoved);
+    if (!bRemoved)
     {
-        ResultObj->SetStringField(TEXT("save_error"), SaveError);
+        mcp_common::AddSaveOutcome(ResultObj, bSaved, SaveError);
+        return mcp_common::MakeOutcomeReply(ResultObj, false, FString::Printf(
+            TEXT("remove_data_registry_source: %s does not read back the source at index %d as removed (%d source(s) before, %d after)."),
+            *Registry->GetPathName(), TargetIndex, BeforeCount, SourcesAfter.Num()));
     }
-    return mcp_common::MakeSavedReply(ResultObj, bSaved, TEXT("remove_data_registry_source"));
+    return mcp_common::MakeSavedReply(ResultObj, bSaved, TEXT("remove_data_registry_source"), SaveError);
 }
 
 // MCP:refresh_data_registry_map - Make the DataRegistry subsystem rebuild, for this editor session, its map from registry type to registry asset out of the registry assets loaded in memory under its scan paths, so edits to registry assets (a changed registry_type, sources changed with add_data_registry_source or remove_data_registry_source) are seen without restarting the editor. A registry whose type drops out of the map is deinitialized, losing its cached items. It changes no asset and saves nothing, and it neither loads nor initializes a registry: use initialize_data_registry for that, then get_data_registry_item to read items. Idempotent: a repeat call rebuilds the same map (map_changed false). The engine call reports nothing, so refreshed is null and the outcome is the subsystem's type -> registry map read before and after: the counts, the types added, removed or pointed at another asset, and map_changed; list_data_registry_types lists the map. A missing subsystem (DataRegistry plugin off) is an error.

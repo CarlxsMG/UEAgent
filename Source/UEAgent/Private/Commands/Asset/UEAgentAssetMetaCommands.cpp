@@ -151,7 +151,7 @@ TSharedPtr<FJsonObject> HandleSetAssetMetadataTag(const TSharedPtr<FJsonObject>&
 // MCP:remove_asset_metadata_tag - Remove one string metadata tag (UMetaData) from an asset and save it (UEditorAssetLibrary::RemoveMetadataTag); no undo step, since package metadata is outside the undo history, and refused by the engine during PIE (the tag stays, reported as an error). Inverse of set_asset_metadata_tag. A key the asset has no tag for is an honest no-op (removed=false, nothing saved); an asset that does not exist is an error. The reply re-reads the tags (still_present, tag_count). Read: get_asset_metadata_tags.
 //   @param asset_path - /Game path to the asset (e.g. "/Game/MyGame/M_Example").
 //   @param key - Metadata tag name (FName) to remove, e.g. "Author".
-//   @returns { asset_path: string, key: string, removed: bool, still_present: bool, tag_count: int, saved: bool }
+//   @returns { asset_path: string, key: string, removed: bool, still_present: bool, tag_count: int, changed?: bool, saved: bool }
 
 TSharedPtr<FJsonObject> HandleRemoveAssetMetadataTag(const TSharedPtr<FJsonObject>& Params)
 {
@@ -175,7 +175,7 @@ TSharedPtr<FJsonObject> HandleRemoveAssetMetadataTag(const TSharedPtr<FJsonObjec
         Result->SetBoolField(TEXT("still_present"), false);
         Result->SetNumberField(TEXT("tag_count"), UEditorAssetLibrary::GetMetadataTagValues(Asset).Num());
         Result->SetBoolField(TEXT("saved"), false);
-        return mcp_common::MakeOkReply(Result);
+        return mcp_common::MakeNoChangeReply(Result, TEXT("UEditorAssetLibrary::GetMetadataTagValues has no tag with that key"));
     }
 
     UEditorAssetLibrary::RemoveMetadataTag(Asset, Tag);
@@ -187,8 +187,8 @@ TSharedPtr<FJsonObject> HandleRemoveAssetMetadataTag(const TSharedPtr<FJsonObjec
     }
     const bool bSaved = UEditorAssetLibrary::SaveLoadedAsset(Asset, /*bOnlyIfIsDirty=*/false);
 
-    Result->SetBoolField(TEXT("removed"), true);
-    Result->SetBoolField(TEXT("still_present"), false);
+    Result->SetBoolField(TEXT("removed"), !bStillPresent);
+    Result->SetBoolField(TEXT("still_present"), bStillPresent);
     Result->SetNumberField(TEXT("tag_count"), After.Num());
     return mcp_common::MakeSavedReply(Result, bSaved, TEXT("remove_asset_metadata_tag"));
 }
@@ -231,7 +231,7 @@ TSharedPtr<FJsonObject> HandleGetAssetMetadata(const TSharedPtr<FJsonObject>& Pa
 // Collections
 // -------------------------------------------------------------------------- //
 
-// MCP:create_collection - Create a static Content Browser collection named collection_name in the project's collection container, under share_type (default Local; Private or Shared otherwise, and an unrecognised value falls back to Local). Idempotent: when that name already exists under that share type nothing is created and the call succeeds with created false and already_existed true; the check looks at that share type only. The collection manager writes the collection file itself, outside the undo history, and a creation it refuses is an error carrying its reason. exists is read back afterwards. Fill it with add_asset_to_collection, list collections with get_collections and members with get_collection_assets; the inverse is delete_collection. A Material Parameter Collection is a different asset: create_material_parameter_collection.
+// MCP:create_collection - Create a static Content Browser collection named collection_name in the project's collection container, under share_type (default Local; Private or Shared otherwise, and an unrecognised value falls back to Local). Idempotent: when that name already exists under that share type nothing is created and the call succeeds with created false and already_existed true; the check looks at that share type only. The collection manager writes the collection file itself, outside the undo history, and a creation it refuses is an error carrying its reason. exists is read back afterwards, and the call fails when it is false. Fill it with add_asset_to_collection, list collections with get_collections and members with get_collection_assets; the inverse is delete_collection. A Material Parameter Collection is a different asset: create_material_parameter_collection.
 //   @param collection_name - Name of the collection to create.
 //   @param share_type - ECollectionShareType: "Local", "Private", or "Shared" (optional, default "Local"); an unrecognised value falls back to Local
 //   @returns { collection_name: string, share_type: string, created: bool, already_existed: bool, exists: bool }
@@ -266,10 +266,12 @@ TSharedPtr<FJsonObject> HandleCreateCollection(const TSharedPtr<FJsonObject>& Pa
     Result->SetBoolField(TEXT("created"), bCreated);
     Result->SetBoolField(TEXT("already_existed"), bAlready);
     Result->SetBoolField(TEXT("exists"), bExistsNow);
-    return mcp_common::MakeOkReply(Result);
+    return mcp_common::MakeOutcomeReply(Result, bExistsNow, bExistsNow ? FString() : FString::Printf(
+        TEXT("create_collection: '%s' (%s) is not in the collection container when read back after creating it."),
+        *CollectionName, *Collection.ShareTypeStr));
 }
 
-// MCP:delete_collection - Deletes a Content Browser collection of the project, looked up by name within share_type; only the collection goes, the assets it lists are not touched. The collection manager writes the change to its collection file itself, outside the undo history, so it cannot be undone. Idempotent: a name not found in that share type succeeds with already_absent true and nothing changes, so pass the share type the collection was created with (a wrong one reads as absent); get_collections lists names and share types. A collection that exists but that the manager fails to delete is an error. Inverse of create_collection; to take single assets out instead, use remove_asset_from_collection, and get_collection_assets to see the members first.
+// MCP:delete_collection - Deletes a Content Browser collection of the project, looked up by name within share_type; only the collection goes, the assets it lists are not touched. The collection manager writes the change to its collection file itself, outside the undo history, so it cannot be undone. Idempotent: a name not found in that share type succeeds with already_absent true and nothing changes, so pass the share type the collection was created with (a wrong one reads as absent); get_collections lists names and share types. A collection that exists but that the manager fails to delete is an error, and so is one that exists when read back afterwards. Inverse of create_collection; to take single assets out instead, use remove_asset_from_collection, and get_collection_assets to see the members first.
 //   @param collection_name - Name of the collection to delete, as get_collections lists it (e.g. "Props_Review").
 //   @param share_type - ECollectionShareType the collection was created with: "Local", "Private", or "Shared" (optional, default "Local"); an unrecognised value falls back to Local.
 //   @returns { collection_name: string, share_type: string, destroyed: bool, already_absent: bool, exists: bool }
@@ -306,10 +308,12 @@ TSharedPtr<FJsonObject> HandleDeleteCollection(const TSharedPtr<FJsonObject>& Pa
     Result->SetBoolField(TEXT("destroyed"), bDestroyed);
     Result->SetBoolField(TEXT("already_absent"), !bExisted);
     Result->SetBoolField(TEXT("exists"), bExistsNow);
-    return mcp_common::MakeOkReply(Result);
+    return mcp_common::MakeOutcomeReply(Result, !bExistsNow, !bExistsNow ? FString() : FString::Printf(
+        TEXT("delete_collection: '%s' (%s) is still in the collection container when read back after destroying it."),
+        *CollectionName, *Collection.ShareTypeStr));
 }
 
-// MCP:add_asset_to_collection - Add one asset, by object path, to an existing static Content Browser collection of the project and read the membership back. The collection is looked up by collection_name within share_type (default Local; an unrecognised value also means Local), which must be the share type it was created with: a name not found there is an error. The asset itself is not loaded or checked. An asset that is already a member makes the collection manager refuse the add, which comes back as an error with its reason. The manager writes the collection file itself, outside the undo history. verified confirms membership and object_count counts the direct members. Create the collection with create_collection; the inverse is remove_asset_from_collection; list members with get_collection_assets and collections with get_collections.
+// MCP:add_asset_to_collection - Add one asset, by object path, to an existing static Content Browser collection of the project and read the membership back. The collection is looked up by collection_name within share_type (default Local; an unrecognised value also means Local), which must be the share type it was created with: a name not found there is an error. The asset itself is not loaded or checked. An asset that is already a member makes the collection manager refuse the add, which comes back as an error with its reason. The manager writes the collection file itself, outside the undo history. verified confirms membership (false makes success false) and object_count counts the direct members. Create the collection with create_collection; the inverse is remove_asset_from_collection; list members with get_collection_assets and collections with get_collections.
 //   @param collection_name - Name of the (existing) collection.
 //   @param asset_path - Object path of the asset to add, e.g. "/Game/Props/SM_Chair.SM_Chair"; used as given, without loading or checking the asset.
 //   @param share_type - ECollectionShareType: "Local", "Private", or "Shared" (optional, default "Local"); an unrecognised value falls back to Local
@@ -345,10 +349,11 @@ TSharedPtr<FJsonObject> HandleAddAssetToCollection(const TSharedPtr<FJsonObject>
     Result->SetBoolField(TEXT("added"), bAdded);
     Result->SetBoolField(TEXT("verified"), bContains);
     Result->SetNumberField(TEXT("object_count"), AssetsInCollection.Num());
-    return mcp_common::MakeOkReply(Result);
+    return mcp_common::MakeOutcomeReply(Result, bContains,
+        mcp_common::MeasuredOutcomeError(TEXT("add_asset_to_collection"), TEXT("verified")));
 }
 
-// MCP:remove_asset_from_collection - Removes an asset from a collection and reads back its object count (idempotent; inverse of add_asset_to_collection).  If the asset is already absent from the collection a stable payload is returned (already_absent=True).          must match the share type the collection was created with.
+// MCP:remove_asset_from_collection - Removes an asset from a collection and reads back its object count (idempotent; inverse of add_asset_to_collection).  If the asset is already absent from the collection a stable payload is returned (already_absent=True). verified re-reads that the asset is not a member; false makes success false. share_type must match the share type the collection was created with.
 //   @param collection_name - Name of the (existing) collection.
 //   @param asset_path - /Game path / object path of the asset to remove.
 //   @param share_type - ECollectionShareType: "Local", "Private", or "Shared" (optional, default "Local")
@@ -394,7 +399,8 @@ TSharedPtr<FJsonObject> HandleRemoveAssetFromCollection(const TSharedPtr<FJsonOb
     Result->SetBoolField(TEXT("already_absent"), !bWasPresent);
     Result->SetBoolField(TEXT("verified"), !bStillContains);
     Result->SetNumberField(TEXT("object_count"), AssetsInCollection.Num());
-    return mcp_common::MakeOkReply(Result);
+    return mcp_common::MakeOutcomeReply(Result, !bStillContains,
+        mcp_common::MeasuredOutcomeError(TEXT("remove_asset_from_collection"), TEXT("verified")));
 }
 
 // MCP:get_collections - List every Content Browser collection of the project container, of every share type, without changing anything: name and share_type of each (the share_type that get_collection_assets and the other collection tools need), plus collection_count. Errors when the collection manager is unavailable.

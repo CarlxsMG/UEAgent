@@ -238,6 +238,16 @@ namespace UEAgentLightingImpl
             TEXT("nothing was changed. Make the light Stationary or Movable first."), *LightName, *Fields));
     }
 
+    // The value a RectLight float setter leaves for Requested. SetBarnDoorAngle and SetBarnDoorLength clamp what they
+    // are given, so a correct write is the same setter's result on a transient, unregistered component (where the
+    // setters always write), not the request itself.
+    float RectSetterResult(void (URectLightComponent::*Setter)(float), float URectLightComponent::*Field, float Requested)
+    {
+        URectLightComponent* Probe = NewObject<URectLightComponent>(GetTransientPackage());
+        (Probe->*Setter)(Requested);
+        return Probe->*Field;
+    }
+
     // The serialized state of Object, compared before and after a multi-field edit to tell a call that changed nothing.
     // PPF_DuplicateVerbatim keeps the writer from adding a localization namespace to the package's metadata.
     TArray<uint8> SerializedState(UObject& Object)
@@ -1444,7 +1454,7 @@ TSharedPtr<FJsonObject> HandleGetLightProperties(const TSharedPtr<FJsonObject>& 
     return UEAgentLightingImpl::DescribeLight(LightName, *Found.Actor, *Found.Light);
 }
 
-// MCP:set_light_properties - Set component-level properties of one light actor, found by object name (not Outliner label) in the first world context: attenuation and source radius/length, cone angles, temperature, indirect/volumetric intensity, translucency, RectLight source size, barn doors and texture, IES profile, light function, shadow bias, cast/volumetric shadows, contact shadows and inverse-squared falloff. Over set_properties it needs no component path, returns a note for a field that does not apply to the light's type, and on a Static-mobility light refuses, writing nothing, any field whose engine setter skips static lights (IES, light function, shadow bias, cast flags, falloff, RectLight source and barn doors). Only fields present change, as one undo step that dirties the level; nothing is saved; a no-op says changed false. Intensity: set_light_intensity; color: set_light_color. Read back with get_light_properties.
+// MCP:set_light_properties - Set component-level properties of one light actor, found by object name (not Outliner label) in the first world context: attenuation and source radius/length, cone angles, temperature, indirect/volumetric intensity, translucency, RectLight source size, barn doors and texture, IES profile, light function, shadow bias, cast/volumetric shadows, contact shadows and inverse-squared falloff. Over set_properties it needs no component path, returns a note for a field that does not apply to the light's type, and on a Static-mobility light refuses, writing nothing, any field whose engine setter skips static lights (IES, light function, shadow bias, cast flags, falloff, RectLight source and barn doors). Only fields present change, as one undo step that dirties the level; nothing is saved; a no-op says changed false. Every field written is read back into settings_applied: one the light does not hold afterwards, or an asset path that does not load, fails the call (the rest stay written). Intensity: set_light_intensity; color: set_light_color. Read back with get_light_properties.
 //   @retired set_properties - object_path="<light>.LightComponent", properties={"Intensity":..,"LightColor":{"R","G","B","A"} (0-255),"AttenuationRadius":..,"Temperature":..,"bUseTemperature":true,"IESTexture":"/Game/..."}
 //   @param light_name - Name of the light actor to modify.
 //   @param attenuation_radius - float, light reach — local lights only (Point/Spot/Rect).
@@ -1474,10 +1484,10 @@ TSharedPtr<FJsonObject> HandleGetLightProperties(const TSharedPtr<FJsonObject>& 
 //   @param falloff_exponent - float, manual falloff exponent when inverse-squared is off (Point/Spot).
 //   @param source_width - float, RectLight emissive width (Rect only).
 //   @param source_height - float, RectLight emissive height (Rect only).
-//   @param barn_door_angle - float degrees, RectLight barn-door opening angle (Rect only).
-//   @param barn_door_length - float, RectLight barn-door length (Rect only).
+//   @param barn_door_angle - float degrees, RectLight barn-door opening angle (Rect only). The engine clamps it; the read-back expects the clamped value and notes the clamp.
+//   @param barn_door_length - float, RectLight barn-door length (Rect only). Clamped like barn_door_angle.
 //   @param source_texture [string] - asset path to a UTexture for the RectLight surface; omit/empty leaves it unchanged (Rect only).
-//   @returns { light_name, light_subtype, settings_applied: {...}, notes: [string], applied_count, changed }
+//   @returns { light_name, light_subtype, settings_applied: {...}, notes: [string], applied_count, changed, success: bool, error?: string }
 TSharedPtr<FJsonObject> HandleSetLightProperties(const TSharedPtr<FJsonObject>& Params)
 {
     FString LightName;
@@ -1505,6 +1515,35 @@ TSharedPtr<FJsonObject> HandleSetLightProperties(const TSharedPtr<FJsonObject>& 
     TArray<TSharedPtr<FJsonValue>> Notes;
     double Num; bool B;
 
+    // Every field written is read back into settings_applied and compared with the request; one the light does not
+    // hold afterwards (a setter that refused or changed it, an asset that did not load) fails the call.
+    TArray<FString> Mismatches;
+    auto CheckFloat = [&Applied, &Mismatches](const TCHAR* Key, float Held, double Wanted)
+    {
+        Applied->SetNumberField(Key, Held);
+        const float WantedF = static_cast<float>(Wanted);
+        if (!FMath::IsNearlyEqual(Held, WantedF, 1.0e-4f * FMath::Max(1.0f, FMath::Abs(WantedF))))
+        {
+            Mismatches.Add(FString::Printf(TEXT("%s holds %g, not %g"), Key, Held, Wanted));
+        }
+    };
+    auto CheckBool = [&Applied, &Mismatches](const TCHAR* Key, bool bHeld, bool bWanted)
+    {
+        Applied->SetBoolField(Key, bHeld);
+        if (bHeld != bWanted)
+        {
+            Mismatches.Add(FString::Printf(TEXT("%s holds %s"), Key, bHeld ? TEXT("true") : TEXT("false")));
+        }
+    };
+    auto CheckAsset = [&Applied, &Mismatches](const TCHAR* Key, const UObject* Held, const UObject* Wanted)
+    {
+        Applied->SetStringField(Key, UEAgentLightingImpl::AssetPathOrEmpty(Held));
+        if (Held != Wanted)
+        {
+            Mismatches.Add(FString::Printf(TEXT("%s holds '%s'"), Key, *UEAgentLightingImpl::AssetPathOrEmpty(Held)));
+        }
+    };
+
     // Modify() before the first write makes the call one undo step; Finish() below gives the step and the dirty
     // flag back when nothing changed.
     UEAgentLightingImpl::FLightEdit Edit(*LightComponent);
@@ -1516,11 +1555,11 @@ TSharedPtr<FJsonObject> HandleSetLightProperties(const TSharedPtr<FJsonObject>& 
     // change is visible and read-back-verifiable.
 
     // Base ULightComponent / ULightComponentBase fields (every light type).
-    if (Params->TryGetNumberField(TEXT("temperature"), Num)) { LightComponent->Temperature = static_cast<float>(Num); Applied->SetNumberField(TEXT("temperature"), LightComponent->Temperature); }
-    if (Params->TryGetBoolField(TEXT("use_temperature"), B)) { LightComponent->bUseTemperature = B ? 1 : 0; Applied->SetBoolField(TEXT("use_temperature"), LightComponent->bUseTemperature != 0); }
-    if (Params->TryGetNumberField(TEXT("indirect_lighting_intensity"), Num)) { LightComponent->IndirectLightingIntensity = static_cast<float>(Num); Applied->SetNumberField(TEXT("indirect_lighting_intensity"), LightComponent->IndirectLightingIntensity); }
-    if (Params->TryGetNumberField(TEXT("volumetric_scattering_intensity"), Num)) { LightComponent->VolumetricScatteringIntensity = static_cast<float>(Num); Applied->SetNumberField(TEXT("volumetric_scattering_intensity"), LightComponent->VolumetricScatteringIntensity); }
-    if (Params->TryGetBoolField(TEXT("affect_translucent_lighting"), B)) { LightComponent->bAffectTranslucentLighting = B ? 1 : 0; Applied->SetBoolField(TEXT("affect_translucent_lighting"), LightComponent->bAffectTranslucentLighting != 0); }
+    if (Params->TryGetNumberField(TEXT("temperature"), Num)) { LightComponent->Temperature = static_cast<float>(Num); CheckFloat(TEXT("temperature"), LightComponent->Temperature, Num); }
+    if (Params->TryGetBoolField(TEXT("use_temperature"), B)) { LightComponent->bUseTemperature = B ? 1 : 0; CheckBool(TEXT("use_temperature"), LightComponent->bUseTemperature != 0, B); }
+    if (Params->TryGetNumberField(TEXT("indirect_lighting_intensity"), Num)) { LightComponent->IndirectLightingIntensity = static_cast<float>(Num); CheckFloat(TEXT("indirect_lighting_intensity"), LightComponent->IndirectLightingIntensity, Num); }
+    if (Params->TryGetNumberField(TEXT("volumetric_scattering_intensity"), Num)) { LightComponent->VolumetricScatteringIntensity = static_cast<float>(Num); CheckFloat(TEXT("volumetric_scattering_intensity"), LightComponent->VolumetricScatteringIntensity, Num); }
+    if (Params->TryGetBoolField(TEXT("affect_translucent_lighting"), B)) { LightComponent->bAffectTranslucentLighting = B ? 1 : 0; CheckBool(TEXT("affect_translucent_lighting"), LightComponent->bAffectTranslucentLighting != 0, B); }
 
     // Base ULightComponent / ULightComponentBase fields (every light type).
     // These setters guard internally (if (... && X != NewValue)), so re-applying is a true no-op.
@@ -1531,12 +1570,12 @@ TSharedPtr<FJsonObject> HandleSetLightProperties(const TSharedPtr<FJsonObject>& 
         UObject* IES = LoadOptionalAssetParam(Params, TEXT("ies_texture"), UTextureLightProfile::StaticClass(), bHad);
         if (bHad)
         {
-            if (IES) { LightComponent->SetIESTexture(Cast<UTextureLightProfile>(IES)); Applied->SetStringField(TEXT("ies_texture"), UEAgentLightingImpl::AssetPathOrEmpty(LightComponent->IESTexture.Get())); }
-            else { Notes.Add(MakeShared<FJsonValueString>(TEXT("ies_texture: asset could not be loaded as UTextureLightProfile (left unchanged)"))); }
+            if (IES) { LightComponent->SetIESTexture(Cast<UTextureLightProfile>(IES)); CheckAsset(TEXT("ies_texture"), LightComponent->IESTexture.Get(), IES); }
+            else { Notes.Add(MakeShared<FJsonValueString>(TEXT("ies_texture: asset could not be loaded as UTextureLightProfile (left unchanged)"))); Mismatches.Add(TEXT("ies_texture did not load")); }
         }
     }
-    if (Params->TryGetBoolField(TEXT("use_ies_brightness"), B)) { LightComponent->SetUseIESBrightness(B); Applied->SetBoolField(TEXT("use_ies_brightness"), LightComponent->bUseIESBrightness != 0); }
-    if (Params->TryGetNumberField(TEXT("ies_brightness_scale"), Num)) { LightComponent->SetIESBrightnessScale(static_cast<float>(Num)); Applied->SetNumberField(TEXT("ies_brightness_scale"), LightComponent->IESBrightnessScale); }
+    if (Params->TryGetBoolField(TEXT("use_ies_brightness"), B)) { LightComponent->SetUseIESBrightness(B); CheckBool(TEXT("use_ies_brightness"), LightComponent->bUseIESBrightness != 0, B); }
+    if (Params->TryGetNumberField(TEXT("ies_brightness_scale"), Num)) { LightComponent->SetIESBrightnessScale(static_cast<float>(Num)); CheckFloat(TEXT("ies_brightness_scale"), LightComponent->IESBrightnessScale, Num); }
 
     // Light function.
     {
@@ -1544,8 +1583,8 @@ TSharedPtr<FJsonObject> HandleSetLightProperties(const TSharedPtr<FJsonObject>& 
         UObject* Mat = LoadOptionalAssetParam(Params, TEXT("light_function_material"), UMaterialInterface::StaticClass(), bHad);
         if (bHad)
         {
-            if (Mat) { LightComponent->SetLightFunctionMaterial(Cast<UMaterialInterface>(Mat)); Applied->SetStringField(TEXT("light_function_material"), UEAgentLightingImpl::AssetPathOrEmpty(LightComponent->LightFunctionMaterial.Get())); }
-            else { Notes.Add(MakeShared<FJsonValueString>(TEXT("light_function_material: asset could not be loaded as UMaterialInterface (left unchanged)"))); }
+            if (Mat) { LightComponent->SetLightFunctionMaterial(Cast<UMaterialInterface>(Mat)); CheckAsset(TEXT("light_function_material"), LightComponent->LightFunctionMaterial.Get(), Mat); }
+            else { Notes.Add(MakeShared<FJsonValueString>(TEXT("light_function_material: asset could not be loaded as UMaterialInterface (left unchanged)"))); Mismatches.Add(TEXT("light_function_material did not load")); }
         }
     }
     {
@@ -1555,15 +1594,19 @@ TSharedPtr<FJsonObject> HandleSetLightProperties(const TSharedPtr<FJsonObject>& 
             FVector NewScale((*ScaleArr)[0]->AsNumber(), (*ScaleArr)[1]->AsNumber(), (*ScaleArr)[2]->AsNumber());
             LightComponent->SetLightFunctionScale(NewScale);
             Applied->SetObjectField(TEXT("light_function_scale"), mcp_common::VectorToJsonObject(LightComponent->LightFunctionScale));
+            if (!LightComponent->LightFunctionScale.Equals(NewScale, KINDA_SMALL_NUMBER))
+            {
+                Mismatches.Add(FString::Printf(TEXT("light_function_scale holds %s"), *LightComponent->LightFunctionScale.ToString()));
+            }
         }
     }
-    if (Params->TryGetNumberField(TEXT("light_function_fade_distance"), Num)) { LightComponent->SetLightFunctionFadeDistance(static_cast<float>(Num)); Applied->SetNumberField(TEXT("light_function_fade_distance"), LightComponent->LightFunctionFadeDistance); }
-    if (Params->TryGetNumberField(TEXT("light_function_disabled_brightness"), Num)) { LightComponent->SetLightFunctionDisabledBrightness(static_cast<float>(Num)); Applied->SetNumberField(TEXT("light_function_disabled_brightness"), LightComponent->DisabledBrightness); }
+    if (Params->TryGetNumberField(TEXT("light_function_fade_distance"), Num)) { LightComponent->SetLightFunctionFadeDistance(static_cast<float>(Num)); CheckFloat(TEXT("light_function_fade_distance"), LightComponent->LightFunctionFadeDistance, Num); }
+    if (Params->TryGetNumberField(TEXT("light_function_disabled_brightness"), Num)) { LightComponent->SetLightFunctionDisabledBrightness(static_cast<float>(Num)); CheckFloat(TEXT("light_function_disabled_brightness"), LightComponent->DisabledBrightness, Num); }
 
     // Shadow.
-    if (Params->TryGetNumberField(TEXT("shadow_bias"), Num)) { LightComponent->SetShadowBias(static_cast<float>(Num)); Applied->SetNumberField(TEXT("shadow_bias"), LightComponent->ShadowBias); }
-    if (Params->TryGetBoolField(TEXT("cast_shadows"), B)) { LightComponent->SetCastShadows(B); Applied->SetBoolField(TEXT("cast_shadows"), LightComponent->CastShadows != 0); }
-    if (Params->TryGetBoolField(TEXT("cast_volumetric_shadow"), B)) { LightComponent->SetCastVolumetricShadow(B); Applied->SetBoolField(TEXT("cast_volumetric_shadow"), LightComponent->bCastVolumetricShadow != 0); }
+    if (Params->TryGetNumberField(TEXT("shadow_bias"), Num)) { LightComponent->SetShadowBias(static_cast<float>(Num)); CheckFloat(TEXT("shadow_bias"), LightComponent->ShadowBias, Num); }
+    if (Params->TryGetBoolField(TEXT("cast_shadows"), B)) { LightComponent->SetCastShadows(B); CheckBool(TEXT("cast_shadows"), LightComponent->CastShadows != 0, B); }
+    if (Params->TryGetBoolField(TEXT("cast_volumetric_shadow"), B)) { LightComponent->SetCastVolumetricShadow(B); CheckBool(TEXT("cast_volumetric_shadow"), LightComponent->bCastVolumetricShadow != 0, B); }
 
     // Contact shadow — NO setter on these two members; guard idempotency by hand (read current,
     // skip write + MarkRenderStateDirty if unchanged).
@@ -1575,7 +1618,7 @@ TSharedPtr<FJsonObject> HandleSetLightProperties(const TSharedPtr<FJsonObject>& 
             LightComponent->ContactShadowLength = NewLen;
             LightComponent->MarkRenderStateDirty();
         }
-        Applied->SetNumberField(TEXT("contact_shadow_length"), LightComponent->ContactShadowLength);
+        CheckFloat(TEXT("contact_shadow_length"), LightComponent->ContactShadowLength, Num);
     }
     if (Params->TryGetBoolField(TEXT("contact_shadow_length_in_ws"), B))
     {
@@ -1586,9 +1629,9 @@ TSharedPtr<FJsonObject> HandleSetLightProperties(const TSharedPtr<FJsonObject>& 
             LightComponent->MarkRenderStateDirty();
         }
 #if UE_VERSION_OLDER_THAN(5, 8, 0)
-        Applied->SetBoolField(TEXT("contact_shadow_length_in_ws"), LightComponent->ContactShadowLengthInWS != 0);
+        CheckBool(TEXT("contact_shadow_length_in_ws"), LightComponent->ContactShadowLengthInWS != 0, B);
 #else
-        Applied->SetBoolField(TEXT("contact_shadow_length_in_ws"), LightComponent->GetContactShadowLengthInWS());
+        CheckBool(TEXT("contact_shadow_length_in_ws"), LightComponent->GetContactShadowLengthInWS(), B);
 #endif
     }
 
@@ -1600,68 +1643,81 @@ TSharedPtr<FJsonObject> HandleSetLightProperties(const TSharedPtr<FJsonObject>& 
     // ULocalLightComponent (Point/Spot/Rect).
     if (Params->HasField(TEXT("attenuation_radius")))
     {
-        if (Local) { Params->TryGetNumberField(TEXT("attenuation_radius"), Num); Local->AttenuationRadius = static_cast<float>(Num); Applied->SetNumberField(TEXT("attenuation_radius"), Local->AttenuationRadius); }
+        if (Local) { Params->TryGetNumberField(TEXT("attenuation_radius"), Num); Local->AttenuationRadius = static_cast<float>(Num); CheckFloat(TEXT("attenuation_radius"), Local->AttenuationRadius, Num); }
         else { Notes.Add(MakeShared<FJsonValueString>(TEXT("attenuation_radius: only applies to local lights (Point/Spot/Rect)"))); }
     }
     // UPointLightComponent (Point/Spot).
     if (Params->HasField(TEXT("source_radius")))
     {
-        if (Point) { Params->TryGetNumberField(TEXT("source_radius"), Num); Point->SourceRadius = static_cast<float>(Num); Applied->SetNumberField(TEXT("source_radius"), Point->SourceRadius); }
+        if (Point) { Params->TryGetNumberField(TEXT("source_radius"), Num); Point->SourceRadius = static_cast<float>(Num); CheckFloat(TEXT("source_radius"), Point->SourceRadius, Num); }
         else { Notes.Add(MakeShared<FJsonValueString>(TEXT("source_radius: only applies to Point/Spot lights"))); }
     }
     if (Params->HasField(TEXT("soft_source_radius")))
     {
-        if (Point) { Params->TryGetNumberField(TEXT("soft_source_radius"), Num); Point->SoftSourceRadius = static_cast<float>(Num); Applied->SetNumberField(TEXT("soft_source_radius"), Point->SoftSourceRadius); }
+        if (Point) { Params->TryGetNumberField(TEXT("soft_source_radius"), Num); Point->SoftSourceRadius = static_cast<float>(Num); CheckFloat(TEXT("soft_source_radius"), Point->SoftSourceRadius, Num); }
         else { Notes.Add(MakeShared<FJsonValueString>(TEXT("soft_source_radius: only applies to Point/Spot lights"))); }
     }
     if (Params->HasField(TEXT("source_length")))
     {
-        if (Point) { Params->TryGetNumberField(TEXT("source_length"), Num); Point->SourceLength = static_cast<float>(Num); Applied->SetNumberField(TEXT("source_length"), Point->SourceLength); }
+        if (Point) { Params->TryGetNumberField(TEXT("source_length"), Num); Point->SourceLength = static_cast<float>(Num); CheckFloat(TEXT("source_length"), Point->SourceLength, Num); }
         else { Notes.Add(MakeShared<FJsonValueString>(TEXT("source_length: only applies to Point/Spot lights"))); }
     }
     // USpotLightComponent (Spot only).
     if (Params->HasField(TEXT("inner_cone_angle")))
     {
-        if (Spot) { Params->TryGetNumberField(TEXT("inner_cone_angle"), Num); Spot->InnerConeAngle = static_cast<float>(Num); Applied->SetNumberField(TEXT("inner_cone_angle"), Spot->InnerConeAngle); }
+        if (Spot) { Params->TryGetNumberField(TEXT("inner_cone_angle"), Num); Spot->InnerConeAngle = static_cast<float>(Num); CheckFloat(TEXT("inner_cone_angle"), Spot->InnerConeAngle, Num); }
         else { Notes.Add(MakeShared<FJsonValueString>(TEXT("inner_cone_angle: only applies to Spot lights"))); }
     }
     if (Params->HasField(TEXT("outer_cone_angle")))
     {
-        if (Spot) { Params->TryGetNumberField(TEXT("outer_cone_angle"), Num); Spot->OuterConeAngle = static_cast<float>(Num); Applied->SetNumberField(TEXT("outer_cone_angle"), Spot->OuterConeAngle); }
+        if (Spot) { Params->TryGetNumberField(TEXT("outer_cone_angle"), Num); Spot->OuterConeAngle = static_cast<float>(Num); CheckFloat(TEXT("outer_cone_angle"), Spot->OuterConeAngle, Num); }
         else { Notes.Add(MakeShared<FJsonValueString>(TEXT("outer_cone_angle: only applies to Spot lights"))); }
     }
 
     // UPointLightComponent (Point/Spot) inverse-squared falloff. These setters guard internally.
     if (Params->HasField(TEXT("use_inverse_squared_falloff")))
     {
-        if (Point) { Params->TryGetBoolField(TEXT("use_inverse_squared_falloff"), B); Point->SetUseInverseSquaredFalloff(B); Applied->SetBoolField(TEXT("use_inverse_squared_falloff"), Point->bUseInverseSquaredFalloff != 0); }
+        if (Point) { Params->TryGetBoolField(TEXT("use_inverse_squared_falloff"), B); Point->SetUseInverseSquaredFalloff(B); CheckBool(TEXT("use_inverse_squared_falloff"), Point->bUseInverseSquaredFalloff != 0, B); }
         else { Notes.Add(MakeShared<FJsonValueString>(TEXT("use_inverse_squared_falloff: only applies to Point/Spot lights"))); }
     }
     if (Params->HasField(TEXT("falloff_exponent")))
     {
-        if (Point) { Params->TryGetNumberField(TEXT("falloff_exponent"), Num); Point->SetLightFalloffExponent(static_cast<float>(Num)); Applied->SetNumberField(TEXT("falloff_exponent"), Point->LightFalloffExponent); }
+        if (Point) { Params->TryGetNumberField(TEXT("falloff_exponent"), Num); Point->SetLightFalloffExponent(static_cast<float>(Num)); CheckFloat(TEXT("falloff_exponent"), Point->LightFalloffExponent, Num); }
         else { Notes.Add(MakeShared<FJsonValueString>(TEXT("falloff_exponent: only applies to Point/Spot lights"))); }
     }
 
     // URectLightComponent (Rect only). All five guard internally.
     if (Params->HasField(TEXT("source_width")))
     {
-        if (Rect) { Params->TryGetNumberField(TEXT("source_width"), Num); Rect->SetSourceWidth(static_cast<float>(Num)); Applied->SetNumberField(TEXT("source_width"), Rect->SourceWidth); }
+        if (Rect) { Params->TryGetNumberField(TEXT("source_width"), Num); Rect->SetSourceWidth(static_cast<float>(Num)); CheckFloat(TEXT("source_width"), Rect->SourceWidth, Num); }
         else { Notes.Add(MakeShared<FJsonValueString>(TEXT("source_width: only applies to RectLight"))); }
     }
     if (Params->HasField(TEXT("source_height")))
     {
-        if (Rect) { Params->TryGetNumberField(TEXT("source_height"), Num); Rect->SetSourceHeight(static_cast<float>(Num)); Applied->SetNumberField(TEXT("source_height"), Rect->SourceHeight); }
+        if (Rect) { Params->TryGetNumberField(TEXT("source_height"), Num); Rect->SetSourceHeight(static_cast<float>(Num)); CheckFloat(TEXT("source_height"), Rect->SourceHeight, Num); }
         else { Notes.Add(MakeShared<FJsonValueString>(TEXT("source_height: only applies to RectLight"))); }
     }
+    // The barn-door setters clamp: the light must hold what the setter makes of the request, and a clamp is noted.
+    auto SetClampedRectFloat = [&Rect, &Notes, &CheckFloat](const TCHAR* Key, void (URectLightComponent::*Setter)(float),
+        float URectLightComponent::*Field, double Wanted)
+    {
+        const float WantedF = static_cast<float>(Wanted);
+        const float Expected = UEAgentLightingImpl::RectSetterResult(Setter, Field, WantedF);
+        (Rect->*Setter)(WantedF);
+        CheckFloat(Key, Rect->*Field, Expected);
+        if (!FMath::IsNearlyEqual(Expected, WantedF))
+        {
+            Notes.Add(MakeShared<FJsonValueString>(FString::Printf(TEXT("%s: the engine clamps %g to %g"), Key, Wanted, Expected)));
+        }
+    };
     if (Params->HasField(TEXT("barn_door_angle")))
     {
-        if (Rect) { Params->TryGetNumberField(TEXT("barn_door_angle"), Num); Rect->SetBarnDoorAngle(static_cast<float>(Num)); Applied->SetNumberField(TEXT("barn_door_angle"), Rect->BarnDoorAngle); }
+        if (Rect) { Params->TryGetNumberField(TEXT("barn_door_angle"), Num); SetClampedRectFloat(TEXT("barn_door_angle"), &URectLightComponent::SetBarnDoorAngle, &URectLightComponent::BarnDoorAngle, Num); }
         else { Notes.Add(MakeShared<FJsonValueString>(TEXT("barn_door_angle: only applies to RectLight"))); }
     }
     if (Params->HasField(TEXT("barn_door_length")))
     {
-        if (Rect) { Params->TryGetNumberField(TEXT("barn_door_length"), Num); Rect->SetBarnDoorLength(static_cast<float>(Num)); Applied->SetNumberField(TEXT("barn_door_length"), Rect->BarnDoorLength); }
+        if (Rect) { Params->TryGetNumberField(TEXT("barn_door_length"), Num); SetClampedRectFloat(TEXT("barn_door_length"), &URectLightComponent::SetBarnDoorLength, &URectLightComponent::BarnDoorLength, Num); }
         else { Notes.Add(MakeShared<FJsonValueString>(TEXT("barn_door_length: only applies to RectLight"))); }
     }
     if (Params->HasField(TEXT("source_texture")))
@@ -1670,8 +1726,8 @@ TSharedPtr<FJsonObject> HandleSetLightProperties(const TSharedPtr<FJsonObject>& 
         {
             bool bHad = false;
             UObject* Tex = LoadOptionalAssetParam(Params, TEXT("source_texture"), UTexture::StaticClass(), bHad);
-            if (Tex) { Rect->SetSourceTexture(Cast<UTexture>(Tex)); Applied->SetStringField(TEXT("source_texture"), UEAgentLightingImpl::AssetPathOrEmpty(Rect->SourceTexture.Get())); }
-            else { Notes.Add(MakeShared<FJsonValueString>(TEXT("source_texture: asset could not be loaded as UTexture (left unchanged)"))); }
+            if (Tex) { Rect->SetSourceTexture(Cast<UTexture>(Tex)); CheckAsset(TEXT("source_texture"), Rect->SourceTexture.Get(), Tex); }
+            else { Notes.Add(MakeShared<FJsonValueString>(TEXT("source_texture: asset could not be loaded as UTexture (left unchanged)"))); Mismatches.Add(TEXT("source_texture did not load")); }
         }
         else { Notes.Add(MakeShared<FJsonValueString>(TEXT("source_texture: only applies to RectLight"))); }
     }
@@ -1693,6 +1749,15 @@ TSharedPtr<FJsonObject> HandleSetLightProperties(const TSharedPtr<FJsonObject>& 
     ResultObj->SetArrayField(TEXT("notes"), Notes);
     ResultObj->SetNumberField(TEXT("applied_count"), Applied->Values.Num());
     ResultObj->SetBoolField(TEXT("changed"), bChanged);
+    // A flat payload: its own success and error are the verdict of the read-back above.
+    const bool bHeld = Mismatches.Num() == 0;
+    ResultObj->SetBoolField(TEXT("success"), bHeld);
+    if (!bHeld)
+    {
+        ResultObj->SetStringField(TEXT("error"), FString::Printf(
+            TEXT("set_light_properties: read back after the write, %s; settings_applied carries what the light holds"),
+            *FString::Join(Mismatches, TEXT("; "))));
+    }
     return ResultObj;
 }
 
@@ -2084,7 +2149,7 @@ UDirectionalLightComponent* ResolveDirectionalLightComponent(const TSharedPtr<FJ
 // Cascaded Shadow Map (CSM) settings on a UDirectionalLightComponent. They get dedicated commands because
 // set_light_properties works across light types and writes no CSM field.
 
-// MCP:set_directional_light_cascade_settings - Configure Cascaded Shadow Map (CSM) settings on a directional light: dynamic shadow distance (movable/stationary), cascade count, distribution exponent, transition fraction, distance-fadeout fraction, and per-object inset shadows for movable objects. Partial update (idempotent): only fields present are written; the engine setters auto-dedup, and the inset-shadows bit (no setter) is guarded by hand. The edit is one undo step that marks the level dirty, nothing is saved, and a call that changes nothing leaves neither and says changed false. Errors honestly if the actor is not a directional light. Verify by read-back (every field is echoed) or via get_directional_light_cascade_settings.
+// MCP:set_directional_light_cascade_settings - Configure Cascaded Shadow Map (CSM) settings on a directional light: dynamic shadow distance (movable/stationary), cascade count, distribution exponent, transition fraction, distance-fadeout fraction, and per-object inset shadows for movable objects. Partial update (idempotent): only fields present are written; the engine setters auto-dedup, and the inset-shadows bit (no setter) is guarded by hand. The edit is one undo step that marks the level dirty, nothing is saved, and a call that changes nothing leaves neither and says changed false. Errors honestly if the actor is not a directional light. Every field is read back off the light; a given field that reads back another value (a setter that refused it, e.g. on a static light in a running world) fails the call and is listed in mismatched_fields. Also via get_directional_light_cascade_settings.
 //   @retired set_properties - object_path="<light>.DirectionalLightComponent", properties={"DynamicShadowDistanceMovableLight":..,"DynamicShadowCascades":..,"bUseInsetShadowsForMovableObjects":..}
 //   @param light_name [string!] - Name of the directional light actor to modify
 //   @param dynamic_shadow_distance_movable [number] - How far CSM dynamic shadows cover for a movable light, measured from the camera (0 disables)
@@ -2094,7 +2159,7 @@ UDirectionalLightComponent* ResolveDirectionalLightComponent(const TSharedPtr<FJ
 //   @param cascade_transition_fraction [number] - Proportion of the blended fade region between cascades (0 = hard transitions)
 //   @param shadow_distance_fadeout_fraction [number] - Size of the fade-out region at the far extent of the dynamic shadow, as a fraction of the shadow distance
 //   @param use_inset_shadows_for_movable_objects [bool] - Stationary lights: use per-object inset shadows for movable components even though CSM is enabled
-//   @returns { light_name, light_subtype, settings_applied: {...}, applied_count, changed, dynamic_shadow_distance_movable, dynamic_shadow_distance_stationary, num_dynamic_shadow_cascades, cascade_distribution_exponent, cascade_transition_fraction, shadow_distance_fadeout_fraction, use_inset_shadows_for_movable_objects }
+//   @returns { light_name, light_subtype, settings_applied: {...}, applied_count, changed, dynamic_shadow_distance_movable, dynamic_shadow_distance_stationary, num_dynamic_shadow_cascades, cascade_distribution_exponent, cascade_transition_fraction, shadow_distance_fadeout_fraction, use_inset_shadows_for_movable_objects, success, mismatched_fields?: [string], error? }
 TSharedPtr<FJsonObject> HandleSetDirectionalLightCascadeSettings(const TSharedPtr<FJsonObject>& Params)
 {
     TSharedPtr<FJsonObject> Error;
@@ -2116,35 +2181,53 @@ TSharedPtr<FJsonObject> HandleSetDirectionalLightCascadeSettings(const TSharedPt
 
     // The six ENGINE_API setters guard internally (if (X != NewValue) { ...; MarkRenderStateDirty(); }),
     // so re-applying the same value is a true no-op (idempotent). Partial update: only present keys.
+    // Each given field is read back right after its write; one that reads back another value is listed.
+    TArray<FString> Mismatched;
+    auto CheckFloat = [&Mismatched](const TCHAR* Field, float ReadValue, double Wanted)
+    {
+        if (!FMath::IsNearlyEqual(ReadValue, static_cast<float>(Wanted), 1.e-4f))
+        {
+            Mismatched.Add(Field);
+        }
+    };
     if (Params->TryGetNumberField(TEXT("dynamic_shadow_distance_movable"), Num))
     {
         Directional->SetDynamicShadowDistanceMovableLight(static_cast<float>(Num));
         Applied->SetNumberField(TEXT("dynamic_shadow_distance_movable"), Directional->DynamicShadowDistanceMovableLight);
+        CheckFloat(TEXT("dynamic_shadow_distance_movable"), Directional->DynamicShadowDistanceMovableLight, Num);
     }
     if (Params->TryGetNumberField(TEXT("dynamic_shadow_distance_stationary"), Num))
     {
         Directional->SetDynamicShadowDistanceStationaryLight(static_cast<float>(Num));
         Applied->SetNumberField(TEXT("dynamic_shadow_distance_stationary"), Directional->DynamicShadowDistanceStationaryLight);
+        CheckFloat(TEXT("dynamic_shadow_distance_stationary"), Directional->DynamicShadowDistanceStationaryLight, Num);
     }
     if (Params->TryGetNumberField(TEXT("num_dynamic_shadow_cascades"), Num))
     {
         Directional->SetDynamicShadowCascades(static_cast<int32>(Num));
         Applied->SetNumberField(TEXT("num_dynamic_shadow_cascades"), Directional->DynamicShadowCascades);
+        if (Directional->DynamicShadowCascades != static_cast<int32>(Num))
+        {
+            Mismatched.Add(TEXT("num_dynamic_shadow_cascades"));
+        }
     }
     if (Params->TryGetNumberField(TEXT("cascade_distribution_exponent"), Num))
     {
         Directional->SetCascadeDistributionExponent(static_cast<float>(Num));
         Applied->SetNumberField(TEXT("cascade_distribution_exponent"), Directional->CascadeDistributionExponent);
+        CheckFloat(TEXT("cascade_distribution_exponent"), Directional->CascadeDistributionExponent, Num);
     }
     if (Params->TryGetNumberField(TEXT("cascade_transition_fraction"), Num))
     {
         Directional->SetCascadeTransitionFraction(static_cast<float>(Num));
         Applied->SetNumberField(TEXT("cascade_transition_fraction"), Directional->CascadeTransitionFraction);
+        CheckFloat(TEXT("cascade_transition_fraction"), Directional->CascadeTransitionFraction, Num);
     }
     if (Params->TryGetNumberField(TEXT("shadow_distance_fadeout_fraction"), Num))
     {
         Directional->SetShadowDistanceFadeoutFraction(static_cast<float>(Num));
         Applied->SetNumberField(TEXT("shadow_distance_fadeout_fraction"), Directional->ShadowDistanceFadeoutFraction);
+        CheckFloat(TEXT("shadow_distance_fadeout_fraction"), Directional->ShadowDistanceFadeoutFraction, Num);
     }
 
     // bUseInsetShadowsForMovableObjects has NO setter — set the UPROPERTY bit directly (as the editor
@@ -2159,6 +2242,10 @@ TSharedPtr<FJsonObject> HandleSetDirectionalLightCascadeSettings(const TSharedPt
             Directional->MarkRenderStateDirty();
         }
         Applied->SetBoolField(TEXT("use_inset_shadows_for_movable_objects"), Directional->bUseInsetShadowsForMovableObjects != 0);
+        if ((Directional->bUseInsetShadowsForMovableObjects != 0) != B)
+        {
+            Mismatched.Add(TEXT("use_inset_shadows_for_movable_objects"));
+        }
     }
 
     const bool bChanged = Edit.Finish();
@@ -2168,6 +2255,15 @@ TSharedPtr<FJsonObject> HandleSetDirectionalLightCascadeSettings(const TSharedPt
     ResultObj->SetObjectField(TEXT("settings_applied"), Applied);
     ResultObj->SetNumberField(TEXT("applied_count"), Applied->Values.Num());
     ResultObj->SetBoolField(TEXT("changed"), bChanged);
+    const bool bOk = Mismatched.Num() == 0;
+    ResultObj->SetBoolField(TEXT("success"), bOk);
+    if (!bOk)
+    {
+        ResultObj->SetArrayField(TEXT("mismatched_fields"), mcp_common::StringsToJson(Mismatched));
+        ResultObj->SetStringField(TEXT("error"), FString::Printf(
+            TEXT("set_directional_light_cascade_settings: '%s' reads back other values than the ones asked for in: %s (the setters refuse changes to a static light in a running world); settings_applied holds what was read."),
+            *LightName, *FString::Join(Mismatched, TEXT(", "))));
+    }
     return ResultObj;
 }
 
@@ -2225,14 +2321,14 @@ namespace
 // FPostProcessSettings of one specific volume actor and returns the values actually in effect
 // (get_post_process_settings reads them back).
 
-// MCP:set_post_process_volume_settings - Set enabled, priority, film_grain_intensity and motion_blur_amount of a PostProcessVolume in the editor world as one undo step; only the fields you pass change, and film grain and motion blur also get their bOverride flag so they take effect. The level is not saved. Returns applied_count and applied_fields; other settings use set_post_process_setting.
+// MCP:set_post_process_volume_settings - Set enabled, priority, film_grain_intensity and motion_blur_amount of a PostProcessVolume in the editor world as one undo step; only the fields you pass change, and film grain and motion blur also get their bOverride flag so they take effect. The level is not saved. Returns applied_count and applied_fields; every applied field (and its bOverride flag) is read back off the volume, and one that reads back another value fails the call, listed in mismatched_fields. Other settings use set_post_process_setting.
 //   @retired set_properties - object_path=<post-process volume>, properties={"bEnabled":..,"Priority":..,"Settings":{"bOverride_<Name>":true,"<Name>":value}}
 //   @param volume_name - Editor label of the PostProcessVolume in the editor world; object names are not matched.
 //   @param enabled - Whether the volume is enabled (APostProcessVolume bEnabled).
 //   @param priority [number] - Blend priority among overlapping volumes, a number such as 1; a numeric string is also accepted.
 //   @param film_grain_intensity [number] - Film grain intensity from 0 to 1, a number; a numeric string is also accepted.
 //   @param motion_blur_amount [number] - Motion blur strength from 0 to 1 (0 is off), a number; a numeric string is also accepted.
-//   @returns { volume_name, applied_count, applied_fields: [string] }
+//   @returns { volume_name, applied_count, applied_fields: [string], mismatched_fields?: [string] }
 TSharedPtr<FJsonObject> HandleSetPostProcessVolumeSettings(
     const TSharedPtr<FJsonObject>& Params)
 {
@@ -2281,11 +2377,40 @@ TSharedPtr<FJsonObject> HandleSetPostProcessVolumeSettings(
     if (TryApplyFloat(TEXT("film_grain_intensity"), S.FilmGrainIntensity))               { S.bOverride_FilmGrainIntensity = 1; }
     if (TryApplyFloat(TEXT("motion_blur_amount"), S.MotionBlurAmount))                   { S.bOverride_MotionBlurAmount = 1; }
 
+    // Read back every applied field off the volume (FPostProcessSettings ones with the override that makes them blend).
+    TArray<FString> Mismatched;
+    bool bWantedEnabled = false;
+    if (Params->TryGetBoolField(TEXT("enabled"), bWantedEnabled)
+        && (PPV->bEnabled != 0) != bWantedEnabled)
+    {
+        Mismatched.Add(TEXT("enabled"));
+    }
+    // A field is applied exactly when it reads as a number (TryApplyFloat), so the same read tells which to check.
+    auto FloatHolds = [&Params](const TCHAR* FieldName, float ReadValue, bool bOverride) -> bool
+    {
+        double Wanted = 0.0;
+        if (!Params->TryGetNumberField(FieldName, Wanted))
+        {
+            return true;
+        }
+        return bOverride && FMath::IsNearlyEqual(ReadValue, static_cast<float>(Wanted), 1.e-6f);
+    };
+    if (!FloatHolds(TEXT("priority"), PPV->Priority, true))                                         { Mismatched.Add(TEXT("priority")); }
+    if (!FloatHolds(TEXT("film_grain_intensity"), S.FilmGrainIntensity, S.bOverride_FilmGrainIntensity != 0)) { Mismatched.Add(TEXT("film_grain_intensity")); }
+    if (!FloatHolds(TEXT("motion_blur_amount"), S.MotionBlurAmount, S.bOverride_MotionBlurAmount != 0))       { Mismatched.Add(TEXT("motion_blur_amount")); }
+
     TSharedPtr<FJsonObject> Data = MakeShared<FJsonObject>();
     Data->SetStringField(TEXT("volume_name"), PPV->GetActorLabel());
     Data->SetNumberField(TEXT("applied_count"), Applied);
     Data->SetArrayField(TEXT("applied_fields"), mcp_common::StringsToJson(AppliedFields));
-    return mcp_common::MakeOkReply(Data);
+    const bool bOk = Mismatched.Num() == 0;
+    if (!bOk)
+    {
+        Data->SetArrayField(TEXT("mismatched_fields"), mcp_common::StringsToJson(Mismatched));
+    }
+    return mcp_common::MakeOutcomeReply(Data, bOk, bOk ? FString() : FString::Printf(
+        TEXT("set_post_process_volume_settings: '%s' reads back other values (or no override) than the ones written for: %s."),
+        *PPV->GetActorLabel(), *FString::Join(Mismatched, TEXT(", "))));
 }
 
 const McpCommandFamilies::FRegistrar Registration =
