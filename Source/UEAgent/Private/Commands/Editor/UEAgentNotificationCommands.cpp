@@ -275,9 +275,9 @@ TSharedPtr<FJsonObject> HandleAddMessageLogEntry(const TSharedPtr<FJsonObject>& 
 // ---------------------------------------------------------------------------
 // open_message_log
 // ---------------------------------------------------------------------------
-// MCP:open_message_log - Open or focus the editor Message Log window on one listing (PIE by default), creating the listing empty when it does not exist yet and enabling message log display; no message is changed. opened only says the request was made: without an editor UI nothing shows. module_available says whether the MessageLog module loaded. To read the messages use get_message_log_entries rather than the window; add or empty them with add_message_log_entry and clear_message_log.
+// MCP:open_message_log - Open or focus the editor Message Log window on one listing (PIE by default), creating the listing empty when it does not exist yet and enabling message log display; no message is changed. opened only says the request was made: without an editor UI nothing shows, and the window is declared not verifiable. module_available says whether the MessageLog module loaded and listing_exists whether the listing reads back as registered; either false fails the call. To read the messages use get_message_log_entries rather than the window; add or empty them with add_message_log_entry and clear_message_log.
 //   @param log_name - Listing to surface (default "PIE").
-//   @returns { opened: bool, log_name: string, module_available: bool }
+//   @returns { opened: bool, log_name: string, module_available: bool, listing_exists: bool, verification: object, verification_checks: [object] }
 //   @hints additive idempotent
 
 TSharedPtr<FJsonObject> HandleOpenMessageLog(const TSharedPtr<FJsonObject>& Params)
@@ -286,7 +286,8 @@ TSharedPtr<FJsonObject> HandleOpenMessageLog(const TSharedPtr<FJsonObject>& Para
     Params->TryGetStringField(TEXT("log_name"), LogName);
 
     bool bOpened = false;
-    bool bModuleAvailable = FModuleManager::Get().IsModuleLoaded(TEXT("MessageLog"))
+    bool bListingExists = false;
+    const bool bModuleAvailable = FModuleManager::Get().IsModuleLoaded(TEXT("MessageLog"))
         || FModuleManager::Get().LoadModule(TEXT("MessageLog")) != nullptr;
 
     if (bModuleAvailable)
@@ -299,6 +300,8 @@ TSharedPtr<FJsonObject> HandleOpenMessageLog(const TSharedPtr<FJsonObject>& Para
         MessageLogModule.EnableMessageLogDisplay(true);
         MessageLogModule.OpenMessageLog(FName(*LogName));
         bOpened = true;
+        // Read back the part that is observable: the listing the window opens on is registered.
+        bListingExists = MessageLogModule.IsRegisteredLogListing(FName(*LogName));
     }
 
     TSharedPtr<FJsonObject> Response = MakeShared<FJsonObject>();
@@ -308,7 +311,15 @@ TSharedPtr<FJsonObject> HandleOpenMessageLog(const TSharedPtr<FJsonObject>& Para
     Response->SetBoolField(TEXT("opened"), bOpened);
     Response->SetStringField(TEXT("log_name"), LogName);
     Response->SetBoolField(TEXT("module_available"), bModuleAvailable);
-    return mcp_common::MakeOkReply(Response);
+    Response->SetBoolField(TEXT("listing_exists"), bListingExists);
+    const bool bOk = bModuleAvailable && bListingExists;
+    return mcp_common::MakeVerifiedReply(Response, bOk,
+        bOk ? mcp_common::EMcpVerification::NotVerifiable : mcp_common::EMcpVerification::Failed,
+        TEXT("listing read back (FMessageLogModule::IsRegisteredLogListing); the window is not observable"),
+        TEXT("OpenMessageLog surfaces the tab only when the editor has a UI; whether it is on screen is not read back"),
+        bOk ? FString()
+            : !bModuleAvailable ? FString(TEXT("open_message_log: the MessageLog module did not load; nothing was opened."))
+            : FString::Printf(TEXT("open_message_log: listing '%s' is not registered after GetLogListing."), *LogName));
 }
 
 // ---------------------------------------------------------------------------
