@@ -23,6 +23,7 @@
 // Landscape (Runtime/Landscape)
 #include "Landscape.h"                         // ALandscape
 #include "LandscapeProxy.h"                    // ALandscapeProxy, ELandscapeImportAlphamapType, FLandscapeImportLayerInfo, FLandscapeLayer (Import sig), AddTargetLayer/GetTargetLayers
+#include "LandscapeStreamingProxy.h"          // ALandscapeStreamingProxy (set_landscape_material re-reads every proxy's material)
 #include "LandscapeInfo.h"                     // ULandscapeInfo, FLandscapeInfoLayerSettings,               CreateTargetLayerSettingsFor
 #include "LandscapeComponent.h"               // ULandscapeComponent::GetLayerWeightAtLocation,            GetLandscapeComponentForXY
 #include "LandscapeLayerInfoObject.h"          // ULandscapeLayerInfoObject (SetLayerName/GetLayerName getters/setters; LayerName public prop deprecated 5.7)
@@ -2730,14 +2731,14 @@ namespace
 //   @param center - Optional [x, y, z] box center (alternative to box_min/box_max)
 //   @param extent - Optional [x, y, z] box half-extents (alternative to box_min/box_max)
 //   @returns { landscape_actor_name: string, target_height: int, applied: bool, vertices_modified: int, region_width: int, region_height: int, region: [int] }
-// MCP:smooth_landscape_in_box - Soften terrain: run a 3x3 box blur over the heightmap inside a world-space box, 1 to 5 iterations. The finisher for the other two sculpt tools -- flatten_landscape_in_box and set_landscape_height_in_box leave a hard rim, and a couple of iterations here blends it. It only averages what is there; it cannot add relief.
+// MCP:smooth_landscape_in_box - Soften terrain: run a 3x3 box blur over the heightmap inside a world-space box, 1 to 5 iterations. The finisher for the other two sculpt tools -- flatten_landscape_in_box and set_landscape_height_in_box leave a hard rim, and a couple of iterations here blends it. It only averages what is there; it cannot add relief. success/applied come from re-reading the smoothed rect from the base edit layer (mismatched_vertices counts the vertices off by more than one step).
 //   @param landscape_actor_name - Optional landscape actor name, defaults to first found
 //   @param iterations - Optional number of smoothing iterations 1 to 5, default 1
 //   @param box_min - Optional [x, y, z] world-space box minimum
 //   @param box_max - Optional [x, y, z] world-space box maximum
 //   @param center - Optional [x, y, z] box center (alternative to box_min/box_max)
 //   @param extent - Optional [x, y, z] box half-extents (alternative to box_min/box_max)
-//   @returns { landscape_actor_name: string, iterations: int, applied: bool, vertices_smoothed: int, region_width: int, region_height: int, region: [int] }
+//   @returns { landscape_actor_name: string, iterations: int, applied: bool, vertices_smoothed: int, mismatched_vertices: int, region_width: int, region_height: int, region: [int], verification_method: string }
 // MCP:copy_landscape_region - Clone a rectangle of terrain relief: copy a heightmap region between two landscapes (or within one, by omitting the source name), resampling automatically when the source and destination rectangles differ in size. Regions are in VERTEX coordinates, not world units -- get the ranges from get_landscape_info (min_x/max_x, size_x). Use it to duplicate an island or reuse sculpted relief; use import_landscape_heightmap when the source is a file instead.
 //   @param landscape_actor_name - Optional destination landscape actor name, defaults to first found
 //   @param source_landscape_actor_name - Optional source landscape actor name, defaults to destination
@@ -2909,51 +2910,44 @@ TSharedPtr<FJsonObject> HandleSmoothLandscapeInBox(const TSharedPtr<FJsonObject>
     Dst.SetNumZeroed(WidthVerts * HeightVerts);
 
     // Edit-layer-aware read-modify-write (UE 5.8) -- see GetBaseEditLayerGuid.
-    const FGuid EditLayerGuid = GetBaseEditLayerGuid(Landscape);
     {
-        FScopedSetLandscapeEditingLayer LayerScope(Landscape, EditLayerGuid);
+        FScopedSetLandscapeEditingLayer LayerScope(Landscape, GetBaseEditLayerGuid(Landscape));
         FHeightmapAccessor<false> Accessor(Info);
         Accessor.GetDataFast(MinX, MinY, MaxX, MaxY, Src.GetData());
-        for (int32 it = 0; it < Iterations; ++it)
-        {
-            // 3x3 uniform box-blur with edge replication (1/9 weighted average).
-            for (int32 y = 0; y < HeightVerts; ++y)
-            {
-                for (int32 x = 0; x < WidthVerts; ++x)
-                {
-                    int32 Sum = 0;
-                    for (int32 dy = -1; dy <= 1; ++dy)
-                    {
-                        const int32 sy = FMath::Clamp(y + dy, 0, HeightVerts - 1);
-                        for (int32 dx = -1; dx <= 1; ++dx)
-                        {
-                            const int32 sx = FMath::Clamp(x + dx, 0, WidthVerts - 1);
-                            Sum += Src[sy * WidthVerts + sx];
-                        }
-                    }
-                    Dst[y * WidthVerts + x] = static_cast<uint16>((Sum + 4) / 9);
-                }
-            }
-            // Swap buffers (the next iteration reads from Dst).
-            Swap(Src, Dst);
-        }
-        Accessor.SetData(MinX, MinY, MaxX, MaxY, Src.GetData(),
-                         ELandscapeLayerPaintingRestriction::None);
-        Accessor.Flush();
     }
-    if (EditLayerGuid.IsValid())
+    for (int32 it = 0; it < Iterations; ++it)
     {
-        Landscape->ForceLayersFullUpdate();
+        // 3x3 uniform box-blur with edge replication (1/9 weighted average).
+        for (int32 y = 0; y < HeightVerts; ++y)
+        {
+            for (int32 x = 0; x < WidthVerts; ++x)
+            {
+                int32 Sum = 0;
+                for (int32 dy = -1; dy <= 1; ++dy)
+                {
+                    const int32 sy = FMath::Clamp(y + dy, 0, HeightVerts - 1);
+                    for (int32 dx = -1; dx <= 1; ++dx)
+                    {
+                        const int32 sx = FMath::Clamp(x + dx, 0, WidthVerts - 1);
+                        Sum += Src[sy * WidthVerts + sx];
+                    }
+                }
+                Dst[y * WidthVerts + x] = static_cast<uint16>((Sum + 4) / 9);
+            }
+        }
+        // Swap buffers (the next iteration reads from Dst).
+        Swap(Src, Dst);
     }
+    Landscape_WriteBaseLayerHeights(Landscape, Info, MinX, MinY, MaxX, MaxY, Src);
 
     TSharedPtr<FJsonObject> ResultObj = Landscape_NewReplyData(TEXT("landscape_actor_name"), Landscape);
     ResultObj->SetNumberField(TEXT("iterations"), Iterations);
-    ResultObj->SetBoolField(TEXT("applied"), true);
     ResultObj->SetNumberField(TEXT("vertices_smoothed"), WidthVerts * HeightVerts);
     ResultObj->SetNumberField(TEXT("region_width"), WidthVerts);
     ResultObj->SetNumberField(TEXT("region_height"), HeightVerts);
     ResultObj->SetArrayField(TEXT("region"), Landscape_RectToJson(MinX, MinY, MaxX, MaxY));
-    return mcp_common::MakeOkReply(ResultObj);
+    return Landscape_HeightWriteReply(ResultObj, TEXT("smooth_landscape_in_box"),
+        Landscape_CountHeightMismatches(Landscape, Info, MinX, MinY, MaxX, MaxY, Src));
 }
 
 TSharedPtr<FJsonObject> HandleCopyLandscapeRegion(const TSharedPtr<FJsonObject>& Params)
@@ -3227,11 +3221,11 @@ TSharedPtr<FJsonObject> HandleExportLandscapeHeightmap(const TSharedPtr<FJsonObj
 // directly (which also returns an honest nullptr when no material is set, instead
 // of the getter's fallback to the default material).
 
-// MCP:set_landscape_material - Dress the terrain: assign the landscape's render material (and optionally its hole material) by asset path. Does MORE than the name suggests and that is the point -- it PROPAGATES to every LandscapeStreamingProxy, which is what actually renders on a World-Partition map, so you do not have to walk the proxies by hand. Consequence to budget for: it dirties one package per proxy plus the landscape. Idempotent (re-assigning the same material returns already_set), and the shader recompile is async even though the assignment is immediate. Do not trust material_assigned as the oracle -- re-read with get_landscape_material and spot-check a proxy's own landscape_material.
+// MCP:set_landscape_material - Dress the terrain: assign the landscape's render material (and optionally its hole material) by asset path. Does MORE than the name suggests and that is the point -- it PROPAGATES to every LandscapeStreamingProxy, which is what actually renders on a World-Partition map, so you do not have to walk the proxies by hand. Consequence to budget for: it dirties one package per proxy plus the landscape. Idempotent (already_set when the landscape and every proxy already hold it). success comes from re-reading the material off the landscape and off each streaming proxy (proxies_with_material of proxies_total); a proxy left on another material makes it false. The shader recompile is async and not measured.
 //   @param landscape_name - Optional landscape actor name, defaults to first found
 //   @param material_path - Asset path of the UMaterialInterface (e.g. "/Engine/EngineMaterials/WorldGridMaterial")
 //   @param hole_material_path - Optional asset path of the UMaterialInterface used for components with holes
-//   @returns { landscape_name: string, material_path: string, material_assigned: bool, already_set: bool, hole_material_path?: string, hole_material_assigned?: bool, note: string }
+//   @returns { landscape_name: string, material_path: string, material_assigned: bool, already_set: bool, hole_material_path?: string, hole_material_assigned?: bool, proxies_total: int, proxies_with_material: int, note: string }
 TSharedPtr<FJsonObject> HandleSetLandscapeMaterial(const TSharedPtr<FJsonObject>& Params)
 {
     ALandscape* Landscape = nullptr;
@@ -3264,10 +3258,36 @@ TSharedPtr<FJsonObject> HandleSetLandscapeMaterial(const TSharedPtr<FJsonObject>
         }
     }
 
+    // The streaming proxies are what render on a World-Partition map: each one's own UPROPERTYs are re-read too.
+    TArray<const ALandscapeStreamingProxy*> Proxies;
+    if (ULandscapeInfo* Info = Landscape->GetLandscapeInfo())
+    {
+        Info->ForEachLandscapeProxy([&Proxies](ALandscapeProxy* Proxy) -> bool
+        {
+            if (const ALandscapeStreamingProxy* StreamingProxy = Cast<ALandscapeStreamingProxy>(Proxy))
+            {
+                Proxies.AddUnique(StreamingProxy);
+            }
+            return true;
+        });
+    }
+    auto CountProxiesWithMaterial = [&Proxies, NewMat, NewHoleMat, bHasHole]()
+    {
+        int32 Count = 0;
+        for (const ALandscapeStreamingProxy* Proxy : Proxies)
+        {
+            if (Proxy->LandscapeMaterial == NewMat && (!bHasHole || Proxy->LandscapeHoleMaterial == NewHoleMat))
+            {
+                ++Count;
+            }
+        }
+        return Count;
+    };
+
     // Idempotence: read the UPROPERTYs directly BEFORE writing.
     const bool bMatAlreadySet  = (Landscape->LandscapeMaterial == NewMat);
     const bool bHoleAlreadySet = !bHasHole || (Landscape->LandscapeHoleMaterial == NewHoleMat);
-    const bool bAlreadySet = bMatAlreadySet && bHoleAlreadySet;
+    const bool bAlreadySet = bMatAlreadySet && bHoleAlreadySet && CountProxiesWithMaterial() == Proxies.Num();
 
     if (!bAlreadySet)
     {
@@ -3289,18 +3309,29 @@ TSharedPtr<FJsonObject> HandleSetLandscapeMaterial(const TSharedPtr<FJsonObject>
         Landscape->PostEditChangeProperty(Ev);
     }
 
+    // Re-read after the write: the landscape and every streaming proxy hold the material(s) asked for.
+    const bool bMatAssigned = Landscape->LandscapeMaterial == NewMat;
+    const bool bHoleAssigned = !bHasHole || Landscape->LandscapeHoleMaterial == NewHoleMat;
+    const int32 ProxiesWithMaterial = CountProxiesWithMaterial();
+    const bool bApplied = bMatAssigned && bHoleAssigned && ProxiesWithMaterial == Proxies.Num();
+
     TSharedPtr<FJsonObject> ResultObj = Landscape_NewReplyData(TEXT("landscape_name"), Landscape);
     ResultObj->SetStringField(TEXT("material_path"), NewMat->GetPathName());
-    ResultObj->SetBoolField(TEXT("material_assigned"), Landscape->LandscapeMaterial == NewMat);
+    ResultObj->SetBoolField(TEXT("material_assigned"), bMatAssigned);
     ResultObj->SetBoolField(TEXT("already_set"), bAlreadySet);
     if (bHasHole)
     {
         ResultObj->SetStringField(TEXT("hole_material_path"), NewHoleMat->GetPathName());
-        ResultObj->SetBoolField(TEXT("hole_material_assigned"), Landscape->LandscapeHoleMaterial == NewHoleMat);
+        ResultObj->SetBoolField(TEXT("hole_material_assigned"), bHoleAssigned);
     }
-    ResultObj->SetStringField(TEXT("note"), TEXT("MIC/shader recompile is async on the render thread; the material data assignment is immediate and persisted"));
+    ResultObj->SetNumberField(TEXT("proxies_total"), Proxies.Num());
+    ResultObj->SetNumberField(TEXT("proxies_with_material"), ProxiesWithMaterial);
+    ResultObj->SetStringField(TEXT("note"), TEXT("The material assignment is re-read; the MIC/shader recompile is async on the render thread and is not measured"));
 
-    return mcp_common::MakeOkReply(ResultObj);
+    return mcp_common::MakeOutcomeReply(ResultObj, bApplied, bApplied ? FString() : FString::Printf(
+        TEXT("set_landscape_material: re-read material_assigned=%s, hole_material_assigned=%s, %d/%d streaming proxies hold the material(s)."),
+        bMatAssigned ? TEXT("true") : TEXT("false"), bHoleAssigned ? TEXT("true") : TEXT("false"),
+        ProxiesWithMaterial, Proxies.Num()));
 }
 
 // MCP:get_landscape_material - Read which material the terrain is currently using: the landscape's assigned render material and hole material as asset paths (direct UPROPERTY read, null when unset). The read-back oracle for set_landscape_material. It reports the ALandscape actor only -- on a World-Partition map the LandscapeStreamingProxy actors carry their own copy, so to prove the whole terrain is dressed also read landscape_material on the proxies.
@@ -3561,6 +3592,7 @@ TSharedPtr<FJsonObject> HandleCreateLandscapeGrassType(const TSharedPtr<FJsonObj
     TSharedPtr<FJsonObject> ResultObj = Landscape_NewAssetData(AssetName, PackagePath, GrassType);
     ResultObj->SetStringField(TEXT("grass_class"), GrassType->GetClass()->GetName());
     ResultObj->SetNumberField(TEXT("variety_count"), GrassType->GrassVarieties.Num());
+    // created: NewAssetInPackage handed back the new object (a null one returned above); saved is the disk outcome.
     ResultObj->SetBoolField(TEXT("created"), true);
     ResultObj->SetBoolField(TEXT("already_existed"), false);
     ResultObj->SetStringField(TEXT("message"), bSaved
@@ -3966,6 +3998,12 @@ namespace
         return Expr;
     }
 
+    /** Whether Expr is among Material's graph expressions: the re-read of an AddMaterialExpression. */
+    bool IsExpressionInGraph(UMaterial* Material, UMaterialExpression* Expr)
+    {
+        return Material->GetEditorOnlyData()->ExpressionCollection.Expressions.Contains(Expr);
+    }
+
     /** Save the material asset to disk after mutation. Returns success bool. */
     bool SaveMaterialAsset(UMaterial* Material, FString& OutError)
     {
@@ -4058,7 +4096,7 @@ TSharedPtr<FJsonObject> HandleAddLandscapeLayerBlendNode(const TSharedPtr<FJsonO
     }
 
     // Re-read the graph: the node is among the material's expressions and carries one input per layer name.
-    const bool bNodeInGraph = Material->GetEditorOnlyData()->ExpressionCollection.Expressions.Contains(static_cast<UMaterialExpression*>(BlendNode));
+    const bool bNodeInGraph = IsExpressionInGraph(Material, BlendNode);
     const bool bLayersSet = BlendNode->Layers.Num() == LayerJson.Num();
     const bool bAdded = bNodeInGraph && bLayersSet;
 
@@ -4077,13 +4115,13 @@ TSharedPtr<FJsonObject> HandleAddLandscapeLayerBlendNode(const TSharedPtr<FJsonO
 // add_height_mask_node
 // ---------------------------------------------------------------------------
 
-// MCP:add_height_mask_node - Drop the nodes of an altitude mask into a material graph: a SmoothStep preset with ConstMin=min_height / ConstMax=max_height in world units, for blending a layer in by height (snow above a line, sand below one). It does NOT build a wired chain despite the name: the SmoothStep Value input is left UNCONNECTED and no world-position node is wired, so you must connect WorldPosition Z into it yourself (connect_pins) or the mask stays constant. Use the reply's expression_id and note to find the pin, then re-read the graph as the oracle.
+// MCP:add_height_mask_node - Drop the nodes of an altitude mask into a material graph: a SmoothStep preset with ConstMin=min_height / ConstMax=max_height in world units, for blending a layer in by height (snow above a line, sand below one). It does NOT build a wired chain despite the name: the SmoothStep Value input is left UNCONNECTED and no world-position node is wired, so you must connect WorldPosition Z into it yourself (connect_pins) or the mask stays constant. Use the reply's expression_id and note to find the pin. success comes from re-reading the graph after the save: the SmoothStep must be among the material's expressions (node_in_graph); min_height/max_height are read off the node.
 //   @param material_path - Asset path of the target UMaterial
 //   @param min_height - Lower bound (world units) for SmoothStep. Below this the mask is 0.
 //   @param max_height - Upper bound (world units) for SmoothStep. Above this the mask is 1.
 //   @param pos_x - Editor graph X position of the SmoothStep output (default -800)
 //   @param pos_y - Editor graph Y position of the SmoothStep output (default 0)
-//   @returns { material_path, expression_id (the SmoothStep node), min_height, max_height }
+//   @returns { material_path, expression_id (the SmoothStep node), min_height, max_height, node_in_graph, note }
 TSharedPtr<FJsonObject> HandleAddHeightMaskNode(const TSharedPtr<FJsonObject>& Params)
 {
     FString MaterialPath;
@@ -4124,26 +4162,31 @@ TSharedPtr<FJsonObject> HandleAddHeightMaskNode(const TSharedPtr<FJsonObject>& P
             FString::Printf(TEXT("Saved height mask but failed to save material: %s"), *SaveError));
     }
 
+    // Re-read the graph: the SmoothStep is among the material's expressions; its bounds are read off the node.
+    const bool bNodeInGraph = IsExpressionInGraph(Material, SmoothStep);
+
     TSharedPtr<FJsonObject> Data = MakeShared<FJsonObject>();
     Data->SetStringField(TEXT("material_path"), MaterialPath);
     Data->SetStringField(TEXT("expression_id"), SmoothStep->GetPathName(Material));
-    Data->SetNumberField(TEXT("min_height"), MinHeight);
-    Data->SetNumberField(TEXT("max_height"), MaxHeight);
+    Data->SetNumberField(TEXT("min_height"), SmoothStep->ConstMin);
+    Data->SetNumberField(TEXT("max_height"), SmoothStep->ConstMax);
+    Data->SetBoolField(TEXT("node_in_graph"), bNodeInGraph);
     Data->SetStringField(TEXT("note"), TEXT("Wire the WorldPosition (Z) into the SmoothStep Value input manually, or via a subsequent material-graph script."));
-    return mcp_common::MakeOkReply(Data);
+    return mcp_common::MakeOutcomeReply(Data, bNodeInGraph,
+        bNodeInGraph ? FString() : mcp_common::MeasuredOutcomeError(TEXT("add_height_mask_node"), TEXT("node_in_graph")));
 }
 
 // ---------------------------------------------------------------------------
 // add_slope_mask_node
 // ---------------------------------------------------------------------------
 
-// MCP:add_slope_mask_node - Drop the two nodes of a slope mask into a material graph: a SmoothStep preset with ConstMin=min_slope / ConstMax=max_slope, plus a downstream node whose output is the mask (intended 1 on flat ground, 0 on vertical walls). It does NOT build a wired chain despite the name: no VertexNormalWS node is created and both inputs are left UNCONNECTED, so until you wire VertexNormalWS.B into the SmoothStep Value pin yourself (connect_pins) the mask evaluates to a constant. The reply's expression_id and note tell you which node to wire. Verify by re-reading the graph, not by success.
+// MCP:add_slope_mask_node - Drop the two nodes of a slope mask into a material graph: a SmoothStep preset with ConstMin=min_slope / ConstMax=max_slope, plus a downstream node whose output is the mask (intended 1 on flat ground, 0 on vertical walls). It does NOT build a wired chain despite the name: no VertexNormalWS node is created and both inputs are left UNCONNECTED, so until you wire VertexNormalWS.B into the SmoothStep Value pin yourself (connect_pins) the mask evaluates to a constant. The reply's expression_id and note tell you which node to wire. success comes from re-reading the graph after the save: both nodes must be among the material's expressions (node_in_graph); min_slope/max_slope are read off the SmoothStep. The wiring is yours to check.
 //   @param material_path - Asset path of the target UMaterial
 //   @param min_slope - Lower bound (radians or slope units, depending on convention) for SmoothStep (default 0.0)
 //   @param max_slope - Upper bound for SmoothStep (default 0.5)
 //   @param pos_x - Editor graph X position (default -800)
 //   @param pos_y - Editor graph Y position (default 200)
-//   @returns { material_path, expression_id (the OneMinus output), min_slope, max_slope }
+//   @returns { material_path, expression_id (the OneMinus output), min_slope, max_slope, node_in_graph, note }
 TSharedPtr<FJsonObject> HandleAddSlopeMaskNode(const TSharedPtr<FJsonObject>& Params)
 {
     FString MaterialPath;
@@ -4179,13 +4222,18 @@ TSharedPtr<FJsonObject> HandleAddSlopeMaskNode(const TSharedPtr<FJsonObject>& Pa
             FString::Printf(TEXT("Saved slope mask but failed to save material: %s"), *SaveError));
     }
 
+    // Re-read the graph: both nodes are among the material's expressions; the bounds are read off the SmoothStep.
+    const bool bNodeInGraph = IsExpressionInGraph(Material, SmoothStep) && IsExpressionInGraph(Material, OneMinus);
+
     TSharedPtr<FJsonObject> Data = MakeShared<FJsonObject>();
     Data->SetStringField(TEXT("material_path"), MaterialPath);
     Data->SetStringField(TEXT("expression_id"), OneMinus->GetPathName(Material));
-    Data->SetNumberField(TEXT("min_slope"), MinSlope);
-    Data->SetNumberField(TEXT("max_slope"), MaxSlope);
+    Data->SetNumberField(TEXT("min_slope"), SmoothStep->ConstMin);
+    Data->SetNumberField(TEXT("max_slope"), SmoothStep->ConstMax);
+    Data->SetBoolField(TEXT("node_in_graph"), bNodeInGraph);
     Data->SetStringField(TEXT("note"), TEXT("Wire VertexNormalWS.B into the SmoothStep Value input; the OneMinus output is the slope mask."));
-    return mcp_common::MakeOkReply(Data);
+    return mcp_common::MakeOutcomeReply(Data, bNodeInGraph,
+        bNodeInGraph ? FString() : mcp_common::MeasuredOutcomeError(TEXT("add_slope_mask_node"), TEXT("node_in_graph")));
 }
 
 const McpCommandFamilies::FRegistrar Registration =

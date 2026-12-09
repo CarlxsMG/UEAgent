@@ -413,7 +413,7 @@ TSharedPtr<FJsonObject> HandleGetWidgetProperties(const TSharedPtr<FJsonObject>&
     return mcp_common::MakeOkReply(Facts);
 }
 
-// MCP:set_level_widget_visibility - Set the Slate visibility of a UUserWidget hosted on a UWidgetComponent in the current editor level, found by the widget's object name (list_level_widget_components gives the names; a running PIE session is never searched). visibility is matched without case, and an invalid value is an error before the lookup; a widget not found is an error too. The change goes to the live widget instance only: no undo step, nothing marked dirty or saved, and a widget the component rebuilds, after a level reload for instance, starts from its class default again. A repeat call changes nothing. previous_visibility and actual_visibility are read around the write, and visibility_set compares the result with the request. Read it with get_level_widget_properties; live PIE UI is list_pie_widgets; a Widget Blueprint's own widgets are set_widget_property.
+// MCP:set_level_widget_visibility - Set the Slate visibility of a UUserWidget hosted on a UWidgetComponent in the current editor level, found by the widget's object name (list_level_widget_components gives the names; a running PIE session is never searched). visibility is matched without case, and an invalid value is an error before the lookup; a widget not found is an error too. The change goes to the live widget instance only: no undo step, nothing marked dirty or saved, and a widget the component rebuilds, after a level reload for instance, starts from its class default again. A repeat call changes nothing. previous_visibility and actual_visibility are read around the write, and visibility_set compares the result with the request; success is false when it differs. Read it with get_level_widget_properties; live PIE UI is list_pie_widgets; a Widget Blueprint's own widgets are set_widget_property.
 //   @param widget_name - Object name of the UUserWidget a UWidgetComponent in the editor level hosts, as list_level_widget_components reports it in widget_name
 //   @param visibility - Target visibility state: Visible, Collapsed, Hidden, HitTestInvisible, or SelfHitTestInvisible (matched without case)
 //   @returns { widget_name: string, visibility_set: bool, previous_visibility: string, requested_visibility: string, actual_visibility: string, widget_valid: bool }
@@ -448,15 +448,18 @@ TSharedPtr<FJsonObject> HandleSetWidgetVisibility(const TSharedPtr<FJsonObject>&
     const ESlateVisibility Before = Widget->GetVisibility();
     Widget->SetVisibility(Requested);
     const ESlateVisibility After = Widget->GetVisibility();
+    const bool bVisibilitySet = After == Requested;
 
     TSharedPtr<FJsonObject> Outcome = MakeShared<FJsonObject>();
     Outcome->SetStringField(TEXT("widget_name"), TargetName);
-    Outcome->SetBoolField(TEXT("visibility_set"), After == Requested);
+    Outcome->SetBoolField(TEXT("visibility_set"), bVisibilitySet);
     Outcome->SetStringField(TEXT("previous_visibility"), UMGWidgetUtils::SlateVisibilityName(Before));
     Outcome->SetStringField(TEXT("requested_visibility"), RequestedName);
     Outcome->SetStringField(TEXT("actual_visibility"), UMGWidgetUtils::SlateVisibilityName(After));
     Outcome->SetBoolField(TEXT("widget_valid"), IsValid(Widget));
-    return mcp_common::MakeOkReply(Outcome);
+    return mcp_common::MakeOutcomeReply(Outcome, bVisibilitySet, bVisibilitySet ? FString() : FString::Printf(
+        TEXT("set_level_widget_visibility: '%s' reads back visibility %s after asking for %s"),
+        *TargetName, UMGWidgetUtils::SlateVisibilityName(After), UMGWidgetUtils::SlateVisibilityName(Requested)));
 }
 
 // MCP:list_level_widget_components - CALL THIS FIRST to discover valid widget_name values instead of guessing: it enumerates ALL UWidgetComponents on ALL actors of the current EDITOR level, which is the EXACT population that get_level_widget_properties / set_level_widget_visibility search by widget_name (remove_widget searches it too). It reads GEditor's world and never a running PIE session (use list_pie_widgets for that), and it lists every widget component on an actor, not just the first. WARNING: THIS POPULATION IS NOT WIDGET BLUEPRINTS, and that is the trap the name does not warn you about: these are world-space UWidgetComponents hosted on actors. To author the CONTENT of a Widget Blueprint asset -- its tree, styles or layout -- you want get_widget_blueprint_tree / set_widget_property / set_slot_properties instead. In particular ANCHORS live on a UCanvasPanelSlot inside a Widget Blueprint's tree and have no meaning at all on a level UWidgetComponent: set them with set_slot_properties(widget_bp_path, widget_name, anchors=[min_x,min_y,max_x,max_y]).
@@ -504,7 +507,7 @@ TSharedPtr<FJsonObject> HandleListLevelWidgetComponents(const TSharedPtr<FJsonOb
 
 // Widget creation and removal
 
-// MCP:create_widget - Create a runtime UUserWidget instance of a concrete UserWidget class in a running PIE world (the default while PIE runs) or the editor world, owned by that world's first local PlayerController when there is one, and optionally AddToViewport it. Nothing is saved, and an unreferenced widget is garbage-collected. In the editor world add_to_viewport never adds (no PlayerController): read added_to_viewport. A taken name gets a unique variant, reported in widget_name; a class that does not load, is abstract or is not a UserWidget is an error. To change the asset use add_widget_to_blueprint; remove_widget searches the same worlds.
+// MCP:create_widget - Create a runtime UUserWidget instance of a concrete UserWidget class in a running PIE world (the default while PIE runs) or the editor world, owned by that world's first local PlayerController when there is one, and optionally AddToViewport it. Nothing is saved, and an unreferenced widget is garbage-collected. In the editor world add_to_viewport never adds (no PlayerController): read added_to_viewport. The widget is read back: success is false when it is not alive in the target world, or when a real AddToViewport left it out of the viewport. A taken name gets a unique variant, reported in widget_name; a class that does not load, is abstract or is not a UserWidget is an error. To change the asset use add_widget_to_blueprint; remove_widget searches the same worlds.
 //   @param widget_class_path - Full path to widget class, e.g. '/Game/UI/MyWidget.MyWidget_C'
 //   @param widget_name - Name to assign to the created widget instance (a name another widget already has gets a unique variant, which widget_name in the response reports)
 //   @param add_to_viewport - If true, AddToViewport the widget (optional, default false). It only ever really adds when the target world has a local PlayerController -- check added_to_viewport in the response, and see target_world for when that is possible at all.
@@ -576,13 +579,20 @@ TSharedPtr<FJsonObject> HandleCreateWidget(const TSharedPtr<FJsonObject>& Params
         Created->AddToViewport();
     }
 
+    // Read back: the widget is alive and reports the target world as its own, and, when AddToViewport was really
+    // called, it is in the viewport.
+    const bool bWidgetValid = IsValid(Created) && Created->GetWorld() == Target.World;
+    const bool bInViewport = Created->IsInViewport();
+    const bool bViewportHolds = !(bAddToViewport && bHasLocalPlayer) || bInViewport;
+    const bool bCreated = bWidgetValid && bViewportHolds;
+
     TSharedPtr<FJsonObject> Outcome = MakeShared<FJsonObject>();
     Outcome->SetStringField(TEXT("widget_name"), InstanceName.IsEmpty() ? InstanceName : CreatedName.ToString());
     Outcome->SetStringField(TEXT("widget_class_path"), ClassPath);
     Outcome->SetStringField(TEXT("widget_class_name"), WidgetClass->GetName());
     Outcome->SetStringField(TEXT("target_world"), Target.Label);
-    Outcome->SetBoolField(TEXT("added_to_viewport"), bAddToViewport && Created->IsInViewport());
-    Outcome->SetBoolField(TEXT("widget_valid"), IsValid(Created));
+    Outcome->SetBoolField(TEXT("added_to_viewport"), bAddToViewport && bInViewport);
+    Outcome->SetBoolField(TEXT("widget_valid"), bWidgetValid);
     // WHICH world got the widget -- the wrong client's viewport looks identical otherwise.
     mcp_common::AddWorldEvidence(Outcome, Target.World);
 
@@ -598,13 +608,23 @@ TSharedPtr<FJsonObject> HandleCreateWidget(const TSharedPtr<FJsonObject>& Params
                 : TEXT("add_to_viewport was requested but no local PlayerController was found in the PIE "
                        "world; AddToViewport() was NOT called."));
     }
-    return mcp_common::MakeOkReply(Outcome);
+    FString Mismatch;
+    if (!bWidgetValid)
+    {
+        Mismatch = TEXT("is not a live widget of the target world");
+    }
+    else if (!bViewportHolds)
+    {
+        Mismatch = TEXT("is not in the viewport after AddToViewport()");
+    }
+    return mcp_common::MakeOutcomeReply(Outcome, bCreated, bCreated ? FString() : FString::Printf(
+        TEXT("create_widget: the widget of class %s %s"), *WidgetClass->GetName(), *Mismatch));
 }
 
-// MCP:remove_widget - Detach a runtime UserWidget, found by object name, from the viewport or panel holding it with RemoveFromParent. It searches the worlds create_widget uses: the one target_world names, or without it the running PIE world first and then the editor world; in each, the first widget hosted by a level UWidgetComponent, then any other UserWidget of that world. The object is not deleted, no asset changes and there is no undo. was_in_viewport and had_parent are measured before the call: both false means nothing was detached, as for a component-hosted widget. It never edits a Widget Blueprint asset: remove_widget_from_blueprint deletes a widget from one.
+// MCP:remove_widget - Detach a runtime UserWidget, found by object name, from the viewport or panel holding it with RemoveFromParent. It searches the worlds create_widget uses: the one target_world names, or without it the running PIE world first and then the editor world; in each, the first widget hosted by a level UWidgetComponent, then any other UserWidget of that world. The object is not deleted, no asset changes and there is no undo. was_in_viewport and had_parent are measured before the call: both false means nothing was detached, as for a component-hosted widget. detached is read back after it; success is false when the widget is still in the viewport or a panel. It never edits a Widget Blueprint asset: remove_widget_from_blueprint deletes a widget from one.
 //   @param widget_name - Object name of the runtime widget to detach (case-insensitive), as list_level_widget_components or create_widget report it
 //   @param target_world - Optional world to search, with the values create_widget takes (editor, pie, server, client, pie:N, game). Omitted: the PIE world while PIE runs, then the editor world.
-//   @returns { widget_name: string, target_world: string, was_in_viewport: bool, had_parent: bool, world_name: string|null, world_package: string|null, world_type: string|null, net_mode: string|null, pie_instance: number }
+//   @returns { widget_name: string, target_world: string, was_in_viewport: bool, had_parent: bool, detached: bool, world_name: string|null, world_package: string|null, world_type: string|null, net_mode: string|null, pie_instance: number }
 
 TSharedPtr<FJsonObject> HandleRemoveWidget(const TSharedPtr<FJsonObject>& Params)
 {
@@ -676,14 +696,22 @@ TSharedPtr<FJsonObject> HandleRemoveWidget(const TSharedPtr<FJsonObject>& Params
     const bool bHadParent = Victim->GetParent() != nullptr;
     Victim->RemoveFromParent();
 
+    // Read back: neither the viewport nor a panel holds the widget any more.
+    const bool bStillInViewport = Victim->IsInViewport();
+    const bool bStillParented = Victim->GetParent() != nullptr;
+    const bool bDetached = !bStillInViewport && !bStillParented;
+
     TSharedPtr<FJsonObject> Outcome = MakeShared<FJsonObject>();
     Outcome->SetStringField(TEXT("widget_name"), TargetName);
     Outcome->SetStringField(TEXT("target_world"), FoundIn->Label);
     Outcome->SetBoolField(TEXT("was_in_viewport"), bWasInViewport);
     Outcome->SetBoolField(TEXT("had_parent"), bHadParent);
+    Outcome->SetBoolField(TEXT("detached"), bDetached);
     // WHICH world the widget was found in: a name can exist in both the PIE and the editor world.
     mcp_common::AddWorldEvidence(Outcome, FoundIn->World);
-    return mcp_common::MakeOkReply(Outcome);
+    return mcp_common::MakeOutcomeReply(Outcome, bDetached, bDetached ? FString() : FString::Printf(
+        TEXT("remove_widget: '%s' is still %s after RemoveFromParent()"), *Victim->GetName(),
+        bStillInViewport ? TEXT("in the viewport") : TEXT("held by a parent panel")));
 }
 
 const McpCommandFamilies::FRegistrar Registration =

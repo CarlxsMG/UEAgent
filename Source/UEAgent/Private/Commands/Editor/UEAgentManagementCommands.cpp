@@ -809,10 +809,10 @@ TSharedPtr<FJsonObject> HandleDuplicateAsset(const TSharedPtr<FJsonObject>& Para
     return Report;
 }
 
-// MCP:duplicate_directory - Recursively copy a content folder to a new path, REMAPPING references among the copied assets so the new subtree points at its own copies (true graph isolation) while references to assets OUTSIDE the set stay shared with the originals (the "copy what you modify, share the rest" policy). Unlike EditorAssetLibrary.DuplicateDirectory / duplicate_asset (which copy without remapping, so copies keep pointing at the originals), this duplicates every asset then runs a second reference-replacement pass with the full old->new map, and saves the copies. Intended for material/instance/texture/data-asset libraries; Blueprints may need a recompile and maps (UWorld) are not handled specially.
+// MCP:duplicate_directory - Recursively copy a content folder to a new path, REMAPPING references among the copied assets so the new subtree points at its own copies (true graph isolation) while references to assets OUTSIDE the set stay shared with the originals (the "copy what you modify, share the rest" policy). Unlike EditorAssetLibrary.DuplicateDirectory / duplicate_asset (which copy without remapping, so copies keep pointing at the originals), this duplicates every asset then runs a second reference-replacement pass with the full old->new map, and saves the copies. The call fails when an asset was not duplicated (not_duplicated lists it) or a copy is still unsaved afterwards (saved false, save_error); the copies made are kept either way. Intended for material/instance/texture/data-asset libraries; Blueprints may need a recompile and maps (UWorld) are not handled specially.
 //   @param source_path - Source content folder, e.g. /Game/VendorPack/Environment/AutoLandscape
 //   @param dest_path - Destination content folder, e.g. /Game/MyGame/Environment/AutoLandscape
-//   @returns { source_path: string, dest_path: string, source_asset_count: int, duplicated_count: int, remapped: bool, new_asset_paths: [string] }
+//   @returns { source_path: string, dest_path: string, source_asset_count: int, duplicated_count: int, remapped: bool, refs_remapped: int, new_asset_paths: [string], not_duplicated?: [string], saved: bool, save_error?: string, success: bool, error?: string }
 TSharedPtr<FJsonObject> HandleDuplicateDirectory(const TSharedPtr<FJsonObject>& Params)
 {
     FString SourcePath;
@@ -864,12 +864,16 @@ TSharedPtr<FJsonObject> HandleDuplicateDirectory(const TSharedPtr<FJsonObject>& 
     // Pass 1: duplicate each asset into the mirrored dest folder; record old -> new.
     TMap<UObject*, UObject*> ReplacementMap;
     TArray<UObject*> NewObjects;
+    TArray<FString> NotDuplicated;
     for (const FAssetData& AD : SourceAssets)
     {
         UObject* SrcObj = AD.GetAsset();
-        if (!SrcObj) { continue; }
         const FString SrcPkg = AD.PackageName.ToString();       // /Game/VendorPack/Foo/Bar/A
-        if (!SrcPkg.StartsWith(SourcePath)) { continue; }
+        if (!SrcObj || !SrcPkg.StartsWith(SourcePath))
+        {
+            NotDuplicated.Add(AD.GetObjectPathString());
+            continue;
+        }
         const FString RelPkg = SrcPkg.Mid(SourcePath.Len());    // /Bar/A
         const FString DestPkg = DestPath + RelPkg;              // /Game/MyGame/Foo/Bar/A
         const FString DestFolder = FPaths::GetPath(DestPkg);    // /Game/MyGame/Foo/Bar
@@ -880,22 +884,35 @@ TSharedPtr<FJsonObject> HandleDuplicateDirectory(const TSharedPtr<FJsonObject>& 
             ReplacementMap.Add(SrcObj, Dup);
             NewObjects.Add(Dup);
         }
+        else
+        {
+            NotDuplicated.Add(AD.GetObjectPathString());
+        }
     }
 
     // Pass 2: remap references AMONG the copied set so copies point at copies. Refs to
     // assets OUTSIDE the set are left untouched -> shared read-only with the originals.
     // (Shared with duplicate_asset via RemapReferencesAmongCopies; the archive pass already
     // catches MaterialInstance Parent pointers, so no explicit parent repoint is needed here.)
-    RemapReferencesAmongCopies(ReplacementMap, NewObjects, /*bRepointMaterialInstanceParents=*/false);
+    const int32 RefsRemapped = RemapReferencesAmongCopies(ReplacementMap, NewObjects, /*bRepointMaterialInstanceParents=*/false);
 
-    // Persist the copies (DuplicateAsset leaves them in-memory unless source control forces a save).
-    UEditorAssetLibrary::SaveLoadedAssets(NewObjects, /*bOnlyIfIsDirty=*/false);
+    // Persist the copies (DuplicateAsset leaves them in-memory unless source control forces a save), then read every
+    // copy's package back: a save that did not happen leaves it dirty.
+    const bool bSaveReported = UEditorAssetLibrary::SaveLoadedAssets(NewObjects, /*bOnlyIfIsDirty=*/false);
 
     TArray<TSharedPtr<FJsonValue>> NewPaths;
+    TArray<FString> Unsaved;
     for (UObject* Dup : NewObjects)
     {
         NewPaths.Add(MakeShared<FJsonValueString>(Dup->GetPathName()));
+        if (Dup->GetPackage()->IsDirty())
+        {
+            Unsaved.Add(Dup->GetPathName());
+        }
     }
+    const bool bSaved = bSaveReported && Unsaved.Num() == 0;
+    const bool bAllDuplicated = NotDuplicated.Num() == 0;
+    const bool bOk = bAllDuplicated && bSaved;
 
     TSharedPtr<FJsonObject> ResultObj = MakeShared<FJsonObject>();
     ResultObj->SetStringField(TEXT("source_path"), SourcePath);
@@ -903,7 +920,23 @@ TSharedPtr<FJsonObject> HandleDuplicateDirectory(const TSharedPtr<FJsonObject>& 
     ResultObj->SetNumberField(TEXT("source_asset_count"), SourceAssets.Num());
     ResultObj->SetNumberField(TEXT("duplicated_count"), NewObjects.Num());
     ResultObj->SetBoolField(TEXT("remapped"), true);
+    ResultObj->SetNumberField(TEXT("refs_remapped"), RefsRemapped);
     ResultObj->SetArrayField(TEXT("new_asset_paths"), NewPaths);
+    if (!bAllDuplicated)
+    {
+        ResultObj->SetArrayField(TEXT("not_duplicated"), mcp_common::StringsToJson(NotDuplicated));
+    }
+    mcp_common::AddSaveOutcome(ResultObj, bSaved, Unsaved.Num() > 0
+        ? FString::Printf(TEXT("%d copied package(s) are still dirty after SaveLoadedAssets: %s"), Unsaved.Num(), *FString::Join(Unsaved, TEXT(", ")))
+        : FString(TEXT("UEditorAssetLibrary::SaveLoadedAssets reported a failure")));
+    ResultObj->SetBoolField(TEXT("success"), bOk);
+    if (!bOk)
+    {
+        ResultObj->SetStringField(TEXT("error"), !bAllDuplicated
+            ? FString::Printf(TEXT("duplicate_directory: %d of the %d assets under %s were not duplicated (see not_duplicated); the copies made are kept."),
+                NotDuplicated.Num(), SourceAssets.Num(), *SourcePath)
+            : FString::Printf(TEXT("duplicate_directory: every asset was copied to %s but not every copy was saved; read save_error."), *DestPath));
+    }
     return ResultObj;
 }
 

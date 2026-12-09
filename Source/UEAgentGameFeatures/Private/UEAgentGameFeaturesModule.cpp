@@ -125,6 +125,35 @@ namespace
         }
     };
 
+    /**
+     * The reply of a state transition fired with Outcome as its completion record, ResultObj already holding the
+     * state fields read after the call. A failure the delegate reported inside the call fails it. A transition that
+     * completed inside the call is verified by bReached, the getter Method re-read afterwards (the plugin is Target).
+     * One still pending on the game-feature ticker succeeds as fired, with not_verifiable evidence and PendingNote
+     * saying what to poll.
+     */
+    TSharedPtr<FJsonObject> TransitionReply(UGameFeaturesSubsystem& GFS, const FString& URL, const TSharedPtr<FJsonObject>& ResultObj,
+        const FTransitionOutcome& Outcome, const TCHAR* Command, bool bReached, const TCHAR* Method, const TCHAR* Target,
+        const TCHAR* PendingNote)
+    {
+        if (Outcome.bDone && !Outcome.Error.IsEmpty())
+        {
+            return mcp_common::MakeOutcomeReply(ResultObj, false,
+                FString::Printf(TEXT("%s('%s') failed: %s"), Command, *URL, *Outcome.Error));
+        }
+        if (Outcome.bDone)
+        {
+            return mcp_common::MakeVerifiedReply(ResultObj, bReached, bReached, Method,
+                FString::Printf(TEXT("the transition completed and the plugin %s %s"), bReached ? TEXT("is") : TEXT("is not"), Target),
+                bReached ? FString() : FString::Printf(TEXT("%s('%s') completed but the plugin is not %s (state %s)"),
+                    Command, *URL, Target, *UE::GameFeatures::ToString(GFS.GetPluginState(URL))));
+        }
+        ResultObj->SetStringField(TEXT("note"), PendingNote);
+        return mcp_common::MakeVerifiedReply(ResultObj, true, mcp_common::EMcpVerification::NotVerifiable,
+            TEXT("state transition completion delegate"),
+            TEXT("the transition runs on the game-feature ticker after this reply; poll get_game_feature_plugin_state"));
+    }
+
     class FGameFeaturesBackend final : public IUEAgentGameFeaturesBackend
     {
     public:
@@ -155,16 +184,26 @@ namespace
                 ResultObj->SetBoolField(TEXT("already_active"), true);
                 AddStateFields(*GFS, URL, ResultObj);
                 ResultObj->SetStringField(TEXT("note"), TEXT("Plugin already active; no-op."));
+                mcp_common::AddVerificationEvidence(ResultObj, mcp_common::EMcpVerification::Verified,
+                    TEXT("UGameFeaturesSubsystem::IsGameFeaturePluginActive"), TEXT("the plugin is already active"));
                 return mcp_common::MakeOkReply(ResultObj);
             }
 
+            // The completion delegate runs inside the call when the state machine settles at once (a refused
+            // transition among them); otherwise it runs later on the game-feature ticker.
+            const TSharedRef<FTransitionOutcome> Outcome = MakeShared<FTransitionOutcome>();
             GFS->LoadAndActivateGameFeaturePlugin(URL, FGameFeaturePluginLoadComplete::CreateLambda(
-                [URL](const UE::GameFeatures::FResult& Result) { LogResult(TEXT("activate_game_feature_plugin"), URL, Result); }));
+                [URL, Outcome](const UE::GameFeatures::FResult& Result)
+                {
+                    LogResult(TEXT("activate_game_feature_plugin"), URL, Result);
+                    Outcome->Record(Result);
+                }));
 
             ResultObj->SetBoolField(TEXT("already_active"), false);
             AddStateFields(*GFS, URL, ResultObj);
-            ResultObj->SetStringField(TEXT("note"), TEXT("Activation started (async, runs on the game-feature ticker). Poll get_game_feature_plugin_state until state == 'Active'."));
-            return mcp_common::MakeOkReply(ResultObj);
+            return TransitionReply(*GFS, URL, ResultObj, *Outcome, TEXT("activate_game_feature_plugin"),
+                GFS->IsGameFeaturePluginActive(URL), TEXT("UGameFeaturesSubsystem::IsGameFeaturePluginActive"), TEXT("active"),
+                TEXT("Activation started (async, runs on the game-feature ticker). Poll get_game_feature_plugin_state until state == 'Active'."));
         }
 
         virtual TSharedPtr<FJsonObject> Deactivate(const TSharedPtr<FJsonObject>& Params) override
@@ -188,16 +227,25 @@ namespace
                 ResultObj->SetBoolField(TEXT("already_inactive"), true);
                 AddStateFields(*GFS, URL, ResultObj);
                 ResultObj->SetStringField(TEXT("note"), TEXT("Plugin not active; no-op."));
+                mcp_common::AddVerificationEvidence(ResultObj, mcp_common::EMcpVerification::Verified,
+                    TEXT("UGameFeaturesSubsystem::IsGameFeaturePluginActive"), TEXT("the plugin is not active"));
                 return mcp_common::MakeOkReply(ResultObj);
             }
 
+            // Same completion record as Activate: inside the call when the state machine settles at once.
+            const TSharedRef<FTransitionOutcome> Outcome = MakeShared<FTransitionOutcome>();
             GFS->DeactivateGameFeaturePlugin(URL, FGameFeaturePluginDeactivateComplete::CreateLambda(
-                [URL](const UE::GameFeatures::FResult& Result) { LogResult(TEXT("deactivate_game_feature_plugin"), URL, Result); }));
+                [URL, Outcome](const UE::GameFeatures::FResult& Result)
+                {
+                    LogResult(TEXT("deactivate_game_feature_plugin"), URL, Result);
+                    Outcome->Record(Result);
+                }));
 
             ResultObj->SetBoolField(TEXT("already_inactive"), false);
             AddStateFields(*GFS, URL, ResultObj);
-            ResultObj->SetStringField(TEXT("note"), TEXT("Deactivation started (async). Poll get_game_feature_plugin_state until state is no longer 'Active'."));
-            return mcp_common::MakeOkReply(ResultObj);
+            return TransitionReply(*GFS, URL, ResultObj, *Outcome, TEXT("deactivate_game_feature_plugin"),
+                !GFS->IsGameFeaturePluginActive(URL), TEXT("UGameFeaturesSubsystem::IsGameFeaturePluginActive"), TEXT("inactive"),
+                TEXT("Deactivation started (async). Poll get_game_feature_plugin_state until state is no longer 'Active'."));
         }
 
         virtual TSharedPtr<FJsonObject> Unload(const TSharedPtr<FJsonObject>& Params) override
@@ -245,27 +293,9 @@ namespace
 
             ResultObj->SetBoolField(TEXT("already_unloaded"), false);
             AddStateFields(*GFS, URL, ResultObj);
-            if (Outcome->bDone && !Outcome->Error.IsEmpty())
-            {
-                return mcp_common::MakeOutcomeReply(ResultObj, false,
-                    FString::Printf(TEXT("unload_game_feature_plugin('%s') failed: %s"), *URL, *Outcome->Error));
-            }
-            if (Outcome->bDone)
-            {
-                const bool bUnloaded = !GFS->IsGameFeaturePluginLoaded(URL);
-                mcp_common::AddVerificationEvidence(ResultObj,
-                    bUnloaded ? mcp_common::EMcpVerification::Verified : mcp_common::EMcpVerification::Failed,
-                    TEXT("UGameFeaturesSubsystem::IsGameFeaturePluginLoaded"),
-                    bUnloaded ? TEXT("the unload completed and the plugin is no longer loaded") : TEXT("the unload completed but the plugin still reads as loaded"));
-                return mcp_common::MakeOutcomeReply(ResultObj, bUnloaded, bUnloaded ? FString()
-                    : FString::Printf(TEXT("unload_game_feature_plugin('%s') completed but the plugin is still loaded (state %s)"),
-                        *URL, *UE::GameFeatures::ToString(GFS->GetPluginState(URL))));
-            }
-            ResultObj->SetStringField(TEXT("note"), TEXT("Unload started (async). Poll get_game_feature_plugin_state until state is no longer 'Loaded'."));
-            mcp_common::AddVerificationEvidence(ResultObj, mcp_common::EMcpVerification::NotVerifiable,
-                TEXT("FGameFeaturePluginUnloadComplete"),
-                TEXT("the unload runs on the game-feature ticker after this reply; poll get_game_feature_plugin_state"));
-            return mcp_common::MakeOkReply(ResultObj);
+            return TransitionReply(*GFS, URL, ResultObj, *Outcome, TEXT("unload_game_feature_plugin"),
+                !GFS->IsGameFeaturePluginLoaded(URL), TEXT("UGameFeaturesSubsystem::IsGameFeaturePluginLoaded"), TEXT("unloaded"),
+                TEXT("Unload started (async). Poll get_game_feature_plugin_state until state is no longer 'Loaded'."));
         }
 
         virtual TSharedPtr<FJsonObject> GetState(const TSharedPtr<FJsonObject>& Params) override

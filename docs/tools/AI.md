@@ -73,7 +73,7 @@ Set the native team id (FGenericTeamId) of an actor in the editor world through 
 
 *Destructive, idempotent.*
 
-Set SightRadius and LoseSightRadius (default sight_radius times 1.5) on the sight config of the AIPerceptionComponent of an AI-possessed pawn or an AIController. The actor is looked up in the editor world, not PIE, so an unpossessed pawn is an error. Returns sight_radius, lose_sight_radius and sight_sense_count; 0 means no sight config, nothing changed.
+Set SightRadius and LoseSightRadius (default sight_radius times 1.5) on the sight config of the AIPerceptionComponent of an AI-possessed pawn or an AIController. The actor is looked up in the editor world, not PIE, so an unpossessed pawn is an error. Returns sight_radius and lose_sight_radius re-read off the sight config, and sight_sense_count; 0 means no sight config, nothing changed, and the call fails. Radii that re-read different from the request make applied false and the call fail.
 
 | Parameter | Type | Required | Description |
 |---|---|---|---|
@@ -81,7 +81,7 @@ Set SightRadius and LoseSightRadius (default sight_radius times 1.5) on the sigh
 | `sight_radius` | number | yes | New SightRadius in cm, greater than 0. |
 | `lose_sight_radius` | number | no | New LoseSightRadius in cm, the distance at which an already seen target is lost, 0 or more; default sight_radius times 1.5. |
 
-**Returns:** `{ actor_name, sight_radius, lose_sight_radius, sight_sense_count }`
+**Returns:** `{ actor_name, sight_radius, lose_sight_radius, sight_sense_count, applied }`
 
 ## `set_native_team_attitude`
 
@@ -95,4 +95,4 @@ Installs (once per process) a custom FGenericTeamId::AttitudeSolver backed by an
 | `team_b` | integer | yes | Required int in [0, 255]. |
 | `attitude` | string | yes | Required: "Friendly"\|"Neutral"\|"Hostile". |
 
-**Returns:** `{ team_a, team_b, attitude, resolved_attitude, solver_installed }`
+**Returns:** `{ team_a, team_b, attitude, resolved_attitude, solver_installed, applied } -- applied: FGenericTeamId::GetAttitude now resolves the pair, both ways, to attitude; false (another solver replaced ours) makes success false`

@@ -10,14 +10,14 @@ Back to the [index](README.md).
 
 *Additive.*
 
-Add an FMassTag (a tag, not a trait or fragment, despite the name) to a Mass entity of the editor world (not PIE) by archetype migration. Caveat: EVERY entity sharing that archetype gets the tag, not only this one. Returns old_archetype_id, new_archetype_id and changed; inverse: remove_mass_tag_from_entity.
+Add an FMassTag (a tag, not a trait or fragment, despite the name) to a Mass entity of the editor world (not PIE) by archetype migration. Caveat: EVERY entity sharing that archetype gets the tag, not only this one. Returns old_archetype_id, new_archetype_id and changed (false when the archetype already had the tag); tag_present is read back (a query requiring the tag matches the entity's archetype now), and false makes success false. Inverse: remove_mass_tag_from_entity.
 
 | Parameter | Type | Required | Description |
 |---|---|---|---|
 | `entity_handle` | string | yes | Entity handle as "Index:SerialNumber", two integers such as "12:3" (no braces); a no-longer-valid entity is an error |
 | `tag` | string | yes | Reflected name of an FMassTag struct without the F prefix, as list_mass_tag_types returns it (e.g. "MassOffLODTag"); /Script paths do not resolve |
 
-**Returns:** `{ entity_handle, old_archetype_id, new_archetype_id, tag, changed }`
+**Returns:** `{ entity_handle, old_archetype_id, new_archetype_id, tag, changed, entity_valid, tag_present }`
 
 ## `add_mass_trait`
 
@@ -49,7 +49,7 @@ Create a UMassEntityConfigAsset (an empty list of Mass traits) at package_path/c
 
 *Destructive.*
 
-Destroy a single Mass entity by its handle (Index:SerialNumber), or with all=true every Mass entity in the editor world (not a PIE world), archetype by archetype; no undo either way. Give exactly one of entity_handle and all. To despawn what one spawner made use despawn_mass_entities.
+Destroy a single Mass entity by its handle (Index:SerialNumber), or with all=true every Mass entity in the editor world (not a PIE world), archetype by archetype; no undo either way. Give exactly one of entity_handle and all. The result is read back: a handle must no longer be valid afterwards (an already-dead handle is a success with already_destroyed true), and all=true needs after_count 0; otherwise the call fails. To despawn what one spawner made use despawn_mass_entities.
 
 | Parameter | Type | Required | Description |
 |---|---|---|---|
@@ -176,14 +176,14 @@ List the traits a UMassEntityConfigAsset holds itself (not those inherited from 
 
 *Destructive.*
 
-Remove an FMassTag from a Mass entity of the editor world (not PIE) by archetype migration; inverse of add_mass_tag_to_entity. Caveat: the tag is removed from EVERY entity sharing that archetype, not only this one. Returns old_archetype_id, new_archetype_id and changed (false when nothing moved).
+Remove an FMassTag from a Mass entity of the editor world (not PIE) by archetype migration; inverse of add_mass_tag_to_entity. Caveat: the tag is removed from EVERY entity sharing that archetype, not only this one. Returns old_archetype_id, new_archetype_id and changed (false when nothing moved); tag_present is read back (a query requiring the tag matches the entity's archetype now), and true makes success false.
 
 | Parameter | Type | Required | Description |
 |---|---|---|---|
 | `entity_handle` | string | yes | Entity handle as "Index:SerialNumber", two integers such as "12:3" (no braces); a no-longer-valid entity is an error |
 | `tag` | string | yes | Reflected name of the FMassTag struct to remove, without the F prefix, as list_mass_tag_types returns it (e.g. "MassOffLODTag"); /Script paths do not resolve |
 
-**Returns:** `{ entity_handle, old_archetype_id, new_archetype_id, tag, changed }`
+**Returns:** `{ entity_handle, old_archetype_id, new_archetype_id, tag, changed, entity_valid, tag_present }`
 
 ## `remove_mass_trait`
 
@@ -216,7 +216,7 @@ Set the parent config of a Mass entity config asset (UMassEntityConfigAsset), so
 
 *Destructive, idempotent.*
 
-Set how many entities an AMassSpawner actor in the editor world spawns (its protected Count property, written by reflection); spawn_mass_entities spawns this count, scaled by the spawner's SpawningCountScale and the scalability spawn density. No undo step, and the level is neither marked dirty nor saved (save_level). Use it before spawn_mass_entities; set the types with set_mass_spawner_entity_types; read the current count with get_mass_spawner_info. Idempotent: the same count again gives the same result. set is true when the count read back equals the requested one. A missing actor_label or count, or no spawner with that label, is an error and nothing changes; the count is not range-checked.
+Set how many entities an AMassSpawner actor in the editor world spawns (its protected Count property, written by reflection); spawn_mass_entities spawns this count, scaled by the spawner's SpawningCountScale and the scalability spawn density. No undo step, and the level is neither marked dirty nor saved (save_level). Use it before spawn_mass_entities; set the types with set_mass_spawner_entity_types; read the current count with get_mass_spawner_info. Idempotent: the same count again gives the same result. set is true when the count read back equals the requested one; false makes success false. A missing actor_label or count, or no spawner with that label, is an error and nothing changes; the count is not range-checked.
 
 | Parameter | Type | Required | Description |
 |---|---|---|---|
@@ -229,14 +229,14 @@ Set how many entities an AMassSpawner actor in the editor world spawns (its prot
 
 *Destructive, idempotent.*
 
-Replace the entity types of an AMassSpawner actor in the editor world (its protected EntityTypes list, written by reflection) with the given Mass entity configs, each at proportion 1.0. It replaces, never appends: the old list is cleared first, and an empty array leaves the spawner with no types. Paths that do not load as a UMassEntityConfigAsset are skipped silently, so compare linked with the number you passed. No undo step, and the level is neither marked dirty nor saved (save_level). Place the spawner first with spawn_actor (type "MassSpawner"); set how many it spawns with set_mass_spawner_count; read back with get_mass_spawner_info; spawn with spawn_mass_entities. A missing actor_label or config_paths, or no spawner with that label, is an error and nothing changes. Idempotent: the same list gives the same result.
+Replace the entity types of an AMassSpawner actor in the editor world (its protected EntityTypes list, written by reflection) with the given Mass entity configs, each at proportion 1.0. It replaces, never appends: the old list is cleared first, and an empty array leaves the spawner with no types. Paths that do not load as a UMassEntityConfigAsset are skipped (the loaded ones are still written) and listed in skipped_paths, and the call fails. The list is read back off the spawner: set is true only when it holds exactly the loaded configs, in order. No undo step, and the level is neither marked dirty nor saved (save_level). Place the spawner first with spawn_actor (type "MassSpawner"); set how many it spawns with set_mass_spawner_count; read back with get_mass_spawner_info; spawn with spawn_mass_entities. A missing actor_label or config_paths, or no spawner with that label, is an error and nothing changes. Idempotent: the same list gives the same result.
 
 | Parameter | Type | Required | Description |
 |---|---|---|---|
 | `actor_label` | string | yes | Editor label of the AMassSpawner actor, e.g. "CrowdSpawner"; matched case-insensitively, first match in the editor world (not PIE). |
 | `config_paths` | array | yes | Array of Mass entity config asset paths, e.g. ["/Game/Mass/DA_CrowdAgent"], as create_mass_entity_config returns them (config_path); [] clears the list. |
 
-**Returns:** `{ actor_label, entity_type_count, linked, set }`
+**Returns:** `{ actor_label, entity_type_count, linked, set, skipped_paths?: [string] }`
 
 ## `spawn_mass_entities`
 

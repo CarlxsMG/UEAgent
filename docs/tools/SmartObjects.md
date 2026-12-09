@@ -166,9 +166,9 @@ List every slot of a USmartObjectDefinition asset with its index, name, enabled 
 
 ## `register_smart_object_actor`
 
-*Additive.*
+*Destructive.*
 
-Spawn an empty actor in the editor world, attach a USmartObjectComponent pointing at the given definition, and register it with USmartObjectSubsystem. Note: the definition must already have a behavior definition (per-slot or default) or the subsystem silently rejects the handle (see handle_valid).
+Spawn an empty actor in the editor world, attach a USmartObjectComponent pointing at the given definition, and register it with USmartObjectSubsystem. Note: the definition must already have a behavior definition (per-slot or default) or the subsystem silently rejects the handle (see handle_valid). registered is read back: the actor is in the editor world with that label, the component is registered on it with that definition, and its subsystem handle is valid; false makes success false, and the spawned actor stays in the level (actor_name) to delete or reuse.
 
 | Parameter | Type | Required | Description |
 |---|---|---|---|
@@ -176,7 +176,7 @@ Spawn an empty actor in the editor world, attach a USmartObjectComponent pointin
 | `definition_path` | string | yes | Path to the USmartObjectDefinition asset |
 | `location` | array | no | Optional [x, y, z] world location; defaults to (0,0,0) |
 
-**Returns:** `{ actor_label: string, actor_name: string, definition_path: string, has_component: bool, registered: bool, handle_valid: bool }`
+**Returns:** `{ actor_label: string, actor_name: string, definition_path: string, has_component: bool, registered: bool, handle_valid: bool, definition: string }`
 
 ## `release_smart_object`
 
@@ -189,7 +189,7 @@ Release a Smart Object claim. The only headless-safe path is to pass actor_label
 | `actor_label` | string | no | Optional editor label of the actor whose component to unregister (releases all its claims) |
 | `claim_handle` | string | no | Optional canonical claim string; documented limitation: round-trip is not public in 5.7 |
 
-**Returns:** `{ actor_label: string, released: bool } | (error: "release_smart_object: ...")`
+**Returns:** `{ actor_label: string, released: bool, bound_to_simulation: bool, held_slot_count: int, registered: bool } | (error: "release_smart_object: ...") -- read back after the unregister: released is true when the component is no longer bound to the simulation and none of its object's slots is still claimed or occupied; false makes success false`
 
 ## `remove_smart_object_definition_default_behavior`
 
