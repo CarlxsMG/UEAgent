@@ -256,7 +256,8 @@ TSharedPtr<FJsonObject> HandleCreateRenderTarget2D(const TSharedPtr<FJsonObject>
         Data->SetNumberField(TEXT("height"), Existing->SizeY);
         Data->SetStringField(TEXT("format"), RenderTargetFormatToString(Existing->RenderTargetFormat.GetValue()));
         Data->SetStringField(TEXT("pixel_format"), GetPixelFormatString(Existing->GetFormat()));
-        return mcp_common::MakeOkReply(Data);
+        Data->SetBoolField(TEXT("saved"), false);
+        return mcp_common::MakeNoChangeReply(Data, TEXT("LoadObject loaded a UTextureRenderTarget2D at that path"));
     }
 
     FString CreateError;
