@@ -2171,7 +2171,8 @@ TSharedPtr<FJsonObject> HandleSetNiagaraEmitterSimTarget(const TSharedPtr<FJsonO
     Data->SetStringField(TEXT("sim_target"), SimTargetToString(EmitterData->SimTarget));
     Data->SetBoolField(TEXT("local_space"), EmitterData->bLocalSpace);
     Data->SetBoolField(TEXT("deterministic"), EmitterData->bDeterminism);
-    Data->SetBoolField(TEXT("success"), true);
+    // The reply's own verdict: the fields are plain writes behind the no-op check above, so the save decides it.
+    Data->SetBoolField(TEXT("success"), bSaved);
     Data->SetBoolField(TEXT("changed"), true);
     return mcp_common::MakeSavedReply(Data, bSaved, TEXT("set_niagara_emitter_sim_target"), SaveError);
 }
@@ -2282,12 +2283,13 @@ TSharedPtr<FJsonObject> HandleSetNiagaraEffectType(const TSharedPtr<FJsonObject>
 
     TSharedPtr<FJsonObject> Data = Niagara_StartSystemReply(System);
     Data->SetStringField(TEXT("effect_type_path"), EffectType->GetPathName());
-    Data->SetBoolField(TEXT("success"), true);
 
     // A system that already uses this effect type is a valid no-op: SetEffectType would change nothing, so
     // nothing is modified, dirtied or saved.
-    if (System->GetEffectType() == EffectType)
+    const UNiagaraEffectType* OldEffectType = System->GetEffectType();
+    if (OldEffectType == EffectType)
     {
+        Data->SetBoolField(TEXT("success"), true);
         Data->SetBoolField(TEXT("changed"), false);
         Data->SetBoolField(TEXT("saved"), false);
         Data->SetStringField(TEXT("note"), TEXT("The system already uses this effect type; nothing changed, nothing saved"));
@@ -2302,7 +2304,18 @@ TSharedPtr<FJsonObject> HandleSetNiagaraEffectType(const TSharedPtr<FJsonObject>
     FString SaveError;
     const bool bSaved = SaveModifiedNiagaraSystem(System, SaveError);
 
-    Data->SetBoolField(TEXT("changed"), true);
+    // Read back through the getter: the system now uses the requested effect type.
+    const UNiagaraEffectType* ReadEffectType = System->GetEffectType();
+    const bool bApplied = ReadEffectType == EffectType;
+    Data->SetBoolField(TEXT("success"), bApplied && bSaved);
+    Data->SetBoolField(TEXT("changed"), ReadEffectType != OldEffectType);
+    if (!bApplied)
+    {
+        mcp_common::AddSaveOutcome(Data, bSaved, SaveError);
+        return mcp_common::MakeOutcomeReply(Data, false, FString::Printf(
+            TEXT("set_niagara_effect_type: after SetEffectType the system uses '%s', not '%s'"),
+            ReadEffectType ? *ReadEffectType->GetPathName() : TEXT("no effect type"), *EffectType->GetPathName()));
+    }
     return mcp_common::MakeSavedReply(Data, bSaved, TEXT("set_niagara_effect_type"), SaveError);
 }
 
@@ -5974,6 +5987,8 @@ TSharedPtr<FJsonObject> HandleSetNiagaraSystemWarmupTime(const TSharedPtr<FJsonO
         return mcp_common::MakeOkReply(Data);
     }
 
+    const int32 OldCount = System->GetWarmupTickCount();
+    const float OldDelta = System->GetWarmupTickDelta();
     const FScopedTransaction Transaction(NSLOCTEXT("UEAgent", "SetNiagaraSystemWarmupTime", "Set Niagara System Warmup Time (MCP)"));
     System->Modify();
     System->SetWarmupTime(WarmupTime);
@@ -5981,10 +5996,19 @@ TSharedPtr<FJsonObject> HandleSetNiagaraSystemWarmupTime(const TSharedPtr<FJsonO
     FString SaveError;
     const bool bSaved = SaveModifiedNiagaraSystem(System, SaveError);
 
+    // Read back: the settings now are what the requested time resolves to (same engine arithmetic, same inputs).
+    const bool bApplied = Niagara_WarmupUnchanged(System, WarmupTime, OldDelta);
     Data->SetNumberField(TEXT("new_warmup_time"), System->GetWarmupTime());
     Data->SetNumberField(TEXT("warmup_tick_count"), System->GetWarmupTickCount());
-    Data->SetBoolField(TEXT("applied"), true);
-    Data->SetBoolField(TEXT("changed"), true);
+    Data->SetBoolField(TEXT("applied"), bApplied);
+    Data->SetBoolField(TEXT("changed"), System->GetWarmupTime() != OldTime || System->GetWarmupTickCount() != OldCount);
+    if (!bApplied)
+    {
+        mcp_common::AddSaveOutcome(Data, bSaved, SaveError);
+        return mcp_common::MakeOutcomeReply(Data, false, FString::Printf(
+            TEXT("set_niagara_system_warmup_time: after SetWarmupTime(%g) the system reads warmup time %g with %d ticks, not what that time resolves to"),
+            WarmupTime, System->GetWarmupTime(), System->GetWarmupTickCount()));
+    }
     return mcp_common::MakeSavedReply(Data, bSaved, TEXT("set_niagara_system_warmup_time"), SaveError);
 }
 
@@ -6023,6 +6047,8 @@ TSharedPtr<FJsonObject> HandleSetNiagaraSystemWarmupTickCount(const TSharedPtr<F
         return mcp_common::MakeOkReply(Data);
     }
 
+    const float OldTime = System->GetWarmupTime();
+    const float OldDelta = System->GetWarmupTickDelta();
     const FScopedTransaction Transaction(NSLOCTEXT("UEAgent", "ResolveNiagaraSystemWarmupTickCount", "Resolve Niagara System Warmup Tick Count (MCP)"));
     System->Modify();
     // Re-resolve from the current WarmupTime + WarmupTickDelta pair so the
@@ -6032,11 +6058,21 @@ TSharedPtr<FJsonObject> HandleSetNiagaraSystemWarmupTickCount(const TSharedPtr<F
     FString SaveError;
     const bool bSaved = SaveModifiedNiagaraSystem(System, SaveError);
 
+    // Read back: the settings now are what the pre-call time and delta resolve to (same engine arithmetic).
+    const bool bApplied = Niagara_WarmupUnchanged(System, OldTime, OldDelta);
     Data->SetNumberField(TEXT("new_warmup_tick_count"), System->GetWarmupTickCount());
     Data->SetNumberField(TEXT("warmup_time"), System->GetWarmupTime());
     Data->SetNumberField(TEXT("warmup_tick_delta"), System->GetWarmupTickDelta());
-    Data->SetBoolField(TEXT("applied"), true);
-    Data->SetBoolField(TEXT("changed"), true);
+    Data->SetBoolField(TEXT("applied"), bApplied);
+    Data->SetBoolField(TEXT("changed"), System->GetWarmupTickCount() != OldCount || System->GetWarmupTime() != OldTime
+        || System->GetWarmupTickDelta() != OldDelta);
+    if (!bApplied)
+    {
+        mcp_common::AddSaveOutcome(Data, bSaved, SaveError);
+        return mcp_common::MakeOutcomeReply(Data, false, FString::Printf(
+            TEXT("set_niagara_system_warmup_tick_count: after ResolveWarmupTickCount the system reads %d ticks, time %g, delta %g, which is not a resolved state"),
+            System->GetWarmupTickCount(), System->GetWarmupTime(), System->GetWarmupTickDelta()));
+    }
     return mcp_common::MakeSavedReply(Data, bSaved, TEXT("set_niagara_system_warmup_tick_count"), SaveError);
 }
 
@@ -6085,6 +6121,8 @@ TSharedPtr<FJsonObject> HandleSetNiagaraSystemWarmupTickDelta(const TSharedPtr<F
         return mcp_common::MakeOkReply(Data);
     }
 
+    const float OldTime = System->GetWarmupTime();
+    const int32 OldCount = System->GetWarmupTickCount();
     const FScopedTransaction Transaction(NSLOCTEXT("UEAgent", "SetNiagaraSystemWarmupTickDelta", "Set Niagara System Warmup Tick Delta (MCP)"));
     System->Modify();
     System->SetWarmupTickDelta(TickDelta);
@@ -6092,9 +6130,19 @@ TSharedPtr<FJsonObject> HandleSetNiagaraSystemWarmupTickDelta(const TSharedPtr<F
     FString SaveError;
     const bool bSaved = SaveModifiedNiagaraSystem(System, SaveError);
 
+    // Read back: the settings now are what the pre-call time and the requested delta resolve to.
+    const bool bApplied = Niagara_WarmupUnchanged(System, OldTime, TickDelta);
     Data->SetNumberField(TEXT("new_warmup_tick_delta"), System->GetWarmupTickDelta());
-    Data->SetBoolField(TEXT("applied"), true);
-    Data->SetBoolField(TEXT("changed"), true);
+    Data->SetBoolField(TEXT("applied"), bApplied);
+    Data->SetBoolField(TEXT("changed"), System->GetWarmupTickDelta() != OldDelta || System->GetWarmupTime() != OldTime
+        || System->GetWarmupTickCount() != OldCount);
+    if (!bApplied)
+    {
+        mcp_common::AddSaveOutcome(Data, bSaved, SaveError);
+        return mcp_common::MakeOutcomeReply(Data, false, FString::Printf(
+            TEXT("set_niagara_system_warmup_tick_delta: after SetWarmupTickDelta(%g) the system reads delta %g, time %g, %d ticks, not what that delta resolves to"),
+            TickDelta, System->GetWarmupTickDelta(), System->GetWarmupTime(), System->GetWarmupTickCount()));
+    }
     return mcp_common::MakeSavedReply(Data, bSaved, TEXT("set_niagara_system_warmup_tick_delta"), SaveError);
 }
 
@@ -6156,9 +6204,18 @@ TSharedPtr<FJsonObject> HandleSetNiagaraSystemDeterministic(const TSharedPtr<FJs
     FString SaveError;
     const bool bSaved = SaveModifiedNiagaraSystem(System, SaveError);
 
-    Data->SetBoolField(TEXT("new_deterministic"), System->NeedsDeterminism());
-    Data->SetBoolField(TEXT("applied"), true);
-    Data->SetBoolField(TEXT("changed"), true);
+    const bool NewValue = System->NeedsDeterminism();
+    const bool bApplied = NewValue == bDeterministic;
+    Data->SetBoolField(TEXT("new_deterministic"), NewValue);
+    Data->SetBoolField(TEXT("applied"), bApplied);
+    Data->SetBoolField(TEXT("changed"), NewValue != OldValue);
+    if (!bApplied)
+    {
+        mcp_common::AddSaveOutcome(Data, bSaved, SaveError);
+        return mcp_common::MakeOutcomeReply(Data, false, FString::Printf(
+            TEXT("set_niagara_system_deterministic: NeedsDeterminism() reads %s after writing bDeterminism=%s"),
+            NewValue ? TEXT("true") : TEXT("false"), bDeterministic ? TEXT("true") : TEXT("false")));
+    }
     return mcp_common::MakeSavedReply(Data, bSaved, TEXT("set_niagara_system_deterministic"), SaveError);
 }
 
@@ -6212,6 +6269,7 @@ TSharedPtr<FJsonObject> HandleSetNiagaraEmitterTemplateDescription(const TShared
     }
 
     Data->SetStringField(TEXT("new_description"), Emitter->TemplateAssetDescription.ToString());
+    // A plain field write behind the no-op check above, which proved the old value differs: it cannot fail to land.
     Data->SetBoolField(TEXT("applied"), true);
     Data->SetBoolField(TEXT("changed"), true);
     return mcp_common::MakeSavedReply(Data, bSaved, TEXT("set_niagara_emitter_template_description"), SaveError);
@@ -6370,6 +6428,7 @@ TSharedPtr<FJsonObject> HandleSetNiagaraEmitterBounds(const TSharedPtr<FJsonObje
 
     Data->SetStringField(TEXT("bounds_min"), EmitterData->FixedBounds.Min.ToString());
     Data->SetStringField(TEXT("bounds_max"), EmitterData->FixedBounds.Max.ToString());
+    // A plain field write behind the no-op check above, which proved the old value differs: it cannot fail to land.
     Data->SetBoolField(TEXT("applied"), true);
     Data->SetBoolField(TEXT("changed"), true);
     return mcp_common::MakeSavedReply(Data, bSaved, TEXT("set_niagara_emitter_bounds"), SaveError);
@@ -6461,6 +6520,7 @@ TSharedPtr<FJsonObject> HandleSetNiagaraEmitterAllocationMode(const TSharedPtr<F
     const bool bSaved = SaveModifiedNiagaraSystem(System, SaveError);
 
     Data->SetNumberField(TEXT("pre_allocation_count"), EmitterData->PreAllocationCount);
+    // A plain field write behind the no-op check above, which proved the old value differs: it cannot fail to land.
     Data->SetBoolField(TEXT("applied"), true);
     Data->SetBoolField(TEXT("changed"), true);
     return mcp_common::MakeSavedReply(Data, bSaved, TEXT("set_niagara_emitter_allocation_mode"), SaveError);
@@ -6532,6 +6592,7 @@ TSharedPtr<FJsonObject> HandleSetNiagaraEmitterMaxGPUParticles(const TSharedPtr<
     const bool bSaved = SaveModifiedNiagaraSystem(System, SaveError);
 
     Data->SetNumberField(TEXT("max_gpu_particles"), EmitterData->MaxGPUParticlesSpawnPerFrame);
+    // A plain field write behind the no-op check above, which proved the old value differs: it cannot fail to land.
     Data->SetBoolField(TEXT("applied"), true);
     Data->SetBoolField(TEXT("changed"), true);
     return mcp_common::MakeSavedReply(Data, bSaved, TEXT("set_niagara_emitter_max_gpu_particles"), SaveError);
@@ -6588,6 +6649,7 @@ TSharedPtr<FJsonObject> HandleSetNiagaraEmitterRequiresPersistentIds(const TShar
     const bool bSaved = SaveModifiedNiagaraSystem(System, SaveError);
 
     Data->SetBoolField(TEXT("requires_persistent_ids"), EmitterData->bRequiresPersistentIDs != 0);
+    // A plain field write behind the no-op check above, which proved the old value differs: it cannot fail to land.
     Data->SetBoolField(TEXT("applied"), true);
     Data->SetBoolField(TEXT("changed"), true);
     return mcp_common::MakeSavedReply(Data, bSaved, TEXT("set_niagara_emitter_requires_persistent_ids"), SaveError);
