@@ -618,7 +618,7 @@ namespace UEAgentManagementCommandsImpl
 //   @param expected_class [string|array] - Optional class the SOURCE asset must be, or a list of classes it may be any one of, short names ("SkeletalMesh") or /Script/ paths; a Blueprint also passes when its generated class derives from one. Any other source is refused and nothing is duplicated; a name that resolves to no class is an error.
 //   @param remap_internal_refs - Optional bool (default false). When true, remap the copy's internal refs (original->copy) before the save; adds { new_path, refs_remapped } to the result.
 //   @param repoint_parents_within - Optional bool (default false). When true (and remap_internal_refs true), also re-apply MaterialInstanceConstant parents that map into the copied set via SetParentEditorOnly.
-//   @returns { success: bool (the copy exists, resolves in the registry and, outside PIE, was saved), error: string?, original_asset_path: string, new_asset_name: string, new_asset_path: string, destination_path: string, created: bool, duplication_success: bool, duplication_message: string, new_asset_class: string, new_package_name: string, asset_verified: bool, new_file_size_bytes: number?, new_file_size_mb: number?, original_asset_class: string, original_package_name: string, new_path: string?, refs_remapped: int?, saved: bool?, save_error: string? }
+//   @returns { success: bool (the copy exists, resolves in the registry and, outside PIE, was saved), error: string?, original_asset_path: string, new_asset_name: string, new_asset_path: string, destination_path: string, created: bool, duplication_success: bool, duplication_message: string, new_asset_class: string, new_package_name: string, asset_verified: bool, new_file_size_bytes: number?, new_file_size_mb: number?, original_asset_class: string, original_package_name: string, new_path: string?, refs_remapped: int?, saved: bool?, save_error: string?, changed: bool? (false when if_exists='return' returned an existing asset), verification: object? }
 
 TSharedPtr<FJsonObject> HandleDuplicateAsset(const TSharedPtr<FJsonObject>& Params)
 {
@@ -717,8 +717,15 @@ TSharedPtr<FJsonObject> HandleDuplicateAsset(const TSharedPtr<FJsonObject>& Para
             TEXT("An asset of the source's class already exists at the target; returned untouched (if_exists='return')"));
         Kept->SetStringField(TEXT("new_asset_class"), Existing->GetClass()->GetPathName());
         Kept->SetStringField(TEXT("new_package_name"), Existing->GetPackage()->GetName());
-        // Legitimate no-op: Existing was found or loaded at the target and IsA-checked against the source's class above.
-        Kept->SetBoolField(TEXT("asset_verified"), true);
+        // A read-backed no-op: Existing was found or loaded at the target and is of the source's class (checked above).
+        // The reply stays flat like the duplication's own, so success is the read and the evidence names it.
+        const bool bKeptVerified = Existing->IsA(Original->GetClass());
+        Kept->SetBoolField(TEXT("asset_verified"), bKeptVerified);
+        Kept->SetBoolField(TEXT("changed"), false);
+        Kept->SetBoolField(TEXT("success"), bKeptVerified);
+        mcp_common::AddVerificationEvidence(Kept, mcp_common::EMcpVerification::Verified,
+            TEXT("FindObject or the asset registry found the target, and UObject::IsA matched the source's class"),
+            TEXT("An asset of the source's class already held the target path; nothing was duplicated or saved"));
         UEAgentManagementCommandsImpl::AddOriginalAssetInfo(Kept, Source);
         return Kept;
     }
@@ -991,20 +998,19 @@ TSharedPtr<FJsonObject> HandleRenameAsset(const TSharedPtr<FJsonObject>& Params)
         FString ReferencingClass;
         if (AnyNativeCdoHardReferences(Original, ReferencingClass))
         {
-            TSharedPtr<FJsonObject> Refused = MakeShared<FJsonObject>();
-            Refused->SetStringField(TEXT("original_asset_path"), SourcePath);
-            Refused->SetStringField(TEXT("new_asset_name"), NewName);
-            Refused->SetBoolField(TEXT("rename_success"), false);
-            Refused->SetBoolField(TEXT("would_block_on_modal"), true);
-            Refused->SetStringField(TEXT("cdo_referencing_class"), ReferencingClass);
             const FString RefusalMessage = FString::Printf(
                 TEXT("Refused without renaming: the CDO of '%s' hard-references this asset, so ")
                 TEXT("FAssetRenameManager would open a modal dialog and block the editor's game thread. ")
                 TEXT("Clear that reference first, or pass check_cdo_references:false to accept the risk."),
                 *ReferencingClass);
+            // An error reply (success false, error) that keeps the refusal's diagnostics beside it.
+            TSharedPtr<FJsonObject> Refused = mcp_common::MakeErrorReply(TEXT("rename_asset: ") + RefusalMessage);
+            Refused->SetStringField(TEXT("original_asset_path"), SourcePath);
+            Refused->SetStringField(TEXT("new_asset_name"), NewName);
+            Refused->SetBoolField(TEXT("rename_success"), false);
+            Refused->SetBoolField(TEXT("would_block_on_modal"), true);
+            Refused->SetStringField(TEXT("cdo_referencing_class"), ReferencingClass);
             Refused->SetStringField(TEXT("rename_message"), RefusalMessage);
-            Refused->SetBoolField(TEXT("success"), false);
-            Refused->SetStringField(TEXT("error"), TEXT("rename_asset: ") + RefusalMessage);
             mcp_common::AddVerificationEvidence(Refused, mcp_common::EMcpVerification::Verified,
                 TEXT("native CDO hard-reference scan (pre-flight, nothing was renamed)"),
                 FString::Printf(TEXT("first referencing class: %s"), *ReferencingClass));
@@ -1138,20 +1144,19 @@ TSharedPtr<FJsonObject> HandleMoveAsset(const TSharedPtr<FJsonObject>& Params)
         FString ReferencingClass;
         if (AnyNativeCdoHardReferences(Original, ReferencingClass))
         {
-            TSharedPtr<FJsonObject> Refused = MakeShared<FJsonObject>();
-            Refused->SetStringField(TEXT("original_asset_path"), SourcePath);
-            Refused->SetStringField(TEXT("new_folder_path"), TargetFolder);
-            Refused->SetBoolField(TEXT("move_success"), false);
-            Refused->SetBoolField(TEXT("would_block_on_modal"), true);
-            Refused->SetStringField(TEXT("cdo_referencing_class"), ReferencingClass);
             const FString RefusalMessage = FString::Printf(
                 TEXT("Refused without moving: the CDO of '%s' hard-references this asset, so ")
                 TEXT("FAssetRenameManager would open a modal dialog and block the editor's game thread. ")
                 TEXT("Clear that reference first, or pass check_cdo_references:false to accept the risk."),
                 *ReferencingClass);
+            // An error reply (success false, error) that keeps the refusal's diagnostics beside it.
+            TSharedPtr<FJsonObject> Refused = mcp_common::MakeErrorReply(TEXT("move_asset: ") + RefusalMessage);
+            Refused->SetStringField(TEXT("original_asset_path"), SourcePath);
+            Refused->SetStringField(TEXT("new_folder_path"), TargetFolder);
+            Refused->SetBoolField(TEXT("move_success"), false);
+            Refused->SetBoolField(TEXT("would_block_on_modal"), true);
+            Refused->SetStringField(TEXT("cdo_referencing_class"), ReferencingClass);
             Refused->SetStringField(TEXT("move_message"), RefusalMessage);
-            Refused->SetBoolField(TEXT("success"), false);
-            Refused->SetStringField(TEXT("error"), TEXT("move_asset: ") + RefusalMessage);
             mcp_common::AddVerificationEvidence(Refused, mcp_common::EMcpVerification::Verified,
                 TEXT("native CDO hard-reference scan (pre-flight, nothing was moved)"),
                 FString::Printf(TEXT("first referencing class: %s"), *ReferencingClass));
@@ -1268,7 +1273,8 @@ TSharedPtr<FJsonObject> HandleDeleteAsset(const TSharedPtr<FJsonObject>& Params)
                 Nothing->SetBoolField(TEXT("deleted"), false);
                 Nothing->SetBoolField(TEXT("already_existed"), false);
                 Nothing->SetStringField(TEXT("note"), TEXT("no asset at asset_path; nothing to delete"));
-                return mcp_common::MakeOkReply(Nothing);
+                return mcp_common::MakeNoChangeReply(Nothing,
+                    TEXT("StaticFindObject found no object and FPackageName::DoesPackageExist found no package"));
             }
             return AssetCommandHelpers::AssetNotFoundError(AssetPath);
         }
