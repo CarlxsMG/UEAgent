@@ -76,7 +76,7 @@ namespace
 // ---------------------------------------------------------------------------
 // start_package_build
 // ---------------------------------------------------------------------------
-// MCP:start_package_build - Starts an asynchronous project package build (BuildCookRun) via UAT (FSerializedUATProcess), for the current .uproject. Runs RunUAT BuildCookRun -project=<this project> -noP4 -utf8output -platform=<platform> -clientconfig=<configuration> -cook -allmaps -build -stage -pak -archive -archivedirectory=<dir>. This is a real external process that can take minutes (it builds the target, then cooks); the call returns immediately once launched -- poll get_package_build_status for progress/outcome. Refuses to start a second build while one is already in flight (honest, not silently queued).
+// MCP:start_package_build - Starts an asynchronous project package build (BuildCookRun) via UAT (FSerializedUATProcess), for the current .uproject. Runs RunUAT BuildCookRun -project=<this project> -noP4 -utf8output -platform=<platform> -clientconfig=<configuration> -cook -allmaps -build -stage -pak -archive -archivedirectory=<dir>. This is a real external process that can take minutes (it builds the target, then cooks); the call returns immediately once launched -- poll get_package_build_status for progress/outcome. build_started is read back from the launch (Launch's return and the job's launch-failed flag): a launch that fails is an error, while the build's own outcome is not verifiable here. Refuses to start a second build while one is already in flight: an error with already_running true, not silently queued.
 //   @param platform - Optional target platform (UAT platform name, e.g. "Win64"). Defaults to "Win64".
 //   @param configuration - Optional build configuration ("Debug"|"DebugGame"|"Development"|"Test"|"Shipping"). Defaults to "Development".
 //   @param archive_directory - Optional output directory for the archived build. Defaults to <ProjectSavedDir>/Packages/<platform>.
@@ -96,7 +96,8 @@ TSharedPtr<FJsonObject> HandleStartPackageBuild(const TSharedPtr<FJsonObject>& P
             Data->SetStringField(TEXT("configuration"), CurrentJob->Configuration);
             Data->SetStringField(TEXT("note"),
                 TEXT("A package build is already in progress; poll get_package_build_status or cancel_package_build it first."));
-            return mcp_common::MakeOkReply(Data);
+            return mcp_common::MakeOutcomeReply(Data, false,
+                TEXT("start_package_build: a package build is already in progress; nothing was started (poll get_package_build_status or cancel_package_build it first)"));
         }
     }
 
@@ -187,20 +188,38 @@ TSharedPtr<FJsonObject> HandleStartPackageBuild(const TSharedPtr<FJsonObject>& P
 
     CurrentJob = Job;
 
-    // FSerializedUATProcess::Launch() always returns true immediately; failures surface
-    // later via OnLaunchFailed (it serializes with any other in-flight UAT process engine-wide).
-    Job->Process->Launch();
+    // FSerializedUATProcess::Launch() queues behind any other in-flight UAT process engine-wide; a launch that fails
+    // now returns false or fires OnLaunchFailed, one queued fails later the same way. Either is read back here; a
+    // refusal that fired nothing is recorded on the job, or it would read as running forever.
+    const bool bLaunched = Job->Process->Launch();
+    bool bLaunchFailed = false;
+    {
+        FScopeLock Lock(&Job->StateLock);
+        if (!bLaunched && !Job->bFinished)
+        {
+            Job->bFinished = true;
+            Job->bLaunchFailed = true;
+            Job->EndTime = FDateTime::UtcNow();
+        }
+        bLaunchFailed = Job->bLaunchFailed;
+    }
+    const bool bStarted = !bLaunchFailed;
 
     TSharedPtr<FJsonObject> Data = MakeShared<FJsonObject>();
-    Data->SetBoolField(TEXT("build_started"), true);
+    Data->SetBoolField(TEXT("build_started"), bStarted);
     Data->SetBoolField(TEXT("already_running"), false);
     Data->SetStringField(TEXT("platform"), Platform);
     Data->SetStringField(TEXT("configuration"), Configuration);
     Data->SetStringField(TEXT("archive_directory"), ArchiveDirectory);
     Data->SetStringField(TEXT("command_line"), CommandLine);
-    Data->SetStringField(TEXT("note"),
-        TEXT("Build started asynchronously via UAT BuildCookRun. Poll get_package_build_status for progress/outcome."));
-    return mcp_common::MakeOkReply(Data);
+    Data->SetStringField(TEXT("note"), bStarted
+        ? TEXT("Build started asynchronously via UAT BuildCookRun. Poll get_package_build_status for progress/outcome.")
+        : TEXT("UAT could not be launched; get_package_build_status reports launch_failed."));
+    return mcp_common::MakeVerifiedReply(Data, bStarted,
+        bStarted ? mcp_common::EMcpVerification::NotVerifiable : mcp_common::EMcpVerification::Failed,
+        TEXT("FSerializedUATProcess::Launch return + the job's OnLaunchFailed flag"),
+        TEXT("The launch is measured; the build runs asynchronously and its outcome is not -- poll get_package_build_status."),
+        bStarted ? FString() : FString::Printf(TEXT("start_package_build: UAT could not be launched (%s)"), *UatPath));
 }
 
 // ---------------------------------------------------------------------------
@@ -243,8 +262,8 @@ TSharedPtr<FJsonObject> HandleGetPackageBuildStatus(const TSharedPtr<FJsonObject
 // ---------------------------------------------------------------------------
 // cancel_package_build
 // ---------------------------------------------------------------------------
-// MCP:cancel_package_build - Stop the package build that start_package_build launched in this editor session, if it is still running: the whole process tree is killed (UAT and the UnrealBuildTool and cooker processes it spawned), so its partial output stays as it is and the build has to be started again from the beginning. A build launched outside this editor session is not seen. Idempotent: with no build running, or none started this session, nothing happens and canceled and was_running are false. canceled true means the kill was requested; the processes end asynchronously, so confirm with get_package_build_status (canceled true, running false) before starting a new build with start_package_build.
-//   @returns { canceled: bool, was_running: bool }
+// MCP:cancel_package_build - Stop the package build that start_package_build launched in this editor session, if it is still running: the whole process tree is killed (UAT and the UnrealBuildTool and cooker processes it spawned), so its partial output stays as it is and the build has to be started again from the beginning. A build launched outside this editor session is not seen. Idempotent: with no build running, or none started this session, nothing happens and canceled and was_running are false. canceled true means the kill was requested on a running build; cancel_confirmed is the job's own canceled flag read right after, usually still false because the processes end asynchronously. A build that ends on its own before the kill takes effect is an error with canceled false. Confirm with get_package_build_status (canceled true, running false) before starting a new build with start_package_build.
+//   @returns { canceled: bool, was_running: bool, cancel_confirmed?: bool }
 TSharedPtr<FJsonObject> HandleCancelPackageBuild(const TSharedPtr<FJsonObject>& Params)
 {
     TSharedPtr<FJsonObject> Data = MakeShared<FJsonObject>();
@@ -261,14 +280,43 @@ TSharedPtr<FJsonObject> HandleCancelPackageBuild(const TSharedPtr<FJsonObject>& 
         bWasRunning = !CurrentJob->bFinished;
     }
 
-    if (bWasRunning)
+    Data->SetBoolField(TEXT("was_running"), bWasRunning);
+    if (!bWasRunning)
     {
-        CurrentJob->Process->Cancel(true);
+        // The job read above has already finished: nothing to cancel.
+        Data->SetBoolField(TEXT("canceled"), false);
+        return mcp_common::MakeOkReply(Data);
     }
 
-    Data->SetBoolField(TEXT("canceled"), bWasRunning);
-    Data->SetBoolField(TEXT("was_running"), bWasRunning);
-    return mcp_common::MakeOkReply(Data);
+    // Cancel only asks the process's worker thread to kill the tree; OnCanceled sets the job's flag once it has. The
+    // job is read again: canceled already, still running (the kill is pending), or finished on its own meanwhile.
+    CurrentJob->Process->Cancel(true);
+    bool bCancelConfirmed = false;
+    bool bEndedOnItsOwn = false;
+    {
+        FScopeLock Lock(&CurrentJob->StateLock);
+        bCancelConfirmed = CurrentJob->bCanceled;
+        bEndedOnItsOwn = CurrentJob->bFinished && !CurrentJob->bCanceled;
+    }
+    const bool bCancelStands = !bEndedOnItsOwn;
+    Data->SetBoolField(TEXT("canceled"), bCancelStands);
+    Data->SetBoolField(TEXT("cancel_confirmed"), bCancelConfirmed);
+    mcp_common::EMcpVerification Verification = mcp_common::EMcpVerification::NotVerifiable;
+    if (bCancelConfirmed)
+    {
+        Verification = mcp_common::EMcpVerification::Verified;
+    }
+    else if (bEndedOnItsOwn)
+    {
+        Verification = mcp_common::EMcpVerification::Failed;
+    }
+    return mcp_common::MakeVerifiedReply(Data, bCancelStands, Verification,
+        TEXT("FMonitoredProcess::Cancel(kill tree) + the job's OnCanceled/OnCompleted flags"),
+        bCancelConfirmed
+            ? TEXT("The job already reports canceled.")
+            : TEXT("The kill was requested on a running build; the processes end asynchronously -- poll get_package_build_status for canceled true, running false."),
+        bCancelStands ? FString() : FString(
+            TEXT("cancel_package_build: the build ended on its own before the kill took effect; read its outcome with get_package_build_status")));
 }
 
 const McpCommandFamilies::FRegistrar Registration =
