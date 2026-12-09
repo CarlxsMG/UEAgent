@@ -169,13 +169,13 @@ TSharedPtr<FJsonObject> HandleCreateSubtitlesAsset(
         {
             TSharedPtr<FJsonObject> ResultObj = MakeShared<FJsonObject>();
             ResultObj->SetStringField(TEXT("asset_path"), Existing->GetPathName());
-            ResultObj->SetBoolField(TEXT("success"), true);
+            ResultObj->SetBoolField(TEXT("success"), IsValid(Existing));
             ResultObj->SetBoolField(TEXT("already_existed"), true);
             ResultObj->SetNumberField(TEXT("cue_count"), Existing->Subtitles.Num());
             // Returned unchanged: nothing was written, so nothing is saved.
             ResultObj->SetBoolField(TEXT("saved"), false);
             ResultObj->SetStringField(TEXT("message"), TEXT("the subtitles asset already exists; returned it unchanged, nothing saved"));
-            return mcp_common::MakeOkReply(ResultObj);
+            return mcp_common::MakeNoChangeReply(ResultObj, TEXT("mcp_common::ResolveAsset loads a USubtitleAssetUserData at the path"));
         }
     }
 
@@ -199,7 +199,7 @@ TSharedPtr<FJsonObject> HandleCreateSubtitlesAsset(
 
     TSharedPtr<FJsonObject> ResultObj = MakeShared<FJsonObject>();
     ResultObj->SetStringField(TEXT("asset_path"), Asset->GetPathName());
-    ResultObj->SetBoolField(TEXT("success"), true);
+    ResultObj->SetBoolField(TEXT("success"), bSaved);
     ResultObj->SetBoolField(TEXT("already_existed"), false);
     ResultObj->SetNumberField(TEXT("cue_count"), Asset->Subtitles.Num());
     return mcp_common::MakeSavedReply(ResultObj, bSaved, TEXT("create_subtitles_asset"), SaveError);
@@ -287,19 +287,20 @@ TSharedPtr<FJsonObject> HandleAddSubtitleCue(
             break;
         }
     }
-    if (ExistingIndex != INDEX_NONE)
+    const bool bAlreadyHeld = ExistingIndex != INDEX_NONE;
+    if (bAlreadyHeld)
     {
         TSharedPtr<FJsonObject> ResultObj = MakeShared<FJsonObject>();
         ResultObj->SetStringField(TEXT("asset_path"), Asset->GetPathName());
         ResultObj->SetNumberField(TEXT("cue_index"), ExistingIndex);
         ResultObj->SetStringField(TEXT("text"), Cue.Text.ToString());
-        ResultObj->SetBoolField(TEXT("success"), true);
+        ResultObj->SetBoolField(TEXT("success"), bAlreadyHeld);
         ResultObj->SetBoolField(TEXT("already_existed"), true);
         ResultObj->SetNumberField(TEXT("cue_count"), Asset->Subtitles.Num());
         // The identical cue is already there: nothing was added, so nothing is saved.
         ResultObj->SetBoolField(TEXT("saved"), false);
         ResultObj->SetStringField(TEXT("message"), TEXT("an identical cue already exists; nothing added, nothing saved"));
-        return mcp_common::MakeOkReply(ResultObj);
+        return mcp_common::MakeNoChangeReply(ResultObj, TEXT("USubtitleAssetUserData::Subtitles holds an equal cue (FSubtitleAssetData::operator==)"));
     }
 
     FScopedTransaction Transaction(NSLOCTEXT("UEAgent", "AddSubtitleCue", "Add Subtitle Cue"));
@@ -519,7 +520,7 @@ TSharedPtr<FJsonObject> HandleRemoveSubtitleCue(const TSharedPtr<FJsonObject>& P
         Resp->SetNumberField(TEXT("new_count"), Asset->Subtitles.Num());
         Resp->SetStringField(TEXT("note"),
             FString::Printf(TEXT("cue_index %d out of range [0, %d)"), CueIndex, Asset->Subtitles.Num()));
-        return mcp_common::MakeOkReply(Resp);
+        return mcp_common::MakeNoChangeReply(Resp, TEXT("USubtitleAssetUserData::Subtitles holds no cue at that index"));
     }
 
     const int32 PreviousCount = Asset->Subtitles.Num();
