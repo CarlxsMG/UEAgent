@@ -108,7 +108,7 @@ Create a UCameraAsset (Gameplay Camera System, Experimental plugin) at package_p
 | `name` | string | yes | Name of the UCameraAsset to create, e.g. "CA_Player"; also the last segment of its path |
 | `package_path` | string | no | Target content folder (default "/Game/Cameras") |
 
-**Returns:** `{ name, asset_path, asset_class, created, already_existed, saved, save_error?, note? }`
+**Returns:** `{ name, asset_path, asset_class, created, already_existed, saved, save_error?, note?, changed?: bool }`
 
 ## `create_camera_rig_asset`
 
@@ -121,7 +121,7 @@ Create an empty camera rig asset (UCameraRigAsset, from the Experimental Gamepla
 | `name` | string | yes | Asset name, e.g. 'CR_Player'; package_path/name must form a valid long package name. |
 | `package_path` | string | no | Content folder as a long package path, e.g. '/Game/Cameras/Rigs' (default "/Game/Cameras"). |
 
-**Returns:** `{ name, asset_path, asset_class, created, already_existed, saved, save_error?, note? }`
+**Returns:** `{ name, asset_path, asset_class, created, already_existed, saved, save_error?, note?, changed?: bool }`
 
 ## `create_camera_shake_blueprint`
 

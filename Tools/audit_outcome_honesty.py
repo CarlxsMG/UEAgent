@@ -687,13 +687,14 @@ def build_markdown(records, counts, buckets, unmapped, domain_filter):
 # (run/play/stop/undo/execute...), whose effects are just as real. Read-only commands have no effect to measure.
 GATED_BUCKETS = ("mutating", "ambiguous")
 
-# The debts the gate tracks, each a list of commands that may only shrink:
+# The debts the gate tracks. Each baseline list may only shrink, and all four are empty: a new command that
+# carries any of them fails CI.
 #   hardcoded_success    the reply's success is a constant;
 #   no_outcome_signal    no outcome is emitted that the audit can attribute;
-#   mixed_success_paths  verified, but another return path still answers a bare success -- each one left in the
-#                        baseline was reviewed as a read-backed no-op (already present, nothing to remove...);
-#   literal_true_claims  verified, but a field such as applied/created is written as a literal true -- each one
-#                        left was reviewed as reached only after the check that proves it.
+#   mixed_success_paths  verified, but another return path still answers a bare success (a read-backed no-op
+#                        answers MakeNoChangeReply, naming its read);
+#   literal_true_claims  verified, but a field such as applied/created is written as a literal true (write the
+#                        bool the check produced).
 DEBTS = {
     "hardcoded_success": lambda r: r["klass"] == "hardcoded_success",
     "no_outcome_signal": lambda r: r["klass"] == "no_outcome_signal",

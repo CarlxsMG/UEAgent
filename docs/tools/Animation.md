@@ -773,7 +773,7 @@ Create a Control Rig Blueprint (non-modular) at package_path/name with UControlR
 | `package_path` | string | yes | Content folder starting with "/", e.g. "/Game/Rigs"; a trailing slash is ignored |
 | `name` | string | yes | Asset name of the Control Rig Blueprint, e.g. "CR_Hero" |
 
-**Returns:** `{ asset_path: string, name: string, generated_class: string, is_control_rig: bool, created: bool, already_existed: bool, saved: bool, save_error: string }`
+**Returns:** `{ asset_path: string, name: string, generated_class: string, is_control_rig: bool, created: bool, already_existed: bool, saved: bool, save_error: string, changed?: bool }`
 
 ## `create_editable_skeleton`
 
@@ -808,7 +808,7 @@ Create and save a UIKRetargeter asset wiring source + target IK Rigs. An existin
 
 *Additive, idempotent.*
 
-Create and save a UIKRigDefinition asset and set its source skeletal mesh.  Idempotent: an existing rig is loaded and only given the mesh, then saved, when it has another one; when it already has that mesh, or the mesh does not load or the engine refuses it (skeletal_mesh_set false), nothing changes, nothing is saved and a note says why. The default skeletal_mesh_path is /Engine/EngineMeshes/SkeletalCube. A failed save makes success false, with saved=false and save_error.
+Create and save a UIKRigDefinition asset and set its source skeletal mesh.  Idempotent: an existing rig is loaded and only given the mesh, then saved, when it has another one; when it already has that mesh, nothing changes, nothing is saved and a note says why; a mesh that does not load or that the engine refuses fails the call, with skeletal_mesh_set false and nothing changed or saved. The default skeletal_mesh_path is /Engine/EngineMeshes/SkeletalCube. A failed save makes success false, with saved=false and save_error.
 
 | Parameter | Type | Required | Description |
 |---|---|---|---|
@@ -861,7 +861,7 @@ Create a UPoseAsset built from a real UAnimSequence's frames and save it; a new 
 | `anim_sequence_path` | string | yes | Object path of the source UAnimSequence. |
 | `package_path` | string | no | Target content package path where the asset is created (default /Game/Animation) |
 
-**Returns:** `{ pose_asset_path, pose_asset_name, source_anim, skeleton_path, num_poses, created, success, already_existed, saved, save_error }`
+**Returns:** `{ pose_asset_path, pose_asset_name, source_anim, skeleton_path, num_poses, created, success, already_existed, saved, save_error, message? }`
 
 ## `create_pose_search_database`
 
@@ -1933,7 +1933,7 @@ Rename a bone in the reference skeleton of a USkeleton asset and save it. Fails 
 
 *Destructive.*
 
-Rename a retarget chain of an IK Rig asset through the IK Rig controller (one undo transaction) and save it. The engine makes the new name unique, so read new_name back; an unknown chain_name is not an error but returns renamed false, saved false and a note, with nothing saved. A failed save makes success false, with saved=false and save_error.
+Rename a retarget chain of an IK Rig asset through the IK Rig controller (one undo transaction) and save it. The engine makes the new name unique, so read new_name back; an unknown chain_name fails the call with renamed false and saved false, nothing saved. A failed save makes success false, with saved=false and save_error.
 
 | Parameter | Type | Required | Description |
 |---|---|---|---|
@@ -1941,7 +1941,7 @@ Rename a retarget chain of an IK Rig asset through the IK Rig controller (one un
 | `chain_name` | string | yes | Current name of the retarget chain, as get_ik_rig_info lists it. |
 | `new_name` | string | yes | Requested new name; the engine may add a suffix to keep it unique. |
 
-**Returns:** `{ asset_path: string, old_name: string, new_name: string, renamed: bool, saved: bool, save_error?: string, note?: string }`
+**Returns:** `{ asset_path: string, old_name: string, new_name: string, renamed: bool, saved: bool, save_error?: string }`
 
 ## `rename_montage_section`
 
@@ -1984,7 +1984,7 @@ Rename one element -- a bone, null, control, curve, socket or connector -- in th
 | `element_name` | string | yes | Current name of the element to rename, as get_rig_hierarchy lists it (case-insensitive) |
 | `new_name` | string | yes | Desired new name for the element, e.g. "spine_01_ctrl"; a name in use gets a numeric suffix |
 
-**Returns:** `{ asset_path: string, old_name: string, element_key: string, element_type: string, renamed: bool, already_named: bool, name_adjusted: bool, bone_count: int, null_count: int, control_count: int, curve_count: int, other_count: int, total: int, saved: bool, save_error: string }`
+**Returns:** `{ asset_path: string, old_name: string, element_key: string, element_type: string, renamed: bool, already_named: bool, name_adjusted: bool, bone_count: int, null_count: int, control_count: int, curve_count: int, other_count: int, total: int, saved: bool, save_error: string, changed?: bool }`
 
 ## `rename_skeletal_mesh_morph_target`
 
@@ -2385,7 +2385,7 @@ Set goal-specific settings for a goal connected to a solver, as one undo transac
 
 *Destructive, idempotent.*
 
-Change the start bone, end bone and/or IK goal of an existing retarget chain in an IK Rig asset through the IK Rig controller (each change an undo transaction), then save the asset. Pass at least one of the three, else an error. A missing chain, a bone not in the rig skeleton or a goal_name the rig has no goal for is not an error but start_bone_set, end_bone_set or goal_set false, and that field is left unchanged. A value the chain already has is left alone; when nothing changes, changed is false, saved is false, a note says why and nothing is saved. A failed save makes success false, with saved=false and save_error. Siblings: add_ik_retarget_chain, rename_ik_retarget_chain.
+Change the start bone, end bone and/or IK goal of an existing retarget chain in an IK Rig asset through the IK Rig controller (each change an undo transaction), then save the asset. Pass at least one of the three, else an error. A missing chain, a bone not in the rig skeleton or a goal_name the rig has no goal for gives start_bone_set, end_bone_set or goal_set false, and that field is left unchanged; when nothing else changes, that fails the call. A value the chain already has is left alone; when nothing changes, changed is false, saved is false, a note says why and nothing is saved. A failed save makes success false, with saved=false and save_error. Siblings: add_ik_retarget_chain, rename_ik_retarget_chain.
 
 | Parameter | Type | Required | Description |
 |---|---|---|---|
@@ -2401,7 +2401,7 @@ Change the start bone, end bone and/or IK goal of an existing retarget chain in 
 
 *Destructive, idempotent.*
 
-Set the start bone and/or end bone of one solver in an IK Rig asset (0-based stack index) through the IK Rig controller, which records each change as an undo transaction, then save the asset. Pass at least one bone, else an error. An out-of-range index, a bone missing from the rig skeleton, or a start or end bone on a solver type without one is not an error: start_bone_set or end_bone_set comes back false, next to the bones read back, and nothing is stored for it. A bone the solver already has is left alone; when nothing changes, changed is false, saved is false, a note says why and nothing is saved. A failed save makes success false, with saved=false and save_error. get_ik_solver_details reads them back.
+Set the start bone and/or end bone of one solver in an IK Rig asset (0-based stack index) through the IK Rig controller, which records each change as an undo transaction, then save the asset. Pass at least one bone, else an error. An out-of-range index, a bone missing from the rig skeleton, or a start or end bone on a solver type without one comes back as start_bone_set or end_bone_set false, next to the bones read back, and nothing is stored for it; when nothing else changes, that fails the call. A bone the solver already has is left alone; when nothing changes, changed is false, saved is false, a note says why and nothing is saved. A failed save makes success false, with saved=false and save_error. get_ik_solver_details reads them back.
 
 | Parameter | Type | Required | Description |
 |---|---|---|---|
@@ -2416,7 +2416,7 @@ Set the start bone and/or end bone of one solver in an IK Rig asset (0-based sta
 
 *Destructive, idempotent.*
 
-Enable or disable the solver at a 0-based index of an IK Rig asset through the IK Rig controller (one undo transaction), then save the asset; enabled is read back. An out-of-range index is not an error but set_ok false, and a solver already in the requested state gives changed false: in both cases saved is false, a note says why and nothing is saved. A failed save makes success false, with saved=false and save_error.
+Enable or disable the solver at a 0-based index of an IK Rig asset through the IK Rig controller (one undo transaction), then save the asset; enabled is read back. An out-of-range index fails the call with set_ok false; a solver already in the requested state gives changed false. In both cases saved is false and nothing is saved. A failed save makes success false, with saved=false and save_error.
 
 | Parameter | Type | Required | Description |
 |---|---|---|---|
@@ -2624,7 +2624,7 @@ Set a bone's rotation offset in the current retarget pose (euler degrees) of an 
 
 *Destructive, idempotent.*
 
-Make source_chain drive target_chain in an IK Retargeter asset, overwriting the previous mapping, on every op whose chain mapping lists target_chain (or only the op named op_name), in one undo transaction, then save the asset. source_chain is not validated, so a misspelled name is stored as given. set_ok is false when no op lists target_chain; mapped_source is read back from the first matching op. When no op lists target_chain, or every one already maps it to source_chain, changed is false, saved is false, a note says why and nothing is saved. A failed save makes success false, with saved=false and save_error. get_ik_retargeter_info shows the per-op mappings.
+Make source_chain drive target_chain in an IK Retargeter asset, overwriting the previous mapping, on every op whose chain mapping lists target_chain (or only the op named op_name), in one undo transaction, then save the asset. source_chain is not validated, so a misspelled name is stored as given. mapped_source is read back from the first matching op. When no op lists target_chain the call fails with set_ok false; when every one already maps it to source_chain, changed is false, saved is false and a note says why. Neither saves anything. A failed save makes success false, with saved=false and save_error. get_ik_retargeter_info shows the per-op mappings.
 
 | Parameter | Type | Required | Description |
 |---|---|---|---|
@@ -2639,7 +2639,7 @@ Make source_chain drive target_chain in an IK Retargeter asset, overwriting the 
 
 *Destructive, idempotent.*
 
-Partial-merge a retarget op's live settings struct (only the JSON fields present are written -> idempotent), and optionally toggle the op enabled flag, as one undo transaction, then save the asset.  Settings keys match get_retargeter_op_info (first char lower-cased, e.g. lODThreshold). Numeric ClampMin/ClampMax metadata is enforced after the merge. The optional `enabled` flag is applied via the controller. The payload echoes the read-back settings. When neither is given, or the op already has those settings and that enabled state, changed is false, saved is false, a note says why and nothing is saved. An out-of-range op_index is an error. changed is read back from the re-fetched op (its settings hold the values given and enabled is the one asked for); false, or a failed save (saved=false and save_error), makes success false.
+Partial-merge a retarget op's live settings struct (only the JSON fields present are written -> idempotent), and optionally toggle the op enabled flag, as one undo transaction, then save the asset.  Settings keys match get_retargeter_op_info (first char lower-cased, e.g. lODThreshold). Numeric ClampMin/ClampMax metadata is enforced after the merge. The optional `enabled` flag is applied via the controller. The payload echoes the read-back settings. Giving neither is an error. When the op already has those settings and that enabled state, changed is false, saved is false, a note says why and nothing is saved. An out-of-range op_index is an error. changed is read back from the re-fetched op (its settings hold the values given and enabled is the one asked for); false, or a failed save (saved=false and save_error), makes success false.
 
 | Parameter | Type | Required | Description |
 |---|---|---|---|

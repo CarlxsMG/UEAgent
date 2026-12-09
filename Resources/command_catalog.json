@@ -2374,7 +2374,7 @@
               "description": "Optional [x, y] editor graph position"
             }
           ],
-          "returns": "{ asset_path: string, node_name: string, node_title: string, node_type: string, pin_count: int, node_count: int, saved: bool, already_exists: bool, save_error: string }",
+          "returns": "{ asset_path: string, node_name: string, node_title: string, node_type: string, pin_count: int, node_count: int, saved: bool, already_exists: bool, changed?: bool, save_error: string }",
           "retired": {
             "use": "add_graph_node",
             "how": "asset_path=<Control Rig>, node_type=<BeginExecution, PrepareForExecution, GetTransform, SetTransform, AimBone or TwoBoneIKSimple>, node_name=<name>, node_position=[x, y]"
@@ -3322,7 +3322,7 @@
               "description": "Asset name of the Control Rig Blueprint, e.g. \"CR_Hero\""
             }
           ],
-          "returns": "{ asset_path: string, name: string, generated_class: string, is_control_rig: bool, created: bool, already_existed: bool, saved: bool, save_error: string }",
+          "returns": "{ asset_path: string, name: string, generated_class: string, is_control_rig: bool, created: bool, already_existed: bool, saved: bool, save_error: string, changed?: bool }",
           "annotations": {
             "readOnlyHint": false,
             "destructiveHint": false,
@@ -3407,7 +3407,7 @@
         },
         {
           "name": "create_ik_rig",
-          "description": "Create and save a UIKRigDefinition asset and set its source skeletal mesh.  Idempotent: an existing rig is loaded and only given the mesh, then saved, when it has another one; when it already has that mesh, or the mesh does not load or the engine refuses it (skeletal_mesh_set false), nothing changes, nothing is saved and a note says why. The default skeletal_mesh_path is /Engine/EngineMeshes/SkeletalCube. A failed save makes success false, with saved=false and save_error.",
+          "description": "Create and save a UIKRigDefinition asset and set its source skeletal mesh.  Idempotent: an existing rig is loaded and only given the mesh, then saved, when it has another one; when it already has that mesh, nothing changes, nothing is saved and a note says why; a mesh that does not load or that the engine refuses fails the call, with skeletal_mesh_set false and nothing changed or saved. The default skeletal_mesh_path is /Engine/EngineMeshes/SkeletalCube. A failed save makes success false, with saved=false and save_error.",
           "params": [
             {
               "name": "package_path",
@@ -3561,7 +3561,7 @@
               "description": "Target content package path where the asset is created (default /Game/Animation)"
             }
           ],
-          "returns": "{ pose_asset_path, pose_asset_name, source_anim, skeleton_path, num_poses, created, success, already_existed, saved, save_error }",
+          "returns": "{ pose_asset_path, pose_asset_name, source_anim, skeleton_path, num_poses, created, success, already_existed, saved, save_error, message? }",
           "annotations": {
             "readOnlyHint": false,
             "destructiveHint": false,
@@ -5900,7 +5900,7 @@
               "description": "Optional output pin path NodeA.PinName: only the link from it is broken"
             }
           ],
-          "returns": "{ asset_path: string, target_pin: string, source_pin?: string, removed: bool, links_removed: int, links_left: int, link_count: int, saved: bool, save_error: string }",
+          "returns": "{ asset_path: string, target_pin: string, source_pin?: string, removed: bool, changed?: bool, links_removed: int, links_left: int, link_count: int, saved: bool, save_error: string }",
           "retired": {
             "use": "disconnect_pin",
             "how": "asset_path=<Control Rig>, node_id=<NodeB>, pin_name=<pin path below NodeB>; only the link from NodeA.Pin: add linked_node_id=<NodeA>, linked_pin=<Pin>"
@@ -6172,7 +6172,7 @@
         },
         {
           "name": "rename_ik_retarget_chain",
-          "description": "Rename a retarget chain of an IK Rig asset through the IK Rig controller (one undo transaction) and save it. The engine makes the new name unique, so read new_name back; an unknown chain_name is not an error but returns renamed false, saved false and a note, with nothing saved. A failed save makes success false, with saved=false and save_error.",
+          "description": "Rename a retarget chain of an IK Rig asset through the IK Rig controller (one undo transaction) and save it. The engine makes the new name unique, so read new_name back; an unknown chain_name fails the call with renamed false and saved false, nothing saved. A failed save makes success false, with saved=false and save_error.",
           "params": [
             {
               "name": "ik_rig_path",
@@ -6196,7 +6196,7 @@
               "description": "Requested new name; the engine may add a suffix to keep it unique."
             }
           ],
-          "returns": "{ asset_path: string, old_name: string, new_name: string, renamed: bool, saved: bool, save_error?: string, note?: string }",
+          "returns": "{ asset_path: string, old_name: string, new_name: string, renamed: bool, saved: bool, save_error?: string }",
           "annotations": {
             "readOnlyHint": false,
             "destructiveHint": true,
@@ -6304,7 +6304,7 @@
               "description": "Desired new name for the element, e.g. \"spine_01_ctrl\"; a name in use gets a numeric suffix"
             }
           ],
-          "returns": "{ asset_path: string, old_name: string, element_key: string, element_type: string, renamed: bool, already_named: bool, name_adjusted: bool, bone_count: int, null_count: int, control_count: int, curve_count: int, other_count: int, total: int, saved: bool, save_error: string }",
+          "returns": "{ asset_path: string, old_name: string, element_key: string, element_type: string, renamed: bool, already_named: bool, name_adjusted: bool, bone_count: int, null_count: int, control_count: int, curve_count: int, other_count: int, total: int, saved: bool, save_error: string, changed?: bool }",
           "annotations": {
             "readOnlyHint": false,
             "destructiveHint": true,
@@ -7617,7 +7617,7 @@
         },
         {
           "name": "set_ik_retarget_chain_bones",
-          "description": "Change the start bone, end bone and/or IK goal of an existing retarget chain in an IK Rig asset through the IK Rig controller (each change an undo transaction), then save the asset. Pass at least one of the three, else an error. A missing chain, a bone not in the rig skeleton or a goal_name the rig has no goal for is not an error but start_bone_set, end_bone_set or goal_set false, and that field is left unchanged. A value the chain already has is left alone; when nothing changes, changed is false, saved is false, a note says why and nothing is saved. A failed save makes success false, with saved=false and save_error. Siblings: add_ik_retarget_chain, rename_ik_retarget_chain.",
+          "description": "Change the start bone, end bone and/or IK goal of an existing retarget chain in an IK Rig asset through the IK Rig controller (each change an undo transaction), then save the asset. Pass at least one of the three, else an error. A missing chain, a bone not in the rig skeleton or a goal_name the rig has no goal for gives start_bone_set, end_bone_set or goal_set false, and that field is left unchanged; when nothing else changes, that fails the call. A value the chain already has is left alone; when nothing changes, changed is false, saved is false, a note says why and nothing is saved. A failed save makes success false, with saved=false and save_error. Siblings: add_ik_retarget_chain, rename_ik_retarget_chain.",
           "params": [
             {
               "name": "ik_rig_path",
@@ -7665,7 +7665,7 @@
         },
         {
           "name": "set_ik_solver_bones",
-          "description": "Set the start bone and/or end bone of one solver in an IK Rig asset (0-based stack index) through the IK Rig controller, which records each change as an undo transaction, then save the asset. Pass at least one bone, else an error. An out-of-range index, a bone missing from the rig skeleton, or a start or end bone on a solver type without one is not an error: start_bone_set or end_bone_set comes back false, next to the bones read back, and nothing is stored for it. A bone the solver already has is left alone; when nothing changes, changed is false, saved is false, a note says why and nothing is saved. A failed save makes success false, with saved=false and save_error. get_ik_solver_details reads them back.",
+          "description": "Set the start bone and/or end bone of one solver in an IK Rig asset (0-based stack index) through the IK Rig controller, which records each change as an undo transaction, then save the asset. Pass at least one bone, else an error. An out-of-range index, a bone missing from the rig skeleton, or a start or end bone on a solver type without one comes back as start_bone_set or end_bone_set false, next to the bones read back, and nothing is stored for it; when nothing else changes, that fails the call. A bone the solver already has is left alone; when nothing changes, changed is false, saved is false, a note says why and nothing is saved. A failed save makes success false, with saved=false and save_error. get_ik_solver_details reads them back.",
           "params": [
             {
               "name": "ik_rig_path",
@@ -7709,7 +7709,7 @@
         },
         {
           "name": "set_ik_solver_enabled",
-          "description": "Enable or disable the solver at a 0-based index of an IK Rig asset through the IK Rig controller (one undo transaction), then save the asset; enabled is read back. An out-of-range index is not an error but set_ok false, and a solver already in the requested state gives changed false: in both cases saved is false, a note says why and nothing is saved. A failed save makes success false, with saved=false and save_error.",
+          "description": "Enable or disable the solver at a 0-based index of an IK Rig asset through the IK Rig controller (one undo transaction), then save the asset; enabled is read back. An out-of-range index fails the call with set_ok false; a solver already in the requested state gives changed false. In both cases saved is false and nothing is saved. A failed save makes success false, with saved=false and save_error.",
           "params": [
             {
               "name": "ik_rig_path",
@@ -8556,7 +8556,7 @@
         },
         {
           "name": "set_retargeter_chain_mapping",
-          "description": "Make source_chain drive target_chain in an IK Retargeter asset, overwriting the previous mapping, on every op whose chain mapping lists target_chain (or only the op named op_name), in one undo transaction, then save the asset. source_chain is not validated, so a misspelled name is stored as given. set_ok is false when no op lists target_chain; mapped_source is read back from the first matching op. When no op lists target_chain, or every one already maps it to source_chain, changed is false, saved is false, a note says why and nothing is saved. A failed save makes success false, with saved=false and save_error. get_ik_retargeter_info shows the per-op mappings.",
+          "description": "Make source_chain drive target_chain in an IK Retargeter asset, overwriting the previous mapping, on every op whose chain mapping lists target_chain (or only the op named op_name), in one undo transaction, then save the asset. source_chain is not validated, so a misspelled name is stored as given. mapped_source is read back from the first matching op. When no op lists target_chain the call fails with set_ok false; when every one already maps it to source_chain, changed is false, saved is false and a note says why. Neither saves anything. A failed save makes success false, with saved=false and save_error. get_ik_retargeter_info shows the per-op mappings.",
           "params": [
             {
               "name": "ik_retargeter_path",
@@ -8597,7 +8597,7 @@
         },
         {
           "name": "set_retargeter_op_settings",
-          "description": "Partial-merge a retarget op's live settings struct (only the JSON fields present are written -> idempotent), and optionally toggle the op enabled flag, as one undo transaction, then save the asset.  Settings keys match get_retargeter_op_info (first char lower-cased, e.g. lODThreshold). Numeric ClampMin/ClampMax metadata is enforced after the merge. The optional `enabled` flag is applied via the controller. The payload echoes the read-back settings. When neither is given, or the op already has those settings and that enabled state, changed is false, saved is false, a note says why and nothing is saved. An out-of-range op_index is an error. changed is read back from the re-fetched op (its settings hold the values given and enabled is the one asked for); false, or a failed save (saved=false and save_error), makes success false.",
+          "description": "Partial-merge a retarget op's live settings struct (only the JSON fields present are written -> idempotent), and optionally toggle the op enabled flag, as one undo transaction, then save the asset.  Settings keys match get_retargeter_op_info (first char lower-cased, e.g. lODThreshold). Numeric ClampMin/ClampMax metadata is enforced after the merge. The optional `enabled` flag is applied via the controller. The payload echoes the read-back settings. Giving neither is an error. When the op already has those settings and that enabled state, changed is false, saved is false, a note says why and nothing is saved. An out-of-range op_index is an error. changed is read back from the re-fetched op (its settings hold the values given and enabled is the one asked for); false, or a failed save (saved=false and save_error), makes success false.",
           "params": [
             {
               "name": "ik_retargeter_path",
@@ -11136,7 +11136,7 @@
               "description": "Metadata tag name (FName) to remove, e.g. \"Author\"."
             }
           ],
-          "returns": "{ asset_path: string, key: string, removed: bool, still_present: bool, tag_count: int, saved: bool }",
+          "returns": "{ asset_path: string, key: string, removed: bool, still_present: bool, tag_count: int, changed?: bool, saved: bool }",
           "annotations": {
             "readOnlyHint": false,
             "destructiveHint": true,
@@ -11623,7 +11623,7 @@
       "commands": [
         {
           "name": "add_bus_to_mix",
-          "description": "Adds a USoundControlBus to a USoundControlBusMix asset as a new stage whose target value is default_value, and saves the mix. A bus already in the mix is left unchanged (already_in_mix true, not saved); edit a stage with set_control_bus_mix_stage_value. Returns mix_path, bus_path, bus_count, added, saved; for a new stage added is read back (one more stage, holding the bus), and false or a failed save makes success false.",
+          "description": "Adds a USoundControlBus to a USoundControlBusMix asset as a new stage whose target value is default_value, and saves the mix. A bus already in the mix is left unchanged (added false, already_in_mix true, not saved); edit a stage with set_control_bus_mix_stage_value. Returns mix_path, bus_path, bus_count, added, saved; for a new stage added is read back (one more stage, holding the bus), and false or a failed save makes success false.",
           "params": [
             {
               "name": "mix_path",
@@ -11709,7 +11709,7 @@
               "description": "String default baked into the literal, a JSON string (optional, mutually exclusive with other defaults)"
             }
           ],
-          "returns": "{ asset_path: string, input_name: string, data_type: string, added: bool, already_exists?: bool, has_default: bool, default_set?: bool, note?: string, saved: bool, save_error: string? }",
+          "returns": "{ asset_path: string, input_name: string, data_type: string, added: bool, already_exists?: bool, has_default: bool, default_set?: bool, note?: string, saved: bool, save_error: string?, changed?: bool }",
           "annotations": {
             "readOnlyHint": false,
             "destructiveHint": false,
@@ -11744,7 +11744,7 @@
               "default": "Audio"
             }
           ],
-          "returns": "{ asset_path: string, output_name: string, data_type: string, added: bool, already_exists?: bool, saved: bool, save_error: string? }",
+          "returns": "{ asset_path: string, output_name: string, data_type: string, added: bool, already_exists?: bool, saved: bool, save_error: string?, changed?: bool }",
           "annotations": {
             "readOnlyHint": false,
             "destructiveHint": false,
@@ -12086,7 +12086,7 @@
               "description": "Name of that node's input pin."
             }
           ],
-          "returns": "{ asset_path: string, graph_input_name: string, to_node_id: string, to_input_name: string, from_data_type: string, to_data_type: string, connected: bool, already_connected: bool, replaced: bool, saved: bool, save_error: string?, note: string? }",
+          "returns": "{ asset_path: string, graph_input_name: string, to_node_id: string, to_input_name: string, from_data_type: string, to_data_type: string, connected: bool, already_connected: bool, replaced: bool, saved: bool, save_error: string?, note: string?, changed?: bool }",
           "retired": {
             "use": "connect_pins",
             "how": "asset_path=<MetaSound Source>, source_node_id=\"@input\", source_pin=<graph_input_name>, target_node_id=<to_node_id>, target_pin=<to_input_name>"
@@ -12221,7 +12221,7 @@
               "description": "Name of that node's input pin (e.g. \"In\")."
             }
           ],
-          "returns": "{ asset_path: string, from_node_id: string, from_output_name: string, to_node_id: string, to_input_name: string, from_data_type: string, to_data_type: string, connected: bool, already_connected: bool, replaced: bool, saved: bool, save_error: string?, note: string? }",
+          "returns": "{ asset_path: string, from_node_id: string, from_output_name: string, to_node_id: string, to_input_name: string, from_data_type: string, to_data_type: string, connected: bool, already_connected: bool, replaced: bool, saved: bool, save_error: string?, note: string?, changed?: bool }",
           "retired": {
             "use": "connect_pins",
             "how": "asset_path=<MetaSound Source>, source_node_id=<from_node_id>, source_pin=<from_output_name>, target_node_id=<to_node_id>, target_pin=<to_input_name>"
@@ -12434,7 +12434,7 @@
         },
         {
           "name": "create_metasound_preset",
-          "description": "Creates a MetaSound preset from an existing source or patch asset.  Uses UMetaSoundBuilderSubsystem::CreateSourcePresetBuilder (or CreatePatchPresetBuilder) to create a transient preset builder referencing the source, then BuildToAsset to persist it as a new /Game asset. A preset of that type already at the path is returned unchanged with already_exists=true, saved=false and preset_type read from its class, nothing saved; an asset of another class there (a MetaSound of the other type included) is an error and nothing is created.",
+          "description": "Creates a MetaSound preset from an existing source or patch asset.  Uses UMetaSoundBuilderSubsystem::CreateSourcePresetBuilder (or CreatePatchPresetBuilder) to create a transient preset builder referencing the source, then BuildToAsset to persist it as a new /Game asset. A preset of that type already at the path is returned unchanged with already_exists=true, saved=false and preset_type read from its class, nothing saved; an asset of another class there (a MetaSound of the other type included) is an error and nothing is created. A built asset that is not of the requested class makes success false.",
           "params": [
             {
               "name": "preset_name",
@@ -12466,7 +12466,7 @@
               "default": "source"
             }
           ],
-          "returns": "{ preset_path: string, preset_type: string, success: bool, saved: bool, already_exists: bool, message: string? }",
+          "returns": "{ preset_path: string, preset_type: string, success: bool, saved: bool, already_exists: bool, message: string?, changed?: bool }",
           "annotations": {
             "readOnlyHint": false,
             "destructiveHint": false,
@@ -12723,7 +12723,7 @@
         },
         {
           "name": "create_sound_cue",
-          "description": "Create an empty USoundCue asset (no nodes and no first node, so it plays nothing yet) at package_path/name and save it. Idempotent: a sound cue already at that path is returned unchanged with created=false and already_existed=true, and nothing is saved; an asset of another class there is an error and nothing is written. Not an undo step. Build the graph next with add_graph_node and connect_pins (to @output for the first node), and read it back with get_graph_nodes; cue_path is their asset_path. A failed save makes success false, with saved=false and the new cue left in memory.",
+          "description": "Create an empty USoundCue asset (no nodes and no first node, so it plays nothing yet) at package_path/name and save it. Idempotent: a sound cue already at that path is returned unchanged with created=false and already_existed=true, and nothing is saved; an asset of another class there is an error and nothing is written. Not an undo step. Build the graph next with add_graph_node and connect_pins (to @output for the first node), and read it back with get_graph_nodes; cue_path is their asset_path. created is read back from the asset registry, and false makes success false. A failed save makes success false, with saved=false and the new cue left in memory.",
           "params": [
             {
               "name": "name",
@@ -12898,7 +12898,7 @@
         },
         {
           "name": "create_soundfield_submix",
-          "description": "Create a USoundfieldSubmix asset at submix_path and save it, with its default encoding format and an empty effect chain; a new one succeeds only when it reaches disk. An existing one there is returned unchanged and not re-saved (already_existed true, saved false). Returns soundfield_encoding_format, effect_chain_length and saved; inspect it with get_soundfield_submix_info.",
+          "description": "Create a USoundfieldSubmix asset at submix_path and save it, with its default encoding format and an empty effect chain; a new one succeeds only when submix_path resolves to it (created) and it reaches disk. An existing one there is returned unchanged and not re-saved (already_existed true, saved false). Returns soundfield_encoding_format, effect_chain_length and saved; inspect it with get_soundfield_submix_info.",
           "params": [
             {
               "name": "submix_path",
@@ -12908,7 +12908,7 @@
               "description": "Full asset path like \"/Game/Audio/MySFSubmix\" (required)."
             }
           ],
-          "returns": "{ submix_path, asset_path, soundfield_encoding_format, encoding_settings_class, created, already_existed, saved }",
+          "returns": "{ submix_path, asset_path, soundfield_encoding_format, encoding_settings_class, created, already_existed, saved, save_error? }",
           "annotations": {
             "readOnlyHint": false,
             "destructiveHint": false,
@@ -12969,7 +12969,7 @@
               "description": "Name of the graph OUTPUT whose input is the connection target."
             }
           ],
-          "returns": "{ asset_path: string, from_node_output_name: string, to_node_input_name: string, from_data_type: string, to_data_type: string, disconnected: bool, already_disconnected: bool, result: string, saved: bool, save_error: string?, note: string? }",
+          "returns": "{ asset_path: string, from_node_output_name: string, to_node_input_name: string, from_data_type: string, to_data_type: string, disconnected: bool, already_disconnected: bool, result: string, saved: bool, save_error: string?, note: string?, changed?: bool }",
           "retired": {
             "use": "disconnect_pin",
             "how": "asset_path=<MetaSound Source>, node_id=\"@output\", pin_name=<graph output name>, linked_node_id=\"@input\", linked_pin=<graph input name>"
@@ -13000,7 +13000,7 @@
               "description": "Name of the target graph output to disconnect (discover via get_metasound_info)."
             }
           ],
-          "returns": "{ asset_path: string, graph_output_name: string, data_type: string, disconnected: bool, already_disconnected: bool, result: string, saved: bool, save_error: string? }",
+          "returns": "{ asset_path: string, graph_output_name: string, data_type: string, disconnected: bool, already_disconnected: bool, result: string, saved: bool, save_error: string?, changed?: bool }",
           "retired": {
             "use": "disconnect_pin",
             "how": "asset_path=<MetaSound Source>, node_id=\"@output\", pin_name=<graph_output_name>"
@@ -13038,7 +13038,7 @@
               "description": "Name of that node's input pin."
             }
           ],
-          "returns": "{ asset_path: string, to_node_id: string, to_input_name: string, from_node_id: string?, from_node_name: string?, from_output_name: string?, disconnected: bool, already_disconnected: bool, saved: bool, save_error: string? }",
+          "returns": "{ asset_path: string, to_node_id: string, to_input_name: string, from_node_id: string?, from_node_name: string?, from_output_name: string?, disconnected: bool, already_disconnected: bool, saved: bool, save_error: string?, changed?: bool }",
           "retired": {
             "use": "disconnect_pin",
             "how": "asset_path=<MetaSound Source>, node_id=<to_node_id>, pin_name=<to_input_name>"
@@ -13794,7 +13794,7 @@
         },
         {
           "name": "remove_metasound_graph_input",
-          "description": "Removes a graph INPUT (and its node) from a MetaSound Source by name (inverse of add_metasound_graph_input).  Queries GetGraphInputNames first: if the input is already absent it returns already_absent without error (idempotent), otherwise it calls UMetaSoundBuilderBase::RemoveGraphInput and reads GetGraphInputNames back: an input still declared is an error. Saves the asset.",
+          "description": "Removes a graph INPUT (and its node) from a MetaSound Source by name (inverse of add_metasound_graph_input).  Queries GetGraphInputNames first (a failed read is an error, nothing removed): if the input is already absent it returns already_absent without error (idempotent), otherwise it calls UMetaSoundBuilderBase::RemoveGraphInput and reads GetGraphInputNames back: an input still declared is an error. Saves the asset.",
           "params": [
             {
               "name": "metasound_path",
@@ -13811,7 +13811,7 @@
               "description": "Name of the graph input to remove."
             }
           ],
-          "returns": "{ asset_path: string, input_name: string, removed: bool, already_absent: bool, saved: bool, save_error: string?, note: string? }",
+          "returns": "{ asset_path: string, input_name: string, removed: bool, already_absent: bool, saved: bool, save_error: string?, note: string?, changed?: bool }",
           "annotations": {
             "readOnlyHint": false,
             "destructiveHint": true,
@@ -13821,7 +13821,7 @@
         },
         {
           "name": "remove_metasound_graph_output",
-          "description": "Removes a graph OUTPUT (and its node) from a MetaSound Source by name (inverse of add_metasound_graph_output).  Queries GetGraphOutputNames first: if the output is already absent it returns already_absent without error (idempotent), otherwise it calls UMetaSoundBuilderBase::RemoveGraphOutput and reads GetGraphOutputNames back: an output still declared is an error. Saves the asset.",
+          "description": "Removes a graph OUTPUT (and its node) from a MetaSound Source by name (inverse of add_metasound_graph_output).  Queries GetGraphOutputNames first (a failed read is an error, nothing removed): if the output is already absent it returns already_absent without error (idempotent), otherwise it calls UMetaSoundBuilderBase::RemoveGraphOutput and reads GetGraphOutputNames back: an output still declared is an error. Saves the asset.",
           "params": [
             {
               "name": "metasound_path",
@@ -13838,7 +13838,7 @@
               "description": "Name of the graph output to remove."
             }
           ],
-          "returns": "{ asset_path: string, output_name: string, removed: bool, already_absent: bool, saved: bool, save_error: string?, note: string? }",
+          "returns": "{ asset_path: string, output_name: string, removed: bool, already_absent: bool, saved: bool, save_error: string?, note: string?, changed?: bool }",
           "annotations": {
             "readOnlyHint": false,
             "destructiveHint": true,
@@ -13865,7 +13865,7 @@
               "description": "Name of the declared interface to remove, as add_metasound_interface took it."
             }
           ],
-          "returns": "{ asset_path: string, interface_name: string, removed: bool, still_declared: bool, interface_count: int, saved: bool, save_error: string?, note: string? }",
+          "returns": "{ asset_path: string, interface_name: string, removed: bool, still_declared: bool, interface_count: int, saved: bool, save_error: string?, note: string?, changed?: bool }",
           "annotations": {
             "readOnlyHint": false,
             "destructiveHint": true,
@@ -13892,7 +13892,7 @@
               "description": "GUID of the node to remove (from add_metasound_node)."
             }
           ],
-          "returns": "{ asset_path: string, node_id: string, removed: bool, already_absent: bool, saved: bool, save_error: string?, note: string? }",
+          "returns": "{ asset_path: string, node_id: string, removed: bool, already_absent: bool, saved: bool, save_error: string?, note: string?, changed?: bool }",
           "retired": {
             "use": "remove_graph_node",
             "how": "asset_path=<MetaSound Source>, node_id=<node GUID>"
@@ -13980,7 +13980,7 @@
               "description": "Content path of the USoundClass whose adjuster to remove."
             }
           ],
-          "returns": "{ sound_mix_path: string, sound_class_path: string, removed: bool, removed_count: int, total_adjusters: int, remaining_classes: [string], saved: bool, save_error?: string }",
+          "returns": "{ sound_mix_path: string, sound_class_path: string, removed: bool, removed_count: int, total_adjusters: int, remaining_classes: [string], saved: bool, save_error?: string, changed?: bool }",
           "annotations": {
             "readOnlyHint": false,
             "destructiveHint": true,
@@ -14427,7 +14427,7 @@
         },
         {
           "name": "set_metasound_node_property",
-          "description": "Write one field of a MetaSound Source node's Configuration struct, node found by GUID, by reflection directly in the frontend document (not through the MetaSound builder), then save the asset. set_properties cannot reach it: frontend nodes are document data, not UObjects. No undo step. Re-applying a value returns value_changed false but still saves. set is read back: the stored field must hold value (numbers to float precision, a number or bool also as text, an object on the fields given), else success is false. Succeeds only when the asset reaches disk; a failed save leaves the value in memory only (saved false, save_error). Read: get_metasound_node_property; GUIDs: get_graph_nodes.",
+          "description": "Write one field of a MetaSound Source node's Configuration struct, node found by GUID, by reflection directly in the frontend document (not through the MetaSound builder), then save the asset. set_properties cannot reach it: frontend nodes are document data, not UObjects. No undo step. Re-applying a value returns value_changed false but still saves. set is read back: the stored field must hold value (numbers to float precision, a number or bool also as text, an enum by entry name or integer, an object on the fields given), else success is false. Succeeds only when the asset reaches disk; a failed save leaves the value in memory only (saved false, save_error). Read: get_metasound_node_property; GUIDs: get_graph_nodes.",
           "params": [
             {
               "name": "metasound_path",
@@ -14454,7 +14454,7 @@
               "name": "value",
               "jsonType": "any",
               "required": true,
-              "description": "New value for the field as JSON, converted by FJsonObjectConverter: a number, bool, string, array or object (for a struct field); numbers and booleans can also be passed as strings (\"0.5\", \"true\")."
+              "description": "New value for the field as JSON, converted by FJsonObjectConverter: a number, bool, string, array or object (for a struct field); numbers and booleans can also be passed as strings (\"0.5\", \"true\"); an enum field takes its entry name or its integer value."
             }
           ],
           "returns": "{ metasound_path, node_id, property, set, value_changed, new_value?, saved, save_error? }",
@@ -17116,7 +17116,7 @@
               "description": "Node canvas position as [x, y]; takes precedence over position_x/position_y"
             }
           ],
-          "returns": "{ node_id, class, title, pins:[...the delegate's params as OUTPUT pins...], blueprint_name, graph_name, component_name, delegate, custom_function_name, bound, already_exists? } -- bound is a post-compile re-lookup (the real oracle); already_exists is only present when an existing binding was reused.",
+          "returns": "{ node_id, class, title, pins:[...the delegate's params as OUTPUT pins...], blueprint_name, graph_name, component_name, delegate, custom_function_name, bound, already_exists?, changed? } -- bound is a post-compile re-lookup (the real oracle); already_exists (with changed=false) is only present when an existing binding was reused.",
           "annotations": {
             "readOnlyHint": false,
             "destructiveHint": false,
@@ -17592,7 +17592,7 @@
               "description": "Node canvas position as [x, y]; takes precedence over position_x/position_y"
             }
           ],
-          "returns": "{ node_id, class, title, pos_x, pos_y, comment, pins: [{ name, direction, type, linked_to, default }], blueprint_name, graph_name, compiled, plus the fields of its node_type } -- event: event_name, is_override (true for a live override), already_exists; custom_event: event_name, node_title, already_existed; cast: cast_to; call_function: function_library, function; make_struct and break_struct: struct_type; select: index_pin, return_value_pin, option_pins, option_count, index_enum; macro_instance: input_pins, output_pins; get_component_by_class: component_class, return_pin_type (when it does not name the class, the pin stayed generic).",
+          "returns": "{ node_id, class, title, pos_x, pos_y, comment, pins: [{ name, direction, type, linked_to, default }], blueprint_name, graph_name, compiled, plus the fields of its node_type } -- event: event_name, is_override (true for a live override), already_exists; custom_event: event_name, node_title, already_existed (with changed=false when the event was already there); cast: cast_to; call_function: function_library, function; make_struct and break_struct: struct_type; select: index_pin, return_value_pin, option_pins, option_count, index_enum; macro_instance: input_pins, output_pins; get_component_by_class: component_class, return_pin_type (when it does not name the class, the pin stayed generic).",
           "core": true,
           "annotations": {
             "readOnlyHint": false,
@@ -19476,7 +19476,7 @@
               "description": "\"sight\", \"hearing\", or the short name / class name of another configured sense (\"damage\", \"AISenseConfig_Damage\")"
             }
           ],
-          "returns": "{ blueprint_name, component_name, sense_type, removed, removed_count, dominant_cleared, senses: [string], sense_count, saved, note? }",
+          "returns": "{ blueprint_name, component_name, sense_type, removed, removed_count, dominant_cleared, senses: [string], sense_count, changed?, saved, note? }",
           "annotations": {
             "readOnlyHint": false,
             "destructiveHint": true,
@@ -20347,7 +20347,7 @@
         },
         {
           "name": "set_blueprint_variable_default",
-          "description": "Set the default value of a variable DECLARED on this Blueprint: writes the live CDO and mirrors the result back into the serialized variable description so it survives save/reload. LIMIT (not a lie, a hard boundary): it CANNOT touch an INHERITED variable -- it answers \"Variable 'X' is not declared on this blueprint\" -- so the \"child that only overrides a parent default\" pattern needs the CDO route (execute_python + set_editor_property + compile_blueprint + save). And on a class with actors already placed in a level, the placed instances keep their serialized value: verify on the instances, never on the CDO.",
+          "description": "Set the default value of a variable DECLARED on this Blueprint: writes the live CDO and mirrors the result back into the serialized variable description so it survives save/reload; stored reads the CDO back, and a CDO that does not hold the parsed value gives success false. LIMIT (not a lie, a hard boundary): it CANNOT touch an INHERITED variable -- it answers \"Variable 'X' is not declared on this blueprint\" -- so the \"child that only overrides a parent default\" pattern needs the CDO route (execute_python + set_editor_property + compile_blueprint + save). And on a class with actors already placed in a level, the placed instances keep their serialized value: verify on the instances, never on the CDO.",
           "params": [
             {
               "name": "blueprint_name",
@@ -20370,7 +20370,7 @@
               "description": "New default in exported-text form, parsed into the variable's type; empty allowed. A value the type cannot parse is an error AND the previous value is restored (the engine's struct import zeroes the target before parsing, so a failed parse wipes the CDO)."
             }
           ],
-          "returns": "{ blueprint_name, variable_name, default_value, roundtrip_verified } -- default_value is re-exported from the CDO after the write, so it is the real stored value. WARNING: roundtrip_verified:false means the exported text does NOT re-import into the type (e.g. FGameplayTagContainer): the CDO holds the right value and the compiler's property copy carries it, but the serialized description was deliberately left empty because feeding an unparseable string back through a Full compile ZEROES the default. Verify that variable on the CDO after compiling, and prefer wiring it in the graph if it must survive a fresh regeneration.",
+          "returns": "{ blueprint_name, variable_name, default_value, stored, roundtrip_verified } -- default_value is re-exported from the CDO after the write, so it is the real stored value; stored is the CDO holding the parsed value, and false makes success false. WARNING: roundtrip_verified:false means the exported text does NOT re-import into the type (e.g. FGameplayTagContainer): the CDO holds the right value and the compiler's property copy carries it, but the serialized description was deliberately left empty because feeding an unparseable string back through a Full compile ZEROES the default. Verify that variable on the CDO after compiling, and prefer wiring it in the graph if it must survive a fresh regeneration.",
           "annotations": {
             "readOnlyHint": false,
             "destructiveHint": true,
@@ -21436,7 +21436,7 @@
               "description": "Target content folder (default \"/Game/Cameras\")"
             }
           ],
-          "returns": "{ name, asset_path, asset_class, created, already_existed, saved, save_error?, note? }",
+          "returns": "{ name, asset_path, asset_class, created, already_existed, saved, save_error?, note?, changed?: bool }",
           "annotations": {
             "readOnlyHint": false,
             "destructiveHint": false,
@@ -21464,7 +21464,7 @@
               "default": "/Game/Cameras"
             }
           ],
-          "returns": "{ name, asset_path, asset_class, created, already_existed, saved, save_error?, note? }",
+          "returns": "{ name, asset_path, asset_class, created, already_existed, saved, save_error?, note?, changed?: bool }",
           "annotations": {
             "readOnlyHint": false,
             "destructiveHint": false,
@@ -23380,7 +23380,7 @@
         },
         {
           "name": "set_component_property",
-          "description": "Set ONE property on a component of a placed level actor, in the editor world by default or in a live PIE world (world='server' | 'client' | 'pie:N'). Pick it over set_properties when you need the running PIE actor, a property set_properties' edit gate refuses (no CPF_Edit gate here: BlueprintReadWrite-only and DisableEditOnInstance properties are reachable), or proof the value survives the construction script (verify_persistence=true); for a Blueprint's component template use set_blueprint_component_properties. It sends no PreEditChange/PostEditChange, so a component that reacts to Details-panel edits is better written with set_properties. actor_name is the OBJECT name, not the label. The reply returns old_value and final_value read back and stamps which world was written (world_package carries the UEDPIE_N prefix). WARNING: the default editor-world write does NOT reach an actor already running in PIE -- it lands in the next PIE session. Not saved: save_level keeps an editor-world change.",
+          "description": "Set ONE property on a component of a placed level actor, in the editor world by default or in a live PIE world (world='server' | 'client' | 'pie:N'). Pick it over set_properties when you need the running PIE actor, a property set_properties' edit gate refuses (no CPF_Edit gate here: BlueprintReadWrite-only and DisableEditOnInstance properties are reachable), or proof the value survives the construction script (verify_persistence=true); for a Blueprint's component template use set_blueprint_component_properties. It sends no PreEditChange/PostEditChange, so a component that reacts to Details-panel edits is better written with set_properties. actor_name is the OBJECT name, not the label. The reply returns old_value and final_value read back and stamps which world was written (world_package carries the UEDPIE_N prefix); success compares the held value with the request converted the same way, and a mismatch fails the call. WARNING: the default editor-world write does NOT reach an actor already running in PIE -- it lands in the next PIE session. Not saved: save_level keeps an editor-world change.",
           "params": [
             {
               "name": "actor_name",
@@ -23967,7 +23967,7 @@
         },
         {
           "name": "create_string_table",
-          "description": "Creates a UStringTable asset at package_path/name with the given namespace and no entries, then saves it. A string table already there is returned unchanged (namespace not applied, already_exists true, saved false) and nothing is saved; an asset of another class there is an error naming that class. A failed save makes success false with saved=false and save_error, the new table staying in memory; so does a namespace that does not read back as set. Returns asset_path, string_table_id, namespace, entry_count, created, saved. Add entries with set_string_table_entry; list them with get_string_table_entries.",
+          "description": "Creates a UStringTable asset at package_path/name with the given namespace and no entries, then saves it. A string table already there is returned unchanged (namespace not applied, already_exists true, saved false) and nothing is saved; an asset of another class there is an error naming that class. A failed save makes success false with saved=false and save_error, the new table staying in memory; so does a namespace that does not read back as set, or a path that does not load the new table (created false). Returns asset_path, string_table_id, namespace, entry_count, created, saved. Add entries with set_string_table_entry; list them with get_string_table_entries.",
           "params": [
             {
               "name": "name",
@@ -24836,7 +24836,7 @@
         },
         {
           "name": "rename_curve_table_row",
-          "description": "Rename one row (curve) of a UCurveTable loaded by asset path, in one undo step, then save it and read back both names. UCurveTable::RenameRow would silently do nothing when row_name is missing, new_row_name is already a row, or the names are equal (row names compare case-insensitively, so a case-only rename is one of these); the call checks first and answers those as a success with renamed=false, saved=false and a note, nothing touched -- source_existed and target_existed say which -- so a repeat call is an idempotent no-op. A table that does not load is an error. Success needs renamed (read back: the new name resolves, the old one does not) and the save. A failed save -- PIE running, a read-only root or file -- gives success false, saved=false and save_error, with the rename done in memory. List rows: get_curve_table_info; drop one: remove_curve_table_row; DataTable keys: rename_data_table_row.",
+          "description": "Rename one row (curve) of a UCurveTable loaded by asset path, in one undo step, then save it and read back both names. UCurveTable::RenameRow would silently do nothing when row_name is missing, new_row_name is already a row, or the names are equal (row names compare case-insensitively, so a case-only rename is one of these); the call checks first, nothing touched then. A table that already has new_row_name and no separate row_name (a repeat call, or equal names) is a success with renamed=false, saved=false and a note, so a repeat call is an idempotent no-op; a missing row_name, or a new_row_name another row holds, fails -- source_existed and target_existed say which. A table that does not load is an error. Success needs renamed (read back: the new name resolves, the old one does not) and the save. A failed save -- PIE running, a read-only root or file -- gives success false, saved=false and save_error, with the rename done in memory. List rows: get_curve_table_info; drop one: remove_curve_table_row; DataTable keys: rename_data_table_row.",
           "params": [
             {
               "name": "curve_table_path",
@@ -25163,7 +25163,7 @@
         },
         {
           "name": "set_data_table_rows_from_json",
-          "description": "Upsert many rows of a DataTable, loaded by asset path, in one call: each row's fields are deep-merged onto its current values (objects merge into struct members, scalars and arrays take their place), a new row name starts from struct defaults, all merged rows go through one native JSON import, and the table is saved once. Unnamed rows are untouched; no undo step. A bad row (a value that is not an object, one the import drops, or one the table does not hold when read back) fails alone in results while the call succeeds: check summary.failed, unknown_columns, unchanged_despite_request and problems. save=false leaves the table dirty in memory; a failed save is success false, with saved=false and save_error, the rows kept in memory. A missing table or row struct is an error. One row: set_data_table_row_fields; native whole row: set_data_table_row_from_json; read back: get_data_table_rows.",
+          "description": "Upsert many rows of a DataTable, loaded by asset path, in one call: each row's fields are deep-merged onto its current values (objects merge into struct members, scalars and arrays take their place), a new row name starts from struct defaults, all merged rows go through one native JSON import, and the table is saved once. Unnamed rows are untouched; no undo step. A bad row (a value that is not an object, one the import drops, or one the table does not hold when read back) fails alone in results while the call succeeds: check summary.failed, unknown_columns, unchanged_despite_request and problems. save=false leaves the table dirty in memory (success then needs the package read back dirty, and the verification fails when any row failed); a failed save is success false, with saved=false and save_error, the rows kept in memory. A missing table or row struct is an error. One row: set_data_table_row_fields; native whole row: set_data_table_row_from_json; read back: get_data_table_rows.",
           "params": [
             {
               "name": "table_path",
@@ -25761,7 +25761,7 @@
         },
         {
           "name": "consolidate_assets",
-          "description": "Redirect every reference to the source assets onto the target with UEditorAssetSubsystem::ConsolidateAssets, which DELETES the sources (leaving redirectors) and saves what it changed. Only class-compatible sources are used; others are listed in skipped_incompatible and unloadable ones are dropped silently. dry_run=true only reports.",
+          "description": "Redirect every reference to the source assets onto the target with UEditorAssetSubsystem::ConsolidateAssets, which DELETES the sources (leaving redirectors) and saves what it changed. Only class-compatible sources are used; others are listed in skipped_incompatible and unloadable ones are dropped silently. dry_run=true only reports, writes nothing and marks its verification not_attempted.",
           "params": [
             {
               "name": "target_asset_path",
@@ -26396,7 +26396,7 @@
               "description": "Max lines in `engine_log` (default 50, 0 disables, hard cap 4096)."
             }
           ],
-          "returns": "{ command, python_success, execution_mode, command_result, output, log_output, log_line_count, engine_log, engine_log_count, engine_log_truncated, log_cursor_before, pie_refused?, hint? }",
+          "returns": "{ command, python_success, execution_mode, command_result, output, log_output, log_line_count, engine_log, engine_log_count, engine_log_truncated, log_cursor_before, pie_refused?, hint?, verification?: { status: \"not_verifiable\", ... } } -- verification is on a run that succeeded: the script's effects are not read back",
           "core": true,
           "annotations": {
             "readOnlyHint": false,
@@ -26430,7 +26430,7 @@
               "description": "Max lines in `engine_log` (default 50, 0 disables, hard cap 4096)."
             }
           ],
-          "returns": "{ file_path, python_success, command_result, output, log_output, log_line_count, engine_log, engine_log_count, engine_log_truncated, log_cursor_before, pie_refused?, hint? }",
+          "returns": "{ file_path, python_success, command_result, output, log_output, log_line_count, engine_log, engine_log_count, engine_log_truncated, log_cursor_before, pie_refused?, hint?, verification?: { status: \"not_verifiable\", ... } } -- verification is on a run that succeeded: the script's effects are not read back",
           "annotations": {
             "readOnlyHint": false,
             "destructiveHint": true,
@@ -27964,9 +27964,9 @@
         },
         {
           "name": "run_smoke_tests",
-          "description": "Runs every registered automation test with the smoke filter, synchronously in the editor, and returns only the aggregate: ran, all_passed and a note. Under a commandlet or during a slow task the engine skips them, so ran and all_passed come back false and success is false. Which tests ran, and how many, is not exposed (verification not_verifiable); with none registered all_passed is true. Refused while run_automation_test or run_functional_test_in_pie has a test running. For one test with its log entries use run_automation_test.",
+          "description": "Runs every registered automation test with the smoke filter, synchronously in the editor, and returns only the aggregate: ran, all_passed and a note. The engine skips them on a platform that requires cooked data, during a slow task, while a Play-in-Editor world is current, in a program build and under a commandlet: then ran and all_passed come back false, note gives the reason and success is false. Which tests ran, and how many, is not exposed (verification not_verifiable); with none registered all_passed is true. Refused while run_automation_test or run_functional_test_in_pie has a test running. For one test with its log entries use run_automation_test.",
           "params": [],
-          "returns": "{ ran, all_passed, note, verification?: object, verification_checks?: [object] }",
+          "returns": "{ ran, all_passed, note, verification?: object, verification_checks?: [object] } -- note says why the engine skipped the tests when ran is false",
           "annotations": {
             "readOnlyHint": false,
             "destructiveHint": true,
@@ -29112,7 +29112,7 @@
       "commands": [
         {
           "name": "add_niagara_data_interface",
-          "description": "Add a new UNiagaraDataInterface user-parameter binding to a Niagara system, inside an undo transaction, request a recompile and save the system; success requires the save. A user parameter that already has this name and class is left as is (added false, already_exists true, nothing saved); one with this name and any other type is an error. The inverse is remove_niagara_data_interface.",
+          "description": "Add a new UNiagaraDataInterface user-parameter binding to a Niagara system, inside an undo transaction, request a recompile and save the system; success requires the save. A user parameter that already has this name and class is left as is (added false, already_exists true, changed false, nothing saved); one with this name and any other type is an error. The parameter is read back after the add: one that does not resolve to a data interface of that class fails the call. The inverse is remove_niagara_data_interface.",
           "params": [
             {
               "name": "system_path",
@@ -29136,7 +29136,7 @@
               "description": "Data interface class name (e.g. \"StaticMesh\", \"Texture\"): a loaded data interface class with that name, else /Script/Niagara.NiagaraDataInterface<Name>"
             }
           ],
-          "returns": "{ system_path: string, parameter_name: string, data_interface_class: string, data_interface_class_path?: string, offset?: int, added?: bool, already_exists?: bool, saved: bool, save_error?: string }",
+          "returns": "{ system_path: string, parameter_name: string, data_interface_class: string, data_interface_class_path?: string, offset?: int, added?: bool, already_exists?: bool, changed?: bool, saved: bool, save_error?: string }",
           "annotations": {
             "readOnlyHint": false,
             "destructiveHint": false,
@@ -29259,7 +29259,7 @@
               "description": "Optional GUID of the emitter handle that generates the event (default: this emitter)."
             }
           ],
-          "returns": "{ system_path: string, emitter_name: string, usage_id: string, source_event_name: string, execution_mode: string, spawn_number: int, max_events_per_frame: int, already_exists: bool, event_handler_count: int, saved: bool, save_error?: string, note: string }",
+          "returns": "{ system_path: string, emitter_name: string, usage_id: string, source_event_name: string, execution_mode: string, spawn_number: int, max_events_per_frame: int, already_exists: bool, changed?: bool, event_handler_count: int, saved: bool, save_error?: string, note: string }",
           "annotations": {
             "readOnlyHint": false,
             "destructiveHint": false,
@@ -29413,7 +29413,7 @@
         },
         {
           "name": "create_niagara_system",
-          "description": "Create an empty UNiagaraSystem asset at package_path/name and save it: its system spawn and update scripts are set up, but it has no emitters. Idempotent: a Niagara System already at that path is returned unchanged with created=false and already_exists=true, and nothing is saved; an asset of another class at that path is an error and nothing is written. Not an undo step. Next, add emitters with add_niagara_emitter_from_template, check the result with get_niagara_system_info or get_niagara_emitter_handles, and place it in a level with spawn_actor (type NiagaraActor). A failed save is an error, the new asset left in memory unsaved.",
+          "description": "Create an empty UNiagaraSystem asset at package_path/name and save it: its system spawn and update scripts are set up, but it has no emitters. Idempotent: a Niagara System already at that path is returned unchanged with created=false, changed=false and already_exists=true, and nothing is saved; an asset of another class at that path is an error and nothing is written. Not an undo step. Next, add emitters with add_niagara_emitter_from_template, check the result with get_niagara_system_info or get_niagara_emitter_handles, and place it in a level with spawn_actor (type NiagaraActor). The new object path is read back: one that does not resolve to the new system is an error and nothing is saved. A failed save is an error, the new asset left in memory unsaved.",
           "params": [
             {
               "name": "name",
@@ -29431,7 +29431,7 @@
               "default": "/Game/Niagara"
             }
           ],
-          "returns": "{ system_name: string, asset_path: string, created: bool, already_exists?: bool, saved?: bool, save_error?: string, emitter_count: int }",
+          "returns": "{ system_name: string, asset_path: string, created: bool, already_exists?: bool, changed?: bool, saved?: bool, save_error?: string, emitter_count: int }",
           "annotations": {
             "readOnlyHint": false,
             "destructiveHint": false,
@@ -30105,7 +30105,7 @@
               "description": "Optional SimulationStageName to match if stage_index is not supplied."
             }
           ],
-          "returns": "{ system_path, emitter_name, stage_index, stage_name, stage_class, target_index, moved, already_at_target, before_index, after_index, total_simulation_stages, saved, save_error? }",
+          "returns": "{ system_path, emitter_name, stage_index, stage_name, stage_class, target_index, moved, already_at_target, changed?, before_index, after_index, total_simulation_stages, saved, save_error? }",
           "annotations": {
             "readOnlyHint": false,
             "destructiveHint": true,
@@ -30115,7 +30115,7 @@
         },
         {
           "name": "remove_niagara_data_interface",
-          "description": "Remove a UNiagaraDataInterface user-parameter binding from a Niagara system by name, inside an undo transaction, request a recompile and save the system; success requires the save. A name with no user parameter, or a user parameter that is not a data interface, is an error and nothing is changed.",
+          "description": "Remove a UNiagaraDataInterface user-parameter binding from a Niagara system by name, inside an undo transaction, request a recompile and save the system; success requires the save. A name with no user parameter, or a user parameter that is not a data interface, is an error and nothing is changed. The store is read back after the removal: a data interface still under that name fails the call.",
           "params": [
             {
               "name": "system_path",
@@ -30203,7 +30203,7 @@
               "description": "The handler's usage_id (as returned by add_niagara_event_handler / get_niagara_event_handlers)."
             }
           ],
-          "returns": "{ system_path: string, emitter_name: string, usage_id: string, already_removed: bool, removed: bool, event_handler_count: int, saved: bool, save_error?: string }",
+          "returns": "{ system_path: string, emitter_name: string, usage_id: string, already_removed: bool, removed: bool, changed?: bool, event_handler_count: int, saved: bool, save_error?: string }",
           "annotations": {
             "readOnlyHint": false,
             "destructiveHint": true,
@@ -30326,7 +30326,7 @@
               "description": "Optional SimulationStageName to match if stage_index is not supplied (matches add_niagara_simulation_stage's name)."
             }
           ],
-          "returns": "{ system_path, emitter_name, stage_index, stage_name, stage_class, removed, already_removed, total_simulation_stages, saved, save_error? }",
+          "returns": "{ system_path, emitter_name, stage_index, stage_name, stage_class, removed, already_removed, changed?, total_simulation_stages, saved, save_error? }",
           "annotations": {
             "readOnlyHint": false,
             "destructiveHint": true,
@@ -30387,7 +30387,7 @@
               "description": "Requested display name; it may come back sanitized or with a numeric suffix."
             }
           ],
-          "returns": "{ system_path: string, old_name: string, new_name: string, verified: bool, renamed: bool, saved: bool, save_error?: string, note?: string }",
+          "returns": "{ system_path: string, old_name: string, new_name: string, verified: bool, renamed: bool, changed?: bool, saved: bool, save_error?: string, note?: string }",
           "annotations": {
             "readOnlyHint": false,
             "destructiveHint": true,
@@ -30439,7 +30439,7 @@
               "default": "update"
             }
           ],
-          "returns": "{ system_path: string, emitter_name: string, script_group: string, module_name: string, old_index: int, new_index: int, target_index: int, module_count: int, reordered: bool, saved: bool, save_error?: string, note?: string }",
+          "returns": "{ system_path: string, emitter_name: string, script_group: string, module_name: string, old_index: int, new_index: int, target_index: int, module_count: int, reordered: bool, changed?: bool, saved: bool, save_error?: string, note?: string }",
           "annotations": {
             "readOnlyHint": false,
             "destructiveHint": true,
@@ -30997,7 +30997,7 @@
         },
         {
           "name": "set_niagara_data_interface_array",
-          "description": "Replace the contents of a numeric array on an array user-parameter data interface of a Niagara System asset (FloatData by default, IntData on the int32 array DI) with values, in an undo transaction that records the DI, then request a recompile and save the system; success requires the save. Every value must be a finite JSON number; an int array stores it truncated toward zero. A value of another type, an unknown system or data interface, an array_property the DI lacks, or an array of structs (Vector, Color, Position) is an error and nothing changes. There is no no-op check: the same values are written and saved again. The reply reads the stored array back. The DI must exist (add_niagara_data_interface); curve DIs: set_niagara_data_interface_curve; inspect it with get_niagara_data_interfaces.",
+          "description": "Replace the contents of a numeric array on an array user-parameter data interface of a Niagara System asset (FloatData by default, IntData on the int32 array DI) with values, in an undo transaction that records the DI, then request a recompile and save the system; success requires the save. Every value must be a finite JSON number; an int array stores it truncated toward zero. A value of another type, an unknown system or data interface, an array_property the DI lacks, or an array of structs (Vector, Color, Position) is an error and nothing changes. There is no no-op check: the same values are written and saved again. The reply reads the stored array back; set is false, and the call fails, when its count or an element differs from the request. The DI must exist (add_niagara_data_interface); curve DIs: set_niagara_data_interface_curve; inspect it with get_niagara_data_interfaces.",
           "params": [
             {
               "name": "system_path",
@@ -31124,7 +31124,7 @@
         },
         {
           "name": "set_niagara_data_interface_default",
-          "description": "Writes one property of a user-parameter data interface on a Niagara system from text parsed by the property's ImportText, so any type it accepts works (\"1.5\", \"(X=1,Y=2,Z=3)\", \"(R=1,G=0,B=0,A=1)\", an enum name), inside an undo transaction, then requests a system recompile and saves the system; success requires the save. A missing DI or property, or text that does not parse, is an error and the DI is left untouched. value echoes the request; value_read_back is the stored value exported as text. List the DI's properties with get_niagara_data_interfaces; for asset references use set_niagara_data_interface_asset.",
+          "description": "Writes one property of a user-parameter data interface on a Niagara system from text parsed by the property's ImportText, so any type it accepts works (\"1.5\", \"(X=1,Y=2,Z=3)\", \"(R=1,G=0,B=0,A=1)\", an enum name), inside an undo transaction, then requests a system recompile and saves the system; success requires the save. A missing DI or property, or text that does not parse, is an error and the DI is left untouched. value echoes the request; value_read_back is the stored value exported as text, and set compares the stored value with the parsed one (false fails the call). List the DI's properties with get_niagara_data_interfaces; for asset references use set_niagara_data_interface_asset.",
           "params": [
             {
               "name": "system_path",
@@ -31195,7 +31195,7 @@
         },
         {
           "name": "set_niagara_emitter_allocation_mode",
-          "description": "Set how one emitter of a Niagara System asset, found by handle name, sizes its particle buffers (EParticleAllocationMode AutomaticEstimate, ManualEstimate or FixedCount; Automatic, Manual and Fixed also work, case-insensitive) and optionally its PreAllocationCount, in one undo step, then save the system. A negative pre_allocation_count is stored as 0. An unknown mode, a pre_allocation_count that is not a JSON number, or an unknown system or emitter is an error and nothing changes. Values already in place are a success with changed=false and saved=false, nothing written. A failed save makes success false, with saved=false and save_error, the change kept in memory. Read back with get_niagara_emitter_runtime_summary; the GPU spawn limit: set_niagara_emitter_max_gpu_particles.",
+          "description": "Set how one emitter of a Niagara System asset, found by handle name, sizes its particle buffers (EParticleAllocationMode AutomaticEstimate, ManualEstimate or FixedCount; Automatic, Manual and Fixed also work, case-insensitive) and optionally its PreAllocationCount, in one undo step, then save the system. A negative pre_allocation_count is stored as 0. An unknown mode, a pre_allocation_count that is not a JSON number, or an unknown system or emitter is an error and nothing changes. Values already in place are a success with changed=false and saved=false, nothing written. applied is read back (the stored mode and count are the requested ones); a miss makes success false, and so does a failed save (saved=false, save_error, the change kept in memory). Read back with get_niagara_emitter_runtime_summary; the GPU spawn limit: set_niagara_emitter_max_gpu_particles.",
           "params": [
             {
               "name": "system_path",
@@ -31243,7 +31243,7 @@
         },
         {
           "name": "set_niagara_emitter_bounds",
-          "description": "Set how one emitter of a Niagara System asset, found by handle name, computes its bounds (bounds_mode Dynamic, Fixed or Programmable, case-insensitive, default Fixed) and optionally its fixed box, in one undo step, then save the system. bounds_min and bounds_max are FVector strings like \"X=-50 Y=-50 Z=0\", not arrays; one alone keeps the other corner. With neither, Fixed resets the box to the engine default (-100 to 100 per axis) and the other modes keep it; min <= max is not checked. An unknown mode, system or emitter, or a corner without X=, Y= and Z=, is an error and nothing changes. A mode and box already in place are a success with changed=false and saved=false, nothing written. A failed save makes success false, with saved=false and save_error. Read back with get_niagara_emitter_runtime_summary; for a placed Niagara component use set_niagara_component_fixed_bounds.",
+          "description": "Set how one emitter of a Niagara System asset, found by handle name, computes its bounds (bounds_mode Dynamic, Fixed or Programmable, case-insensitive, default Fixed) and optionally its fixed box, in one undo step, then save the system. bounds_min and bounds_max are FVector strings like \"X=-50 Y=-50 Z=0\", not arrays; one alone keeps the other corner. With neither, Fixed resets the box to the engine default (-100 to 100 per axis) and the other modes keep it; min <= max is not checked. An unknown mode, system or emitter, or a corner without X=, Y= and Z=, is an error and nothing changes. A mode and box already in place are a success with changed=false and saved=false, nothing written. applied is read back (the stored mode and box are the requested ones); a miss makes success false, and so does a failed save (saved=false, save_error). Read back with get_niagara_emitter_runtime_summary; for a placed Niagara component use set_niagara_component_fixed_bounds.",
           "params": [
             {
               "name": "system_path",
@@ -31323,7 +31323,7 @@
               "default": true
             }
           ],
-          "returns": "{ system_path: string, emitter_name: string, enabled: bool, state_changed: bool, verified: bool, is_enabled_read_back: bool, saved: bool, save_error?: string, note?: string }",
+          "returns": "{ system_path: string, emitter_name: string, enabled: bool, state_changed: bool, changed?: bool, verified: bool, is_enabled_read_back: bool, saved: bool, save_error?: string, note?: string }",
           "retired": {
             "use": "set_niagara_emitter_properties",
             "how": "enabled"
@@ -31337,7 +31337,7 @@
         },
         {
           "name": "set_niagara_emitter_max_gpu_particles",
-          "description": "Set the MaxGPUParticlesSpawnPerFrame override of one emitter of a Niagara System asset, found by handle name, in one undo step, then save the system; it limits the particles a GPU emitter spawns per frame and only takes effect when the sim target is GPUComputeSim (effective_for_current_sim says whether it is now). max_gpu_particles is required and must be a JSON number of 0 or more; a negative count, or an unknown system or emitter, is an error and nothing changes. A count already in place is a success with changed=false and saved=false, nothing written. A failed save makes success false, with saved=false and save_error, the change kept in memory. Read back with get_niagara_emitter_runtime_summary; switch the sim target with set_niagara_emitter_sim_target.",
+          "description": "Set the MaxGPUParticlesSpawnPerFrame override of one emitter of a Niagara System asset, found by handle name, in one undo step, then save the system; it limits the particles a GPU emitter spawns per frame and only takes effect when the sim target is GPUComputeSim (effective_for_current_sim says whether it is now). max_gpu_particles is required and must be a JSON number of 0 or more; a negative count, or an unknown system or emitter, is an error and nothing changes. A count already in place is a success with changed=false and saved=false, nothing written. applied is read back; a miss makes success false, and so does a failed save (saved=false, save_error, the change kept in memory). Read back with get_niagara_emitter_runtime_summary; switch the sim target with set_niagara_emitter_sim_target.",
           "params": [
             {
               "name": "system_path",
@@ -31473,7 +31473,7 @@
         },
         {
           "name": "set_niagara_emitter_requires_persistent_ids",
-          "description": "Set whether one emitter of a Niagara System asset, found by handle name, gives its particles persistent IDs (bRequiresPersistentIDs: a Particles.ID stable across frames, at a small cost), in one undo step, then save the system. requires_persistent_ids is required. A value already in place is a success with changed=false and saved=false, nothing written. A missing param or an unknown system or emitter is an error. A failed save makes success false, with saved=false and save_error, the change kept in memory. Returns the flag as read back; read it later with get_niagara_emitter_runtime_summary; local space: set_niagara_emitter_sim_target with local_space.",
+          "description": "Set whether one emitter of a Niagara System asset, found by handle name, gives its particles persistent IDs (bRequiresPersistentIDs: a Particles.ID stable across frames, at a small cost), in one undo step, then save the system. requires_persistent_ids is required. A value already in place is a success with changed=false and saved=false, nothing written. A missing param or an unknown system or emitter is an error. applied is read back; a miss makes success false, and so does a failed save (saved=false, save_error, the change kept in memory). Returns the flag as read back; read it later with get_niagara_emitter_runtime_summary; local space: set_niagara_emitter_sim_target with local_space.",
           "params": [
             {
               "name": "system_path",
@@ -31510,7 +31510,7 @@
         },
         {
           "name": "set_niagara_emitter_sim_target",
-          "description": "Set the simulation target (CPUSim or GPUComputeSim, case-insensitive), the local-space flag (bLocalSpace: particles in the emitter's space, or world space) and the deterministic flag of one emitter of a Niagara System asset, found by handle name, in one undo step, then save the system. Each of the three is optional and only the supplied ones are written, but at least one is required. Values already in place are a success with changed=false and saved=false, and nothing is written. An unknown sim_target, system or emitter, or a call with none of the three, is an error and nothing changes. A failed save makes success false, with saved=false and save_error, the change kept in memory. Returns the three as read back. Read them back with get_niagara_emitter_runtime_summary; GPU spawn limit: set_niagara_emitter_max_gpu_particles.",
+          "description": "Set the simulation target (CPUSim or GPUComputeSim, case-insensitive), the local-space flag (bLocalSpace: particles in the emitter's space, or world space) and the deterministic flag of one emitter of a Niagara System asset, found by handle name, in one undo step, then save the system. Each of the three is optional and only the supplied ones are written, but at least one is required. Values already in place are a success with changed=false and saved=false, and nothing is written. An unknown sim_target, system or emitter, or a call with none of the three, is an error and nothing changes. The three are read back after the write: one that does not hold the request makes success false, and so does a failed save (saved=false, save_error, the change kept in memory). Read them later with get_niagara_emitter_runtime_summary; GPU spawn limit: set_niagara_emitter_max_gpu_particles.",
           "params": [
             {
               "name": "system_path",
@@ -31559,7 +31559,7 @@
         },
         {
           "name": "set_niagara_emitter_template_description",
-          "description": "Set the TemplateAssetDescription text (shown when the emitter is picked as a template) of a standalone Niagara Emitter asset, not an emitter inside a system, in one undo step, then save the asset. description is stored as FText; an empty string clears it. A description the property system already finds identical is a success with changed=false and saved=false, nothing written. An unknown emitter asset or a missing param is an error. A failed save makes success false, with saved=false and save_error, the change kept in memory. Returns old_description and new_description as read back. Emitters inside a system: get_niagara_emitter_handles; add one from an emitter asset with add_niagara_emitter_from_template.",
+          "description": "Set the TemplateAssetDescription text (shown when the emitter is picked as a template) of a standalone Niagara Emitter asset, not an emitter inside a system, in one undo step, then save the asset. description is stored as FText; an empty string clears it. A description the property system already finds identical is a success with changed=false and saved=false, nothing written. An unknown emitter asset or a missing param is an error. applied is read back (the stored description is identical to the request); a miss makes success false, and so does a failed save (saved=false, save_error, the change kept in memory). Returns old_description and new_description as read back. Emitters inside a system: get_niagara_emitter_handles; add one from an emitter asset with add_niagara_emitter_from_template.",
           "params": [
             {
               "name": "emitter_asset_path",
@@ -31634,7 +31634,7 @@
               "default": 0
             }
           ],
-          "returns": "{ system_path, emitter_name, renderer_index, renderer_class, slot, mesh_path, mesh_count, already_assigned: bool, saved: bool, save_error? }",
+          "returns": "{ system_path, emitter_name, renderer_index, renderer_class, slot, mesh_path, mesh_count, already_assigned: bool, changed?: bool, saved: bool, save_error? }",
           "annotations": {
             "readOnlyHint": false,
             "destructiveHint": true,
@@ -32168,7 +32168,7 @@
         },
         {
           "name": "set_niagara_system_properties",
-          "description": "Set the render and system flags of a Niagara System asset (cast shadow, decals, custom depth/stencil, translucency sort, large world coordinates, current-frame data, fixed bounds) and save it. Use it instead of set_properties for these fields: a render value also turns its bOverride companion on unless that override_ key is sent, the asset is saved, and PostEditChangeProperty is skipped (no scalability refresh); set_properties writes any other UPROPERTY and leaves it unsaved. Only supplied fields are written, in one undo step. Every field and fixed_bounds is checked before the first write: a corner that is not 3 numbers, a number field that is not a JSON number, or a property the engine lacks is an error and nothing changes. Values the system already holds are a success with changed=false and saved=false. A failed save makes success false with save_error. Read back with get_niagara_system_properties.",
+          "description": "Set the render and system flags of a Niagara System asset (cast shadow, decals, custom depth/stencil, translucency sort, large world coordinates, current-frame data, fixed bounds) and save it. Use it instead of set_properties for these fields: a render value also turns its bOverride companion on unless that override_ key is sent, the asset is saved, and PostEditChangeProperty is skipped (no scalability refresh); set_properties writes any other UPROPERTY and leaves it unsaved. Only supplied fields are written, in one undo step. Every field and fixed_bounds is checked before the first write: a corner that is not 3 numbers, a number field that is not a JSON number, or a property the engine lacks is an error and nothing changes. Values the system already holds are a success with changed=false and saved=false. The fields are read back after the write: one that still differs makes success false, and so does a failed save (save_error). Read back with get_niagara_system_properties.",
           "params": [
             {
               "name": "system_path",
@@ -35772,7 +35772,7 @@
         },
         {
           "name": "create_gameplay_tag_table",
-          "description": "Create a DataTable of gameplay tags (row struct FGameplayTagTableRow) -- the alternative to declaring tags in DefaultGameplayTags.ini, and the better choice for a large or team-owned tag set: rows merge and diff like data instead of fighting over one ini that the create_gameplay_tag path rewrites end to end. Idempotent: an existing gameplay tag table at that path is returned with already_exists=true; any other asset there is an error and nothing is created. The table must be registered in the project's gameplay tag settings to be loaded. Fill it with add_gameplay_tag_to_table and check it with get_gameplay_tag_table_rows (valid, missing_tags).",
+          "description": "Create a DataTable of gameplay tags (row struct FGameplayTagTableRow) -- the alternative to declaring tags in DefaultGameplayTags.ini, and the better choice for a large or team-owned tag set: rows merge and diff like data instead of fighting over one ini that the create_gameplay_tag path rewrites end to end. Idempotent: an existing gameplay tag table at that path is returned with already_exists=true and saved=false, nothing saved; any other asset there is an error and nothing is created. The table must be registered in the project's gameplay tag settings to be loaded. Fill it with add_gameplay_tag_to_table and check it with get_gameplay_tag_table_rows (valid, missing_tags).",
           "params": [
             {
               "name": "name",
@@ -40513,7 +40513,7 @@
         },
         {
           "name": "attach_actor",
-          "description": "Attach one editor-world actor to another, both found by internal name or outliner label (first match), optionally at a socket of the parent, keeping the child's world transform, in one undo step; the level is marked dirty, not saved. A child that already has a parent moves to the new one, and repeating the same attachment changes nothing (idempotent). attached is the engine's verdict: an attachment it refuses (to the actor itself, into a cycle, a Static child under a non-Static parent) is an error naming the reason, with attached false and no undo step left. The socket name is not checked against the parent. A missing child or parent is an error. Inverse: detach_actor; for a component inside a Blueprint use attach_blueprint_component; to attach over time in a Level Sequence use add_attach_track.",
+          "description": "Attach one editor-world actor to another, both found by internal name or outliner label (first match), optionally at a socket of the parent, keeping the child's world transform, in one undo step; the level is marked dirty, not saved. A child that already has a parent moves to the new one, and repeating the same attachment changes nothing (idempotent). attached is the engine's verdict: an attachment it refuses (to the actor itself, into a cycle, a Static child under a non-Static parent) is an error naming the reason, with attached false and no undo step left; attach_parent is the child's parent read back afterwards, and any other than parent fails the call. The socket name is not checked against the parent. A missing child or parent is an error. Inverse: detach_actor; for a component inside a Blueprint use attach_blueprint_component; to attach over time in a Level Sequence use add_attach_track.",
           "params": [
             {
               "name": "child_actor_name",
@@ -40537,7 +40537,7 @@
               "description": "Optional socket name on the parent, not checked; omitted or empty attaches without a socket"
             }
           ],
-          "returns": "{ child: string, parent: string, attached: bool }",
+          "returns": "{ child: string, parent: string, attached: bool, attach_parent: string }",
           "annotations": {
             "readOnlyHint": false,
             "destructiveHint": true,
@@ -40855,7 +40855,7 @@
         },
         {
           "name": "create_landscape_grass_type",
-          "description": "Create and save a LandscapeGrassType asset, optionally seeding its first grass variety with a mesh. This is landscape grass, not foliage: instances are generated by the terrain MATERIAL through a LandscapeGrassOutput node, so the asset alone renders nothing until it is wired there -- and unlike the foliage scatter tools, this path does not crash the editor. Idempotent (an existing asset comes back unchanged with already_existed=true and saved=false, nothing saved). Tune it with set_landscape_grass_type_properties; the honest check that the wiring resolved is ULandscapeComponent.get_grass_types_bp(), since counting grass instances headless reads 0 even when the player sees grass.",
+          "description": "Create and save a LandscapeGrassType asset, optionally seeding its first grass variety with a mesh. This is landscape grass, not foliage: instances are generated by the terrain MATERIAL through a LandscapeGrassOutput node, so the asset alone renders nothing until it is wired there -- and unlike the foliage scatter tools, this path does not crash the editor. Idempotent (an existing asset comes back unchanged with already_existed=true and saved=false, nothing saved); a new asset that does not load back from its path fails with created=false. Tune it with set_landscape_grass_type_properties; the honest check that the wiring resolved is ULandscapeComponent.get_grass_types_bp(), since counting grass instances headless reads 0 even when the player sees grass.",
           "params": [
             {
               "name": "name",
@@ -40966,7 +40966,7 @@
         },
         {
           "name": "create_world_partition_map",
-          "description": "Creates and saves a new World Partition-enabled UWorld map asset on disk.  The editor world is NOT swapped: a new Inactive UWorld is created inside a /Game package with World Partition enabled and saved by the editor's map save as a .umap, with the actor files World Partition creates for it under __ExternalActors__. A map already at the path is returned unchanged with created=false, already_exists=true and saved=false, and nothing is saved; its world_partition_enabled says whether it has World Partition. An asset of another class there is an error. With Play-in-Editor running, or a path under a read-only content root, a new map is refused before anything is created: success false with save_error. A failed save makes success false with saved=false and save_error, and so does a new map whose World Partition does not read back (world_partition_enabled false). Read a map's state with get_world_partition_info once it is open.",
+          "description": "Creates and saves a new World Partition-enabled UWorld map asset on disk.  The editor world is NOT swapped: a new Inactive UWorld is created inside a /Game package with World Partition enabled and saved by the editor's map save as a .umap, with the actor files World Partition creates for it under __ExternalActors__. A map already at the path is returned unchanged with created=false, already_exists=true and saved=false, and nothing is saved; its world_partition_enabled says whether it has World Partition. An asset of another class there is an error. With Play-in-Editor running, or a path under a read-only content root, a new map is refused before anything is created: success false with save_error. A failed save makes success false with saved=false and save_error, and so does a new map whose World Partition does not read back (world_partition_enabled false) or that its package does not hold afterwards (created false). Read a map's state with get_world_partition_info once it is open.",
           "params": [
             {
               "name": "name",
@@ -46063,7 +46063,7 @@
               "description": "Optional bool (default false). When true (and remap_internal_refs true), also re-apply MaterialInstanceConstant parents that map into the copied set via SetParentEditorOnly."
             }
           ],
-          "returns": "{ success: bool (the copy exists, resolves in the registry and, outside PIE, was saved), error: string?, original_asset_path: string, new_asset_name: string, new_asset_path: string, destination_path: string, created: bool, duplication_success: bool, duplication_message: string, new_asset_class: string, new_package_name: string, asset_verified: bool, new_file_size_bytes: number?, new_file_size_mb: number?, original_asset_class: string, original_package_name: string, new_path: string?, refs_remapped: int?, saved: bool?, save_error: string? }",
+          "returns": "{ success: bool (the copy exists, resolves in the registry and, outside PIE, was saved), error: string?, original_asset_path: string, new_asset_name: string, new_asset_path: string, destination_path: string, created: bool, duplication_success: bool, duplication_message: string, new_asset_class: string, new_package_name: string, asset_verified: bool, new_file_size_bytes: number?, new_file_size_mb: number?, original_asset_class: string, original_package_name: string, new_path: string?, refs_remapped: int?, saved: bool?, save_error: string?, changed: bool? (false when if_exists='return' returned an existing asset), verification: object? }",
           "pack": "assets",
           "annotations": {
             "readOnlyHint": false,
@@ -47746,7 +47746,7 @@
         },
         {
           "name": "create_material_function",
-          "description": "Create an empty material function asset named name in package_path -- a plain UMaterialFunction through the editor factory, or with usage MaterialLayer / MaterialLayerBlend a material layer or layer blend function, the way the editor's factories make them -- exposed to the material function library, with the optional description stored as its tooltip, then save it. Idempotent: an existing material function at that path, whatever its class or usage, is returned untouched with already_exists=true, already_existed=true, created=false and saved=false, and nothing is saved (description is ignored then and comes back as the function's own); another asset class there, or an invalid package path, is an error. A failed save (PIE running, read-only file) makes success false with created=true, saved=false and save_error, the function kept in memory. Then add pins with add_material_function_input and add_material_function_output and nodes with add_graph_node; read it back with get_graph_nodes; a variant with overrides: create_material_function_instance; use it in a material: add_material_function_call (a layer or blend: set_material_layer_stack); inverse: delete_asset.",
+          "description": "Create an empty material function asset named name in package_path -- a plain UMaterialFunction through the editor factory, or with usage MaterialLayer / MaterialLayerBlend a material layer or layer blend function, the way the editor's factories make them -- exposed to the material function library, with the optional description stored as its tooltip, then save it. Idempotent: an existing material function at that path, whatever its class or usage, is returned untouched with already_exists=true, already_existed=true, created=false and saved=false, and nothing is saved (description is ignored then and comes back as the function's own); another asset class there, or an invalid package path, is an error. A new function that does not load back from its path fails with created=false, unsaved; a failed save (PIE running, read-only file) makes success false with created=true, saved=false and save_error, the function kept in memory. Then add pins with add_material_function_input and add_material_function_output and nodes with add_graph_node; read it back with get_graph_nodes; a variant with overrides: create_material_function_instance; use it in a material: add_material_function_call (a layer or blend: set_material_layer_stack); inverse: delete_asset.",
           "params": [
             {
               "name": "package_path",
@@ -47785,7 +47785,7 @@
         },
         {
           "name": "create_material_function_instance",
-          "description": "Create a UMaterialFunctionInstance asset named instance_name in package_path through the editor factory, parented to the material function or function instance at parent_function_path, then save it. package_path is any long package path, such as /Game/Materials or a plugin's /MyPlugin/Funcs; a relative folder is read under /Game, a missing folder is made, and an unmounted or malformed path is an error. Idempotent: an instance already at that path is returned unchanged with already_existed=true, created=false and saved=false, its own parent in parent_function_path (the requested one is ignored) and nothing saved; another asset class there is an error. A parent that does not load is an error and nothing, not even the folder, is created; parent_function_path is read back off the new instance, and a parent other than the requested one, or a failed save (PIE running, read-only file), makes success false (saved, save_error), the new instance kept in memory. Re-parent later: set_material_function_instance_parent; a new base function: create_material_function.",
+          "description": "Create a UMaterialFunctionInstance asset named instance_name in package_path through the editor factory, parented to the material function or function instance at parent_function_path, then save it. package_path is any long package path, such as /Game/Materials or a plugin's /MyPlugin/Funcs; a relative folder is read under /Game, a missing folder is made, and an unmounted or malformed path is an error. Idempotent: an instance already at that path is returned unchanged with already_existed=true, created=false and saved=false, its own parent in parent_function_path (the requested one is ignored) and nothing saved; another asset class there is an error. A parent that does not load is an error and nothing, not even the folder, is created; parent_function_path is read back off the new instance, and a parent other than the requested one, an instance that does not load back from its path (created false), or a failed save (PIE running, read-only file), makes success false (saved, save_error), the new instance kept in memory. Re-parent later: set_material_function_instance_parent; a new base function: create_material_function.",
           "params": [
             {
               "name": "package_path",
@@ -47819,7 +47819,7 @@
         },
         {
           "name": "create_material_instance",
-          "description": "Create a material instance (MIC) from a parent material -- the cheap, non-destructive way to re-skin a vendor or engine material: the parent stays untouched and updatable while only your overrides are stored, and no new shader is compiled -- optionally applying a dict of parameter overrides in the same call. Idempotent (already_exists=true when it is already there; parameter_overrides are then not applied and note says so; one whose parent is not the parent given fails, left unchanged). The parent may be omitted (a parentless instance) and may be given as a bare material NAME instead of a path; resolve an ambiguous name first. Check applied_overrides_count against what you sent and re-read with get_material_parameters: a name the parent does not expose, or a value that does not read back as sent, is simply not applied (not listed). The new instance's parent is read back, and a parent other than the one given, or a failed save, makes success false (saved, save_error). Tune it later with set_material_instance_parameter, and remember static switches inherit from the parent and are set separately.",
+          "description": "Create a material instance (MIC) from a parent material -- the cheap, non-destructive way to re-skin a vendor or engine material: the parent stays untouched and updatable while only your overrides are stored, and no new shader is compiled -- optionally applying a dict of parameter overrides in the same call. Idempotent (already_exists=true when it is already there; parameter_overrides are then not applied and note says so; one whose parent is not the parent given fails, left unchanged). The parent may be omitted (a parentless instance) and may be given as a bare material NAME instead of a path; resolve an ambiguous name first. Check applied_overrides_count against what you sent and re-read with get_material_parameters: a name the parent does not expose, or a value that does not read back as sent, is simply not applied (not listed). The new instance's parent and its path are read back, and a parent other than the one given, a path that does not load it (created false), or a failed save, makes success false (saved, save_error). Tune it later with set_material_instance_parameter, and remember static switches inherit from the parent and are set separately.",
           "params": [
             {
               "name": "instance_name",
@@ -47920,7 +47920,7 @@
               "description": "Content folder for the asset, e.g. \"/Game/MaterialCollections\" (the default)"
             }
           ],
-          "returns": "{ name: string, package_path: string, collection_path: string, asset_path: string, collection_class: string, scalar_count: int, vector_count: int, created: bool, already_exists: bool, success: bool, saved: bool, message: string }",
+          "returns": "{ name: string, package_path: string, collection_path: string, asset_path: string, collection_class: string, scalar_count: int, vector_count: int, created: bool, already_exists: bool, success: bool, saved: bool, message: string, changed?: bool }",
           "annotations": {
             "readOnlyHint": false,
             "destructiveHint": false,
@@ -50033,7 +50033,7 @@
               "default": 0
             }
           ],
-          "returns": "{ actor_label, material_path, element_index, material_set, previous_material_path?, note? }",
+          "returns": "{ actor_label, material_path, element_index, material_set, previous_material_path?, note?, changed?: bool }",
           "annotations": {
             "readOnlyHint": false,
             "destructiveHint": true,
@@ -50334,7 +50334,7 @@
               "description": "Optional option index to target (default 0); the current option count appends a new option, a larger index is refused"
             }
           ],
-          "returns": "{ query_path, option_index, test_class, test_name, test_index, test_count, already_existed } — idempotent by test class within the option",
+          "returns": "{ query_path, option_index, test_class, test_name, test_index, test_count, already_existed, changed? } — idempotent by test class within the option",
           "annotations": {
             "readOnlyHint": false,
             "destructiveHint": false,
@@ -50361,7 +50361,7 @@
               "description": "Target content package path where the asset is created (default /Game/EQS)"
             }
           ],
-          "returns": "{ name, package_path, asset_path, asset_class, query_name, has_options, option_count, already_exists, saved, success, message }",
+          "returns": "{ name, package_path, asset_path, asset_class, query_name, has_options, option_count, already_exists, changed?, saved, success, message }",
           "annotations": {
             "readOnlyHint": false,
             "destructiveHint": false,
@@ -50700,7 +50700,7 @@
           "name": "rebuild_navigation",
           "description": "Rebuild all navigation data of the editor world (UNavigationSystemV1::Build): regenerate every navmesh tile inside the NavMeshBoundsVolumes, spawning a missing RecastNavMesh, and block until the build finishes (seconds on a large map). Call it after moving geometry or nav volumes, or after changing its settings with set_properties. Diagnose first, and check the result after, with diagnose_navmesh (active_tile_count) or get_navigation_data; place bounds with spawn_box_volume (volume_class=NavMeshBoundsVolume). rebuilt=true only means the build ran and is no longer in progress (read back; otherwise the call fails): with no bounds volume, or a locked build, the engine builds nothing. A world with no navigation system is not an error: rebuilt=false, nav_system_present=false. A repeat call rebuilds again. No undo step; the level is not saved (save_level). Editor world only, never a PIE session.",
           "params": [],
-          "returns": "{ rebuilt, nav_system_present, message, success, nav_data_count, build_in_progress, is_navigation_dirty }",
+          "returns": "{ rebuilt, nav_system_present, changed?, message, success, nav_data_count, build_in_progress, is_navigation_dirty }",
           "annotations": {
             "readOnlyHint": false,
             "destructiveHint": true,
@@ -52465,7 +52465,7 @@
               "description": "Box size [x, y, z] in cm; giving it makes an explicit-size primitive (default [20, 20, 20])."
             }
           ],
-          "returns": "{ physics_asset_path: string, bone_name: string, body_index: int, primitive: string, fitted: bool, added: bool, already_existed: bool, primitive_count: int, body_count: int, bone_in_skeleton: bool, saved: bool, save_error?: string, note?: string }",
+          "returns": "{ physics_asset_path: string, bone_name: string, body_index: int, primitive: string, fitted: bool, added: bool, already_existed: bool, primitive_count: int, body_count: int, bone_in_skeleton: bool, saved: bool, save_error?: string, note?: string, changed?: bool }",
           "annotations": {
             "readOnlyHint": false,
             "destructiveHint": false,
@@ -52624,7 +52624,7 @@
               "default": "/Game/MCP"
             }
           ],
-          "returns": "{ field_system_path: string, field_system_name: string, command_count: int, success: bool, saved: bool, save_error?: string, message?: string }",
+          "returns": "{ field_system_path: string, field_system_name: string, command_count: int, success: bool, changed?: bool, saved: bool, save_error?: string, message?: string }",
           "annotations": {
             "readOnlyHint": false,
             "destructiveHint": false,
@@ -52738,7 +52738,7 @@
               "description": "Skeletal mesh to generate the bodies from (default /Engine/EngineMeshes/SkeletalCube); read only for a new asset, which fails when it does not load"
             }
           ],
-          "returns": "{ asset_path: string, asset_name: string, package_path: string, body_count: number, constraint_count: number, skeletal_mesh_path: string, bodies: [{ index: number, bone_name: string, object_path: string, primitive_count?: number }], skeleton_bones: [string], constraints: [object], already_existed: bool, created: bool, saved: bool, bodies_generated?: bool, generation_message?: string, save_error?: string, note?: string }",
+          "returns": "{ asset_path: string, asset_name: string, package_path: string, body_count: number, constraint_count: number, skeletal_mesh_path: string, bodies: [{ index: number, bone_name: string, object_path: string, primitive_count?: number }], skeleton_bones: [string], constraints: [object], already_existed: bool, created: bool, saved: bool, bodies_generated?: bool, generation_message?: string, save_error?: string, note?: string, changed?: bool }",
           "annotations": {
             "readOnlyHint": false,
             "destructiveHint": false,
@@ -53266,7 +53266,7 @@
         },
         {
           "name": "remove_field_node",
-          "description": "Remove a field command node from a UFieldSystem by index and persist.  Inverse of add_field_node: selects the FFieldSystemCommand at the given index in UFieldSystem.Commands, removes it (RemoveAt frees the command's owned RootNode graph), and saves the asset.  Idempotent: an out-of-range index is a clean no-op (removed:false, note:\"index out of range\") so re-running after the node is already gone is safe.",
+          "description": "Remove a field command node from a UFieldSystem by index and persist.  Inverse of add_field_node: selects the FFieldSystemCommand at the given index in UFieldSystem.Commands, removes it (RemoveAt frees the command's owned RootNode graph), and saves the asset.  Idempotent: an out-of-range index is a clean no-op (removed:false, changed:false, note:\"index out of range\") so re-running after the node is already gone is safe. The command count is read back after the removal: a list that is not one shorter fails the call and nothing is saved.",
           "params": [
             {
               "name": "field_system_path",
@@ -53286,7 +53286,7 @@
               "description": "Zero-based index of the field command to remove"
             }
           ],
-          "returns": "{ field_system_path: string, removed: bool, removed_index?: int, removed_target?: string, command_count: int, success: bool, saved?: bool, save_error?: string, note?: string }",
+          "returns": "{ field_system_path: string, removed: bool, changed?: bool, removed_index?: int, removed_target?: string, command_count: int, success: bool, saved?: bool, save_error?: string, note?: string }",
           "annotations": {
             "readOnlyHint": false,
             "destructiveHint": true,
@@ -53296,7 +53296,7 @@
         },
         {
           "name": "remove_geometry_collection_source",
-          "description": "Remove a StaticMesh source reference from an existing geometry collection (inverse of add_geometry_collection_source; drops the GeometrySource entry only, does NOT re-fracture the core geometry)",
+          "description": "Remove a StaticMesh source reference from an existing geometry collection (inverse of add_geometry_collection_source; drops the GeometrySource entry only, does NOT re-fracture the core geometry), in one undo step, then save it. An index out of range or a source_mesh_path no entry holds changes and saves nothing (already_absent true, saved false); a removal that does not read back as one entry fewer fails, unsaved.",
           "params": [
             {
               "name": "geometry_collection_path",
@@ -53399,7 +53399,7 @@
               "description": "Index of the body to remove (get_physics_asset_info lists them), used when bone_name is absent."
             }
           ],
-          "returns": "{ physics_asset_path: string, bone_name: string, body_index: int, removed: bool, already_absent: bool, constraints_removed: int, body_count: int, constraint_count: int, saved: bool, save_error?: string }",
+          "returns": "{ physics_asset_path: string, bone_name: string, body_index: int, removed: bool, already_absent: bool, constraints_removed: int, body_count: int, constraint_count: int, saved: bool, save_error?: string, changed?: bool }",
           "annotations": {
             "readOnlyHint": false,
             "destructiveHint": true,
@@ -53436,7 +53436,7 @@
               "description": "Optional constraint index to remove (used when constraint_name is absent)."
             }
           ],
-          "returns": "{ physics_asset_path: string, constraint_name: string, constraint_index: int, child_bone: string, parent_bone: string, removed: bool, already_absent: bool, constraint_count: int, saved: bool, save_error?: string }",
+          "returns": "{ physics_asset_path: string, constraint_name: string, constraint_index: int, child_bone: string, parent_bone: string, removed: bool, already_absent: bool, constraint_count: int, saved: bool, save_error?: string, changed?: bool }",
           "annotations": {
             "readOnlyHint": false,
             "destructiveHint": true,
@@ -53463,7 +53463,7 @@
               "description": "/Game path to duplicate a read-only /Engine source mesh into first (required only when the source is not under /Game)."
             }
           ],
-          "returns": "{ static_mesh_path, removed_count, element_count, collision_removed, already_empty, duplicated_to_game, duplicated, saved, save_error?, note? }",
+          "returns": "{ static_mesh_path, removed_count, element_count, collision_removed, already_empty, duplicated_to_game, duplicated, saved, save_error?, note?, changed?: bool }",
           "annotations": {
             "readOnlyHint": false,
             "destructiveHint": true,
@@ -54880,7 +54880,7 @@
               "description": "Optional input-pin label on to_node (default the node's \"In\" pin, else its first input pin)."
             }
           ],
-          "returns": "{ graph_name: string, asset_path: string, from_node: string, from_pin: string, to_node: string, to_pin: string, already_connected: bool, connected: bool, edge_count: int, saved: bool, save_error: string }",
+          "returns": "{ graph_name: string, asset_path: string, from_node: string, from_pin: string, to_node: string, to_pin: string, already_connected: bool, connected: bool, edge_count: int, saved: bool, save_error: string, changed?: bool }",
           "retired": {
             "use": "connect_pins",
             "how": "asset_path=<PCG graph>, source_node_id=<from_node, or \"@input\">, source_pin=<from_pin>, target_node_id=<to_node, or \"@output\">, target_pin=<to_pin>"
@@ -54911,7 +54911,7 @@
               "description": "Destination /Game folder (default /Game/PCG); a trailing slash is ignored."
             }
           ],
-          "returns": "{ graph_name: string, asset_path: string, created: bool, already_exists?: bool, node_count: int, saved?: bool, save_error?: string }",
+          "returns": "{ graph_name: string, asset_path: string, created: bool, already_exists?: bool, node_count: int, saved?: bool, save_error?: string, changed?: bool }",
           "annotations": {
             "readOnlyHint": false,
             "destructiveHint": false,
@@ -54959,7 +54959,7 @@
               "description": "Optional input-pin label on to_node (default the node's \"In\" pin, else its first input pin)."
             }
           ],
-          "returns": "{ graph_name: string, asset_path: string, from_node: string, from_pin: string, to_node: string, to_pin: string, already_disconnected: bool, removed: bool, disconnected: bool, edge_count: int, saved: bool, save_error: string }",
+          "returns": "{ graph_name: string, asset_path: string, from_node: string, from_pin: string, to_node: string, to_pin: string, already_disconnected: bool, removed: bool, disconnected: bool, edge_count: int, saved: bool, save_error: string, changed?: bool }",
           "retired": {
             "use": "disconnect_pin",
             "how": "asset_path=<PCG graph>, node_id=<to_node, or \"@output\">, pin_name=<to_pin>, linked_node_id=<from_node, or \"@input\">, linked_pin=<from_pin>"
@@ -55185,7 +55185,7 @@
               "description": "The node_name from get_pcg_graph_info of the node to remove. The tokens \"Input\"/\"Output\" (and the endpoints' real names) are rejected: the implicit graph endpoints cannot be removed."
             }
           ],
-          "returns": "{ graph_name: string, asset_path: string, node_name: string, removed: bool, already_removed: bool, node_count: int, saved: bool, save_error: string }",
+          "returns": "{ graph_name: string, asset_path: string, node_name: string, removed: bool, already_removed: bool, node_count: int, saved: bool, save_error: string, changed?: bool }",
           "retired": {
             "use": "remove_graph_node",
             "how": "asset_path=<PCG graph>, node_id=<node_name>"
@@ -60746,7 +60746,7 @@
         },
         {
           "name": "add_camera_cut_track",
-          "description": "Add the camera cut track of a Level Sequence found by asset name under /Game (first case-insensitive match), the root track whose sections pick the camera the sequence shows, in one undo step, then save the sequence. A movie scene holds at most one: when it already has one, nothing is added, written or saved (track_added false, changed false, saved false), so a repeat call is idempotent, and a camera cut track of another class there is an error. A new track has no section. A missing sequence is an error; a failed save makes success false with saved=false and save_error. Cuts: add_camera_cut; a camera with its cut: create_cine_camera_in_sequence. Inverse: remove_sequence_track track_name=CameraCut.",
+          "description": "Add the camera cut track of a Level Sequence found by asset name under /Game (first case-insensitive match), the root track whose sections pick the camera the sequence shows, in one undo step, then save the sequence. A movie scene holds at most one: when it already has one, nothing is added, written or saved (track_added false, changed false, saved false), so a repeat call is idempotent, and a camera cut track of another class there is an error. A new track has no section. A track that does not read back as the sequence's camera cut track fails, unsaved. A missing sequence is an error; a failed save makes success false with saved=false and save_error. Cuts: add_camera_cut; a camera with its cut: create_cine_camera_in_sequence. Inverse: remove_sequence_track track_name=CameraCut.",
           "params": [
             {
               "name": "sequence_name",
@@ -62692,7 +62692,7 @@
         },
         {
           "name": "remove_sequence_track",
-          "description": "Delete one track of a Level Sequence, with its sections, in one undo step, then save the sequence. The track is the first whose track name or class short name matches track_name (case-insensitive), narrowed by track_class when given. Without binding_guid it is searched among the root tracks, the camera cut track included (track_name \"MovieSceneCameraCutTrack\", \"CameraCut\" or \"Camera Cuts\"); with binding_guid, among that binding's tracks -- the property, transform, skeletal-animation, attach and material tracks add_property_track, add_transform_track_to_binding, add_skeletal_animation_track, add_attach_track and add_component_material_track put there -- also matched by the editor display name. The binding itself stays (remove_sequence_binding removes it). No match, a bad GUID or a binding the sequence does not have is an error and nothing changes. Read the tracks first: get_sequence_tracks; one section only: remove_section.",
+          "description": "Delete one track of a Level Sequence, with its sections, in one undo step, then save the sequence. The track is the first whose track name or class short name matches track_name (case-insensitive), narrowed by track_class when given. Without binding_guid it is searched among the root tracks, the camera cut track included (track_name \"MovieSceneCameraCutTrack\", \"CameraCut\" or \"Camera Cuts\"); with binding_guid, among that binding's tracks -- the property, transform, skeletal-animation, attach and material tracks add_property_track, add_transform_track_to_binding, add_skeletal_animation_track, add_attach_track and add_component_material_track put there -- also matched by the editor display name. The binding itself stays (remove_sequence_binding removes it). No match, a bad GUID or a binding the sequence does not have is an error and nothing changes. The track is read back where it was found: one still listed there fails, unsaved. Read the tracks first: get_sequence_tracks; one section only: remove_section.",
           "params": [
             {
               "name": "sequence_path",
@@ -62760,7 +62760,7 @@
         },
         {
           "name": "set_attach_section_rules",
-          "description": "Set the attach and detach transform rules of one 3D-attach section on an object-binding track of a Level Sequence (sections add_attach_track creates), in one undo step, then save the sequence. The six rules (location, rotation and scale, on attach and on detach) say how the attachee keeps its transform when the attachment begins or ends. Only the rules you pass change; all are parsed before anything is written, so an invalid name, or no rule at all, is an error with nothing changed. applied_count counts the rules passed and all six are read back. Rules that are already set that way change and save nothing (changed false, saved false). The section is resolved like get_section_info. Inspect: get_section_info; create: add_attach_track.",
+          "description": "Set the attach and detach transform rules of one 3D-attach section on an object-binding track of a Level Sequence (sections add_attach_track creates), in one undo step, then save the sequence. The six rules (location, rotation and scale, on attach and on detach) say how the attachee keeps its transform when the attachment begins or ends. Only the rules you pass change; all are parsed before anything is written, so an invalid name, or no rule at all, is an error with nothing changed. applied_count counts the rules passed and all six are read back. Rules that are already set that way change and save nothing (changed false, saved false). Rules that do not read back as asked fail, unsaved. The section is resolved like get_section_info. Inspect: get_section_info; create: add_attach_track.",
           "params": [
             {
               "name": "sequence_name",
@@ -63009,7 +63009,7 @@
         },
         {
           "name": "set_binding_channel_keyframe_interpolation",
-          "description": "Set the value, interpolation mode, tangent mode and tangents of one key of a double (transform) or float (property) channel of one section on an object-binding track of a Level Sequence, in one undo step, then save the sequence. The key is found by index, or by frame within tolerance; channel_type and channel_index pick the channel, the section is resolved like get_section_info, and bool channels are refused. Only the fields you pass change, and the edit is checked on a copy first: an unknown mode is an error before anything changes, and a key that would stay as it is changes and saves nothing (changed false, saved false). The key is read back. Root float tracks: set_keyframe_interpolation; list keys: get_channel_keyframes.",
+          "description": "Set the value, interpolation mode, tangent mode and tangents of one key of a double (transform) or float (property) channel of one section on an object-binding track of a Level Sequence, in one undo step, then save the sequence. The key is found by index, or by frame within tolerance; channel_type and channel_index pick the channel, the section is resolved like get_section_info, and bool channels are refused. Only the fields you pass change, and the edit is checked on a copy first: an unknown mode is an error before anything changes, and a key that would stay as it is changes and saves nothing (changed false, saved false). The key is read back: one that does not hold the edit fails, unsaved. Root float tracks: set_keyframe_interpolation; list keys: get_channel_keyframes.",
           "params": [
             {
               "name": "sequence_path",
@@ -63157,7 +63157,7 @@
         },
         {
           "name": "set_keyframe_interpolation",
-          "description": "Set the interpolation mode, tangent mode and tangents of one existing key on a float channel of a root (master) track of a Level Sequence found by asset name under /Game, in one undo step, then save the sequence. The track is the first root track whose class name contains track_class, for example Slomo or Fade; its first section is edited, channel_index picks the float channel and frame must be the key's exact tick frame. Only the fields you pass change, and an unknown mode is an error before anything changes. A key that already has those values changes and saves nothing (changed false, saved false). The key is read back. Keys of a binding's tracks: set_binding_channel_keyframe_interpolation.",
+          "description": "Set the interpolation mode, tangent mode and tangents of one existing key on a float channel of a root (master) track of a Level Sequence found by asset name under /Game, in one undo step, then save the sequence. The track is the first root track whose class name contains track_class, for example Slomo or Fade; its first section is edited, channel_index picks the float channel and frame must be the key's exact tick frame. Only the fields you pass change, and an unknown mode is an error before anything changes. A key that already has those values changes and saves nothing (changed false, saved false). The key is read back: one that does not hold the edit fails, unsaved. Keys of a binding's tracks: set_binding_channel_keyframe_interpolation.",
           "params": [
             {
               "name": "sequence_name",
@@ -63730,7 +63730,7 @@
         },
         {
           "name": "set_section_easing",
-          "description": "Set the ease-in and ease-out durations of one section on an object-binding track of a Level Sequence, in one undo step, then save the sequence. The section is section_index on the binding's first track of track_type, or on its track_index-th track when track_type is omitted or unrecognised; without binding_guid, among the root tracks. With use_manual (default true) each duration given turns manual easing on for its side and sets the manual duration; false turns it off and writes the auto one. An omitted or negative value keeps that side; values are rounded raw frames. A call that leaves the easing as it was, one without durations too, changes and saves nothing (changed false, saved false). The effective durations are read back. A bad GUID, a binding without tracks or a bad index is an error. Read back: get_section_info.",
+          "description": "Set the ease-in and ease-out durations of one section on an object-binding track of a Level Sequence, in one undo step, then save the sequence. The section is section_index on the binding's first track of track_type, or on its track_index-th track when track_type is omitted or unrecognised; without binding_guid, among the root tracks. With use_manual (default true) each duration given turns manual easing on for its side and sets the manual duration; false turns it off and writes the auto one. An omitted or negative value keeps that side; values are rounded raw frames. A call that leaves the easing as it was, one without durations too, changes and saves nothing (changed false, saved false). The effective durations are read back. Easing that does not read back as asked fails, unsaved. A bad GUID, a binding without tracks or a bad index is an error. Read back: get_section_info.",
           "params": [
             {
               "name": "sequence_path",
@@ -64519,7 +64519,7 @@
         },
         {
           "name": "set_skeletal_animation_section_parameters",
-          "description": "Set the playback parameters (FMovieSceneSkeletalAnimationParams) of one skeletal-animation section on an object-binding track of a Level Sequence, in one undo step, then save the sequence. Only the fields you pass are written and the rest keep their values; a call that changes none of them changes and saves nothing (changed false, saved false). The section is section_index on the binding's first track of track_type (\"skeletalanimation\" picks the skeletal-animation track), or on its track_index-th track when track_type is omitted or unrecognised; a section of another class, a bad GUID or an index out of range is an error. A near-zero play_rate is refused before anything changes; frame offsets are rounded tick-resolution frames. Every field is read back, play_rate null for a non-constant time warp. Add the section with add_skeletal_animation_track; easing: set_section_properties; inspect: get_section_info.",
+          "description": "Set the playback parameters (FMovieSceneSkeletalAnimationParams) of one skeletal-animation section on an object-binding track of a Level Sequence, in one undo step, then save the sequence. Only the fields you pass are written and the rest keep their values; a call that changes none of them changes and saves nothing (changed false, saved false). The section is section_index on the binding's first track of track_type (\"skeletalanimation\" picks the skeletal-animation track), or on its track_index-th track when track_type is omitted or unrecognised; a section of another class, a bad GUID or an index out of range is an error. A near-zero play_rate is refused before anything changes; frame offsets are rounded tick-resolution frames. Every field is read back, play_rate null for a non-constant time warp. Fields that do not read back as asked fail, unsaved. Add the section with add_skeletal_animation_track; easing: set_section_properties; inspect: get_section_info.",
           "params": [
             {
               "name": "sequence_path",
@@ -64632,7 +64632,7 @@
         },
         {
           "name": "set_spawn_ownership",
-          "description": "Set the spawn ownership (ESpawnOwnership) of a spawnable custom binding in a Level Sequence given as a /Game path or a bare asset name: whether the spawned actor's lifetime is managed by the sequence that spawned it (InnerSequence), by the outermost sequence (RootSequence) or externally once spawned (External). MasterSequence is accepted for RootSequence, and the ESpawnOwnership:: prefix is allowed. Done in one undo step, then the sequence is saved; ownership is read back, and a binding that already has it changes and saves nothing (changed false, saved false). A binding that is not a spawnable custom binding (a possessable, an unknown GUID), an invalid ownership or a missing sequence is an error; a failed save makes success false with saved=false and save_error. Find GUIDs and current ownership with get_sequence_bindings (kind=spawnable); add a spawnable with add_spawnable_to_sequence.",
+          "description": "Set the spawn ownership (ESpawnOwnership) of a spawnable custom binding in a Level Sequence given as a /Game path or a bare asset name: whether the spawned actor's lifetime is managed by the sequence that spawned it (InnerSequence), by the outermost sequence (RootSequence) or externally once spawned (External). MasterSequence is accepted for RootSequence, and the ESpawnOwnership:: prefix is allowed. Done in one undo step, then the sequence is saved; ownership is read back, and a binding that already has it changes and saves nothing (changed false, saved false). A binding that is not a spawnable custom binding (a possessable, an unknown GUID), an invalid ownership or a missing sequence is an error; an ownership that does not read back as asked fails, unsaved, and a failed save makes success false with saved=false and save_error. Find GUIDs and current ownership with get_sequence_bindings (kind=spawnable); add a spawnable with add_spawnable_to_sequence.",
           "params": [
             {
               "name": "sequence_name",
@@ -64673,7 +64673,7 @@
         },
         {
           "name": "set_sub_section_parameters",
-          "description": "Set the playback parameters of one subsequence or cinematic shot section (a UMovieSceneSubSection on a root track) of a Level Sequence, in one undo step, then save the sequence. track_type shot picks the first cinematic shot track, anything else the first subsequence track, and section_index the section. Only the fields you pass change: the frame offsets in tick frames, rounded, the hierarchical bias, can_loop and a constant time scale; a near-zero time_scale is refused before anything changes. Every field is read back, time_scale null for a non-constant time warp. A request that leaves the parameters as they were changes and saves nothing (changed false, saved false). Add sections with add_subsequence_track or add_shot_section.",
+          "description": "Set the playback parameters of one subsequence or cinematic shot section (a UMovieSceneSubSection on a root track) of a Level Sequence, in one undo step, then save the sequence. track_type shot picks the first cinematic shot track, anything else the first subsequence track, and section_index the section. Only the fields you pass change: the frame offsets in tick frames, rounded, the hierarchical bias, can_loop and a constant time scale; a near-zero time_scale is refused before anything changes. Every field is read back, time_scale null for a non-constant time warp. A request that leaves the parameters as they were changes and saves nothing (changed false, saved false); parameters that do not read back as asked fail, unsaved. Add sections with add_subsequence_track or add_shot_section.",
           "params": [
             {
               "name": "sequence_path",
@@ -66002,7 +66002,7 @@
         },
         {
           "name": "create_widget_blueprint",
-          "description": "Create a UWidgetBlueprint at package_path/name with the editor Widget Blueprint factory, parented to parent_class (a class path such as /Game/UI/WBP_Base.WBP_Base_C, or a short class name), give it a CanvasPanel root named RootCanvas when the factory made no root, then compile and save it. Idempotent by path: a Widget Blueprint already there is returned untouched (created=false, already_existed=true, saved=false), nothing compiled or saved; that reply gives the parent_class it really has, with a note when it is not the requested one. A parent that is not a UUserWidget subclass, an invalid path, or another kind of asset at that path is an error. The new asset is read back: a parent class other than the requested one or a missing root widget makes success false with an error. A failed save makes success false with save_error and keeps the new asset in memory. Refused during PIE unless force=true. Then add widgets with add_widget_to_blueprint and read the tree with get_widget_blueprint_tree; an Editor Utility Widget is create_editor_utility_widget_blueprint.",
+          "description": "Create a UWidgetBlueprint at package_path/name with the editor Widget Blueprint factory, parented to parent_class (a class path such as /Game/UI/WBP_Base.WBP_Base_C, or a short class name), give it a CanvasPanel root named RootCanvas when the factory made no root, then compile and save it. Idempotent by path: a Widget Blueprint already there is returned untouched (created=false, already_existed=true, saved=false), nothing compiled or saved; that reply gives the parent_class it really has, with a note when it is not the requested one. A parent that is not a UUserWidget subclass, an invalid path, or another kind of asset at that path is an error. The new asset is read back: created is whether the asset registry finds it at the path; created false, a parent class other than the requested one or a missing root widget makes success false with an error. A failed save makes success false with save_error and keeps the new asset in memory. Refused during PIE unless force=true. Then add widgets with add_widget_to_blueprint and read the tree with get_widget_blueprint_tree; an Editor Utility Widget is create_editor_utility_widget_blueprint.",
           "params": [
             {
               "name": "package_path",

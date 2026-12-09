@@ -10,7 +10,7 @@ Back to the [index](README.md).
 
 *Additive.*
 
-Add a new UNiagaraDataInterface user-parameter binding to a Niagara system, inside an undo transaction, request a recompile and save the system; success requires the save. A user parameter that already has this name and class is left as is (added false, already_exists true, nothing saved); one with this name and any other type is an error. The inverse is remove_niagara_data_interface.
+Add a new UNiagaraDataInterface user-parameter binding to a Niagara system, inside an undo transaction, request a recompile and save the system; success requires the save. A user parameter that already has this name and class is left as is (added false, already_exists true, changed false, nothing saved); one with this name and any other type is an error. The parameter is read back after the add: one that does not resolve to a data interface of that class fails the call. The inverse is remove_niagara_data_interface.
 
 | Parameter | Type | Required | Description |
 |---|---|---|---|
@@ -18,7 +18,7 @@ Add a new UNiagaraDataInterface user-parameter binding to a Niagara system, insi
 | `parameter_name` | string | yes | Short name of the new user-parameter (no "User." prefix) |
 | `data_interface_class` | string | yes | Data interface class name (e.g. "StaticMesh", "Texture"): a loaded data interface class with that name, else /Script/Niagara.NiagaraDataInterface&lt;Name> |
 
-**Returns:** `{ system_path: string, parameter_name: string, data_interface_class: string, data_interface_class_path?: string, offset?: int, added?: bool, already_exists?: bool, saved: bool, save_error?: string }`
+**Returns:** `{ system_path: string, parameter_name: string, data_interface_class: string, data_interface_class_path?: string, offset?: int, added?: bool, already_exists?: bool, changed?: bool, saved: bool, save_error?: string }`
 
 ## `add_niagara_emitter_from_template`
 
@@ -52,7 +52,7 @@ Add an event handler to a Niagara emitter (the writer for event_handler_count). 
 | `random_spawn_number` | boolean | no | Optional bool: spawn a random count in [min_spawn_number, spawn_number]. |
 | `source_emitter_id` | string | no | Optional GUID of the emitter handle that generates the event (default: this emitter). |
 
-**Returns:** `{ system_path: string, emitter_name: string, usage_id: string, source_event_name: string, execution_mode: string, spawn_number: int, max_events_per_frame: int, already_exists: bool, event_handler_count: int, saved: bool, save_error?: string, note: string }`
+**Returns:** `{ system_path: string, emitter_name: string, usage_id: string, source_event_name: string, execution_mode: string, spawn_number: int, max_events_per_frame: int, already_exists: bool, changed?: bool, event_handler_count: int, saved: bool, save_error?: string, note: string }`
 
 ## `add_niagara_module_to_stack`
 
@@ -105,14 +105,14 @@ Add a generic simulation stage (UNiagaraSimulationStageGeneric) to one emitter o
 
 *Additive, idempotent.*
 
-Create an empty UNiagaraSystem asset at package_path/name and save it: its system spawn and update scripts are set up, but it has no emitters. Idempotent: a Niagara System already at that path is returned unchanged with created=false and already_exists=true, and nothing is saved; an asset of another class at that path is an error and nothing is written. Not an undo step. Next, add emitters with add_niagara_emitter_from_template, check the result with get_niagara_system_info or get_niagara_emitter_handles, and place it in a level with spawn_actor (type NiagaraActor). A failed save is an error, the new asset left in memory unsaved.
+Create an empty UNiagaraSystem asset at package_path/name and save it: its system spawn and update scripts are set up, but it has no emitters. Idempotent: a Niagara System already at that path is returned unchanged with created=false, changed=false and already_exists=true, and nothing is saved; an asset of another class at that path is an error and nothing is written. Not an undo step. Next, add emitters with add_niagara_emitter_from_template, check the result with get_niagara_system_info or get_niagara_emitter_handles, and place it in a level with spawn_actor (type NiagaraActor). The new object path is read back: one that does not resolve to the new system is an error and nothing is saved. A failed save is an error, the new asset left in memory unsaved.
 
 | Parameter | Type | Required | Description |
 |---|---|---|---|
 | `name` | string | yes | Asset name, e.g. 'NS_Sparks'; package_path/name must form a valid long package name. |
 | `package_path` | string | no | Content folder as a long package path, e.g. '/Game/FX' (default /Game/Niagara); a trailing slash is ignored. |
 
-**Returns:** `{ system_name: string, asset_path: string, created: bool, already_exists?: bool, saved?: bool, save_error?: string, emitter_count: int }`
+**Returns:** `{ system_name: string, asset_path: string, created: bool, already_exists?: bool, changed?: bool, saved?: bool, save_error?: string, emitter_count: int }`
 
 ## `duplicate_niagara_emitter_handle`
 
@@ -391,13 +391,13 @@ Move one simulation stage of an emitter of a Niagara System asset to target_inde
 | `stage_index` | integer | no | Optional 0-based index into the emitter's simulation stages, a JSON number; takes precedence over stage_name when both are supplied. |
 | `stage_name` | string | no | Optional SimulationStageName to match if stage_index is not supplied. |
 
-**Returns:** `{ system_path, emitter_name, stage_index, stage_name, stage_class, target_index, moved, already_at_target, before_index, after_index, total_simulation_stages, saved, save_error? }`
+**Returns:** `{ system_path, emitter_name, stage_index, stage_name, stage_class, target_index, moved, already_at_target, changed?, before_index, after_index, total_simulation_stages, saved, save_error? }`
 
 ## `remove_niagara_data_interface`
 
 *Destructive.*
 
-Remove a UNiagaraDataInterface user-parameter binding from a Niagara system by name, inside an undo transaction, request a recompile and save the system; success requires the save. A name with no user parameter, or a user parameter that is not a data interface, is an error and nothing is changed.
+Remove a UNiagaraDataInterface user-parameter binding from a Niagara system by name, inside an undo transaction, request a recompile and save the system; success requires the save. A name with no user parameter, or a user parameter that is not a data interface, is an error and nothing is changed. The store is read back after the removal: a data interface still under that name fails the call.
 
 | Parameter | Type | Required | Description |
 |---|---|---|---|
@@ -432,7 +432,7 @@ Remove an event handler from a Niagara emitter by its usage_id.  Calls UNiagaraE
 | `emitter_name` | string | yes | Display name of the emitter handle within the system. |
 | `usage_id` | string | yes | The handler's usage_id (as returned by add_niagara_event_handler / get_niagara_event_handlers). |
 
-**Returns:** `{ system_path: string, emitter_name: string, usage_id: string, already_removed: bool, removed: bool, event_handler_count: int, saved: bool, save_error?: string }`
+**Returns:** `{ system_path: string, emitter_name: string, usage_id: string, already_removed: bool, removed: bool, changed?: bool, event_handler_count: int, saved: bool, save_error?: string }`
 
 ## `remove_niagara_module_from_stack`
 
@@ -476,7 +476,7 @@ Remove one simulation stage from an emitter of a Niagara System asset, found by 
 | `stage_index` | integer | no | Optional 0-based index into the emitter's simulation stages, a JSON number; takes precedence over stage_name when both are supplied. |
 | `stage_name` | string | no | Optional SimulationStageName to match if stage_index is not supplied (matches add_niagara_simulation_stage's name). |
 
-**Returns:** `{ system_path, emitter_name, stage_index, stage_name, stage_class, removed, already_removed, total_simulation_stages, saved, save_error? }`
+**Returns:** `{ system_path, emitter_name, stage_index, stage_name, stage_class, removed, already_removed, changed?, total_simulation_stages, saved, save_error? }`
 
 ## `remove_niagara_user_parameter`
 
@@ -503,7 +503,7 @@ Rename an emitter handle of a Niagara System asset in one undo step, then save t
 | `current_name` | string | yes | Current display name of the emitter handle (case-insensitive), as get_niagara_emitter_handles lists it. |
 | `new_name` | string | yes | Requested display name; it may come back sanitized or with a numeric suffix. |
 
-**Returns:** `{ system_path: string, old_name: string, new_name: string, verified: bool, renamed: bool, saved: bool, save_error?: string, note?: string }`
+**Returns:** `{ system_path: string, old_name: string, new_name: string, verified: bool, renamed: bool, changed?: bool, saved: bool, save_error?: string, note?: string }`
 
 ## `reorder_niagara_modules`
 
@@ -519,7 +519,7 @@ Move one module of a Niagara emitter's particle spawn or update stack to another
 | `target_index` | integer | yes | New position in the stack, a JSON number of 0 or more (0 runs first), counted as list_niagara_modules counts index; clamped to the last; the call fails without it. |
 | `script_group` | string | no | Optional "spawn" or "update" (any case), the stack the module is on; defaults to "update"; any other value is an error. |
 
-**Returns:** `{ system_path: string, emitter_name: string, script_group: string, module_name: string, old_index: int, new_index: int, target_index: int, module_count: int, reordered: bool, saved: bool, save_error?: string, note?: string }`
+**Returns:** `{ system_path: string, emitter_name: string, script_group: string, module_name: string, old_index: int, new_index: int, target_index: int, module_count: int, reordered: bool, changed?: bool, saved: bool, save_error?: string, note?: string }`
 
 ## `set_niagara_component_fixed_bounds`
 
@@ -554,7 +554,7 @@ Set a user parameter (variable override) on the Niagara component of an editor-w
 
 *Destructive, idempotent.*
 
-Replace the contents of a numeric array on an array user-parameter data interface of a Niagara System asset (FloatData by default, IntData on the int32 array DI) with values, in an undo transaction that records the DI, then request a recompile and save the system; success requires the save. Every value must be a finite JSON number; an int array stores it truncated toward zero. A value of another type, an unknown system or data interface, an array_property the DI lacks, or an array of structs (Vector, Color, Position) is an error and nothing changes. There is no no-op check: the same values are written and saved again. The reply reads the stored array back. The DI must exist (add_niagara_data_interface); curve DIs: set_niagara_data_interface_curve; inspect it with get_niagara_data_interfaces.
+Replace the contents of a numeric array on an array user-parameter data interface of a Niagara System asset (FloatData by default, IntData on the int32 array DI) with values, in an undo transaction that records the DI, then request a recompile and save the system; success requires the save. Every value must be a finite JSON number; an int array stores it truncated toward zero. A value of another type, an unknown system or data interface, an array_property the DI lacks, or an array of structs (Vector, Color, Position) is an error and nothing changes. There is no no-op check: the same values are written and saved again. The reply reads the stored array back; set is false, and the call fails, when its count or an element differs from the request. The DI must exist (add_niagara_data_interface); curve DIs: set_niagara_data_interface_curve; inspect it with get_niagara_data_interfaces.
 
 | Parameter | Type | Required | Description |
 |---|---|---|---|
@@ -599,7 +599,7 @@ Replaces all keys of one FRichCurve property on a curve user-parameter data inte
 
 *Destructive, idempotent.*
 
-Writes one property of a user-parameter data interface on a Niagara system from text parsed by the property's ImportText, so any type it accepts works ("1.5", "(X=1,Y=2,Z=3)", "(R=1,G=0,B=0,A=1)", an enum name), inside an undo transaction, then requests a system recompile and saves the system; success requires the save. A missing DI or property, or text that does not parse, is an error and the DI is left untouched. value echoes the request; value_read_back is the stored value exported as text. List the DI's properties with get_niagara_data_interfaces; for asset references use set_niagara_data_interface_asset.
+Writes one property of a user-parameter data interface on a Niagara system from text parsed by the property's ImportText, so any type it accepts works ("1.5", "(X=1,Y=2,Z=3)", "(R=1,G=0,B=0,A=1)", an enum name), inside an undo transaction, then requests a system recompile and saves the system; success requires the save. A missing DI or property, or text that does not parse, is an error and the DI is left untouched. value echoes the request; value_read_back is the stored value exported as text, and set compares the stored value with the parsed one (false fails the call). List the DI's properties with get_niagara_data_interfaces; for asset references use set_niagara_data_interface_asset.
 
 | Parameter | Type | Required | Description |
 |---|---|---|---|
@@ -648,7 +648,7 @@ Assign a static mesh into a Niagara Mesh renderer's Meshes[] slot.  Resolves (or
 | `mesh_path` | string | yes | Asset path of the UStaticMesh to assign (e.g. "/Engine/BasicShapes/Cube"). |
 | `slot` | integer | no | Optional 0-based slot index into Meshes[] (default 0). The array is grown with default elements up to this index if needed. |
 
-**Returns:** `{ system_path, emitter_name, renderer_index, renderer_class, slot, mesh_path, mesh_count, already_assigned: bool, saved: bool, save_error? }`
+**Returns:** `{ system_path, emitter_name, renderer_index, renderer_class, slot, mesh_path, mesh_count, already_assigned: bool, changed?: bool, saved: bool, save_error? }`
 
 ## `set_niagara_module_enabled`
 

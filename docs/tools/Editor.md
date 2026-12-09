@@ -198,7 +198,7 @@ Close every editor open on one asset (asset_path), or every asset editor (close_
 
 *Destructive.*
 
-Redirect every reference to the source assets onto the target with UEditorAssetSubsystem::ConsolidateAssets, which DELETES the sources (leaving redirectors) and saves what it changed. Only class-compatible sources are used; others are listed in skipped_incompatible and unloadable ones are dropped silently. dry_run=true only reports.
+Redirect every reference to the source assets onto the target with UEditorAssetSubsystem::ConsolidateAssets, which DELETES the sources (leaving redirectors) and saves what it changed. Only class-compatible sources are used; others are listed in skipped_incompatible and unloadable ones are dropped silently. dry_run=true only reports, writes nothing and marks its verification not_attempted.
 
 | Parameter | Type | Required | Description |
 |---|---|---|---|
@@ -479,7 +479,7 @@ Prefer a tool over an actor loop: get_actors_by_class, get_actor_properties_by_c
 | `engine_log_level` | string | no | Minimum severity of ENGINE log to return in `engine_log`: Error, Warning (default), Display, Log/All. |
 | `engine_log_max` | string | no | Max lines in `engine_log` (default 50, 0 disables, hard cap 4096). |
 
-**Returns:** `{ command, python_success, execution_mode, command_result, output, log_output, log_line_count, engine_log, engine_log_count, engine_log_truncated, log_cursor_before, pie_refused?, hint? }`
+**Returns:** `{ command, python_success, execution_mode, command_result, output, log_output, log_line_count, engine_log, engine_log_count, engine_log_truncated, log_cursor_before, pie_refused?, hint?, verification?: { status: "not_verifiable", ... } } -- verification is on a run that succeeded: the script's effects are not read back`
 
 ## `execute_python_file`
 
@@ -493,7 +493,7 @@ Execute a Python (.py) file inside the running Unreal Editor, for what no tool d
 | `engine_log_level` | string | no | Minimum severity of ENGINE log to return in `engine_log`: Error, Warning (default), Display, Log/All. |
 | `engine_log_max` | string | no | Max lines in `engine_log` (default 50, 0 disables, hard cap 4096). |
 
-**Returns:** `{ file_path, python_success, command_result, output, log_output, log_line_count, engine_log, engine_log_count, engine_log_truncated, log_cursor_before, pie_refused?, hint? }`
+**Returns:** `{ file_path, python_success, command_result, output, log_output, log_line_count, engine_log, engine_log_count, engine_log_truncated, log_cursor_before, pie_refused?, hint?, verification?: { status: "not_verifiable", ... } } -- verification is on a run that succeeded: the script's effects are not read back`
 
 ## `export_assets`
 
@@ -1178,11 +1178,11 @@ A spawned actor is removed when the test ends; keep_actor=true places it in the 
 
 *Destructive.*
 
-Runs every registered automation test with the smoke filter, synchronously in the editor, and returns only the aggregate: ran, all_passed and a note. Under a commandlet or during a slow task the engine skips them, so ran and all_passed come back false and success is false. Which tests ran, and how many, is not exposed (verification not_verifiable); with none registered all_passed is true. Refused while run_automation_test or run_functional_test_in_pie has a test running. For one test with its log entries use run_automation_test.
+Runs every registered automation test with the smoke filter, synchronously in the editor, and returns only the aggregate: ran, all_passed and a note. The engine skips them on a platform that requires cooked data, during a slow task, while a Play-in-Editor world is current, in a program build and under a commandlet: then ran and all_passed come back false, note gives the reason and success is false. Which tests ran, and how many, is not exposed (verification not_verifiable); with none registered all_passed is true. Refused while run_automation_test or run_functional_test_in_pie has a test running. For one test with its log entries use run_automation_test.
 
 No parameters.
 
-**Returns:** `{ ran, all_passed, note, verification?: object, verification_checks?: [object] }`
+**Returns:** `{ ran, all_passed, note, verification?: object, verification_checks?: [object] } -- note says why the engine skipped the tests when ran is false`
 
 ## `save_asset`
 

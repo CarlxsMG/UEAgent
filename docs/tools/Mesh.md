@@ -118,7 +118,7 @@ Assign a material to one slot of the first UProceduralMeshComponent on an editor
 | `material_path` | string | yes | Material or material instance asset path, e.g. "/Game/Materials/M_Rock" |
 | `element_index` | number | no | Material slot index, usually the section index; default 0; from 0 up to the larger of the section count and the override count |
 
-**Returns:** `{ actor_label, material_path, element_index, material_set, previous_material_path?, note? }`
+**Returns:** `{ actor_label, material_path, element_index, material_set, previous_material_path?, note?, changed?: bool }`
 
 ## `set_procedural_mesh_section_vertices`
 

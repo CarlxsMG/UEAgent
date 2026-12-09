@@ -641,7 +641,7 @@ Remove one string metadata tag (UMetaData) from an asset and save it (UEditorAss
 | `asset_path` | string | yes | /Game path to the asset (e.g. "/Game/MyGame/M_Example"). |
 | `key` | string | yes | Metadata tag name (FName) to remove, e.g. "Author". |
 
-**Returns:** `{ asset_path: string, key: string, removed: bool, still_present: bool, tag_count: int, saved: bool }`
+**Returns:** `{ asset_path: string, key: string, removed: bool, still_present: bool, tag_count: int, changed?: bool, saved: bool }`
 
 ## `remove_static_mesh_socket`
 

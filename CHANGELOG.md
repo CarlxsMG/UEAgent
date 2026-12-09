@@ -8,9 +8,11 @@ No mutating tool answers a constant `success: true` any more: the remaining 194 
 take it from a re-read, an engine return value or a counter, or declare what they cannot observe. The gate now also
 covers the tools named after an ambiguous verb (`run_`, `play_`, `stop_`, `undo`, `execute_`...), and tracks two more
 debts: a bare success on one path of a tool that measures on another, and a "done" field written as a literal `true`.
-After a second pass over about 500 tools, the 38 ambiguous-verb tools with a constant success measure it, both new
-debts are lower (312 to 258 and 246 to 95), and the tools that declare an effect unverifiable went from 78 to 23
-among the mutating tools and from 20 to 12 among the ambiguous ones: the rest now read an engine getter.
+After a second pass over about 500 tools the 38 ambiguous-verb tools with a constant success measure it, and a third
+pass over the remaining 292 clears both new debts (312 and 246 at the start) to zero: every no-op names the read that
+found the state already as requested, and every "done" field is the bool its check produced. The tools that declare
+an effect unverifiable went from 78 to 25 among the mutating tools and from 20 to 12 among the ambiguous ones: the
+rest now read an engine getter. All four baseline lists are empty, so a new tool carrying any debt fails CI.
 
 ### Added
 
@@ -36,6 +38,24 @@ among the mutating tools and from 20 to 12 among the ambiguous ones: the rest no
   procedural meshes and UVs, navigation, EQS, packaging, traces, Chaos and physics assets; physics authoring, source
   control, MVVM and Common UI, widgets and USD. Each reads the effect back and fails, with what it read, when it
   did not land; a no-op reads the state first and says so.
+- **Third pass: no bare success and no literal "done" left.** Read-backed no-ops (already present, already absent,
+  already set) answer `MakeNoChangeReply` across animation authoring and Animation Blueprints, StateTree, behavior
+  trees, Smart Objects, Niagara, MetaSound, Sequencer, Chooser, IK Rig, pose search, physics assets, PCG, cameras,
+  widgets, USD, curve and string tables, data assets and registries, materials, audio and more; the file-local
+  no-change helpers forward to it. Fields such as `applied`, `changed`, `created`, `added`, `removed`, `set` and
+  `connected` carry the read-back. `execute_python`, `execute_python_file`, `set_control_bus_value` and
+  `compile_material` declare their effect `not_verifiable`; the dry runs of `consolidate_assets`, `rename_assets`,
+  `reparent_blueprint` and `set_named_slot_content` report `not_attempted`.
+- **Third pass: calls that now fail where they reported success.** The Sequencer section and key setters, the Niagara
+  emitter, renderer, stage and data-interface setters, `set_component_property`, `set_blueprint_variable_default`
+  (new `stored`), `attach_actor` (new `attach_parent`), `remove_field_node`, `remove_geometry_collection_source` and
+  `set_data_table_rows_from_json` when what they wrote does not read back; the create tools for world partition maps,
+  string tables, material instances and functions, widget Blueprints, sound cues, soundfield submixes, physics assets,
+  PCG graphs and landscape grass types when the new asset does not load back; IK Rig writes the engine refused
+  (`create_ik_rig` mesh, out-of-range `set_ik_solver_enabled`, fully refused bone or chain values, an unmapped
+  `set_retargeter_chain_mapping` target, an unknown `rename_ik_retarget_chain` chain), and
+  `set_retargeter_op_settings` given nothing to set; `rename_curve_table_row` without `row_name` or onto a taken name;
+  `remove_metasound_graph_input`/`output` when the names cannot be read.
 - **Calls that now fail where they reported success.** `execute_batch` when any item fails; `compile_anim_blueprint`
   on compile errors; `create_locomotion_anim_blueprint` when a state or transition is missing (`not_built`);
   `start_package_build` and `start_source_control_submit` while one is running, and `launch_dedicated_server`
@@ -87,8 +107,19 @@ among the mutating tools and from 20 to 12 among the ambiguous ones: the rest no
   function added since the last compile.
 - **`set_light_properties`** expects the engine's clamp of `barn_door_angle` and `barn_door_length` (the setter's
   result on a transient component) and notes the clamp, where an out-of-range request failed a correct write.
+- **`run_smoke_tests`** reports the engine's silent skip on cooked-data platforms, during Play-in-Editor, in program
+  builds and in commandlets as not run, where it answered `all_passed` true with nothing run.
+- **`set_metasound_node_property`** accepts an enum field given as its integer: the read-back holds the entry name.
+- **`set_component_property`** and **`restore_actor_state`** compare through one shared `mcp_common::PropertyHoldsJson`
+  with deep comparison, so an instanced subobject the conversion builds anew no longer fails a correct write.
+- **`add_bus_to_mix`** answers `added` false for a bus already in the mix; **`remove_geometry_collection_source`** no
+  longer dirties the asset or leaves an undo step when the source is already absent;
+  **`create_locomotion_anim_blueprint`** answers an error, not null, when a step gives no reply;
+  **`bind_widget_to_viewmodel`** on a Blueprint without MVVM support carries its error message.
 - **`duplicate_actor`** accepts a copy placed in its source's level (a sublevel) as well as the current one.
 - **`add_blueprint_function`** reports, for an event override that already exists on another ubergraph page or in a collapsed graph, the graph that holds it, so the read-back no longer fails on it; `interchange_reset_actors` names its verification enum with its namespace (a compile error).
+- **`Tools/audit_outcome_honesty.py`** no longer reads a builder lambda's own payload of the same name
+  (`return Data;` inside the lambda) as the handler returning its payload raw.
 - **`Tools/audit_outcome_honesty.py`** counts a flat reply's guarded `success = false` that falls through to its one
   return as a measured outcome, and audits a tool whose catalog entry declares `readOnlyHint` as read-only whatever
   its verb (`select_mesh_triangles`, `create_asset_documentation`, `create_project_overview`).

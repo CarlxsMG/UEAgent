@@ -57,7 +57,7 @@ Create an empty UPCGGraph asset at package_path/name and save it, or return the 
 | `name` | string | yes | Name of the PCG Graph asset to create; the object path becomes package_path/name.name. |
 | `package_path` | string | no | Destination /Game folder (default /Game/PCG); a trailing slash is ignored. |
 
-**Returns:** `{ graph_name: string, asset_path: string, created: bool, already_exists?: bool, node_count: int, saved?: bool, save_error?: string }`
+**Returns:** `{ graph_name: string, asset_path: string, created: bool, already_exists?: bool, node_count: int, saved?: bool, save_error?: string, changed?: bool }`
 
 ## `generate_pcg_component`
 

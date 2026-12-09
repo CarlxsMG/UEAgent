@@ -87,7 +87,7 @@ Duplicates an asset to a new name, in the same directory or in destination_path,
 | `remap_internal_refs` | boolean | no | Optional bool (default false). When true, remap the copy's internal refs (original->copy) before the save; adds { new_path, refs_remapped } to the result. |
 | `repoint_parents_within` | boolean | no | Optional bool (default false). When true (and remap_internal_refs true), also re-apply MaterialInstanceConstant parents that map into the copied set via SetParentEditorOnly. |
 
-**Returns:** `{ success: bool (the copy exists, resolves in the registry and, outside PIE, was saved), error: string?, original_asset_path: string, new_asset_name: string, new_asset_path: string, destination_path: string, created: bool, duplication_success: bool, duplication_message: string, new_asset_class: string, new_package_name: string, asset_verified: bool, new_file_size_bytes: number?, new_file_size_mb: number?, original_asset_class: string, original_package_name: string, new_path: string?, refs_remapped: int?, saved: bool?, save_error: string? }`
+**Returns:** `{ success: bool (the copy exists, resolves in the registry and, outside PIE, was saved), error: string?, original_asset_path: string, new_asset_name: string, new_asset_path: string, destination_path: string, created: bool, duplication_success: bool, duplication_message: string, new_asset_class: string, new_package_name: string, asset_verified: bool, new_file_size_bytes: number?, new_file_size_mb: number?, original_asset_class: string, original_package_name: string, new_path: string?, refs_remapped: int?, saved: bool?, save_error: string?, changed: bool? (false when if_exists='return' returned an existing asset), verification: object? }`
 
 ## `duplicate_directory`
 

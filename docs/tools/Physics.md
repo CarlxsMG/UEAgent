@@ -113,7 +113,7 @@ Add a body for one bone to a UPhysicsAsset (FPhysicsAssetUtils::CreateNewBody) w
 | `length` | number | no | Capsule length in cm between the two sphere centres; giving it makes an explicit-size primitive (default 20). |
 | `extent` | array | no | Box size [x, y, z] in cm; giving it makes an explicit-size primitive (default [20, 20, 20]). |
 
-**Returns:** `{ physics_asset_path: string, bone_name: string, body_index: int, primitive: string, fitted: bool, added: bool, already_existed: bool, primitive_count: int, body_count: int, bone_in_skeleton: bool, saved: bool, save_error?: string, note?: string }`
+**Returns:** `{ physics_asset_path: string, bone_name: string, body_index: int, primitive: string, fitted: bool, added: bool, already_existed: bool, primitive_count: int, body_count: int, bone_in_skeleton: bool, saved: bool, save_error?: string, note?: string, changed?: bool }`
 
 ## `add_physics_asset_constraint`
 
@@ -181,7 +181,7 @@ Create a UFieldSystem asset -- an empty list of Chaos field commands -- at packa
 | `field_system_name` | string | yes | Asset name (e.g. "FS_Example") |
 | `package_path` | string | no | Optional content folder; defaults to /Game/MCP |
 
-**Returns:** `{ field_system_path: string, field_system_name: string, command_count: int, success: bool, saved: bool, save_error?: string, message?: string }`
+**Returns:** `{ field_system_path: string, field_system_name: string, command_count: int, success: bool, changed?: bool, saved: bool, save_error?: string, message?: string }`
 
 ## `create_geometry_collection`
 
@@ -225,7 +225,7 @@ Create a UPhysicsAsset at package_path/name by generating bodies and constraints
 | `package_path` | string | no | Content folder for the new asset (default /Game/Physics; an empty string also uses it) |
 | `skeletal_mesh_path` | string | no | Skeletal mesh to generate the bodies from (default /Engine/EngineMeshes/SkeletalCube); read only for a new asset, which fails when it does not load |
 
-**Returns:** `{ asset_path: string, asset_name: string, package_path: string, body_count: number, constraint_count: number, skeletal_mesh_path: string, bodies: [{ index: number, bone_name: string, object_path: string, primitive_count?: number }], skeleton_bones: [string], constraints: [object], already_existed: bool, created: bool, saved: bool, bodies_generated?: bool, generation_message?: string, save_error?: string, note?: string }`
+**Returns:** `{ asset_path: string, asset_name: string, package_path: string, body_count: number, constraint_count: number, skeletal_mesh_path: string, bodies: [{ index: number, bone_name: string, object_path: string, primitive_count?: number }], skeleton_bones: [string], constraints: [object], already_existed: bool, created: bool, saved: bool, bodies_generated?: bool, generation_message?: string, save_error?: string, note?: string, changed?: bool }`
 
 ## `cut_geometry_collection_with_planes`
 
@@ -426,20 +426,20 @@ Line trace / raycast the world and get a REAL JSON hit result -- what actor and 
 
 *Destructive, idempotent.*
 
-Remove a field command node from a UFieldSystem by index and persist.  Inverse of add_field_node: selects the FFieldSystemCommand at the given index in UFieldSystem.Commands, removes it (RemoveAt frees the command's owned RootNode graph), and saves the asset.  Idempotent: an out-of-range index is a clean no-op (removed:false, note:"index out of range") so re-running after the node is already gone is safe.
+Remove a field command node from a UFieldSystem by index and persist.  Inverse of add_field_node: selects the FFieldSystemCommand at the given index in UFieldSystem.Commands, removes it (RemoveAt frees the command's owned RootNode graph), and saves the asset.  Idempotent: an out-of-range index is a clean no-op (removed:false, changed:false, note:"index out of range") so re-running after the node is already gone is safe. The command count is read back after the removal: a list that is not one shorter fails the call and nothing is saved.
 
 | Parameter | Type | Required | Description |
 |---|---|---|---|
 | `field_system_path` | string | yes | Asset path of the UFieldSystem (e.g. "/Game/MyGame/FS_Example") |
 | `index` | integer | yes | Zero-based index of the field command to remove |
 
-**Returns:** `{ field_system_path: string, removed: bool, removed_index?: int, removed_target?: string, command_count: int, success: bool, saved?: bool, save_error?: string, note?: string }`
+**Returns:** `{ field_system_path: string, removed: bool, changed?: bool, removed_index?: int, removed_target?: string, command_count: int, success: bool, saved?: bool, save_error?: string, note?: string }`
 
 ## `remove_geometry_collection_source`
 
 *Destructive.*
 
-Remove a StaticMesh source reference from an existing geometry collection (inverse of add_geometry_collection_source; drops the GeometrySource entry only, does NOT re-fracture the core geometry)
+Remove a StaticMesh source reference from an existing geometry collection (inverse of add_geometry_collection_source; drops the GeometrySource entry only, does NOT re-fracture the core geometry), in one undo step, then save it. An index out of range or a source_mesh_path no entry holds changes and saves nothing (already_absent true, saved false); a removal that does not read back as one entry fewer fails, unsaved.
 
 | Parameter | Type | Required | Description |
 |---|---|---|---|
@@ -476,7 +476,7 @@ Remove the body of one bone from a UPhysicsAsset (FPhysicsAssetUtils::DestroyBod
 | `bone_name` | string | no | Bone whose body to remove; preferred over body_index when both are given. |
 | `body_index` | integer | no | Index of the body to remove (get_physics_asset_info lists them), used when bone_name is absent. |
 
-**Returns:** `{ physics_asset_path: string, bone_name: string, body_index: int, removed: bool, already_absent: bool, constraints_removed: int, body_count: int, constraint_count: int, saved: bool, save_error?: string }`
+**Returns:** `{ physics_asset_path: string, bone_name: string, body_index: int, removed: bool, already_absent: bool, constraints_removed: int, body_count: int, constraint_count: int, saved: bool, save_error?: string, changed?: bool }`
 
 ## `remove_physics_asset_constraint`
 
@@ -490,7 +490,7 @@ Remove a ragdoll constraint (joint) from a UPhysicsAsset — the inverse of add_
 | `constraint_name` | string | no | Optional joint name (JointName) of the constraint to remove; preferred over constraint_index when both are given (see get_physics_asset_info). |
 | `constraint_index` | integer | no | Optional constraint index to remove (used when constraint_name is absent). |
 
-**Returns:** `{ physics_asset_path: string, constraint_name: string, constraint_index: int, child_bone: string, parent_bone: string, removed: bool, already_absent: bool, constraint_count: int, saved: bool, save_error?: string }`
+**Returns:** `{ physics_asset_path: string, constraint_name: string, constraint_index: int, child_bone: string, parent_bone: string, removed: bool, already_absent: bool, constraint_count: int, saved: bool, save_error?: string, changed?: bool }`
 
 ## `remove_static_mesh_collision`
 
@@ -503,7 +503,7 @@ Clear ALL simple/convex collision primitives from a UStaticMesh's BodySetup (the
 | `static_mesh_path` | string | yes | Path to the source UStaticMesh. |
 | `dest_path` | string | no | /Game path to duplicate a read-only /Engine source mesh into first (required only when the source is not under /Game). |
 
-**Returns:** `{ static_mesh_path, removed_count, element_count, collision_removed, already_empty, duplicated_to_game, duplicated, saved, save_error?, note? }`
+**Returns:** `{ static_mesh_path, removed_count, element_count, collision_removed, already_empty, duplicated_to_game, duplicated, saved, save_error?, note?, changed?: bool }`
 
 ## `set_actor_physical_material`
 

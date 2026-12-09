@@ -10,7 +10,7 @@ Back to the [index](README.md).
 
 *Additive.*
 
-Adds a USoundControlBus to a USoundControlBusMix asset as a new stage whose target value is default_value, and saves the mix. A bus already in the mix is left unchanged (already_in_mix true, not saved); edit a stage with set_control_bus_mix_stage_value. Returns mix_path, bus_path, bus_count, added, saved; for a new stage added is read back (one more stage, holding the bus), and false or a failed save makes success false.
+Adds a USoundControlBus to a USoundControlBusMix asset as a new stage whose target value is default_value, and saves the mix. A bus already in the mix is left unchanged (added false, already_in_mix true, not saved); edit a stage with set_control_bus_mix_stage_value. Returns mix_path, bus_path, bus_count, added, saved; for a new stage added is read back (one more stage, holding the bus), and false or a failed save makes success false.
 
 | Parameter | Type | Required | Description |
 |---|---|---|---|
@@ -36,7 +36,7 @@ Add a graph input of data_type (default Float) to an existing MetaSound Source t
 | `bool_value` | boolean | no | Bool default baked into the literal, JSON true or false (optional, mutually exclusive with other defaults) |
 | `string_value` | string | no | String default baked into the literal, a JSON string (optional, mutually exclusive with other defaults) |
 
-**Returns:** `{ asset_path: string, input_name: string, data_type: string, added: bool, already_exists?: bool, has_default: bool, default_set?: bool, note?: string, saved: bool, save_error: string? }`
+**Returns:** `{ asset_path: string, input_name: string, data_type: string, added: bool, already_exists?: bool, has_default: bool, default_set?: bool, note?: string, saved: bool, save_error: string?, changed?: bool }`
 
 ## `add_metasound_graph_output`
 
@@ -50,7 +50,7 @@ Add a graph output of data_type (default Audio; others include Float, Int32, Boo
 | `output_name` | string | yes | Name of the graph output node to add. |
 | `data_type` | string | no | Frontend data type for the output node (optional, default "Audio") |
 
-**Returns:** `{ asset_path: string, output_name: string, data_type: string, added: bool, already_exists?: bool, saved: bool, save_error: string? }`
+**Returns:** `{ asset_path: string, output_name: string, data_type: string, added: bool, already_exists?: bool, saved: bool, save_error: string?, changed?: bool }`
 
 ## `add_metasound_interface`
 
@@ -196,7 +196,7 @@ Create a UDialogueWave asset (idempotent). Populate ContextMappings afterwards v
 
 *Additive.*
 
-Creates a MetaSound preset from an existing source or patch asset.  Uses UMetaSoundBuilderSubsystem::CreateSourcePresetBuilder (or CreatePatchPresetBuilder) to create a transient preset builder referencing the source, then BuildToAsset to persist it as a new /Game asset. A preset of that type already at the path is returned unchanged with already_exists=true, saved=false and preset_type read from its class, nothing saved; an asset of another class there (a MetaSound of the other type included) is an error and nothing is created.
+Creates a MetaSound preset from an existing source or patch asset.  Uses UMetaSoundBuilderSubsystem::CreateSourcePresetBuilder (or CreatePatchPresetBuilder) to create a transient preset builder referencing the source, then BuildToAsset to persist it as a new /Game asset. A preset of that type already at the path is returned unchanged with already_exists=true, saved=false and preset_type read from its class, nothing saved; an asset of another class there (a MetaSound of the other type included) is an error and nothing is created. A built asset that is not of the requested class makes success false.
 
 | Parameter | Type | Required | Description |
 |---|---|---|---|
@@ -205,7 +205,7 @@ Creates a MetaSound preset from an existing source or patch asset.  Uses UMetaSo
 | `package_path` | string | no | Destination /Game folder (default /Game/MetaSounds). |
 | `preset_type` | string | no | "source" (default) or "patch". |
 
-**Returns:** `{ preset_path: string, preset_type: string, success: bool, saved: bool, already_exists: bool, message: string? }`
+**Returns:** `{ preset_path: string, preset_type: string, success: bool, saved: bool, already_exists: bool, message: string?, changed?: bool }`
 
 ## `create_metasound_source`
 
@@ -302,7 +302,7 @@ Creates a Sound Concurrency asset (USoundConcurrency, the rule that caps how man
 
 *Additive, idempotent.*
 
-Create an empty USoundCue asset (no nodes and no first node, so it plays nothing yet) at package_path/name and save it. Idempotent: a sound cue already at that path is returned unchanged with created=false and already_existed=true, and nothing is saved; an asset of another class there is an error and nothing is written. Not an undo step. Build the graph next with add_graph_node and connect_pins (to @output for the first node), and read it back with get_graph_nodes; cue_path is their asset_path. A failed save makes success false, with saved=false and the new cue left in memory.
+Create an empty USoundCue asset (no nodes and no first node, so it plays nothing yet) at package_path/name and save it. Idempotent: a sound cue already at that path is returned unchanged with created=false and already_existed=true, and nothing is saved; an asset of another class there is an error and nothing is written. Not an undo step. Build the graph next with add_graph_node and connect_pins (to @output for the first node), and read it back with get_graph_nodes; cue_path is their asset_path. created is read back from the asset registry, and false makes success false. A failed save makes success false, with saved=false and the new cue left in memory.
 
 | Parameter | Type | Required | Description |
 |---|---|---|---|
@@ -372,13 +372,13 @@ Create an empty USoundSubmix asset at package_path/name, or load the one already
 
 *Additive.*
 
-Create a USoundfieldSubmix asset at submix_path and save it, with its default encoding format and an empty effect chain; a new one succeeds only when it reaches disk. An existing one there is returned unchanged and not re-saved (already_existed true, saved false). Returns soundfield_encoding_format, effect_chain_length and saved; inspect it with get_soundfield_submix_info.
+Create a USoundfieldSubmix asset at submix_path and save it, with its default encoding format and an empty effect chain; a new one succeeds only when submix_path resolves to it (created) and it reaches disk. An existing one there is returned unchanged and not re-saved (already_existed true, saved false). Returns soundfield_encoding_format, effect_chain_length and saved; inspect it with get_soundfield_submix_info.
 
 | Parameter | Type | Required | Description |
 |---|---|---|---|
 | `submix_path` | string | yes | Full asset path like "/Game/Audio/MySFSubmix" (required). |
 
-**Returns:** `{ submix_path, asset_path, soundfield_encoding_format, encoding_settings_class, created, already_existed, saved }`
+**Returns:** `{ submix_path, asset_path, soundfield_encoding_format, encoding_settings_class, created, already_existed, saved, save_error? }`
 
 ## `create_subtitles_asset`
 
@@ -626,27 +626,27 @@ Removes every stage that uses a USoundControlBus from a USoundControlBusMix asse
 
 *Destructive, idempotent.*
 
-Removes a graph INPUT (and its node) from a MetaSound Source by name (inverse of add_metasound_graph_input).  Queries GetGraphInputNames first: if the input is already absent it returns already_absent without error (idempotent), otherwise it calls UMetaSoundBuilderBase::RemoveGraphInput and reads GetGraphInputNames back: an input still declared is an error. Saves the asset.
+Removes a graph INPUT (and its node) from a MetaSound Source by name (inverse of add_metasound_graph_input).  Queries GetGraphInputNames first (a failed read is an error, nothing removed): if the input is already absent it returns already_absent without error (idempotent), otherwise it calls UMetaSoundBuilderBase::RemoveGraphInput and reads GetGraphInputNames back: an input still declared is an error. Saves the asset.
 
 | Parameter | Type | Required | Description |
 |---|---|---|---|
 | `metasound_path` | string | yes | Asset path of the MetaSound Source. |
 | `input_name` | string | yes | Name of the graph input to remove. |
 
-**Returns:** `{ asset_path: string, input_name: string, removed: bool, already_absent: bool, saved: bool, save_error: string?, note: string? }`
+**Returns:** `{ asset_path: string, input_name: string, removed: bool, already_absent: bool, saved: bool, save_error: string?, note: string?, changed?: bool }`
 
 ## `remove_metasound_graph_output`
 
 *Destructive, idempotent.*
 
-Removes a graph OUTPUT (and its node) from a MetaSound Source by name (inverse of add_metasound_graph_output).  Queries GetGraphOutputNames first: if the output is already absent it returns already_absent without error (idempotent), otherwise it calls UMetaSoundBuilderBase::RemoveGraphOutput and reads GetGraphOutputNames back: an output still declared is an error. Saves the asset.
+Removes a graph OUTPUT (and its node) from a MetaSound Source by name (inverse of add_metasound_graph_output).  Queries GetGraphOutputNames first (a failed read is an error, nothing removed): if the output is already absent it returns already_absent without error (idempotent), otherwise it calls UMetaSoundBuilderBase::RemoveGraphOutput and reads GetGraphOutputNames back: an output still declared is an error. Saves the asset.
 
 | Parameter | Type | Required | Description |
 |---|---|---|---|
 | `metasound_path` | string | yes | Asset path of the MetaSound Source. |
 | `output_name` | string | yes | Name of the graph output to remove. |
 
-**Returns:** `{ asset_path: string, output_name: string, removed: bool, already_absent: bool, saved: bool, save_error: string?, note: string? }`
+**Returns:** `{ asset_path: string, output_name: string, removed: bool, already_absent: bool, saved: bool, save_error: string?, note: string?, changed?: bool }`
 
 ## `remove_metasound_interface`
 
@@ -659,7 +659,7 @@ Remove an interface from a MetaSound Source graph, with the graph inputs and out
 | `metasound_path` | string | yes | Asset path of the MetaSound Source. |
 | `interface_name` | string | yes | Name of the declared interface to remove, as add_metasound_interface took it. |
 
-**Returns:** `{ asset_path: string, interface_name: string, removed: bool, still_declared: bool, interface_count: int, saved: bool, save_error: string?, note: string? }`
+**Returns:** `{ asset_path: string, interface_name: string, removed: bool, still_declared: bool, interface_count: int, saved: bool, save_error: string?, note: string?, changed?: bool }`
 
 ## `remove_modulation_input_from_patch`
 
@@ -685,7 +685,7 @@ Remove the sound class adjuster for one sound class from a USoundMix, in one und
 | `sound_mix_path` | string | yes | Content path of the USoundMix asset. |
 | `sound_class_path` | string | yes | Content path of the USoundClass whose adjuster to remove. |
 
-**Returns:** `{ sound_mix_path: string, sound_class_path: string, removed: bool, removed_count: int, total_adjusters: int, remaining_classes: [string], saved: bool, save_error?: string }`
+**Returns:** `{ sound_mix_path: string, sound_class_path: string, removed: bool, removed_count: int, total_adjusters: int, remaining_classes: [string], saved: bool, save_error?: string, changed?: bool }`
 
 ## `remove_soundfield_effect`
 
@@ -821,14 +821,14 @@ Set the default value of one graph input of a MetaSound Source asset (a preset i
 
 *Destructive, idempotent.*
 
-Write one field of a MetaSound Source node's Configuration struct, node found by GUID, by reflection directly in the frontend document (not through the MetaSound builder), then save the asset. set_properties cannot reach it: frontend nodes are document data, not UObjects. No undo step. Re-applying a value returns value_changed false but still saves. set is read back: the stored field must hold value (numbers to float precision, a number or bool also as text, an object on the fields given), else success is false. Succeeds only when the asset reaches disk; a failed save leaves the value in memory only (saved false, save_error). Read: get_metasound_node_property; GUIDs: get_graph_nodes.
+Write one field of a MetaSound Source node's Configuration struct, node found by GUID, by reflection directly in the frontend document (not through the MetaSound builder), then save the asset. set_properties cannot reach it: frontend nodes are document data, not UObjects. No undo step. Re-applying a value returns value_changed false but still saves. set is read back: the stored field must hold value (numbers to float precision, a number or bool also as text, an enum by entry name or integer, an object on the fields given), else success is false. Succeeds only when the asset reaches disk; a failed save leaves the value in memory only (saved false, save_error). Read: get_metasound_node_property; GUIDs: get_graph_nodes.
 
 | Parameter | Type | Required | Description |
 |---|---|---|---|
 | `metasound_path` | string | yes | MetaSound Source asset path, e.g. "/Game/Audio/MS_Rain"; MetaSound Patches are not accepted. |
 | `node_id` | string | yes | Node GUID, as get_graph_nodes returns it in node_id; a value that is not a GUID is refused. |
 | `property` | string | yes | FProperty name on the Configuration struct. |
-| `value` | any | yes | New value for the field as JSON, converted by FJsonObjectConverter: a number, bool, string, array or object (for a struct field); numbers and booleans can also be passed as strings ("0.5", "true"). |
+| `value` | any | yes | New value for the field as JSON, converted by FJsonObjectConverter: a number, bool, string, array or object (for a struct field); numbers and booleans can also be passed as strings ("0.5", "true"); an enum field takes its entry name or its integer value. |
 
 **Returns:** `{ metasound_path, node_id, property, set, value_changed, new_value?, saved, save_error? }`
 

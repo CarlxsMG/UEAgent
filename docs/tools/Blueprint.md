@@ -130,7 +130,7 @@ Bind a multicast delegate OF ONE OF THIS BLUEPRINT'S OWN COMPONENTS (OnComponent
 | `position_y` | number | no | Node Y position on the graph canvas (ignored when node_position is set) |
 | `node_position` | array | no | Node canvas position as [x, y]; takes precedence over position_x/position_y |
 
-**Returns:** `{ node_id, class, title, pins:[...the delegate's params as OUTPUT pins...], blueprint_name, graph_name, component_name, delegate, custom_function_name, bound, already_exists? } -- bound is a post-compile re-lookup (the real oracle); already_exists is only present when an existing binding was reused.`
+**Returns:** `{ node_id, class, title, pins:[...the delegate's params as OUTPUT pins...], blueprint_name, graph_name, component_name, delegate, custom_function_name, bound, already_exists?, changed? } -- bound is a post-compile re-lookup (the real oracle); already_exists (with changed=false) is only present when an existing binding was reused.`
 
 ## `add_component_to_blueprint`
 
@@ -264,7 +264,7 @@ A Blueprint is compiled only with compile=true and never saved; refused during P
 | `position_y` | number | no | Node Y position on the graph canvas (ignored when node_position is set) |
 | `node_position` | array | no | Node canvas position as [x, y]; takes precedence over position_x/position_y |
 
-**Returns:** `{ node_id, class, title, pos_x, pos_y, comment, pins: [{ name, direction, type, linked_to, default }], blueprint_name, graph_name, compiled, plus the fields of its node_type } -- event: event_name, is_override (true for a live override), already_exists; custom_event: event_name, node_title, already_existed; cast: cast_to; call_function: function_library, function; make_struct and break_struct: struct_type; select: index_pin, return_value_pin, option_pins, option_count, index_enum; macro_instance: input_pins, output_pins; get_component_by_class: component_class, return_pin_type (when it does not name the class, the pin stayed generic).`
+**Returns:** `{ node_id, class, title, pos_x, pos_y, comment, pins: [{ name, direction, type, linked_to, default }], blueprint_name, graph_name, compiled, plus the fields of its node_type } -- event: event_name, is_override (true for a live override), already_exists; custom_event: event_name, node_title, already_existed (with changed=false when the event was already there); cast: cast_to; call_function: function_library, function; make_struct and break_struct: struct_type; select: index_pin, return_value_pin, option_pins, option_count, index_enum; macro_instance: input_pins, output_pins; get_component_by_class: component_class, return_pin_type (when it does not name the class, the pin stayed generic).`
 
 ## `add_input_action_event_node`
 
@@ -952,7 +952,7 @@ Remove a sense (its config) from an AIPerceptionComponent TEMPLATE of a Blueprin
 | `component_name` | string | yes | Name of the AIPerceptionComponent SCS node |
 | `sense_type` | string | yes | "sight", "hearing", or the short name / class name of another configured sense ("damage", "AISenseConfig_Damage") |
 
-**Returns:** `{ blueprint_name, component_name, sense_type, removed, removed_count, dominant_cleared, senses: [string], sense_count, saved, note? }`
+**Returns:** `{ blueprint_name, component_name, sense_type, removed, removed_count, dominant_cleared, senses: [string], sense_count, changed?, saved, note? }`
 
 ## `remove_blueprint_function`
 
@@ -1290,7 +1290,7 @@ Turn a Blueprint FUNCTION into an RPC (rpc_type Server / Client / NetMulticast, 
 
 *Destructive, idempotent.*
 
-Set the default value of a variable DECLARED on this Blueprint: writes the live CDO and mirrors the result back into the serialized variable description so it survives save/reload. LIMIT (not a lie, a hard boundary): it CANNOT touch an INHERITED variable -- it answers "Variable 'X' is not declared on this blueprint" -- so the "child that only overrides a parent default" pattern needs the CDO route (execute_python + set_editor_property + compile_blueprint + save). And on a class with actors already placed in a level, the placed instances keep their serialized value: verify on the instances, never on the CDO.
+Set the default value of a variable DECLARED on this Blueprint: writes the live CDO and mirrors the result back into the serialized variable description so it survives save/reload; stored reads the CDO back, and a CDO that does not hold the parsed value gives success false. LIMIT (not a lie, a hard boundary): it CANNOT touch an INHERITED variable -- it answers "Variable 'X' is not declared on this blueprint" -- so the "child that only overrides a parent default" pattern needs the CDO route (execute_python + set_editor_property + compile_blueprint + save). And on a class with actors already placed in a level, the placed instances keep their serialized value: verify on the instances, never on the CDO.
 
 | Parameter | Type | Required | Description |
 |---|---|---|---|
@@ -1298,7 +1298,7 @@ Set the default value of a variable DECLARED on this Blueprint: writes the live 
 | `variable_name` | string | yes | Name of a variable declared on THIS Blueprint (inherited ones are refused) |
 | `value` | string | no | New default in exported-text form, parsed into the variable's type; empty allowed. A value the type cannot parse is an error AND the previous value is restored (the engine's struct import zeroes the target before parsing, so a failed parse wipes the CDO). |
 
-**Returns:** `{ blueprint_name, variable_name, default_value, roundtrip_verified } -- default_value is re-exported from the CDO after the write, so it is the real stored value. WARNING: roundtrip_verified:false means the exported text does NOT re-import into the type (e.g. FGameplayTagContainer): the CDO holds the right value and the compiler's property copy carries it, but the serialized description was deliberately left empty because feeding an unparseable string back through a Full compile ZEROES the default. Verify that variable on the CDO after compiling, and prefer wiring it in the graph if it must survive a fresh regeneration.`
+**Returns:** `{ blueprint_name, variable_name, default_value, stored, roundtrip_verified } -- default_value is re-exported from the CDO after the write, so it is the real stored value; stored is the CDO holding the parsed value, and false makes success false. WARNING: roundtrip_verified:false means the exported text does NOT re-import into the type (e.g. FGameplayTagContainer): the CDO holds the right value and the compiler's property copy carries it, but the serialized description was deliberately left empty because feeding an unparseable string back through a Full compile ZEROES the default. Verify that variable on the CDO after compiling, and prefer wiring it in the graph if it must survive a fresh regeneration.`
 
 ## `set_blueprint_variable_metadata`
 

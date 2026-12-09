@@ -44,7 +44,7 @@ Add a test of test_class to an option of a UEnvQuery asset, after the option's e
 | `test_class` | string | yes | Test class name (e.g. "Distance", "Trace", "Pathfinding", "Dot") or full path |
 | `option_index` | number | no | Optional option index to target (default 0); the current option count appends a new option, a larger index is refused |
 
-**Returns:** `{ query_path, option_index, test_class, test_name, test_index, test_count, already_existed } — idempotent by test class within the option`
+**Returns:** `{ query_path, option_index, test_class, test_name, test_index, test_count, already_existed, changed? } — idempotent by test class within the option`
 
 ## `create_eqs_query`
 
@@ -57,7 +57,7 @@ Create an empty Environment Query System asset (UEnvQuery) named name in package
 | `name` | string | yes | Asset name for the new UEnvQuery |
 | `package_path` | string | no | Target content package path where the asset is created (default /Game/EQS) |
 
-**Returns:** `{ name, package_path, asset_path, asset_class, query_name, has_options, option_count, already_exists, saved, success, message }`
+**Returns:** `{ name, package_path, asset_path, asset_class, query_name, has_options, option_count, already_exists, changed?, saved, success, message }`
 
 ## `diagnose_navmesh`
 
@@ -187,7 +187,7 @@ Rebuild all navigation data of the editor world (UNavigationSystemV1::Build): re
 
 No parameters.
 
-**Returns:** `{ rebuilt, nav_system_present, message, success, nav_data_count, build_in_progress, is_navigation_dirty }`
+**Returns:** `{ rebuilt, nav_system_present, changed?, message, success, nav_data_count, build_in_progress, is_navigation_dirty }`
 
 ## `remove_eqs_generator`
 
