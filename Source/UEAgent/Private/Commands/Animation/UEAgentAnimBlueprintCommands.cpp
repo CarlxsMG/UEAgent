@@ -411,6 +411,21 @@ namespace
     }
 
     /**
+     * The reply of a step another handler ran for a composite command, when that step failed: it goes back to the
+     * caller as it is. Null when the step answered success, so the composite goes on.
+     */
+    TSharedPtr<FJsonObject> AnimBp_FailedStep(const TSharedPtr<FJsonObject>& StepReply, const TCHAR* Step)
+    {
+        if (!StepReply.IsValid())
+        {
+            return mcp_common::MakeErrorReply(FString::Printf(TEXT("%s returned no reply."), Step));
+        }
+        bool bSucceeded = false;
+        StepReply->TryGetBoolField(TEXT("success"), bSucceeded);
+        return bSucceeded ? nullptr : StepReply;
+    }
+
+    /**
      * Where the rule variable VariableName lives on AnimBP: "generated" (OutProperty is its property on the
      * generated or skeleton class) or "new_blueprint" (declared on the AnimBP but not compiled into the generated
      * class yet, so OutProperty is null; mcp_common::SpawnVariableGetNode resolves it from NewVariables). Empty, with
@@ -564,7 +579,8 @@ TSharedPtr<FJsonObject> HandleCreateAnimBlueprint(const TSharedPtr<FJsonObject>&
         UAnimBlueprint* Existing = mcp_common::LoadAssetOrSoftPath<UAnimBlueprint>(FullPath);
         if (Existing)
         {
-            return mcp_common::MakeOkReply(AssetReply(Existing, false));
+            return mcp_common::MakeNoChangeReply(AssetReply(Existing, false),
+                TEXT("UEditorAssetLibrary::DoesAssetExist found an Animation Blueprint at the path"));
         }
     }
 
@@ -646,7 +662,8 @@ TSharedPtr<FJsonObject> HandleAddAnimStateMachine(const TSharedPtr<FJsonObject>&
     // Idempotent: if a state machine with this bound-graph name already exists, return it.
     if (UAnimGraphNode_StateMachine* ExistingSM = FindStateMachineByName(AnimBP, MachineName))
     {
-        return mcp_common::MakeOkReply(MachineNodeReply(ExistingSM, false));
+        return mcp_common::MakeNoChangeReply(MachineNodeReply(ExistingSM, false),
+            TEXT("FindStateMachineByName found the machine on the AnimGraph"));
     }
 
     // Insert a UAnimGraphNode_StateMachine into the AnimGraph using the editor asset
@@ -728,7 +745,8 @@ TSharedPtr<FJsonObject> HandleAddAnimState(const TSharedPtr<FJsonObject>& Params
             if (Existing->BoundGraph &&
                 Existing->BoundGraph->GetName().Equals(StateName, ESearchCase::IgnoreCase))
             {
-                return mcp_common::MakeOkReply(StateNodeReply(Existing, false));
+                return mcp_common::MakeNoChangeReply(StateNodeReply(Existing, false),
+                    TEXT("the state machine graph holds a state whose bound graph has the name"));
             }
         }
     }
@@ -808,7 +826,8 @@ TSharedPtr<FJsonObject> HandleAddAnimConduit(const TSharedPtr<FJsonObject>& Para
             const UEdGraph* Bound = Existing->GetBoundGraph();
             if (Bound && Bound->GetName().Equals(ConduitName, ESearchCase::IgnoreCase))
             {
-                return mcp_common::MakeOkReply(ConduitNodeReply(Existing, false));
+                return mcp_common::MakeNoChangeReply(ConduitNodeReply(Existing, false),
+                    TEXT("the state machine graph holds a conduit whose bound graph has the name"));
             }
         }
     }
@@ -932,7 +951,8 @@ TSharedPtr<FJsonObject> HandleAddAnimTransition(const TSharedPtr<FJsonObject>& P
         {
             if (T && T->GetNextState() == TargetState)
             {
-                return mcp_common::MakeOkReply(TransitionNodeReply(T, false));
+                return mcp_common::MakeNoChangeReply(TransitionNodeReply(T, false),
+                    TEXT("UAnimStateNodeBase::GetTransitionList of the source leads to the target"));
             }
         }
     }
@@ -1024,7 +1044,7 @@ TSharedPtr<FJsonObject> HandleRemoveAnimState(const TSharedPtr<FJsonObject>& Par
         Resp->SetNumberField(TEXT("transition_count"), AnimBp_CountNodes<UAnimStateTransitionNode>(SMGraph));
         Resp->SetNumberField(TEXT("cascaded_transitions_removed"), 0);
         Resp->SetBoolField(TEXT("saved"), false);
-        return mcp_common::MakeOkReply(Resp);
+        return mcp_common::MakeNoChangeReply(Resp, TEXT("FindStateByName found no node of that name in the machine"));
     }
 
     const int32 TransitionsBefore = AnimBp_CountNodes<UAnimStateTransitionNode>(SMGraph);
@@ -1114,7 +1134,7 @@ TSharedPtr<FJsonObject> HandleRemoveAnimConduit(const TSharedPtr<FJsonObject>& P
         Resp->SetNumberField(TEXT("transition_count"), AnimBp_CountNodes<UAnimStateTransitionNode>(SMGraph));
         Resp->SetNumberField(TEXT("cascaded_transitions_removed"), 0);
         Resp->SetBoolField(TEXT("saved"), false);
-        return mcp_common::MakeOkReply(Resp);
+        return mcp_common::MakeNoChangeReply(Resp, TEXT("FindStateByName found no node of that name in the machine"));
     }
 
     const int32 TransitionsBefore = AnimBp_CountNodes<UAnimStateTransitionNode>(SMGraph);
@@ -1191,7 +1211,8 @@ TSharedPtr<FJsonObject> HandleRemoveAnimTransition(const TSharedPtr<FJsonObject>
         Resp->SetBoolField(TEXT("already_absent"), true);
         Resp->SetNumberField(TEXT("transition_count"), AnimBp_CountNodes<UAnimStateTransitionNode>(SMGraph));
         Resp->SetBoolField(TEXT("saved"), false);
-        return mcp_common::MakeOkReply(Resp);
+        return mcp_common::MakeNoChangeReply(Resp,
+            TEXT("FindTransitionBySourceTarget found no transition from the source to the target"));
     }
 
     SMGraph->Modify();
@@ -1536,7 +1557,8 @@ TSharedPtr<FJsonObject> HandleClearAnimTransitionRule(const TSharedPtr<FJsonObje
         Resp->SetNumberField(TEXT("removed_count"), 0);
         Resp->SetNumberField(TEXT("remaining_rule_nodes"), 0);
         Resp->SetBoolField(TEXT("saved"), false);
-        return mcp_common::MakeOkReply(Resp);
+        return mcp_common::MakeNoChangeReply(Resp,
+            TEXT("the transition's rule graph holds no node besides its UAnimGraphNode_TransitionResult"));
     }
 
     const int32 RemovedCount = AnimBp_RemoveRuleContributors(AnimBP, RuleGraph);
@@ -2012,12 +2034,10 @@ TSharedPtr<FJsonObject> HandleScaffoldLocomotionAnimBp(
     }
 
     // Add the Locomotion state machine (idempotent).
+    if (TSharedPtr<FJsonObject> Failed = AnimBp_FailedStep(
+            HandleAddAnimStateMachine(AnimBp_MachineRequest(AnimBP->GetPathName(), MachineName)), TEXT("add_anim_state_machine")))
     {
-        TSharedPtr<FJsonObject> SMPayload = HandleAddAnimStateMachine(AnimBp_MachineRequest(AnimBP->GetPathName(), MachineName));
-        if (!SMPayload.IsValid() || !SMPayload->GetBoolField(TEXT("success")))
-        {
-            return SMPayload;
-        }
+        return Failed;
     }
 
     // Add the default states.
@@ -2044,10 +2064,9 @@ TSharedPtr<FJsonObject> HandleScaffoldLocomotionAnimBp(
     {
         TSharedPtr<FJsonObject> StParams = AnimBp_MachineRequest(AnimBP->GetPathName(), MachineName);
         StParams->SetStringField(TEXT("state_name"), StateName);
-        TSharedPtr<FJsonObject> StatePayload = HandleAddAnimState(StParams);
-        if (!StatePayload.IsValid() || !StatePayload->GetBoolField(TEXT("success")))
+        if (TSharedPtr<FJsonObject> Failed = AnimBp_FailedStep(HandleAddAnimState(StParams), TEXT("add_anim_state")))
         {
-            return StatePayload;
+            return Failed;
         }
     }
 
