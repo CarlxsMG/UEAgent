@@ -803,7 +803,7 @@ TSharedPtr<FJsonObject> HandleRemoveModulationInputFromPatch(
 // ---------------------------------------------------------------------------
 // set_modulation_patch_bypass
 // ---------------------------------------------------------------------------
-// MCP:set_modulation_patch_bypass - Set the bBypass flag of a USoundModulationPatch asset, in one undo step (undo restores the old value), and save it. A bypassed patch stays active but outputs the default value of its output parameter, so a patch made by create_sound_modulation_patch (which starts bypassed) does nothing until this sets bypass false. Typical order: add_modulation_input_to_patch, set_modulation_patch_output_parameter, then this; read the result with get_sound_modulation_patch_info. It always writes and saves, even when the flag already had that value (updated is always true); bBypass is read back after the write. A patch that does not load or a missing bypass is an error and nothing changes; a failed save (for example while PIE runs) makes success false with the change only in memory.
+// MCP:set_modulation_patch_bypass - Set the bBypass flag of a USoundModulationPatch asset, in one undo step (undo restores the old value), and save it. A bypassed patch stays active but outputs the default value of its output parameter, so a patch made by create_sound_modulation_patch (which starts bypassed) does nothing until this sets bypass false. Typical order: add_modulation_input_to_patch, set_modulation_patch_output_parameter, then this; read the result with get_sound_modulation_patch_info. It always writes and saves, even when the flag already had that value; bBypass is read back after the write, and updated (false makes success false) says it holds the requested value. A patch that does not load or a missing bypass is an error and nothing changes; a failed save (for example while PIE runs) makes success false with the change only in memory.
 //   @param patch_path - Asset path of the USoundModulationPatch, e.g. "/Game/Audio/Mod/MP_Volume", as create_sound_modulation_patch returns it.
 //   @param bypass - true bypasses the patch (it outputs its parameter's default); false makes it apply its inputs. Required.
 //   @returns { patch_path, bBypass, updated, saved }
@@ -832,14 +832,14 @@ TSharedPtr<FJsonObject> HandleSetModulationPatchBypass(
 	TSharedPtr<FJsonObject> Data = MakeShared<FJsonObject>();
 	Data->SetStringField(TEXT("patch_path"), Patch->GetPathName());
 	Data->SetBoolField(TEXT("bBypass"), Patch->PatchSettings.bBypass);
-	Data->SetBoolField(TEXT("updated"), true);
-	return mcp_common::MakeSavedReply(Data, bSaved, TEXT("set_modulation_patch_bypass"));
+	return AudioMod_CheckedSavedReply(Data, Patch->PatchSettings.bBypass == Bypass, TEXT("updated"), bSaved,
+		TEXT("set_modulation_patch_bypass"));
 }
 
 // ---------------------------------------------------------------------------
 // set_modulation_patch_output_parameter
 // ---------------------------------------------------------------------------
-// MCP:set_modulation_patch_output_parameter - Sets the output USoundModulationParameter of a USoundModulationPatch asset, or clears it when parameter_path is an empty string, in one undo step (undo restores the previous one), and saves the patch. Returns patch_path, parameter_path and parameter_class as stored (empty after a clear), updated, cleared, saved. Create a parameter with create_modulation_parameter.
+// MCP:set_modulation_patch_output_parameter - Sets the output USoundModulationParameter of a USoundModulationPatch asset, or clears it when parameter_path is an empty string, in one undo step (undo restores the previous one), and saves the patch. Returns patch_path, parameter_path and parameter_class as stored (empty after a clear), updated, cleared, saved; updated says the stored parameter is the one asked for, and false or a failed save makes success false. Create a parameter with create_modulation_parameter.
 //   @param patch_path - Asset path to the USoundModulationPatch
 //   @param parameter_path - Asset path to the USoundModulationParameter (or empty string to clear)
 //   @returns { patch_path, parameter_path, parameter_class, updated, cleared, saved }
@@ -881,9 +881,10 @@ TSharedPtr<FJsonObject> HandleSetModulationPatchOutputParameter(
 	Data->SetStringField(TEXT("parameter_class"),
 		Patch->PatchSettings.OutputParameter
 			? Patch->PatchSettings.OutputParameter->GetClass()->GetName() : FString());
-	Data->SetBoolField(TEXT("updated"), true);
 	Data->SetBoolField(TEXT("cleared"), bCleared);
-	return mcp_common::MakeSavedReply(Data, bSaved, TEXT("set_modulation_patch_output_parameter"));
+	// Read back: the patch's output parameter is the one asked for (none after a clear).
+	return AudioMod_CheckedSavedReply(Data, Patch->PatchSettings.OutputParameter == Param, TEXT("updated"), bSaved,
+		TEXT("set_modulation_patch_output_parameter"));
 }
 
 // ---------------------------------------------------------------------------
@@ -1010,13 +1011,13 @@ TSharedPtr<FJsonObject> HandleCreateModulationParameter(
 // ---------------------------------------------------------------------------
 // set_modulation_parameter_settings
 // ---------------------------------------------------------------------------
-// MCP:set_modulation_parameter_settings - Change the default value and range settings of a sound modulation parameter asset (the value a modulator starts from, and whether it is clamped to 0-1), then save it. Use it after create_modulation_parameter, which makes the asset; read the settings back with get_modulation_parameter_info. Only the fields you pass change; the others keep their value, and a call with none of them still saves the asset. A path that does not load as a modulation parameter is an error, and so is clamp_to_normalized_range on Unreal Engine 5.7, which lacks that setting; nothing changes then. Idempotent: the same values give the same asset. One undo step that restores the previous settings; a failed save answers success false with the change kept in memory.
+// MCP:set_modulation_parameter_settings - Change the default value and range settings of a sound modulation parameter asset (the value a modulator starts from, and whether it is clamped to 0-1), then save it. Use it after create_modulation_parameter, which makes the asset; read the settings back with get_modulation_parameter_info. Only the fields you pass change; the others keep their value, and a call with none of them still saves the asset. A path that does not load as a modulation parameter is an error, and so is clamp_to_normalized_range on Unreal Engine 5.7, which lacks that setting; nothing changes then. Idempotent: the same values give the same asset. One undo step that restores the previous settings; every given field is read back (updated; mismatched_settings names any that differ), and a mismatch or a failed save answers success false with the change kept in memory.
 //   @retired set_properties - object_path=<modulation parameter>, properties={"Settings":{"ValueNormalized":0.5}}, save=true
 //   @param parameter_path - Asset path to the USoundModulationParameter
 //   @param value_normalized - Default value in normalized units, from 0 to 1 (e.g. 0.5); written as given, without clamping.
 //   @param clamp_to_normalized_range - true to keep the parameter's value within 0-1, false to let it go outside; Unreal Engine 5.8 only (refused on 5.7).
 //   @param value_unit - Default value in the parameter's own unit (for example decibels or hertz), shown in the editor; editor-only.
-//   @returns { parameter_path, value_normalized, clamp_to_normalized_range, value_unit, updated, saved }
+//   @returns { parameter_path, value_normalized, clamp_to_normalized_range, value_unit, mismatched_settings, updated, saved }
 TSharedPtr<FJsonObject> HandleSetModulationParameterSettings(
 	const TSharedPtr<FJsonObject>& Params)
 {
@@ -1073,8 +1074,11 @@ TSharedPtr<FJsonObject> HandleSetModulationParameterSettings(
 	TSharedPtr<FJsonObject> Data = MakeShared<FJsonObject>();
 	Data->SetStringField(TEXT("parameter_path"), Param->GetPathName());
 	AudioMod_AddParameterSettings(Data, Param);
-	Data->SetBoolField(TEXT("updated"), true);
-	return mcp_common::MakeSavedReply(Data, bSaved, TEXT("set_modulation_parameter_settings"));
+	// The verdict compares the settings as stored with the ones the request gave.
+	const TArray<FString> Mismatched = AudioMod_MismatchedSettings(Params, Data);
+	Data->SetArrayField(TEXT("mismatched_settings"), mcp_common::StringsToJson(Mismatched));
+	return AudioMod_CheckedSavedReply(Data, Mismatched.IsEmpty(), TEXT("updated"), bSaved,
+		TEXT("set_modulation_parameter_settings"));
 }
 
 // ---------------------------------------------------------------------------
@@ -1233,7 +1237,7 @@ TSharedPtr<FJsonObject> HandleCreateModulationGenerator(
 // ---------------------------------------------------------------------------
 // set_modulation_generator_settings
 // ---------------------------------------------------------------------------
-// MCP:set_modulation_generator_settings - Writes the settings that match the class of a USoundModulationGenerator asset (LFO, ADEnvelope or EnvelopeFollower), in one undo step (undo restores the previous settings), and saves it; params of another class are ignored, and other generator classes and an audio_bus_path that does not load are refused with nothing changed. The LFO shape (waveform) is set with create_modulation_generator. Returns generator_path, generator_class, settings as stored, updated, saved.
+// MCP:set_modulation_generator_settings - Writes the settings that match the class of a USoundModulationGenerator asset (LFO, ADEnvelope or EnvelopeFollower), in one undo step (undo restores the previous settings), and saves it; params of another class are ignored, and other generator classes and an audio_bus_path that does not load are refused with nothing changed. The LFO shape (waveform) is set with create_modulation_generator. Returns generator_path, generator_class, settings as stored, updated, saved; every given setting of the class is read back (mismatched_settings names any that differ), and a mismatch or a failed save makes success false.
 //   @retired set_properties - object_path=<generator>, properties={"Params":{"Frequency":1,"Amplitude":1,"Offset":0,"Phase":0}} (an LFO; ADEnvelope takes AttackTime and DecayTime, EnvelopeFollower AttackTime, ReleaseTime, Gain and AudioBus), clamp=true, save=true
 //   @param generator_path - Asset path to the USoundModulationGenerator
 //   @param frequency - LFO only: oscillation frequency in Hz (optional float)
@@ -1245,7 +1249,7 @@ TSharedPtr<FJsonObject> HandleCreateModulationGenerator(
 //   @param release_time - EnvelopeFollower only: release interpolation time in seconds (optional float)
 //   @param gain - EnvelopeFollower only: input gain applied before envelope detection (optional float)
 //   @param audio_bus_path - EnvelopeFollower only: asset path to the UAudioBus the follower listens to (optional string)
-//   @returns { generator_path, generator_class, settings: {...}, updated, saved }
+//   @returns { generator_path, generator_class, settings: {...}, mismatched_settings, updated, saved }
 TSharedPtr<FJsonObject> HandleSetModulationGeneratorSettings(
 	const TSharedPtr<FJsonObject>& Params)
 {
@@ -1307,6 +1311,12 @@ TSharedPtr<FJsonObject> HandleSetModulationGeneratorSettings(
 		}
 	}
 	const TSharedPtr<FJsonObject> SettingsObj = AudioMod_GeneratorSettingsJson(Gen, /*bWithShape=*/false);
+	// The verdict compares the settings as stored with the ones the request gave for this class.
+	TArray<FString> Mismatched = AudioMod_MismatchedSettings(Params, SettingsObj);
+	if (FollowedBus && EF->Params.AudioBus != FollowedBus)
+	{
+		Mismatched.Add(TEXT("audio_bus_path"));
+	}
 
 	const bool bSaved = AudioMod_ModifyDirtyAndSave(Gen);
 
@@ -1314,8 +1324,9 @@ TSharedPtr<FJsonObject> HandleSetModulationGeneratorSettings(
 	Data->SetStringField(TEXT("generator_path"), Gen->GetPathName());
 	Data->SetStringField(TEXT("generator_class"), ClassName);
 	Data->SetObjectField(TEXT("settings"), SettingsObj);
-	Data->SetBoolField(TEXT("updated"), true);
-	return mcp_common::MakeSavedReply(Data, bSaved, TEXT("set_modulation_generator_settings"));
+	Data->SetArrayField(TEXT("mismatched_settings"), mcp_common::StringsToJson(Mismatched));
+	return AudioMod_CheckedSavedReply(Data, Mismatched.IsEmpty(), TEXT("updated"), bSaved,
+		TEXT("set_modulation_generator_settings"));
 }
 
 // ---------------------------------------------------------------------------
