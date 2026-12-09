@@ -578,43 +578,47 @@ TSharedPtr<FJsonObject> HandleRemoveDataLayerInstance(const TSharedPtr<FJsonObje
         return mcp_common::MakeErrorReply(TEXT("Data layer editor subsystem unavailable"));
     }
 
-    // Idempotent: if no instance references this asset, it is already absent from the world.
+    // Idempotent: if no instance references this asset, it is already absent from the world and nothing is deleted;
+    // either way the verdict is the read-back below.
     UDataLayerInstance* Instance = Subsystem->GetDataLayerInstance(Asset);
-    if (!Instance)
+    const bool bAlreadyDeleted = (Instance == nullptr);
+    FString InstanceName;
+    bool bCanBeRemoved = true;
+    if (Instance)
     {
-        TSharedPtr<FJsonObject> AbsentObj = MakeShared<FJsonObject>();
-        AbsentObj->SetStringField(TEXT("data_layer_asset_path"), AssetPath);
-        AbsentObj->SetBoolField(TEXT("deleted"), false);
-        AbsentObj->SetBoolField(TEXT("already_deleted"), true);
-        AbsentObj->SetStringField(TEXT("note"), TEXT("No data layer instance referenced this asset in the world; nothing to remove"));
-        return mcp_common::MakeOkReply(AbsentObj);
-    }
-
 #if UE_VERSION_OLDER_THAN(5, 8, 0)
-    // 5.7: GetFName is private on UDataLayerInstance; read the object name through UObject.
-    const FString InstanceName = static_cast<const UObject*>(Instance)->GetFName().ToString();
+        // 5.7: GetFName is private on UDataLayerInstance; read the object name through UObject.
+        InstanceName = static_cast<const UObject*>(Instance)->GetFName().ToString();
 #else
-    const FString InstanceName = Instance->GetFName().ToString();
+        InstanceName = Instance->GetFName().ToString();
 #endif
 
-    const FScopedTransaction Transaction(FText::FromString(TEXT("MCP: Remove Data Layer Instance")));
-    // DeleteDataLayer returns void, so success is VERIFIED by read-back below. It also
-    // silently no-ops when Instance->CanBeRemoved() is false (only true for external data
-    // layers; the standard UDataLayerInstanceWithAsset from create_data_layer_instance
-    // returns true).
-    const bool bCanBeRemoved = Instance->CanBeRemoved();
-    Subsystem->DeleteDataLayer(Instance);
+        const FScopedTransaction Transaction(FText::FromString(TEXT("MCP: Remove Data Layer Instance")));
+        // DeleteDataLayer returns void, so success is VERIFIED by read-back below. It also
+        // silently no-ops when Instance->CanBeRemoved() is false (only true for external data
+        // layers; the standard UDataLayerInstanceWithAsset from create_data_layer_instance
+        // returns true).
+        bCanBeRemoved = Instance->CanBeRemoved();
+        Subsystem->DeleteDataLayer(Instance);
+    }
 
-    // Read-back verification: the instance must be gone for the asset.
-    const bool bDeleted = (Subsystem->GetDataLayerInstance(Asset) == nullptr);
+    // Read-back verification: no instance may reference the asset.
+    const bool bAbsent = (Subsystem->GetDataLayerInstance(Asset) == nullptr);
 
     TSharedPtr<FJsonObject> ResultObj = MakeShared<FJsonObject>();
     ResultObj->SetStringField(TEXT("data_layer_asset_path"), AssetPath);
-    ResultObj->SetStringField(TEXT("instance_name"), InstanceName);
-    ResultObj->SetBoolField(TEXT("deleted"), bDeleted);
-    ResultObj->SetBoolField(TEXT("already_deleted"), false);
+    if (!bAlreadyDeleted)
+    {
+        ResultObj->SetStringField(TEXT("instance_name"), InstanceName);
+    }
+    ResultObj->SetBoolField(TEXT("deleted"), !bAlreadyDeleted && bAbsent);
+    ResultObj->SetBoolField(TEXT("already_deleted"), bAlreadyDeleted);
     FString NotDeleted;
-    if (!bDeleted)
+    if (bAlreadyDeleted)
+    {
+        ResultObj->SetStringField(TEXT("note"), TEXT("No data layer instance referenced this asset in the world; nothing to remove"));
+    }
+    else if (!bAbsent)
     {
         NotDeleted = bCanBeRemoved
             ? TEXT("DeleteDataLayer did not remove the instance (still present on read-back)")
@@ -622,7 +626,7 @@ TSharedPtr<FJsonObject> HandleRemoveDataLayerInstance(const TSharedPtr<FJsonObje
         ResultObj->SetStringField(TEXT("note"), NotDeleted);
     }
 
-    return mcp_common::MakeOutcomeReply(ResultObj, bDeleted, bDeleted ? FString()
+    return mcp_common::MakeOutcomeReply(ResultObj, bAbsent, bAbsent ? FString()
         : FString::Printf(TEXT("remove_data_layer_instance: '%s': %s."), *InstanceName, *NotDeleted));
 }
 
@@ -692,30 +696,17 @@ TSharedPtr<FJsonObject> HandleSetDataLayerParent(const TSharedPtr<FJsonObject>& 
         }
     }
 
-    // Idempotent: GetParent() already reads the requested parent, so nothing changes and a stable payload is returned.
-    if (Instance->GetParent() == ParentInstance)
+    // Idempotent: when GetParent() already reads the requested parent nothing is changed; either way the verdict
+    // is the read-back below.
+    const bool bAlreadyParented = (Instance->GetParent() == ParentInstance);
+    if (!bAlreadyParented)
     {
-        TSharedPtr<FJsonObject> ExistObj = MakeShared<FJsonObject>();
-        ExistObj->SetStringField(TEXT("data_layer_asset_path"), AssetPath);
-        ExistObj->SetStringField(TEXT("parent_data_layer_asset_path"), ParentAssetPath);
-#if UE_VERSION_OLDER_THAN(5, 8, 0)
-        // 5.7: GetFName is private on UDataLayerInstance; read the object names through UObject.
-        ExistObj->SetStringField(TEXT("instance_name"), static_cast<const UObject*>(Instance)->GetFName().ToString());
-        ExistObj->SetStringField(TEXT("parent_instance_name"), ParentInstance ? static_cast<const UObject*>(ParentInstance)->GetFName().ToString() : FString());
-#else
-        ExistObj->SetStringField(TEXT("instance_name"), Instance->GetFName().ToString());
-        ExistObj->SetStringField(TEXT("parent_instance_name"), ParentInstance ? ParentInstance->GetFName().ToString() : FString());
-#endif
-        ExistObj->SetBoolField(TEXT("parented"), true);
-        ExistObj->SetBoolField(TEXT("already_parented"), true);
-        return mcp_common::MakeOkReply(ExistObj);
+        const FScopedTransaction Transaction(FText::FromString(TEXT("MCP: Set Data Layer Parent")));
+        // SetParentDataLayer returns false when the engine rejects the relationship
+        // (CanBeChildOf()==false: e.g. a runtime child under an editor parent, or a cycle).
+        // We do not trust the return value alone; the actual parent is VERIFIED by read-back.
+        Subsystem->SetParentDataLayer(Instance, ParentInstance);
     }
-
-    const FScopedTransaction Transaction(FText::FromString(TEXT("MCP: Set Data Layer Parent")));
-    // SetParentDataLayer returns false when the engine rejects the relationship
-    // (CanBeChildOf()==false: e.g. a runtime child under an editor parent, or a cycle).
-    // We do not trust the return value alone; the actual parent is VERIFIED by read-back.
-    Subsystem->SetParentDataLayer(Instance, ParentInstance);
 
     const bool bParented = (Instance->GetParent() == ParentInstance);
 
@@ -731,7 +722,7 @@ TSharedPtr<FJsonObject> HandleSetDataLayerParent(const TSharedPtr<FJsonObject>& 
     ResultObj->SetStringField(TEXT("parent_instance_name"), ParentInstance ? ParentInstance->GetFName().ToString() : FString());
 #endif
     ResultObj->SetBoolField(TEXT("parented"), bParented);
-    ResultObj->SetBoolField(TEXT("already_parented"), false);
+    ResultObj->SetBoolField(TEXT("already_parented"), bAlreadyParented);
     FString NotParented;
     if (!bParented)
     {

@@ -1518,46 +1518,47 @@ TSharedPtr<FJsonObject> HandleRemovePCGGraphParameter(const TSharedPtr<FJsonObje
     TSharedPtr<FJsonObject> Data = MakeShared<FJsonObject>();
     Data->SetStringField(TEXT("pcg_graph_path"), GraphPath);
     Data->SetStringField(TEXT("name"), Name);
+    // An absent parameter is an honest no-op: nothing is removed, and the verdict is the same re-read below.
     const FInstancedPropertyBag* Bag = Graph->GetUserParametersStruct();
-    if (!Bag || !Bag->FindPropertyDescByName(ParamName))
+    const bool bPresentBefore = Bag && Bag->FindPropertyDescByName(ParamName);
+    const int32 GettersBefore = CountGetters();
+    if (bPresentBefore)
     {
-        const TArray<FString> Names = ParameterNames();
-        Data->SetBoolField(TEXT("removed"), false);
-        Data->SetNumberField(TEXT("getter_nodes_removed"), 0);
-        Data->SetNumberField(TEXT("parameter_count"), Names.Num());
-        Data->SetArrayField(TEXT("parameters"), mcp_common::StringsToJson(Names));
-        // Read off the graph's property bag: there is no such parameter, so there is nothing to remove.
-        Data->SetStringField(TEXT("note"), TEXT("the graph has no parameter of that name; nothing changed"));
-        return mcp_common::MakeOkReply(Data);
+        FScopedTransaction Transaction(NSLOCTEXT("UEAgent", "RemovePCGGraphParameter", "Remove PCG Graph Parameter"));
+        Graph->Modify();
+        Graph->UpdateUserParametersStruct([&ParamName](FInstancedPropertyBag& MutableBag)
+        {
+            MutableBag.RemovePropertyByName(ParamName);
+        });
+        // The event the PCG editor raises when a parameter goes: it deletes the Get Parameter nodes left without one.
+        Graph->OnGraphParametersChanged(GettersBefore > 0 ? EPCGGraphParameterEvent::RemovedUsed : EPCGGraphParameterEvent::RemovedUnused, ParamName);
+        Graph->MarkPackageDirty();
     }
 
-    const int32 GettersBefore = CountGetters();
-    FScopedTransaction Transaction(NSLOCTEXT("UEAgent", "RemovePCGGraphParameter", "Remove PCG Graph Parameter"));
-    Graph->Modify();
-    Graph->UpdateUserParametersStruct([&ParamName](FInstancedPropertyBag& MutableBag)
-    {
-        MutableBag.RemovePropertyByName(ParamName);
-    });
-    // The event the PCG editor raises when a parameter goes: it deletes the Get Parameter nodes left without one.
-    Graph->OnGraphParametersChanged(GettersBefore > 0 ? EPCGGraphParameterEvent::RemovedUsed : EPCGGraphParameterEvent::RemovedUnused, ParamName);
-    Graph->MarkPackageDirty();
-
     const FInstancedPropertyBag* After = Graph->GetUserParametersStruct();
-    const bool bRemoved = !(After && After->FindPropertyDescByName(ParamName));
+    const bool bGone = !(After && After->FindPropertyDescByName(ParamName));
     const int32 GettersLeft = CountGetters();
     const TArray<FString> Names = ParameterNames();
-    Data->SetBoolField(TEXT("removed"), bRemoved);
+    Data->SetBoolField(TEXT("removed"), bPresentBefore && bGone);
     Data->SetNumberField(TEXT("getter_nodes_removed"), GettersBefore - GettersLeft);
-    Data->SetNumberField(TEXT("getter_nodes_left"), GettersLeft);
+    if (bPresentBefore)
+    {
+        Data->SetNumberField(TEXT("getter_nodes_left"), GettersLeft);
+    }
+    else
+    {
+        Data->SetStringField(TEXT("note"), TEXT("the graph has no parameter of that name; nothing changed"));
+    }
     Data->SetNumberField(TEXT("parameter_count"), Names.Num());
     Data->SetArrayField(TEXT("parameters"), mcp_common::StringsToJson(Names));
-    const bool bOk = bRemoved && GettersLeft == 0;
+    // Getter nodes are this call's to delete only when it removed the parameter.
+    const bool bOk = bGone && (!bPresentBefore || GettersLeft == 0);
     FString OutcomeError;
-    if (!bRemoved)
+    if (!bGone)
     {
         OutcomeError = FString::Printf(TEXT("remove_pcg_graph_parameter: parameter '%s' is still on the graph after the removal."), *Name);
     }
-    else if (GettersLeft > 0)
+    else if (!bOk)
     {
         OutcomeError = FString::Printf(TEXT("remove_pcg_graph_parameter: '%s' is gone but %d Get Parameter node(s) still read it (getter_nodes_left)."),
             *Name, GettersLeft);
