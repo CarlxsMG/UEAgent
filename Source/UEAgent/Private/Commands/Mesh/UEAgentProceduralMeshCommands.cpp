@@ -921,7 +921,7 @@ TSharedPtr<FJsonObject> HandleRemoveProceduralMeshComponent(const TSharedPtr<FJs
 //   @param actor_label - Editor label or object name of the actor; the first actor matching either is used
 //   @param material_path - Material or material instance asset path, e.g. "/Game/Materials/M_Rock"
 //   @param element_index - Material slot index, usually the section index; default 0; from 0 up to the larger of the section count and the override count
-//   @returns { actor_label, material_path, element_index, material_set, previous_material_path?, note? }
+//   @returns { actor_label, material_path, element_index, material_set, previous_material_path?, note?, changed?: bool }
 
 TSharedPtr<FJsonObject> HandleSetProceduralMeshMaterial(const TSharedPtr<FJsonObject>& Params)
 {
@@ -985,7 +985,7 @@ TSharedPtr<FJsonObject> HandleSetProceduralMeshMaterial(const TSharedPtr<FJsonOb
 		Resp->SetBoolField(TEXT("material_set"), false);
 		Resp->SetStringField(TEXT("note"), FString::Printf(
 			TEXT("Slot %d already has this material; nothing was changed"), ElementIndex));
-		return mcp_common::MakeOkReply(Resp);
+		return mcp_common::MakeNoChangeReply(Resp, TEXT("UProceduralMeshComponent::GetMaterial of the slot is the material"));
 	}
 
 	// Modify first, then dirty the owning package; material_set is read back from the slot.
