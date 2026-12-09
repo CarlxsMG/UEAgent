@@ -183,7 +183,9 @@ TSharedPtr<FJsonObject> HandleSpawnDecalActor(
 	}
 
 	// Read back: the actor is in the editor world under the label, and holds the transform, size and material asked for.
-	const bool bPlaced = IsValid(Decal) && Decal->GetWorld() == World && Decal->GetActorLabel().Equals(ActorLabel)
+	// The label is compared as FindDecalByLabel matches it (case-insensitive) and as SetActorLabel stores it (trimmed).
+	const bool bPlaced = IsValid(Decal) && Decal->GetWorld() == World
+		&& Decal->GetActorLabel().Equals(ActorLabel.TrimStartAndEnd(), ESearchCase::IgnoreCase)
 		&& Decal->GetActorLocation().Equals(Location, 0.01)
 		&& Decal->GetActorQuat().Equals(Rotation.Quaternion(), 1.e-4);
 	const bool bComponentHolds = ReadComp != nullptr && ReadComp->DecalSize.Equals(DecalSize, 1.e-3)
