@@ -471,7 +471,10 @@ TSharedPtr<FJsonObject> HandleStartTrace(const TSharedPtr<FJsonObject>& Params)
     // Idempotency: if a trace is already running, surface that and don't try
     // to call Start again — FTraceAuxiliary::Start returns false silently if connected
     // (TraceAuxiliary.cpp), which would look like a real failure to the caller.
-    if (FTraceAuxiliary::IsConnected())
+    const bool bAlreadyTracing = FTraceAuxiliary::IsConnected();
+    TSharedPtr<FJsonObject> Resp = MakeShared<FJsonObject>();
+    Resp->SetBoolField(TEXT("already_tracing"), bAlreadyTracing);
+    if (bAlreadyTracing)
     {
         const FTraceAuxiliary::ETraceSystemStatus Status = FTraceAuxiliary::GetTraceSystemStatus();
         const FString StatusStr = (Status == FTraceAuxiliary::ETraceSystemStatus::TracingToFile) ? TEXT("file")
@@ -482,109 +485,109 @@ TSharedPtr<FJsonObject> HandleStartTrace(const TSharedPtr<FJsonObject>& Params)
                                     : (Status == FTraceAuxiliary::ETraceSystemStatus::TracingToCustomRelay) ? TEXT("custom_relay")
                                     : TEXT("other");
 
-        TSharedPtr<FJsonObject> Resp = MakeShared<FJsonObject>();
-        Resp->SetBoolField  (TEXT("tracing"),         true);
-        Resp->SetBoolField  (TEXT("already_tracing"), true);
-        Resp->SetStringField(TEXT("destination"),     FTraceAuxiliary::GetTraceDestinationString());
         Resp->SetStringField(TEXT("connection_type"), StatusStr);
         Resp->SetNumberField(TEXT("elapsed_s"),       TraceStartTime > 0.0 ? (FPlatformTime::Seconds() - TraceStartTime) : 0.0);
         Resp->SetStringField(TEXT("note"),            TEXT("A trace is already active. Call stop_trace first to start a new one."));
-        return mcp_common::MakeOkReply(Resp);
     }
-
-    FString Channels = TEXT("cpu,frame,bookmark");
-    Params->TryGetStringField(TEXT("channels"), Channels);
-
-    FString OutputPath;
-    if (!Params->TryGetStringField(TEXT("output_path"), OutputPath) || OutputPath.IsEmpty())
+    else
     {
-        const FString Stamp = FDateTime::Now().ToString(TEXT("%Y%m%d_%H%M%S"));
-        OutputPath = FPaths::Combine(FPaths::ProfilingDir(), FString::Printf(TEXT("MCP_%s.utrace"), *Stamp));
+        FString Channels = TEXT("cpu,frame,bookmark");
+        Params->TryGetStringField(TEXT("channels"), Channels);
+
+        FString OutputPath;
+        if (!Params->TryGetStringField(TEXT("output_path"), OutputPath) || OutputPath.IsEmpty())
+        {
+            const FString Stamp = FDateTime::Now().ToString(TEXT("%Y%m%d_%H%M%S"));
+            OutputPath = FPaths::Combine(FPaths::ProfilingDir(), FString::Printf(TEXT("MCP_%s.utrace"), *Stamp));
+        }
+
+        // Pre-create the parent directory if it does not exist — FTraceAuxiliary::Start
+        // doesn't mkdir for us and silently fails to a missing destination.
+        IFileManager& FM = IFileManager::Get();
+        const FString OutDir = FPaths::GetPath(OutputPath);
+        if (!OutDir.IsEmpty() && !FM.DirectoryExists(*OutDir))
+        {
+            FM.MakeDirectory(*OutDir, /*Tree=*/true);
+        }
+
+        const bool bOk = FTraceAuxiliary::Start(
+            FTraceAuxiliary::EConnectionType::File,
+            *OutputPath,
+            *Channels,
+            /*Options=*/nullptr,
+            /*LogCategory=*/LogCore
+        );
+
+        if (!bOk)
+        {
+            return mcp_common::MakeErrorReply(
+                FString::Printf(TEXT("FTraceAuxiliary::Start returned false (path='%s', channels='%s'). "
+                                     "Check that UE_TRACE_SERVER_CONTROLS_ENABLED is compiled in (it is in editor "
+                                     "by default, but disabled in Shipping builds)."),
+                                *OutputPath, *Channels));
+        }
+
+        TraceStartTime = FPlatformTime::Seconds();
+        Resp->SetStringField(TEXT("requested_output_path"), OutputPath);
+        Resp->SetStringField(TEXT("channels"),        Channels);
+        Resp->SetNumberField(TEXT("started_at_s"),    TraceStartTime);
+        Resp->SetStringField(TEXT("note"),            TEXT("Trace active. Mark moments in it with add_trace_bookmark (the bookmark channel must be on), then stop_trace to flush. ")
+                                                      TEXT("start_timing_region/end_timing_region time a stretch of work in memory only and write nothing into the trace."));
     }
 
-    // Pre-create the parent directory if it does not exist — FTraceAuxiliary::Start
-    // doesn't mkdir for us and silently fails to a missing destination.
-    IFileManager& FM = IFileManager::Get();
-    const FString OutDir = FPaths::GetPath(OutputPath);
-    if (!OutDir.IsEmpty() && !FM.DirectoryExists(*OutDir))
-    {
-        FM.MakeDirectory(*OutDir, /*Tree=*/true);
-    }
-
-    const bool bOk = FTraceAuxiliary::Start(
-        FTraceAuxiliary::EConnectionType::File,
-        *OutputPath,
-        *Channels,
-        /*Options=*/nullptr,
-        /*LogCategory=*/LogCore
-    );
-
-    if (!bOk)
-    {
-        return mcp_common::MakeErrorReply(
-            FString::Printf(TEXT("FTraceAuxiliary::Start returned false (path='%s', channels='%s'). "
-                                 "Check that UE_TRACE_SERVER_CONTROLS_ENABLED is compiled in (it is in editor "
-                                 "by default, but disabled in Shipping builds)."),
-                            *OutputPath, *Channels));
-    }
-
-    TraceStartTime = FPlatformTime::Seconds();
-
-    // Start accepted the request; the trace system says whether a trace is now connected, and to what.
+    // The trace system says whether a trace is connected now, and to what: the one found running, or the one Start
+    // accepted.
     const bool bTracing = FTraceAuxiliary::IsConnected();
-    TSharedPtr<FJsonObject> Resp = MakeShared<FJsonObject>();
     Resp->SetBoolField  (TEXT("tracing"),         bTracing);
-    Resp->SetBoolField  (TEXT("already_tracing"), false);
     Resp->SetStringField(TEXT("destination"),     bTracing ? FTraceAuxiliary::GetTraceDestinationString() : FString());
-    Resp->SetStringField(TEXT("requested_output_path"), OutputPath);
-    Resp->SetStringField(TEXT("channels"),        Channels);
-    Resp->SetNumberField(TEXT("started_at_s"),    TraceStartTime);
-    Resp->SetStringField(TEXT("note"),            TEXT("Trace active. Mark moments in it with add_trace_bookmark (the bookmark channel must be on), then stop_trace to flush. ")
-                                                  TEXT("start_timing_region/end_timing_region time a stretch of work in memory only and write nothing into the trace."));
-    return mcp_common::MakeOutcomeReply(Resp, bTracing, bTracing ? FString() : FString::Printf(
-        TEXT("start_trace: FTraceAuxiliary::Start accepted '%s' but no trace is connected right after; read get_trace_status."), *OutputPath));
+    return mcp_common::MakeOutcomeReply(Resp, bTracing, bTracing ? FString()
+        : FString(TEXT("start_trace: no trace is connected right after the call; read get_trace_status.")));
 }
 
 // MCP:stop_trace - Stop the active Unreal Insights trace and return its destination, duration and file size. Idempotent — calling stop_trace when no trace is active returns was_tracing:false with a note instead of failing. connected_after is the trace system read right after Stop: the writer closes the file asynchronously, so it may still be true after an accepted stop (not verifiable here; get_trace_status confirms). A Stop() the engine refuses while a trace is still connected is an error; refused with the trace already gone, it succeeds with stopped false.
 //   @returns { stopped: bool, was_tracing: bool, connected_after?: bool, destination?: string, duration_s?: float, size_bytes?: int, note: string } -- with no trace running only stopped:false, was_tracing:false and note; when the engine's Stop() refuses, stopped is false and size_bytes is absent; after a stop, note says to open the .utrace in Unreal Insights, and size_bytes may be read before the final flush. duration_s is 0 for a trace start_trace did not start.
 TSharedPtr<FJsonObject> HandleStopTrace(const TSharedPtr<FJsonObject>& Params)
 {
-    if (!FTraceAuxiliary::IsConnected())
-    {
-        TSharedPtr<FJsonObject> Resp = MakeShared<FJsonObject>();
-        Resp->SetBoolField  (TEXT("stopped"),     false);
-        Resp->SetBoolField  (TEXT("was_tracing"), false);
-        Resp->SetStringField(TEXT("note"),        TEXT("No active trace to stop."));
-        return mcp_common::MakeOkReply(Resp);
-    }
-
-    const FString  Dest     = FTraceAuxiliary::GetTraceDestinationString();
-    const double   ElapsedS = TraceStartTime > 0.0 ? (FPlatformTime::Seconds() - TraceStartTime) : 0.0;
-    const bool     bOk      = FTraceAuxiliary::Stop();
-    TraceStartTime = 0.0;
-    // Stop only asks the writer to close the trace, so a trace still connected right after an accepted stop is the
-    // pending teardown. A refused Stop (one already stopping, say) is fine only once the trace is gone.
-    const bool bConnectedAfter = FTraceAuxiliary::IsConnected();
-    const bool bEnded = bOk || !bConnectedAfter;
-
+    const bool bWasTracing = FTraceAuxiliary::IsConnected();
     TSharedPtr<FJsonObject> Resp = MakeShared<FJsonObject>();
-    Resp->SetBoolField  (TEXT("stopped"),         bOk);
-    Resp->SetBoolField  (TEXT("was_tracing"),     true);
-    Resp->SetBoolField  (TEXT("connected_after"), bConnectedAfter);
-    Resp->SetStringField(TEXT("destination"),     Dest);
-    Resp->SetNumberField(TEXT("duration_s"),      ElapsedS);
-    if (bOk)
+    Resp->SetBoolField(TEXT("was_tracing"), bWasTracing);
+    bool bOk = false;
+    if (bWasTracing)
     {
-        // File-based traces produce a .utrace file — read its size for the response.
-        IFileManager& FM = IFileManager::Get();
-        Resp->SetNumberField(TEXT("size_bytes"), Dest.IsEmpty() ? 0 : FM.FileSize(*Dest));
-        Resp->SetStringField(TEXT("note"),       TEXT("Open this .utrace in UnrealInsights for analysis. "
-                                                      "Double-click the file or use Trace.Start <path> in Insights."));
+        const FString  Dest     = FTraceAuxiliary::GetTraceDestinationString();
+        const double   ElapsedS = TraceStartTime > 0.0 ? (FPlatformTime::Seconds() - TraceStartTime) : 0.0;
+        bOk = FTraceAuxiliary::Stop();
+        TraceStartTime = 0.0;
+        Resp->SetStringField(TEXT("destination"),     Dest);
+        Resp->SetNumberField(TEXT("duration_s"),      ElapsedS);
+        if (bOk)
+        {
+            // File-based traces produce a .utrace file — read its size for the response.
+            IFileManager& FM = IFileManager::Get();
+            Resp->SetNumberField(TEXT("size_bytes"), Dest.IsEmpty() ? 0 : FM.FileSize(*Dest));
+            Resp->SetStringField(TEXT("note"),       TEXT("Open this .utrace in UnrealInsights for analysis. "
+                                                          "Double-click the file or use Trace.Start <path> in Insights."));
+        }
+        else
+        {
+            Resp->SetStringField(TEXT("note"),       TEXT("Stop returned false; if the trace is no longer connected, the .utrace file "
+                                                          "at the destination above is the final recording."));
+        }
     }
     else
     {
-        Resp->SetStringField(TEXT("note"),       TEXT("Stop returned false; the trace is no longer connected, so the .utrace file "
-                                                      "at the destination above is the final recording."));
+        Resp->SetStringField(TEXT("note"),        TEXT("No active trace to stop."));
+    }
+    Resp->SetBoolField(TEXT("stopped"), bOk);
+
+    // Stop only asks the writer to close the trace, so a trace still connected right after an accepted stop is the
+    // pending teardown. A refused Stop (one already stopping, say), or no trace to stop, is fine only once no trace
+    // is connected.
+    const bool bConnectedAfter = FTraceAuxiliary::IsConnected();
+    const bool bEnded = bOk || !bConnectedAfter;
+    if (bWasTracing)
+    {
+        Resp->SetBoolField(TEXT("connected_after"), bConnectedAfter);
     }
 
     mcp_common::EMcpVerification Verification = mcp_common::EMcpVerification::Verified;
@@ -596,8 +599,8 @@ TSharedPtr<FJsonObject> HandleStopTrace(const TSharedPtr<FJsonObject>& Params)
         TEXT("FTraceAuxiliary::Stop return + FTraceAuxiliary::IsConnected after it"),
         bConnectedAfter
             ? TEXT("The trace is still connected right after Stop; an accepted stop closes the file asynchronously -- get_trace_status confirms connected false.")
-            : TEXT("The trace is no longer connected."),
-        bEnded ? FString() : FString(TEXT("stop_trace: FTraceAuxiliary::Stop refused and the trace is still connected; read get_trace_status and call again.")));
+            : TEXT("No trace is connected."),
+        bEnded ? FString() : FString(TEXT("stop_trace: a trace is still connected after the call and no Stop was accepted; read get_trace_status and call again.")));
 }
 
 // MCP:get_trace_status - Reports whether Unreal Insights tracing is available in this build, whether a trace is recording right now, and to which file or server. Read-only and instant: it starts and stops nothing. Call it before start_trace to see whether a trace is already running (for example one started with -trace on the command line, which start_trace would not replace), or after stop_trace to confirm the recording ended. list_traces lists the recorded .utrace files on disk, and list_timing_regions the open timers of start_timing_region, which are not traces.
