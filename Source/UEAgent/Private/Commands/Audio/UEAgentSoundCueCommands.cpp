@@ -192,7 +192,7 @@ namespace
 // ---------------------------------------------------------------------------
 // create_sound_cue
 // ---------------------------------------------------------------------------
-// MCP:create_sound_cue - Create an empty USoundCue asset (no nodes and no first node, so it plays nothing yet) at package_path/name and save it. Idempotent: a sound cue already at that path is returned unchanged with created=false and already_existed=true, and nothing is saved; an asset of another class there is an error and nothing is written. Not an undo step. Build the graph next with add_graph_node and connect_pins (to @output for the first node), and read it back with get_graph_nodes; cue_path is their asset_path. A failed save makes success false, with saved=false and the new cue left in memory.
+// MCP:create_sound_cue - Create an empty USoundCue asset (no nodes and no first node, so it plays nothing yet) at package_path/name and save it. Idempotent: a sound cue already at that path is returned unchanged with created=false and already_existed=true, and nothing is saved; an asset of another class there is an error and nothing is written. Not an undo step. Build the graph next with add_graph_node and connect_pins (to @output for the first node), and read it back with get_graph_nodes; cue_path is their asset_path. created is read back from the asset registry, and false makes success false. A failed save makes success false, with saved=false and the new cue left in memory.
 //   @param name - Asset name, e.g. 'SC_Footsteps'; package_path/name must form a valid long package name.
 //   @param package_path - Content folder as a long package path, e.g. '/Game/Audio/Cues' (default /Game/SoundCues); trailing slashes are ignored.
 //   @returns { name: string, package_path: string, asset_path: string, cue_path: string, created: bool, already_existed: bool, node_count: int, saved: bool, message: string }
@@ -230,7 +230,7 @@ TSharedPtr<FJsonObject> HandleCreateSoundCue(const TSharedPtr<FJsonObject>& Para
             Obj->SetBoolField(TEXT("already_existed"), true);
             Obj->SetNumberField(TEXT("node_count"), Existing->AllNodes.Num());
             Obj->SetStringField(TEXT("message"), TEXT("SoundCue already exists; loaded existing asset"));
-            return mcp_common::MakeOkReply(Obj);
+            return mcp_common::MakeNoChangeReply(Obj, TEXT("UEditorAssetLibrary::DoesAssetExist and LoadSoundCue found a USoundCue at the path"));
         }
     }
 
@@ -246,18 +246,25 @@ TSharedPtr<FJsonObject> HandleCreateSoundCue(const TSharedPtr<FJsonObject>& Para
 
     FString SaveError;
     const bool bSaved = mcp_common::SaveAssetPackage(NewCue->GetPackage(), NewCue, SaveError);
+    // Read back: the asset registry knows the new cue at its path.
+    const bool bCreated = UEditorAssetLibrary::DoesAssetExist(FullPath);
 
     TSharedPtr<FJsonObject> Obj = MakeShared<FJsonObject>();
     Obj->SetStringField(TEXT("name"), Name);
     Obj->SetStringField(TEXT("package_path"), PackagePath);
     Obj->SetStringField(TEXT("asset_path"), NewCue->GetPathName());
     Obj->SetStringField(TEXT("cue_path"), FullPath);
-    Obj->SetBoolField(TEXT("created"), true);
+    Obj->SetBoolField(TEXT("created"), bCreated);
     Obj->SetBoolField(TEXT("already_existed"), false);
     Obj->SetNumberField(TEXT("node_count"), NewCue->AllNodes.Num());
     Obj->SetStringField(TEXT("message"), bSaved
         ? TEXT("SoundCue created and saved to disk")
         : FString::Printf(TEXT("SoundCue created but save failed: %s"), *SaveError));
+    if (!bCreated)
+    {
+        mcp_common::AddSaveOutcome(Obj, bSaved, SaveError);
+        return mcp_common::MakeOutcomeReply(Obj, false, mcp_common::MeasuredOutcomeError(TEXT("create_sound_cue"), TEXT("created")));
+    }
     return mcp_common::MakeSavedReply(Obj, bSaved, TEXT("create_sound_cue"), SaveError);
 }
 
@@ -547,7 +554,7 @@ TSharedPtr<FJsonObject> HandleDisconnectSoundCueNodes(const TSharedPtr<FJsonObje
         Obj->SetBoolField(TEXT("disconnected"), false);
         Obj->SetBoolField(TEXT("already_disconnected"), true);
         Obj->SetBoolField(TEXT("saved"), false);
-        return mcp_common::MakeOkReply(Obj);
+        return mcp_common::MakeNoChangeReply(Obj, TEXT("USoundNode::ChildNodes of the parent holds no node at that slot"));
     }
 
     // Capture the child class before we null the slot (null the pin, never
@@ -689,7 +696,7 @@ TSharedPtr<FJsonObject> HandleRemoveSoundCueNode(const TSharedPtr<FJsonObject>& 
     Obj->SetStringField(TEXT("cue_path"), CuePath);
     Obj->SetNumberField(TEXT("node_id"), NodeId);
     Obj->SetStringField(TEXT("node_class"), NodeClass);
-    Obj->SetBoolField(TEXT("removed"), true);
+    Obj->SetBoolField(TEXT("removed"), !bStillReferenced);
     Obj->SetNumberField(TEXT("slots_cleared"), SlotsCleared);
     Obj->SetBoolField(TEXT("first_node_cleared"), bFirstNodeCleared);
     Obj->SetBoolField(TEXT("graph_node_removed"), bGraphNodeRemoved);
