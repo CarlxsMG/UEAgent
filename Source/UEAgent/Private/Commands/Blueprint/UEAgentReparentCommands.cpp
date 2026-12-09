@@ -1002,13 +1002,13 @@ TSharedPtr<FJsonObject> HandleReparentBlueprintSafe(const TSharedPtr<FJsonObject
     return Result;
 }
 
-// MCP:reconcile_function_signature - Repair a LOCAL function graph's parameter pins so they match a parent UFUNCTION -- for an override whose signature went stale after a reparent -- WITHOUT nuking the graph's downstream nodes, which is what re-creating the override by hand costs you. It diffs the parent's parameters against the function's entry/result pins: mode='add_missing' (the default) only ADDS the missing pins, so it is non-destructive and safe to run blind; mode='remove_extra' / 'mirror' also DROP pins the parent lacks, which can sever downstream connections, and are therefore gated behind force_remove=true -- without it the extra pins are merely REPORTED (partially_implemented=true).
+// MCP:reconcile_function_signature - Repair a LOCAL function graph's parameter pins so they match a parent UFUNCTION -- for an override whose signature went stale after a reparent -- WITHOUT nuking the graph's downstream nodes, which is what re-creating the override by hand costs you. It diffs the parent's parameters against the function's entry/result pins: mode='add_missing' (the default) only ADDS the missing pins, so it is non-destructive and safe to run blind; mode='remove_extra' / 'mirror' also DROP pins the parent lacks, which can sever downstream connections, and are therefore gated behind force_remove=true -- without it the extra pins are merely REPORTED (partially_implemented=true). The pins are re-read after the reconstruct: a parameter the mode should add that is still missing, or an extra pin force_remove should drop that is still there, fails the call (still_missing / still_extra).
 //   @param blueprint_name - Blueprint asset name or path owning the function.
 //   @param function_name - Name of the local function graph to reconcile.
 //   @param parent_class - Optional: class whose UFUNCTION defines the target signature (default: the Blueprint's current ParentClass).
 //   @param mode - Optional (default 'add_missing'): 'add_missing' | 'remove_extra' | 'mirror'.
 //   @param force_remove - Optional (default false): actually remove extra pins for 'remove_extra'/'mirror' (may drop connections).
-//   @returns { blueprint_name, function_name, parent_class, mode, added:[{name,direction}], removed:[{name,direction}], extra_pins:[{name,direction}], missing_pins:[{name,direction}], removal_performed, partially_implemented, note, success }
+//   @returns { blueprint_name, function_name, parent_class, mode, added:[{name,direction}], removed:[{name,direction}], extra_pins:[{name,direction}], missing_pins:[{name,direction}], removal_performed, partially_implemented, still_missing:[{name,direction}], still_extra:[{name,direction}], note, success, error? }
 //   NOTE (impl): the parent's parameters are classified input / output / return via CPF_ReturnParm and
 //   CPF_OutParm & !CPF_ReferenceParm, converted to pin types, and diffed against the function's
 //   UK2Node_FunctionEntry (inputs) and UK2Node_FunctionResult (outputs); adding ReconstructNode()s the
@@ -1279,6 +1279,36 @@ TSharedPtr<FJsonObject> HandleReconcileFunctionSignature(const TSharedPtr<FJsonO
         Note = TEXT("add_missing: created any missing parameter pins; extra pins (if any) left untouched.");
     }
 
+    // The re-read, after the reconstruct: every pin this mode adds is present, and every pin it removes is gone.
+    const bool bAdds = Mode == TEXT("add_missing") || Mode == TEXT("mirror");
+    const bool bRemoves = (Mode == TEXT("remove_extra") || Mode == TEXT("mirror")) && bForceRemove;
+    TSet<FName> InputsAfter;
+    CollectPresent(EntryNode, EGPD_Output, InputsAfter);
+    TSet<FName> OutputsAfter;
+    CollectPresent(ResultNode, EGPD_Input, OutputsAfter);
+    TArray<TSharedPtr<FJsonValue>> StillMissingJson;
+    TArray<TSharedPtr<FJsonValue>> StillExtraJson;
+    if (bAdds)
+    {
+        for (const FDesiredParam& D : DesiredInputs)
+            if (!InputsAfter.Contains(D.Name)) { StillMissingJson.Add(MakePinEntry(D.Name.ToString(), TEXT("input"))); }
+        for (const FDesiredParam& D : DesiredOutputs)
+            if (!OutputsAfter.Contains(D.Name)) { StillMissingJson.Add(MakePinEntry(D.Name.ToString(), TEXT("output"))); }
+    }
+    if (bRemoves)
+    {
+        const auto CollectExtra = [&StillExtraJson, &MakePinEntry](const UK2Node_EditablePinBase* Node, const TSet<FName>& Desired, const TCHAR* Dir)
+        {
+            for (const TSharedPtr<FUserPinInfo>& Info : Node->UserDefinedPins)
+            {
+                if (Info.IsValid() && !Desired.Contains(Info->PinName)) { StillExtraJson.Add(MakePinEntry(Info->PinName.ToString(), Dir)); }
+            }
+        };
+        CollectExtra(EntryNode, DesiredInputNames, TEXT("input"));
+        if (ResultNode) { CollectExtra(ResultNode, DesiredOutputNames, TEXT("output")); }
+    }
+    const bool bReconciled = StillMissingJson.Num() == 0 && StillExtraJson.Num() == 0;
+
     TSharedPtr<FJsonObject> Result = MakeShared<FJsonObject>();
     Result->SetStringField(TEXT("blueprint_name"), BlueprintName);
     Result->SetStringField(TEXT("function_name"), FunctionName);
@@ -1290,8 +1320,16 @@ TSharedPtr<FJsonObject> HandleReconcileFunctionSignature(const TSharedPtr<FJsonO
     Result->SetArrayField(TEXT("missing_pins"), MissingJson);
     Result->SetBoolField(TEXT("removal_performed"), bRemovalPerformed);
     Result->SetBoolField(TEXT("partially_implemented"), bPartiallyImplemented);
+    Result->SetArrayField(TEXT("still_missing"), StillMissingJson);
+    Result->SetArrayField(TEXT("still_extra"), StillExtraJson);
     if (!Note.IsEmpty()) { Result->SetStringField(TEXT("note"), Note); }
-    Result->SetBoolField(TEXT("success"), true);
+    Result->SetBoolField(TEXT("success"), bReconciled);
+    if (!bReconciled)
+    {
+        Result->SetStringField(TEXT("error"), FString::Printf(
+            TEXT("reconcile_function_signature: after the reconstruct '%s' still lacks %d parameter pin(s) and keeps %d extra one(s); see still_missing and still_extra."),
+            *FunctionName, StillMissingJson.Num(), StillExtraJson.Num()));
+    }
     return Result;
 }
 

@@ -532,7 +532,7 @@ TSharedPtr<FJsonObject> HandleSetCameraRigRootNode(const TSharedPtr<FJsonObject>
     return mcp_common::MakeOutcomeReply(Data, bSet && bSaved, mcp_common::SavedOutcomeError(TEXT("set_camera_rig_root_node")));
 }
 
-// MCP:set_camera_node_parameters - Sets parameters on a camera rig's RootNode by reflection, all or nothing: every property is parsed first, and an unknown property or a value that does not fit fails the call, naming each one in failed, with nothing written or saved. FXxxCameraParameter props take the raw value, a bool or a number (a whole one for an integer), written to the nested .Value; other props set directly. Otherwise all of them are written in one undo step and the rig is saved; applied reads the stored values back. Values the node already holds are a success with changed false, saved false and a note, and nothing is written or saved. A failed save fails the call, with saved false and save_error, and leaves the change in memory. With child_index the node edited is that child of a composite ArrayCameraNode root (add_camera_node_child); an index out of range, or a root that is not an ArrayCameraNode, is an error. Read the values back with get_camera_rig_nodes.
+// MCP:set_camera_node_parameters - Sets parameters on a camera rig's RootNode by reflection, all or nothing: every property is parsed first, and an unknown property or a value that does not fit fails the call, naming each one in failed, with nothing written or saved. FXxxCameraParameter props take the raw value, a bool or a number (a whole one for an integer), written to the nested .Value; other props set directly. Otherwise all of them are written in one undo step and the rig is saved; applied reads the stored values back, and changed is false and the call fails when the node does not hold every parsed value after the write. Values the node already holds are a success with changed false, saved false and a note, and nothing is written or saved. A failed save fails the call, with saved false and save_error, and leaves the change in memory. With child_index the node edited is that child of a composite ArrayCameraNode root (add_camera_node_child); an index out of range, or a root that is not an ArrayCameraNode, is an error. Read the values back with get_camera_rig_nodes.
 //   @retired set_properties - object_path=<root_node_path, or a child's object_path, from get_camera_rig_nodes>, properties={"FieldOfView":{"Value":90}}, save=true
 //   @param camera_rig_path - /Game/... path to the UCameraRigAsset whose RootNode is edited (required)
 //   @param properties - JSON object { PropertyName: value, ... } (e.g. {"FieldOfView": 90})
@@ -661,13 +661,25 @@ TSharedPtr<FJsonObject> HandleSetCameraNodeParameters(const TSharedPtr<FJsonObje
     {
         Prop->CopyCompleteValue_InContainer(Node, Scratch);
     }
+    // Read the node back: it holds every parsed value now (they differed before, so it changed).
+    bool bHeld = true;
+    for (FProperty* Prop : Parsed)
+    {
+        for (int32 Index = 0; Index < Prop->ArrayDim && bHeld; ++Index)
+        {
+            bHeld = Prop->Identical_InContainer(Scratch, Node, Index);
+        }
+    }
     FString SaveError;
     const bool bSaved = GC_MarkDirtyAndSave(Rig, SaveError);
 
-    Data->SetBoolField(TEXT("changed"), true);
+    Data->SetBoolField(TEXT("changed"), bHeld);
     Data->SetArrayField(TEXT("set"), Names);
     ReadBack();
-    return mcp_common::MakeSavedReply(Data, bSaved, TEXT("set_camera_node_parameters"), SaveError);
+    mcp_common::AddSaveOutcome(Data, bSaved, SaveError);
+    return mcp_common::MakeOutcomeReply(Data, bHeld && bSaved, !bHeld
+        ? FString::Printf(TEXT("set_camera_node_parameters: the %s node does not hold every requested value after the write; applied says what it stores."), *NodeClass->GetName())
+        : mcp_common::SavedOutcomeError(TEXT("set_camera_node_parameters")));
 }
 
 // MCP:add_camera_node_child - Populates the Children of a composite rig node (the rig RootNode must be a UArrayCameraNode ("Sequence"); set it via set_camera_rig_root_node node_type=ArrayCameraNode). Creates a new UCameraNode of child_node_type outered to the rig and appends it, in one undo step, then saves the rig. Idempotent via optional index: index<Children.Num() REPLACES that slot instead of appending. added is the read-back of the new child in its slot; a failed save fails the call, with saved false and save_error, and leaves the change in memory. Gameplay Camera System is EXPERIMENTAL (plugin GameplayCameras). Set its parameters with set_properties on its object_path from get_camera_rig_nodes; inverse: remove_camera_node_child.
@@ -754,7 +766,7 @@ TSharedPtr<FJsonObject> HandleAddCameraNodeChild(const TSharedPtr<FJsonObject>& 
     return mcp_common::MakeOutcomeReply(Data, bAdded && bSaved, mcp_common::SavedOutcomeError(TEXT("add_camera_node_child")));
 }
 
-// MCP:remove_camera_node_child - Remove the child at index from the composite ArrayCameraNode root of a camera rig, in one undo step, then save the rig. Inverse of add_camera_node_child; the children after it move down one index. A root that is not an ArrayCameraNode or an index out of range is an error and nothing changes; a failed save fails the call, with saved false and save_error, and leaves the change in memory. The reply re-reads the children (children). Gameplay Camera System is EXPERIMENTAL (plugin GameplayCameras). Read: get_camera_rig_nodes.
+// MCP:remove_camera_node_child - Remove the child at index from the composite ArrayCameraNode root of a camera rig, in one undo step, then save the rig. Inverse of add_camera_node_child; the children after it move down one index. A root that is not an ArrayCameraNode or an index out of range is an error and nothing changes; a failed save fails the call, with saved false and save_error, and leaves the change in memory; so does a root that does not read back one child fewer (removed false). The reply re-reads the children (children). Gameplay Camera System is EXPERIMENTAL (plugin GameplayCameras). Read: get_camera_rig_nodes.
 //   @param camera_rig_path - /Game/... path to the UCameraRigAsset whose composite RootNode is edited (required)
 //   @param index [int] - Index of the child to remove (get_camera_rig_nodes lists them) (required)
 //   @returns { camera_rig_path, index, removed_class, removed, children_count, children:[string], saved, save_error }
@@ -777,11 +789,14 @@ TSharedPtr<FJsonObject> HandleRemoveCameraNodeChild(const TSharedPtr<FJsonObject
 
     const UCameraNode* Removed = ArrayNode->Children[Index];
     const FString RemovedClass = Removed ? Removed->GetClass()->GetName() : FString(TEXT("None"));
+    const int32 CountBefore = ArrayNode->Children.Num();
 
     const FScopedTransaction Transaction(NSLOCTEXT("UEAgent", "RemoveCameraNodeChild", "Remove Camera Node Child (MCP)"));
     ArrayNode->Modify();
     Rig->Modify();
     ArrayNode->Children.RemoveAt(Index);
+    // Read the root back: it holds one child fewer.
+    const bool bRemoved = ArrayNode->Children.Num() == CountBefore - 1;
 
     FString SaveError;
     const bool bSaved = GC_MarkDirtyAndSave(Rig, SaveError);
@@ -795,11 +810,13 @@ TSharedPtr<FJsonObject> HandleRemoveCameraNodeChild(const TSharedPtr<FJsonObject
     Data->SetStringField(TEXT("camera_rig_path"), Rig->GetPathName());
     Data->SetNumberField(TEXT("index"), Index);
     Data->SetStringField(TEXT("removed_class"), RemovedClass);
-    Data->SetBoolField(TEXT("removed"), true);
+    Data->SetBoolField(TEXT("removed"), bRemoved);
     Data->SetNumberField(TEXT("children_count"), ArrayNode->Children.Num());
     Data->SetArrayField(TEXT("children"), mcp_common::StringsToJson(Children));
     mcp_common::AddSaveOutcome(Data, bSaved, SaveError);
-    return mcp_common::MakeOutcomeReply(Data, bSaved, mcp_common::SavedOutcomeError(TEXT("remove_camera_node_child")));
+    return mcp_common::MakeOutcomeReply(Data, bRemoved && bSaved, !bRemoved
+        ? mcp_common::MeasuredOutcomeError(TEXT("remove_camera_node_child"), TEXT("removed"))
+        : mcp_common::SavedOutcomeError(TEXT("remove_camera_node_child")));
 }
 
 // MCP:get_camera_rig_nodes - Reports a camera rig's RootNode class and its camera-parameter fields (name + value), plus, for a composite ArrayCameraNode root, its Children (index, class and their own camera-parameter fields). Read-only. It gives the node paths set_properties writes, and reads what add_camera_node_child adds and remove_camera_node_child removes.

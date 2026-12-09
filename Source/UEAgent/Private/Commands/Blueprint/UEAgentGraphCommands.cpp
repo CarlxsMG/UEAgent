@@ -6598,7 +6598,7 @@ TSharedPtr<FJsonObject> HandleRecombineBlueprintPin(const TSharedPtr<FJsonObject
 //   @param blueprint_name - Blueprint name or path.
 //   @param variable_name - Name of a variable DECLARED on this Blueprint (inherited ones are refused).
 //   @param condition - ELifetimeCondition name, with or without the COND_ prefix (e.g. "OwnerOnly" or "COND_OwnerOnly"); an unknown name is an error.
-//   @returns { blueprint_name, variable_name, condition, is_replicated, note? } -- condition is the canonical COND_ name that was stored; is_replicated:false means the setting has no effect yet.
+//   @returns { blueprint_name, variable_name, condition, is_replicated, success, error?, note? } -- condition is the canonical COND_ name read back from the variable after the compile, and the call fails when it is not the one asked for; is_replicated:false means the setting has no effect yet.
 TSharedPtr<FJsonObject> HandleSetReplicationCondition(const TSharedPtr<FJsonObject>& Params)
 {
     FString BlueprintName, VarName, ConditionStr;
@@ -6632,9 +6632,23 @@ TSharedPtr<FJsonObject> HandleSetReplicationCondition(const TSharedPtr<FJsonObje
     FBlueprintEditorUtils::MarkBlueprintAsStructurallyModified(Blueprint);
     FKismetEditorUtilities::CompileBlueprint(Blueprint, EBlueprintCompileOptions::None);
 
+    // The re-read, after the compile: the condition the variable's description holds now.
+    const int32 IndexAfter = FBlueprintEditorUtils::FindNewVariableIndex(Blueprint, VName);
+    const bool bFound = IndexAfter != INDEX_NONE;
+    const int64 StoredVal = bFound ? static_cast<int64>(Blueprint->NewVariables[IndexAfter].ReplicationCondition) : INDEX_NONE;
+    const bool bStored = StoredVal == EnumVal;
+
     TSharedPtr<FJsonObject> Result = UEAgentGraphCommandsImpl::BlueprintReply(BlueprintName, TEXT("variable_name"), VarName);
-    Result->SetStringField(TEXT("condition"), CondEnum->GetNameStringByValue(EnumVal));
+    Result->SetStringField(TEXT("condition"), bFound ? CondEnum->GetNameStringByValue(StoredVal) : FString());
     Result->SetBoolField(TEXT("is_replicated"), bIsReplicated);
+    Result->SetBoolField(TEXT("success"), bStored);
+    if (!bStored)
+    {
+        const FString Found = bFound ? TEXT("holds ") + CondEnum->GetNameStringByValue(StoredVal) : FString(TEXT("is no longer declared"));
+        Result->SetStringField(TEXT("error"), FString::Printf(
+            TEXT("set_replication_condition: after the compile '%s' %s instead of %s."), *VarName, *Found,
+            *CondEnum->GetNameStringByValue(EnumVal)));
+    }
     if (!bIsReplicated)
     {
         Result->SetStringField(TEXT("note"), TEXT("Variable is not Replicated/RepNotify -- condition is stored but has no effect until set_blueprint_variable_replication enables CPF_Net."));
@@ -6650,7 +6664,7 @@ TSharedPtr<FJsonObject> HandleSetReplicationCondition(const TSharedPtr<FJsonObje
 //   @param connections - [{from_node, from_pin, to_node, to_pin}, ...]; from_node/to_node may be a local 'id' from 'nodes' (or "<id>.custom_event" for an add_object_bound_event step's handler event) or a pre-existing real NodeGuid.
 //   @param pin_defaults - [{node, pin, value}, ...]; node may be a local 'id' from 'nodes' (or "<id>.custom_event") or a pre-existing real NodeGuid.
 //   @param stop_on_error [bool] - Stop (and try to roll back the whole transaction) on the first failing step; defaults to true, unlike batch's default false, since connections/pin_defaults depend on earlier nodes existing. With stop_on_error:false there is NO rollback at all -- the editor's global undo is never touched, every step is attempted, and whatever half-built shape remains is cleaned up with remove_graph_node/disconnect_pin. That is the safer mode when other work is live in the editor's undo buffer.
-//   @returns { blueprint_name, graph_name, nodes: [{index, id, command_type, ok, node_id?, custom_event_node_id?, error?}], connections: [{index, ok, error?}], pin_defaults: [{index, ok, error?}], stopped_early, rollback_required, rolled_back, transaction_opened, undo_queue_len_before, undo_queue_len_after, top_transaction_title, rollback_refused_reason?, warning? }. rolled_back reports whether the undo ACTUALLY ran, not the intention: the rollback is refused (rolled_back:false + rollback_refused_reason + warning) whenever the top of the editor's undo stack is not this call's own transaction, because GEditor->UndoTransaction is global and would otherwise revert another agent's or another session's work in memory while the disk stays clean. A payload that fails pre-validation returns instead { success:false, error, validation_errors: [{section, index, id?, error}], transaction_opened:false, blueprint_name, graph_name } and never opens a transaction.
+//   @returns { blueprint_name, graph_name, nodes: [{index, id, command_type, ok, node_id?, custom_event_node_id?, error?}], connections: [{index, ok, error?}], pin_defaults: [{index, ok, error?}], stopped_early, rollback_required, rolled_back, transaction_opened, undo_queue_len_before, undo_queue_len_after, top_transaction_title, success, error?, rollback_refused_reason?, warning? }. success is false when any step failed, rolled back or not. rolled_back reports whether the undo ACTUALLY ran, not the intention: the rollback is refused (rolled_back:false + rollback_refused_reason + warning) whenever the top of the editor's undo stack is not this call's own transaction, because GEditor->UndoTransaction is global and would otherwise revert another agent's or another session's work in memory while the disk stays clean. A payload that fails pre-validation returns instead { success:false, error, validation_errors: [{section, index, id?, error}], transaction_opened:false, blueprint_name, graph_name } and never opens a transaction.
 TSharedPtr<FJsonObject> HandleBuildBlueprintGraph(const TSharedPtr<FJsonObject>& Params)
 {
     FString BlueprintName;
@@ -7207,6 +7221,14 @@ TSharedPtr<FJsonObject> HandleBuildBlueprintGraph(const TSharedPtr<FJsonObject>&
     Result->SetNumberField(TEXT("undo_queue_len_before"), UndoQueueLenBefore);
     Result->SetNumberField(TEXT("undo_queue_len_after"), UndoQueueLenAfter);
     Result->SetStringField(TEXT("top_transaction_title"), TopTransactionTitle);
+    // The verdict is every step's own reply: one that failed (ok:false, with its error) fails the call.
+    Result->SetBoolField(TEXT("success"), !bAnyError);
+    if (bAnyError)
+    {
+        Result->SetStringField(TEXT("error"), FString::Printf(
+            TEXT("build_blueprint_graph: at least one step failed (read the ok:false entries of nodes, connections and pin_defaults); stopped_early=%s, rolled_back=%s."),
+            bStoppedEarly ? TEXT("true") : TEXT("false"), bRolledBack ? TEXT("true") : TEXT("false")));
+    }
     if (bRollbackRequired && !bRolledBack)
     {
         Result->SetStringField(TEXT("rollback_refused_reason"), RollbackRefusedReason);
@@ -7304,12 +7326,12 @@ TSharedPtr<FJsonObject> HandleGetPropertyAccessPath(const TSharedPtr<FJsonObject
     return Result;
 }
 
-// MCP:set_property_access_path - Rewrite a UK2Node_PropertyAccess node's binding Path and reconstruct the node so the leaf property re-resolves and the Value pin re-types, then return the path READ BACK -- so resolved:true is real evidence the new binding points at something. It does NOT recompile: follow with compile_blueprint with return_messages=true. reconstructed:false means the PropertyAccessEditor feature was unavailable: the path WAS written but text_path/resolved_pin stay stale until the graph reopens.
+// MCP:set_property_access_path - Rewrite a UK2Node_PropertyAccess node's binding Path and reconstruct the node so the leaf property re-resolves and the Value pin re-types, then return the path READ BACK -- so resolved:true is real evidence the new binding points at something. It does NOT recompile: follow with compile_blueprint with return_messages=true. reconstructed:false means the PropertyAccessEditor feature was unavailable: the path WAS written but text_path/resolved_pin stay stale until the graph reopens. The call fails when the node's Path, read back, is not the path given.
 //   @param blueprint_name - Blueprint name or path (usually an Animation Blueprint).
 //   @param node_id - NodeGuid of the property-access node; any other node class is refused by name.
 //   @param path [array|string] - The new path: either an array of segment strings (["InAnimInstance","Foo"]) OR a dotted string ("InAnimInstance.Foo"). An empty result is an error, never a cleared binding.
 //   @param graph_name - Target graph name; defaults to the Blueprint's event graph when omitted.
-//   @returns { node_id, graph_name, reconstructed, path:[string], text_path, resolved, resolved_pin, note? } -- path/text_path/resolved are re-read AFTER the reconstruct, so they are the oracle rather than an echo.
+//   @returns { node_id, graph_name, reconstructed, path:[string], text_path, resolved, resolved_pin, success, error?, note? } -- path/text_path/resolved are re-read AFTER the reconstruct, so they are the oracle rather than an echo.
 TSharedPtr<FJsonObject> HandleSetPropertyAccessPath(const TSharedPtr<FJsonObject>& Params)
 {
     UBlueprint* Blueprint = nullptr;
@@ -7382,6 +7404,17 @@ TSharedPtr<FJsonObject> HandleSetPropertyAccessPath(const TSharedPtr<FJsonObject
             TEXT("Path set but node NOT reconstructed: the 'PropertyAccessEditor' modular feature is not available (TextPath/resolved pin may be stale until the graph reopens)."));
     }
     PA_FillPayload(Node, Result);
+    // Read the Path back from the node: the segments it holds now are the verdict.
+    const FArrayProperty* PathProp = CastField<FArrayProperty>(Node->GetClass()->FindPropertyByName(TEXT("Path")));
+    const bool bPathHeld = PathProp && CastField<FStrProperty>(PathProp->Inner)
+        && *PathProp->ContainerPtrToValuePtr<TArray<FString>>(Node) == Segments;
+    Result->SetBoolField(TEXT("success"), bPathHeld);
+    if (!bPathHeld)
+    {
+        Result->SetStringField(TEXT("error"), FString::Printf(
+            TEXT("set_property_access_path: node %s does not hold the path '%s' after the write; path in this payload is what it holds."),
+            *Node->NodeGuid.ToString(), *FString::Join(Segments, TEXT("."))));
+    }
     return Result;
 }
 
