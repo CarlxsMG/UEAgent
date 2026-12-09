@@ -211,7 +211,7 @@ TSharedPtr<FJsonObject> HandleCreateSubtitlesAsset(
 // FSubtitleAssetData::operator== (text+duration+start+priority+type; ignores
 // Comment), and either appends or returns the existing cue's index.
 // ---------------------------------------------------------------------------
-// MCP:add_subtitle_cue - Append one cue (text, start_offset, duration, duration_type, subtitle_type, priority, comment) to the Subtitles list of a USubtitleAssetUserData asset loaded by content path, in one undo step, then save it. Idempotent: a cue equal to it in text, duration_type, duration, start_offset, priority and subtitle_type -- comment is not compared -- is a success with already_existed=true, saved=false and that cue's cue_index, nothing added or saved. Defaults: start_offset 0, duration 3 s, duration_type use_duration_property, subtitle_type subtitle, priority 1. An unknown duration_type or subtitle_type, or an asset that does not load, is an error; so is a failed save, after which the cue is already in memory. Edit a cue (text or timing) with set_subtitle_cue and list them with list_subtitle_cues; the inverse is remove_subtitle_cue. Create the asset with create_subtitles_asset.
+// MCP:add_subtitle_cue - Append one cue (text, start_offset, duration, duration_type, subtitle_type, priority, comment) to the Subtitles list of a USubtitleAssetUserData asset loaded by content path, in one undo step, then save it. Idempotent: a cue equal to it in text, duration_type, duration, start_offset, priority and subtitle_type -- comment is not compared -- is a success with already_existed=true, saved=false and that cue's cue_index, nothing added or saved. Defaults: start_offset 0, duration 3 s, duration_type use_duration_property, subtitle_type subtitle, priority 1. An unknown duration_type or subtitle_type, or an asset that does not load, is an error; so is a failed save, after which the cue is already in memory, and so is a new cue that does not read back at cue_index. Edit a cue (text or timing) with set_subtitle_cue and list them with list_subtitle_cues; the inverse is remove_subtitle_cue. Create the asset with create_subtitles_asset.
 //   @param asset_path - Content path of the USubtitleAssetUserData asset.
 //   @param text - The subtitle text (required).
 //   @param start_offset - Initial delay in seconds before the subtitle is visible (default 0).
@@ -220,7 +220,7 @@ TSharedPtr<FJsonObject> HandleCreateSubtitlesAsset(
 //   @param subtitle_type - "subtitle", "closed_caption", or "audio_description" (default "subtitle").
 //   @param priority - Subtitle priority; higher values play instead of lower (default 1).
 //   @param comment - Editor-only author comment (default "").
-//   @returns { asset_path: string, cue_index: int, text: string, success: bool, already_existed: bool, cue_count: int, saved: bool, message: string? }
+//   @returns { asset_path: string, cue_index: int, text: string (read back), success: bool, already_existed: bool, cue_count: int, saved: bool, message: string? }
 
 TSharedPtr<FJsonObject> HandleAddSubtitleCue(
     const TSharedPtr<FJsonObject>& Params)
@@ -305,8 +305,9 @@ TSharedPtr<FJsonObject> HandleAddSubtitleCue(
     FScopedTransaction Transaction(NSLOCTEXT("UEAgent", "AddSubtitleCue", "Add Subtitle Cue"));
     Asset->Modify();
 
-    Asset->Subtitles.Add(Cue);
-    const int32 NewIndex = Asset->Subtitles.Num() - 1;
+    const int32 NewIndex = Asset->Subtitles.Add(Cue);
+    // Read the asset back: the cue at the new index is the one asked for.
+    const bool bAdded = Asset->Subtitles.IsValidIndex(NewIndex) && Asset->Subtitles[NewIndex] == Cue;
 
     FString SaveError;
     const bool bSaved = mcp_common::SaveAssetPackage(Asset->GetOutermost(), Asset, SaveError);
@@ -319,11 +320,13 @@ TSharedPtr<FJsonObject> HandleAddSubtitleCue(
     TSharedPtr<FJsonObject> ResultObj = MakeShared<FJsonObject>();
     ResultObj->SetStringField(TEXT("asset_path"), Asset->GetPathName());
     ResultObj->SetNumberField(TEXT("cue_index"), NewIndex);
-    ResultObj->SetStringField(TEXT("text"), Cue.Text.ToString());
-    ResultObj->SetBoolField(TEXT("success"), true);
+    ResultObj->SetStringField(TEXT("text"), bAdded ? Asset->Subtitles[NewIndex].Text.ToString() : FString());
+    ResultObj->SetBoolField(TEXT("success"), bAdded);
     ResultObj->SetBoolField(TEXT("already_existed"), false);
     ResultObj->SetNumberField(TEXT("cue_count"), Asset->Subtitles.Num());
-    return mcp_common::MakeSavedReply(ResultObj, bSaved, TEXT("add_subtitle_cue"), SaveError);
+    mcp_common::AddSaveOutcome(ResultObj, bSaved, SaveError);
+    return mcp_common::MakeOutcomeReply(ResultObj, bAdded,
+        bAdded ? FString() : mcp_common::MeasuredOutcomeError(TEXT("add_subtitle_cue"), TEXT("success")));
 }
 
 // ---------------------------------------------------------------------------
@@ -332,7 +335,7 @@ TSharedPtr<FJsonObject> HandleAddSubtitleCue(
 // All four fields are optional; only present fields are applied. The asset is
 // saved even if nothing changed (to keep idempotent "set to X" semantics).
 // ---------------------------------------------------------------------------
-// MCP:set_subtitle_cue - Updates the text and timing fields on an existing subtitle cue.  Loads the USubtitleAssetUserData, applies any combination of text / start_offset / duration / duration_type to Subtitles[cue_index], and saves. Fields not provided are left untouched.
+// MCP:set_subtitle_cue - Updates the text and timing fields on an existing subtitle cue.  Loads the USubtitleAssetUserData, applies any combination of text / start_offset / duration / duration_type to Subtitles[cue_index], and saves. Fields not provided are left untouched. The cue is read back: the call fails when a written field does not hold the requested value, or when the save fails.
 //   @param asset_path - Content path of the USubtitleAssetUserData asset.
 //   @param cue_index - Zero-based index into the Subtitles array (required).
 //   @param text - Optional new subtitle text (Subtitles[cue_index].Text); an empty string clears it.
@@ -412,12 +415,17 @@ TSharedPtr<FJsonObject> HandleSetSubtitleCueTiming(
             FString::Printf(TEXT("SaveAssetPackage failed: %s"), *SaveError));
     }
 
+    // Read the cue back: every field this call wrote holds the requested value.
     const FSubtitleAssetData& Cue = Asset->Subtitles[CueIndex];
+    const bool bHeld = (!bHasText || Cue.Text.ToString() == Text)
+        && (!bAppliedStartOffset || FMath::IsNearlyEqual(Cue.StartOffset, static_cast<float>(StartOffsetD)))
+        && (!bAppliedDuration || FMath::IsNearlyEqual(Cue.Duration, static_cast<float>(DurationD)))
+        && (!bAppliedDurationType || Cue.SubtitleDurationType == ParsedDurationType);
 
     TSharedPtr<FJsonObject> ResultObj = MakeShared<FJsonObject>();
     ResultObj->SetStringField(TEXT("asset_path"), Asset->GetPathName());
     ResultObj->SetNumberField(TEXT("cue_index"), CueIndex);
-    ResultObj->SetBoolField(TEXT("success"), true);
+    ResultObj->SetBoolField(TEXT("success"), bHeld);
     ResultObj->SetBoolField(TEXT("applied_text"), bHasText);
     if (bHasText)
     {
@@ -432,7 +440,10 @@ TSharedPtr<FJsonObject> HandleSetSubtitleCueTiming(
     ResultObj->SetStringField(TEXT("duration_type"), Cue.SubtitleDurationType == ESubtitleDurationType::UseSoundDuration
         ? TEXT("use_sound_duration")
         : TEXT("use_duration_property"));
-    return mcp_common::MakeSavedReply(ResultObj, bSaved, TEXT("set_subtitle_cue"), SaveError);
+    mcp_common::AddSaveOutcome(ResultObj, bSaved, SaveError);
+    return mcp_common::MakeOutcomeReply(ResultObj, bHeld, bHeld ? FString() : FString::Printf(
+        TEXT("set_subtitle_cue: cue %d of '%s' does not hold the requested values after the write; the text, start_offset, duration and duration_type in this payload are read from it."),
+        CueIndex, *Asset->GetName()));
 }
 
 // ---------------------------------------------------------------------------
@@ -480,10 +491,10 @@ TSharedPtr<FJsonObject> HandleListSubtitleCues(
 // Typed delete cue.
 // ---------------------------------------------------------------------------
 
-// MCP:remove_subtitle_cue - Remove a single FSubtitleAssetData cue by index. Inverse of add_subtitle_cue; use delete_asset to destroy the whole asset instead. Idempotent: an out-of-range index returns removed:false + note, not an error.
+// MCP:remove_subtitle_cue - Remove a single FSubtitleAssetData cue by index. Inverse of add_subtitle_cue; use delete_asset to destroy the whole asset instead. Idempotent: an out-of-range index returns removed:false + note, not an error. Otherwise the call fails when the asset does not read back one cue fewer (removed false) or the save fails (saved false, save_error).
 //   @param asset_path - /Game path to the USubtitleAssetUserData.
 //   @param cue_index - 0-based index into Subtitles[].
-//   @returns { asset_path, cue_index, removed, previous_count, new_count }
+//   @returns { asset_path, cue_index, removed, previous_count, new_count, saved?, save_error?, note? }
 
 TSharedPtr<FJsonObject> HandleRemoveSubtitleCue(const TSharedPtr<FJsonObject>& Params)
 {
@@ -511,18 +522,24 @@ TSharedPtr<FJsonObject> HandleRemoveSubtitleCue(const TSharedPtr<FJsonObject>& P
         return mcp_common::MakeOkReply(Resp);
     }
 
+    const int32 PreviousCount = Asset->Subtitles.Num();
     Asset->Modify();
     Asset->Subtitles.RemoveAt(CueIndex);
+    // Read the asset back: it holds one cue fewer.
+    const bool bRemoved = Asset->Subtitles.Num() == PreviousCount - 1;
     FString SaveError;
     const bool bSaved = mcp_common::SaveAssetPackage(Asset->GetPackage(), Asset, SaveError);
 
     TSharedPtr<FJsonObject> Resp = MakeShared<FJsonObject>();
     Resp->SetStringField(TEXT("asset_path"), Asset->GetPathName());
     Resp->SetNumberField(TEXT("cue_index"), CueIndex);
-    Resp->SetBoolField(TEXT("removed"), true);
-    Resp->SetNumberField(TEXT("previous_count"), Asset->Subtitles.Num() + 1);
+    Resp->SetBoolField(TEXT("removed"), bRemoved);
+    Resp->SetNumberField(TEXT("previous_count"), PreviousCount);
     Resp->SetNumberField(TEXT("new_count"), Asset->Subtitles.Num());
-    return mcp_common::MakeSavedReply(Resp, bSaved, TEXT("remove_subtitle_cue"), SaveError);
+    mcp_common::AddSaveOutcome(Resp, bSaved, SaveError);
+    return mcp_common::MakeOutcomeReply(Resp, bRemoved && bSaved, !bRemoved
+        ? mcp_common::MeasuredOutcomeError(TEXT("remove_subtitle_cue"), TEXT("removed"))
+        : mcp_common::SavedOutcomeError(TEXT("remove_subtitle_cue")));
 }
 
 const McpCommandFamilies::FRegistrar Registration =
