@@ -1162,9 +1162,12 @@ TSharedPtr<FJsonObject> HandleBindWidgetToViewModel(const TSharedPtr<FJsonObject
     UMVVMWidgetBlueprintExtension_View* MvvmExt = UWidgetBlueprintExtension::GetExtension<UMVVMWidgetBlueprintExtension_View>(WidgetBP);
     if (!MvvmExt)
     {
-        TSharedPtr<FJsonObject> Out = StartReply_MVVM(false, WidgetBPName);
-        Out->SetStringField(TEXT("note"), NoMvvmSupportNote_MVVM);
-        return Out;
+        // An error reply (success false, error) that keeps this file's flat fields beside it.
+        TSharedPtr<FJsonObject> Refused = mcp_common::MakeErrorReply(FString::Printf(
+            TEXT("bind_widget_to_viewmodel: %s"), NoMvvmSupportNote_MVVM));
+        Refused->SetStringField(TEXT("widget_blueprint_name"), WidgetBPName);
+        Refused->SetStringField(TEXT("note"), NoMvvmSupportNote_MVVM);
+        return Refused;
     }
 
     UMVVMBlueprintView* BlueprintView = MvvmExt->GetBlueprintView();
@@ -1291,11 +1294,12 @@ TSharedPtr<FJsonObject> HandleBindWidgetToViewModel(const TSharedPtr<FJsonObject
     const bool bSaved = SaveWidgetBlueprint(WidgetBP, SaveErr);
 
     // Only reached once the re-read above found both paths written on the binding: created is that check's result.
-    TSharedPtr<FJsonObject> Out = StartReply_MVVM(true, WidgetBPName);
+    const bool bCreated = bSourceWritten && bDestWritten;
+    TSharedPtr<FJsonObject> Out = StartReply_MVVM(bCreated, WidgetBPName);
     Out->SetStringField(TEXT("source_path"), SourcePath);
     Out->SetStringField(TEXT("destination_path"), DestinationPath);
     Out->SetStringField(TEXT("binding_mode"), BindingModeStr);
-    Out->SetBoolField(TEXT("created"), true);
+    Out->SetBoolField(TEXT("created"), bCreated);
     Out->SetNumberField(TEXT("binding_count"), BindingCount);
     Out->SetStringField(TEXT("binding_id"), BindingId.ToString());
     Out->SetBoolField(TEXT("source_path_verified"), bSourceWritten);
