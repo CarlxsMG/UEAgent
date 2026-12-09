@@ -723,6 +723,15 @@ namespace mcp_common
                                                 const TSharedPtr<FJsonValue>& Value, FString& OutErrorMessage);
 
     /**
+     * Whether Property of the object or struct at Container holds Value, as SetPropertyValueFromJson would write it:
+     * Value is converted into a scratch copy of the held value and compared element by element with FProperty::Identical
+     * and PPF_DeepComparison, so an instanced subobject the conversion builds anew compares by content, not by pointer.
+     * False when Value does not convert. PropertyName only feeds the converter's errors.
+     */
+    UEAGENT_API bool PropertyHoldsJson(FProperty* Property, const void* Container, const FString& PropertyName,
+                                       const TSharedPtr<FJsonValue>& Value);
+
+    /**
      * The editor world (GEditor's edit context), or nullptr if
      * GEditor is null. Used by every handler that needs to spawn /
      * look up / mutate actors in the editor's world.

@@ -104,23 +104,6 @@ namespace UEAgentConfigImpl
         return Text;
     }
 
-    // Whether Property of Container holds Value: Value is converted into a scratch copy of the held value by the
-    // converter SetObjectProperty writes with (SetPropertyValueFromJson), then compared with FProperty::Identical.
-    bool PropertyHoldsJson(FProperty& Property, UObject* Container, const FString& PropertyName, const TSharedPtr<FJsonValue>& Value)
-    {
-        void* Expected = Property.AllocateAndInitializeValue();
-        Property.CopyCompleteValue(Expected, Property.ContainerPtrToValuePtr<void>(Container));
-        FString ConvertError;
-        bool bHolds = mcp_common::SetPropertyValueFromJson(&Property, Expected, PropertyName, Value, ConvertError);
-        for (int32 Element = 0; bHolds && Element < Property.ArrayDim; ++Element)
-        {
-            bHolds = Property.Identical(Property.ContainerPtrToValuePtr<void>(Container, Element),
-                static_cast<const uint8*>(Expected) + Element * Property.GetElementSize(), PPF_None);
-        }
-        Property.DestroyAndFreeValue(Expected);
-        return bHolds;
-    }
-
     // Property flags reported in each entry's "flags" array, in this order.
     struct FReportedPropertyFlag
     {
@@ -471,7 +454,7 @@ TSharedPtr<FJsonObject> HandleSetComponentProperty(const TSharedPtr<FJsonObject>
     // Read straight back off the component; new_value and final_value both carry this reading.
     const FString FinalValue = UEAgentConfigImpl::ExportPropertyText(*Property, Component);
     const bool bValueChanged = (FinalValue != OldValue);
-    const bool bHolds = UEAgentConfigImpl::PropertyHoldsJson(*Property, Component, TargetProperty, ValJson);
+    const bool bHolds = mcp_common::PropertyHoldsJson(Property, Component, TargetProperty, ValJson);
 
     TSharedPtr<FJsonObject> Report = MakeShared<FJsonObject>();
     Report->SetStringField(TEXT("actor_name"), TargetActor);

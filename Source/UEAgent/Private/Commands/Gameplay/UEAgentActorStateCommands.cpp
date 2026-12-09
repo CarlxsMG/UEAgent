@@ -102,26 +102,10 @@ namespace
             && Actual.GetScale3D().Equals(Expected.GetScale3D(), 1.e-4);
     }
 
-    // Whether the property PropName of Actor holds Value: Value is converted into a scratch copy of the held value by
-    // the converter SetObjectProperty writes with (SetPropertyValueFromJson), then compared with FProperty::Identical.
+    // Whether the property PropName of Actor holds Value, as SetObjectProperty writes it.
     bool ActorPropertyHoldsJson(AActor* Actor, const FString& PropName, const TSharedPtr<FJsonValue>& Value)
     {
-        FProperty* Prop = Actor->GetClass()->FindPropertyByName(*PropName);
-        if (!Prop)
-        {
-            return false;
-        }
-        void* Expected = Prop->AllocateAndInitializeValue();
-        Prop->CopyCompleteValue(Expected, Prop->ContainerPtrToValuePtr<void>(Actor));
-        FString ConvertError;
-        bool bHolds = mcp_common::SetPropertyValueFromJson(Prop, Expected, PropName, Value, ConvertError);
-        for (int32 Element = 0; bHolds && Element < Prop->ArrayDim; ++Element)
-        {
-            bHolds = Prop->Identical(Prop->ContainerPtrToValuePtr<void>(Actor, Element),
-                static_cast<const uint8*>(Expected) + Element * Prop->GetElementSize(), PPF_None);
-        }
-        Prop->DestroyAndFreeValue(Expected);
-        return bHolds;
+        return mcp_common::PropertyHoldsJson(Actor->GetClass()->FindPropertyByName(*PropName), Actor, PropName, Value);
     }
 }
 

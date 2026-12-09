@@ -3346,6 +3346,26 @@ namespace mcp_common
             ErrorMessage);
     }
 
+    bool PropertyHoldsJson(FProperty* Property, const void* Container, const FString& PropertyName,
+                           const TSharedPtr<FJsonValue>& Value)
+    {
+        if (Property == nullptr || Container == nullptr)
+        {
+            return false;
+        }
+        void* Expected = Property->AllocateAndInitializeValue();
+        Property->CopyCompleteValue(Expected, Property->ContainerPtrToValuePtr<void>(Container));
+        FString ConvertError;
+        bool bHolds = SetPropertyValueFromJson(Property, Expected, PropertyName, Value, ConvertError);
+        for (int32 Element = 0; bHolds && Element < Property->ArrayDim; ++Element)
+        {
+            bHolds = Property->Identical(Property->ContainerPtrToValuePtr<void>(Container, Element),
+                static_cast<const uint8*>(Expected) + Element * Property->GetElementSize(), PPF_DeepComparison);
+        }
+        Property->DestroyAndFreeValue(Expected);
+        return bHolds;
+    }
+
     TSharedPtr<FJsonObject> MakeNoChangeReply(
         const TSharedPtr<FJsonObject>& Data,
         const FString& ReadMethod,
