@@ -1027,42 +1027,45 @@ TSharedPtr<FJsonObject> HandleGetSourceControlSubmitStatus(const TSharedPtr<FJso
 // cancel_source_control_submit
 // ---------------------------------------------------------------------------
 // MCP:cancel_source_control_submit - Ask the provider to cancel the submit that start_source_control_submit started, if it is still running and the provider can cancel it (Git cannot; a submit that already reached the server may complete anyway). Idempotent: with no submit running nothing happens. canceled true means the cancel was requested (its effect is declared not verifiable); confirm with get_source_control_submit_status. A provider that cannot cancel the running submit makes success false.
-//   @returns { canceled: bool, was_running: bool, note?: string }
+//   @returns { canceled: bool, was_running: bool, note?: string, verification, verification_checks }
 //   @hints idempotent
 TSharedPtr<FJsonObject> HandleCancelSourceControlSubmit(const TSharedPtr<FJsonObject>& Params)
 {
     TSharedPtr<FJsonObject> Data = MakeShared<FJsonObject>();
     const bool bWasRunning = CurrentSubmit.IsValid() && !CurrentSubmit->bFinished;
     Data->SetBoolField(TEXT("was_running"), bWasRunning);
-    if (!bWasRunning)
-    {
-        // An honest no-op: the session's submit job was read and none is running, so there is nothing to cancel.
-        Data->SetBoolField(TEXT("canceled"), false);
-        return mcp_common::MakeOkReply(Data);
-    }
 
+    // With no submit running (the session's job read as finished or absent) there is nothing to cancel: an honest
+    // no-op. Otherwise the provider's own answer is what is measured; the cancel itself completes on its thread.
     ISourceControlProvider& Provider = ISourceControlModule::Get().GetProvider();
-    const FSourceControlOperationRef Operation = CurrentSubmit->Operation.ToSharedRef();
-    // The provider's own answer is what is measured; the cancel itself completes on the provider's thread.
-    const bool bCancelable = Provider.CanCancelOperation(Operation);
-    if (bCancelable)
+    bool bCancelable = false;
+    if (bWasRunning)
     {
-        Provider.CancelOperation(Operation);
-        CurrentSubmit->bCancelRequested = true;
-    }
-    else
-    {
-        Data->SetStringField(TEXT("note"), FString::Printf(
-            TEXT("The %s provider cannot cancel a submit in progress; it keeps running. Poll get_source_control_submit_status."),
-            *Provider.GetName().ToString()));
+        const FSourceControlOperationRef Operation = CurrentSubmit->Operation.ToSharedRef();
+        bCancelable = Provider.CanCancelOperation(Operation);
+        if (bCancelable)
+        {
+            Provider.CancelOperation(Operation);
+            CurrentSubmit->bCancelRequested = true;
+        }
+        else
+        {
+            Data->SetStringField(TEXT("note"), FString::Printf(
+                TEXT("The %s provider cannot cancel a submit in progress; it keeps running. Poll get_source_control_submit_status."),
+                *Provider.GetName().ToString()));
+        }
     }
     Data->SetBoolField(TEXT("canceled"), bCancelable);
-    return mcp_common::MakeVerifiedReply(Data, bCancelable,
-        bCancelable ? mcp_common::EMcpVerification::NotVerifiable : mcp_common::EMcpVerification::Failed,
-        TEXT("ISourceControlProvider::CanCancelOperation, then CancelOperation"),
-        TEXT("A provider that accepts the request stops the submit (or completes it anyway, if it already reached the server) on its own ")
-        TEXT("thread, so whether it stopped is not known in this call -- poll get_source_control_submit_status."),
-        bCancelable ? FString() : FString::Printf(TEXT("cancel_source_control_submit: the %s provider cannot cancel this submit; it keeps running."),
+    const bool bOk = !bWasRunning || bCancelable;
+    const mcp_common::EMcpVerification Verification = !bWasRunning ? mcp_common::EMcpVerification::Verified
+        : bCancelable ? mcp_common::EMcpVerification::NotVerifiable : mcp_common::EMcpVerification::Failed;
+    return mcp_common::MakeVerifiedReply(Data, bOk, Verification,
+        bWasRunning ? TEXT("ISourceControlProvider::CanCancelOperation, then CancelOperation") : TEXT("the session's submit job, read as not running"),
+        bWasRunning
+            ? TEXT("A provider that accepts the request stops the submit (or completes it anyway, if it already reached the server) on its own ")
+              TEXT("thread, so whether it stopped is not known in this call -- poll get_source_control_submit_status.")
+            : TEXT("No submit is running, so there was nothing to cancel."),
+        bOk ? FString() : FString::Printf(TEXT("cancel_source_control_submit: the %s provider cannot cancel this submit; it keeps running."),
             *Provider.GetName().ToString()));
 }
 

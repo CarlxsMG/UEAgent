@@ -2211,15 +2211,11 @@ TSharedPtr<FJsonObject> HandlePopCommonUIWidget(const TSharedPtr<FJsonObject>& P
     R->SetBoolField(TEXT("removal_pending"), bPending);
     R->SetNumberField(TEXT("widget_count"), CountAfter);
     R->SetStringField(TEXT("active_widget"), NowActive ? NowActive->GetName() : FString());
-    if (bNothingToPop)
-    {
-        // An honest no-op: the stack was read before the call and held nothing to pop.
-        return mcp_common::MakeOkReply(R);
-    }
 
-    // A single pop whose widget neither left the list nor deactivated did not happen; a clear_all, or a deactivated
-    // widget, still listed is waiting for the stack's transition, which this call cannot wait for.
-    const bool bFailed = !bClearAll && !bPopped;
+    // A stack read as holding nothing to pop is an honest no-op. A single pop whose widget neither left the list nor
+    // deactivated did not happen; a clear_all, or a deactivated widget, still listed is waiting for the stack's
+    // transition, which this call cannot wait for.
+    const bool bFailed = !bNothingToPop && !bClearAll && !bPopped;
     mcp_common::EMcpVerification Verification = mcp_common::EMcpVerification::Verified;
     if (bFailed)
     {
@@ -2231,7 +2227,9 @@ TSharedPtr<FJsonObject> HandlePopCommonUIWidget(const TSharedPtr<FJsonObject>& P
     }
     return mcp_common::MakeVerifiedReply(R, !bFailed, Verification,
         TEXT("the container's widget count and the popped widget's IsActivated, read after the call"),
-        bPending
+        bNothingToPop
+            ? FString(TEXT("The stack, read before the call, held nothing to pop."))
+            : bPending
             ? FString(TEXT("The stack drops the widget(s) from its list when its transition ends, after this call: the removal is not observed yet -- read the stack again with get_common_ui_stack or list_pie_widgets."))
             : FString(TEXT("The widget list shrank as asked.")),
         bFailed ? FString::Printf(TEXT("pop_common_ui_widget: '%s' is still listed and active on '%s' after the pop."), *PoppedName, *StackName) : FString());
