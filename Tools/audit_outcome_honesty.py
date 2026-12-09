@@ -136,6 +136,11 @@ HONEST_PATTERNS = [
     # one into a failure, so it is the measured outcome, as MakeOutcomeReply's flag is.
     ("success-field-computed",
      re.compile(r'SetBoolField\s*\(\s*TEXT\("success"\)\s*,(?!\s*(?:true|false)\s*\))\s*[^;\s]')),
+    # The guarded failure of a flat reply: `if (!bOk) { R->SetBoolField(TEXT("success"), false); ... }` with no
+    # `return` in the block, so the reply falls through to its one return carrying bOk (computed_success_on).
+    ("success-false-guarded",
+     re.compile(r'\bif\s*\(\s*!\s*[A-Za-z_][\w.]*\s*\)\s*\{(?:(?!\breturn\b)[^{}])*'
+                r'->\s*SetBoolField\s*\(\s*TEXT\("success"\)\s*,\s*false\s*\)(?:(?!\breturn\b)[^{}])*\}')),
 ]
 # Calling the honest helper with a constant is NOT honesty: it is detected separately
 # and downgrades the class to hardcoded_success.
@@ -439,6 +444,17 @@ def load_catalog_params() -> tuple[dict[str, str], dict[str, set[str]]]:
     return cmd2domain, cmd2params
 
 
+def load_catalog_read_only() -> set[str]:
+    """The commands whose catalog entry declares readOnlyHint (their `@hints read-only`).
+
+    A command that declares it changes nothing has no effect to verify, whatever its verb
+    says (`select_mesh_triangles`, `create_asset_documentation`): it is audited as read-only.
+    """
+    data = json.loads(arm.CATALOG.read_text(encoding="utf-8"))
+    return {cmd["name"] for dom in data.get("domains", []) for cmd in dom.get("commands", [])
+            if cmd.get("annotations", {}).get("readOnlyHint")}
+
+
 def helper_usage_counts() -> dict[str, int]:
     """Raw occurrences of each response helper across Private/ (context).
 
@@ -461,6 +477,7 @@ def helper_usage_counts() -> dict[str, int]:
 def run_audit():
     """Reusable core. Returns (records, counts, buckets, unmapped)."""
     cmd2domain, cmd2params = load_catalog_params()
+    read_only = load_catalog_read_only()
     records: dict[str, dict] = {}
     seen: set[str] = set()
     text_of: dict[pathlib.Path, str] = {}
@@ -474,7 +491,7 @@ def run_audit():
             if cmd in seen:
                 continue          # dispatch collision: audit_runtime_mode.py reports it
             seen.add(cmd)
-            bucket = verb_bucket(cmd)
+            bucket = "readonly" if cmd in read_only else verb_bucket(cmd)
             entry = bodies.get(fn)
             if entry is None:
                 records[cmd] = {
