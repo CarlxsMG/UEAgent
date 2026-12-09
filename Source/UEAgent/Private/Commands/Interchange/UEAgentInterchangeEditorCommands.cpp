@@ -282,7 +282,7 @@ TSharedPtr<FJsonObject> HandleInterchangeResetActors(const TSharedPtr<FJsonObjec
     // Every actor asked for must have been resolved and handed to the reset; an empty list asks for nothing.
     const bool bAllReset = UnresolvedArr.Num() == 0 && NotResettable.Num() == 0;
     return mcp_common::MakeVerifiedReply(Data, bAllReset,
-        bAllReset ? EMcpVerification::NotVerifiable : EMcpVerification::Failed,
+        bAllReset ? mcp_common::EMcpVerification::NotVerifiable : mcp_common::EMcpVerification::Failed,
         TEXT("UInterchangeEditorScriptLibrary::CanResetActor before the call"),
         TEXT("ResetActors returns nothing and the reset state of an actor is not readable afterwards; the gate it applies is read instead"),
         bAllReset ? FString() : FString::Printf(

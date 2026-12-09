@@ -2736,7 +2736,11 @@ TSharedPtr<FJsonObject> ImplementInheritedMember(UBlueprint* Blueprint, const FS
             EventGraph->NotifyGraphChanged();
         }
 
-        TSharedPtr<FJsonObject> Reply = OverrideReply(Blueprint, BlueprintName, FunctionName, *EventGraph, TEXT("event"), bAlready, EventNode);
+        // An existing override can sit on another ubergraph page or in a collapsed graph: answer with the graph that
+        // holds the node, which is the one the read-back must find it in.
+        UEdGraph* NodeGraph = EventNode->GetGraph();
+        TSharedPtr<FJsonObject> Reply = OverrideReply(Blueprint, BlueprintName, FunctionName,
+            NodeGraph ? *NodeGraph : *EventGraph, TEXT("event"), bAlready, EventNode);
         Reply->SetStringField(TEXT("node_id"), EventNode->NodeGuid.ToString());
         return Reply;
     }
@@ -2760,7 +2764,7 @@ TSharedPtr<FJsonObject> ImplementInheritedMember(UBlueprint* Blueprint, const FS
 //   @param function_name - Name for the new function; with override=true, the EXACT name of the inherited (interface or parent-class) function to override (e.g. "CanInteract", "GetInteractText").
 //   @param override - Optional. When true, create an OVERRIDE of an inherited function ('My Blueprint > Override'): resolves the interface/parent-virtual signature and creates the override graph (function-shape) or event override node (event-shape) with the inherited signature + exact name -- NOT a new deduped function. When omitted and the name collides with an inherited overridable function, the call errors with a hint (instead of silently making a '<name>_0' shadow); pass override=false to force a brand-new function anyway.
 //   @param node_position [array] - Optional [x, y] canvas position for an event-override node that override=true CREATES (an existing one is not moved; a function graph has no single node to place).
-//   @returns { blueprint_name: string, function_name: string, graph_name: string, success: bool, error?: string [, kind, already_existed, created, was_already_overridden, node_id, already_exists, is_interface_function, note] } -- with override=true: kind='function' (graph_name is an editable function-override graph, ready to wire with get_graph_nodes / connect_pins) or kind='event' (an event OVERRIDE node was created or reused in the event graph graph_name names, and node_id is that node); created is !already_existed, and was_already_overridden is already_existed. success is read back: the Blueprint lists graph_name among its graphs (and, for kind='event', that graph holds the node), otherwise the call fails with error. graph_name is the graph's real name.
+//   @returns { blueprint_name: string, function_name: string, graph_name: string, success: bool, error?: string [, kind, already_existed, created, was_already_overridden, node_id, already_exists, is_interface_function, note] } -- with override=true: kind='function' (graph_name is an editable function-override graph, ready to wire with get_graph_nodes / connect_pins) or kind='event' (an event OVERRIDE node was created or reused in the graph graph_name names: the event graph, or for an existing override the page or collapsed graph that holds it; node_id is that node); created is !already_existed, and was_already_overridden is already_existed. success is read back: the Blueprint lists graph_name among its graphs (and, for kind='event', that graph holds the node), otherwise the call fails with error. graph_name is the graph's real name.
 
 TSharedPtr<FJsonObject> HandleAddBlueprintFunction(const TSharedPtr<FJsonObject>& Params)
 {

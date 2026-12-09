@@ -83,6 +83,7 @@ among the mutating tools and from 20 to 12 among the ambiguous ones: the rest no
 - **`add_widget_property_binding`** with `save=false` validates against the skeleton class, which already holds a
   function added since the last compile.
 - **`duplicate_actor`** accepts a copy placed in its source's level (a sublevel) as well as the current one.
+- **`add_blueprint_function`** reports, for an event override that already exists on another ubergraph page or in a collapsed graph, the graph that holds it, so the read-back no longer fails on it; `interchange_reset_actors` names its verification enum with its namespace (a compile error).
 - **`Tools/audit_outcome_honesty.py`** counts a flat reply's guarded `success = false` that falls through to its one
   return as a measured outcome, and audits a tool whose catalog entry declares `readOnlyHint` as read-only whatever
   its verb (`select_mesh_triangles`, `create_asset_documentation`, `create_project_overview`).
