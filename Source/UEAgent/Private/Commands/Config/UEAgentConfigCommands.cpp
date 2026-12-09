@@ -104,6 +104,23 @@ namespace UEAgentConfigImpl
         return Text;
     }
 
+    // Whether Property of Container holds Value: Value is converted into a scratch copy of the held value by the
+    // converter SetObjectProperty writes with (SetPropertyValueFromJson), then compared with FProperty::Identical.
+    bool PropertyHoldsJson(FProperty& Property, UObject* Container, const FString& PropertyName, const TSharedPtr<FJsonValue>& Value)
+    {
+        void* Expected = Property.AllocateAndInitializeValue();
+        Property.CopyCompleteValue(Expected, Property.ContainerPtrToValuePtr<void>(Container));
+        FString ConvertError;
+        bool bHolds = mcp_common::SetPropertyValueFromJson(&Property, Expected, PropertyName, Value, ConvertError);
+        for (int32 Element = 0; bHolds && Element < Property.ArrayDim; ++Element)
+        {
+            bHolds = Property.Identical(Property.ContainerPtrToValuePtr<void>(Container, Element),
+                static_cast<const uint8*>(Expected) + Element * Property.GetElementSize(), PPF_None);
+        }
+        Property.DestroyAndFreeValue(Expected);
+        return bHolds;
+    }
+
     // Property flags reported in each entry's "flags" array, in this order.
     struct FReportedPropertyFlag
     {
@@ -368,7 +385,7 @@ TSharedPtr<FJsonObject> HandleGetComponentProperties(const TSharedPtr<FJsonObjec
     return Report;
 }
 
-// MCP:set_component_property - Set ONE property on a component of a placed level actor, in the editor world by default or in a live PIE world (world='server' | 'client' | 'pie:N'). Pick it over set_properties when you need the running PIE actor, a property set_properties' edit gate refuses (no CPF_Edit gate here: BlueprintReadWrite-only and DisableEditOnInstance properties are reachable), or proof the value survives the construction script (verify_persistence=true); for a Blueprint's component template use set_blueprint_component_properties. It sends no PreEditChange/PostEditChange, so a component that reacts to Details-panel edits is better written with set_properties. actor_name is the OBJECT name, not the label. The reply returns old_value and final_value read back and stamps which world was written (world_package carries the UEDPIE_N prefix). WARNING: the default editor-world write does NOT reach an actor already running in PIE -- it lands in the next PIE session. Not saved: save_level keeps an editor-world change.
+// MCP:set_component_property - Set ONE property on a component of a placed level actor, in the editor world by default or in a live PIE world (world='server' | 'client' | 'pie:N'). Pick it over set_properties when you need the running PIE actor, a property set_properties' edit gate refuses (no CPF_Edit gate here: BlueprintReadWrite-only and DisableEditOnInstance properties are reachable), or proof the value survives the construction script (verify_persistence=true); for a Blueprint's component template use set_blueprint_component_properties. It sends no PreEditChange/PostEditChange, so a component that reacts to Details-panel edits is better written with set_properties. actor_name is the OBJECT name, not the label. The reply returns old_value and final_value read back and stamps which world was written (world_package carries the UEDPIE_N prefix); success compares the held value with the request converted the same way, and a mismatch fails the call. WARNING: the default editor-world write does NOT reach an actor already running in PIE -- it lands in the next PIE session. Not saved: save_level keeps an editor-world change.
 //   @param actor_name - Name of the actor containing the component. Matched against the actor's OBJECT name (GetName) only -- not its editor label.
 //   @param component_name - Name of the component
 //   @param property_name - Name of the property to set
@@ -454,6 +471,7 @@ TSharedPtr<FJsonObject> HandleSetComponentProperty(const TSharedPtr<FJsonObject>
     // Read straight back off the component; new_value and final_value both carry this reading.
     const FString FinalValue = UEAgentConfigImpl::ExportPropertyText(*Property, Component);
     const bool bValueChanged = (FinalValue != OldValue);
+    const bool bHolds = UEAgentConfigImpl::PropertyHoldsJson(*Property, Component, TargetProperty, ValJson);
 
     TSharedPtr<FJsonObject> Report = MakeShared<FJsonObject>();
     Report->SetStringField(TEXT("actor_name"), TargetActor);
@@ -463,11 +481,9 @@ TSharedPtr<FJsonObject> HandleSetComponentProperty(const TSharedPtr<FJsonObject>
     Report->SetStringField(TEXT("old_value"), OldValue);
     Report->SetStringField(TEXT("new_value"), FinalValue);
     Report->SetStringField(TEXT("final_value"), FinalValue);
-    // This `true` is not a hardcoded optimism -- every failure path above returns
-    // MakeErrorReply and never reaches here, and final_value was read back off the live
-    // component. What it does NOT claim is durability: that answer is value_changed (did the
-    // write move anything) and, with verify_persistence, survives_construction_script.
-    Report->SetBoolField(TEXT("success"), true);
+    // success is the read-back: the component holds the requested value. It does NOT claim durability: that answer
+    // is value_changed (did the write move anything) and, with verify_persistence, survives_construction_script.
+    Report->SetBoolField(TEXT("success"), bHolds);
     Report->SetBoolField(TEXT("value_changed"), bValueChanged);
     Report->SetStringField(TEXT("component_class"), Component->GetClass()->GetName());
     Report->SetBoolField(TEXT("component_is_active"), Component->IsActive());
@@ -480,6 +496,12 @@ TSharedPtr<FJsonObject> HandleSetComponentProperty(const TSharedPtr<FJsonObject>
     // the map's name and only the package carries UEDPIE_N.
     Report->SetStringField(TEXT("world"), WorldMode);
     mcp_common::AddWorldEvidence(Report, World);
+    if (!bHolds)
+    {
+        return mcp_common::MakeOutcomeReply(Report, false, FString::Printf(
+            TEXT("set_component_property: '%s' does not hold the requested value when read back after the write; final_value says what it holds"),
+            *TargetProperty));
+    }
 
     // ------------------------------------------------------------------
     // verify_persistence -- does the value SURVIVE the User Construction Script?
@@ -500,7 +522,7 @@ TSharedPtr<FJsonObject> HandleSetComponentProperty(const TSharedPtr<FJsonObject>
     Params->TryGetBoolField(TEXT("verify_persistence"), bVerifyPersistence);
     if (!bVerifyPersistence)
     {
-        return Report;
+        return mcp_common::MakeOutcomeReply(Report, bHolds);
     }
 
     // Capture the identity keys we will re-resolve with, and the pre-rerun facts, NOW.
@@ -526,7 +548,7 @@ TSharedPtr<FJsonObject> HandleSetComponentProperty(const TSharedPtr<FJsonObject>
         Report->SetStringField(TEXT("persistence_note"), Note);
         mcp_common::AddVerificationEvidence(Report, mcp_common::EMcpVerification::NotVerifiable,
             TEXT("AActor::RerunConstructionScripts + re-read"), Note);
-        return Report;
+        return mcp_common::MakeOutcomeReply(Report, bHolds);
     }
 
     UActorComponent* PostComponent = UEAgentConfigImpl::FindNamedComponent(Actor, ResolvedComponentName);
@@ -538,7 +560,7 @@ TSharedPtr<FJsonObject> HandleSetComponentProperty(const TSharedPtr<FJsonObject>
         Report->SetStringField(TEXT("persistence_note"), Note);
         mcp_common::AddVerificationEvidence(Report, mcp_common::EMcpVerification::NotVerifiable,
             TEXT("AActor::RerunConstructionScripts + re-read"), Note);
-        return Report;
+        return mcp_common::MakeOutcomeReply(Report, bHolds);
     }
 
     FProperty* PostProperty = PostComponent->GetClass()->FindPropertyByName(FName(*TargetProperty));
@@ -550,7 +572,7 @@ TSharedPtr<FJsonObject> HandleSetComponentProperty(const TSharedPtr<FJsonObject>
         Report->SetStringField(TEXT("persistence_note"), Note);
         mcp_common::AddVerificationEvidence(Report, mcp_common::EMcpVerification::NotVerifiable,
             TEXT("AActor::RerunConstructionScripts + re-read"), Note);
-        return Report;
+        return mcp_common::MakeOutcomeReply(Report, bHolds);
     }
 
     const FString PostValue = UEAgentConfigImpl::ExportPropertyText(*PostProperty, PostComponent);
@@ -565,9 +587,9 @@ TSharedPtr<FJsonObject> HandleSetComponentProperty(const TSharedPtr<FJsonObject>
     mcp_common::AddVerificationEvidence(Report,
         bSurvives ? mcp_common::EMcpVerification::Verified : mcp_common::EMcpVerification::Failed,
         TEXT("AActor::RerunConstructionScripts + re-read"), Note);
-    // `success` stays true: the write itself DID happen and old_value/new_value are accurate.
+    // `success` stays the write's read-back: the write itself DID land and old_value/new_value are accurate.
     // Whether it survives is reported by survives_construction_script, not hidden in success.
-    return Report;
+    return mcp_common::MakeOutcomeReply(Report, bHolds);
 }
 
 // MCP:rerun_construction_scripts - Run AActor::RerunConstructionScripts() on a level actor: destroys every construction-script-generated component and rebuilds it, exactly as dragging the actor in the editor would. This is the ONLY way to reach that function from MCP -- it is ENGINE_API and public but NOT a UFUNCTION, so reflection, call_function and execute_python cannot see it. Use it to find out what a property edit really survives, or to re-apply a Blueprint's construction logic after editing the instance. Reports the before/after component sets and how many construction-script components were replaced; verification is Verified only when one was (none replaced = NotVerifiable: the rerun may have no-oped, e.g. on a non-Blueprint actor).
