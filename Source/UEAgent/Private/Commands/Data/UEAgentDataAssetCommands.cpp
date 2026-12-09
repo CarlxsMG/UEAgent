@@ -919,7 +919,8 @@ TSharedPtr<FJsonObject> HandleCreateDataTable(const TSharedPtr<FJsonObject>& Par
         {
             return DataAuthoringUtils::OtherClassAtPathReply(TargetPath, Existing, UDataTable::StaticClass());
         }
-        if (Existing->RowStruct != RowStruct)
+        const bool bSameRowStruct = Existing->RowStruct == RowStruct;
+        if (!bSameRowStruct)
         {
             const FString ExistingStruct = Existing->RowStruct ? Existing->RowStruct->GetName() : FString(TEXT("None"));
             return mcp_common::MakeErrorReply(FString::Printf(
@@ -934,9 +935,9 @@ TSharedPtr<FJsonObject> HandleCreateDataTable(const TSharedPtr<FJsonObject>& Par
         Unchanged->SetStringField(TEXT("table_path"), Existing->GetPathName());
         Unchanged->SetBoolField(TEXT("already_existed"), true);
         Unchanged->SetBoolField(TEXT("saved"), false);
-        Unchanged->SetBoolField(TEXT("success"), true);
+        Unchanged->SetBoolField(TEXT("success"), bSameRowStruct);
         Unchanged->SetStringField(TEXT("message"), TEXT("DataTable already exists with matching row struct; returned unchanged, nothing saved"));
-        return mcp_common::MakeOkReply(Unchanged);
+        return mcp_common::MakeNoChangeReply(Unchanged, TEXT("StaticLoadObject loaded a UDataTable at that path whose RowStruct is the requested struct"));
     }
 
     // A real package at the target path, so the table persists to disk.
@@ -1649,7 +1650,7 @@ TSharedPtr<FJsonObject> HandleDeleteDataTableRow(const TSharedPtr<FJsonObject>& 
         // The key was looked up in the row map above and is not there: nothing to remove.
         Reply->SetBoolField(TEXT("saved"), false);
         Reply->SetStringField(TEXT("note"), TEXT("row_name is not a row of the table; nothing removed, nothing saved"));
-        return mcp_common::MakeOkReply(Reply);
+        return mcp_common::MakeNoChangeReply(Reply, TEXT("UDataTable::FindRowUnchecked found no row with that key"));
     }
     if (bStillThere)
     {
@@ -2269,7 +2270,7 @@ TSharedPtr<FJsonObject> HandleGetDataTableRow(const TSharedPtr<FJsonObject>& Par
 // MCPExt_DeepMergeJsonObjectInto / ColumnExportText / UEAgentDataAssetCommandsImpl).
 // ==========================================================================
 
-// MCP:set_data_table_rows_from_json - Upsert many rows of a DataTable, loaded by asset path, in one call: each row's fields are deep-merged onto its current values (objects merge into struct members, scalars and arrays take their place), a new row name starts from struct defaults, all merged rows go through one native JSON import, and the table is saved once. Unnamed rows are untouched; no undo step. A bad row (a value that is not an object, one the import drops, or one the table does not hold when read back) fails alone in results while the call succeeds: check summary.failed, unknown_columns, unchanged_despite_request and problems. save=false leaves the table dirty in memory; a failed save is success false, with saved=false and save_error, the rows kept in memory. A missing table or row struct is an error. One row: set_data_table_row_fields; native whole row: set_data_table_row_from_json; read back: get_data_table_rows.
+// MCP:set_data_table_rows_from_json - Upsert many rows of a DataTable, loaded by asset path, in one call: each row's fields are deep-merged onto its current values (objects merge into struct members, scalars and arrays take their place), a new row name starts from struct defaults, all merged rows go through one native JSON import, and the table is saved once. Unnamed rows are untouched; no undo step. A bad row (a value that is not an object, one the import drops, or one the table does not hold when read back) fails alone in results while the call succeeds: check summary.failed, unknown_columns, unchanged_despite_request and problems. save=false leaves the table dirty in memory (success then needs the package read back dirty, and the verification fails when any row failed); a failed save is success false, with saved=false and save_error, the rows kept in memory. A missing table or row struct is an error. One row: set_data_table_row_fields; native whole row: set_data_table_row_from_json; read back: get_data_table_rows.
 //   @param table_path - Full asset path of the DataTable (data_table also accepted)
 //   @param rows [object|string] - Object of { row_name: {column:value} }, or that object as a JSON string; each fields object is overlaid non-destructively (a value that is a JSON object deep-merges into the existing struct member, scalars/arrays replace)
 //   @param save - When true (default) save the package once after all rows are written; when false leave it dirty in memory
@@ -2430,7 +2431,8 @@ TSharedPtr<FJsonObject> HandleSetDataTableRowsFromJson(const TSharedPtr<FJsonObj
         // Read back: the table's row must hold the imported row; then changed_columns / unchanged_despite_request
         // via before-vs-after ExportText.
         const uint8* Written = DataTable->FindRowUnchecked(RowFName);
-        if (!Written || !RowStruct->CompareScriptStruct(Written, ImportedRow, PPF_None))
+        const bool bRowHeld = Written && RowStruct->CompareScriptStruct(Written, ImportedRow, PPF_None);
+        if (!bRowHeld)
         {
             RecordFailure(Plan.RowName, Written
                 ? TEXT("the table's row does not hold the imported values when read back")
@@ -2442,7 +2444,7 @@ TSharedPtr<FJsonObject> HandleSetDataTableRowsFromJson(const TSharedPtr<FJsonObj
         Impl::ClassifyColumnChanges(Plan.ColProps, Plan.BeforeExport, Written, ChangedColumns, UnchangedDespiteRequest);
 
         TSharedPtr<FJsonObject> RowResult = MakeShared<FJsonObject>();
-        RowResult->SetBoolField(TEXT("success"), true);
+        RowResult->SetBoolField(TEXT("success"), bRowHeld);
         RowResult->SetBoolField(TEXT("created"), !Plan.bExisted);
         RowResult->SetBoolField(TEXT("updated_existing"), Plan.bExisted);
         RowResult->SetArrayField(TEXT("changed_columns"), mcp_common::StringsToJson(ChangedColumns));
@@ -2486,9 +2488,16 @@ TSharedPtr<FJsonObject> HandleSetDataTableRowsFromJson(const TSharedPtr<FJsonObj
 
     // save=false leaves the table dirty on purpose; a save that was asked for and failed fails the call. Each row's
     // verdict, read back above, is in results and summary.failed: by contract a failed row does not fail the call.
+    // With save=false the promised effect is the table held dirty in memory, so that is what decides success; the
+    // rows' read-backs make the verification.
     if (!bSave)
     {
-        return mcp_common::MakeOkReply(ResultObj);
+        const bool bLeftDirty = DataTable->GetOutermost()->IsDirty();
+        return mcp_common::MakeVerifiedReply(ResultObj, bLeftDirty, FailedCount == 0,
+            TEXT("UDataTable::FindRowUnchecked re-read of each row, compared with the imported row (CompareScriptStruct)"),
+            FString::Printf(TEXT("%d of %d row(s) read back as written; save=false left the table unsaved"),
+                CreatedCount + UpdatedCount, Plans.Num()),
+            bLeftDirty ? FString() : mcp_common::MeasuredOutcomeError(TEXT("set_data_table_rows_from_json"), TEXT("package dirty")));
     }
     return mcp_common::MakeSavedReply(ResultObj, bSaved, TEXT("set_data_table_rows_from_json"), SaveError);
 }
@@ -2659,7 +2668,7 @@ TSharedPtr<FJsonObject> HandleCreateCurveAsset(const TSharedPtr<FJsonObject>& Pa
         {
             TSharedPtr<FJsonObject> ExistObj = UEAgentDataAssetCommandsImpl::CreatedCurveReply(AssetName, PackagePath, CurveType, Existing, NumChannels);
             DataAuthoringUtils::AddAlreadyExistsFlags(ExistObj, TEXT("Curve asset"));
-            return mcp_common::MakeOkReply(ExistObj);
+            return mcp_common::MakeNoChangeReply(ExistObj, TEXT("StaticLoadObject loaded a curve of exactly the requested class at that path"));
         }
         return DataAuthoringUtils::OtherClassAtPathReply(FullPath, Existing, CurveClass);
     }

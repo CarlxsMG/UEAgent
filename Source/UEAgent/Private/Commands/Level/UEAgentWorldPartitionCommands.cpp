@@ -256,7 +256,7 @@ TSharedPtr<FJsonObject> HandleGetWorldPartitionInfo(const TSharedPtr<FJsonObject
     return mcp_common::MakeOkReply(ResultObj);
 }
 
-// MCP:create_world_partition_map - Creates and saves a new World Partition-enabled UWorld map asset on disk.  The editor world is NOT swapped: a new Inactive UWorld is created inside a /Game package with World Partition enabled and saved by the editor's map save as a .umap, with the actor files World Partition creates for it under __ExternalActors__. A map already at the path is returned unchanged with created=false, already_exists=true and saved=false, and nothing is saved; its world_partition_enabled says whether it has World Partition. An asset of another class there is an error. With Play-in-Editor running, or a path under a read-only content root, a new map is refused before anything is created: success false with save_error. A failed save makes success false with saved=false and save_error, and so does a new map whose World Partition does not read back (world_partition_enabled false). Read a map's state with get_world_partition_info once it is open.
+// MCP:create_world_partition_map - Creates and saves a new World Partition-enabled UWorld map asset on disk.  The editor world is NOT swapped: a new Inactive UWorld is created inside a /Game package with World Partition enabled and saved by the editor's map save as a .umap, with the actor files World Partition creates for it under __ExternalActors__. A map already at the path is returned unchanged with created=false, already_exists=true and saved=false, and nothing is saved; its world_partition_enabled says whether it has World Partition. An asset of another class there is an error. With Play-in-Editor running, or a path under a read-only content root, a new map is refused before anything is created: success false with save_error. A failed save makes success false with saved=false and save_error, and so does a new map whose World Partition does not read back (world_partition_enabled false) or that its package does not hold afterwards (created false). Read a map's state with get_world_partition_info once it is open.
 //   @param name - Name of the new map.
 //   @param package_path - Destination /Game folder (default /Game/Maps).
 //   @param enable_streaming - bool, enable World Partition streaming (default true).
@@ -303,7 +303,7 @@ TSharedPtr<FJsonObject> HandleCreateWorldPartitionMap(const TSharedPtr<FJsonObje
         ExistObj->SetBoolField(TEXT("world_partition_enabled"), bExistingWP);
         DataAuthoringUtils::AddAlreadyExistsFlags(ExistObj, TEXT("Map"));
         ExistObj->SetStringField(TEXT("note"), TEXT("Map already exists; returned stable payload"));
-        return mcp_common::MakeOkReply(ExistObj);
+        return mcp_common::MakeNoChangeReply(ExistObj, TEXT("StaticLoadObject loaded a UWorld at that path"));
     }
 
     // mcp_common::SaveAssetPackage refuses these two cases too, but only once the world exists; checking them here,
@@ -391,6 +391,8 @@ TSharedPtr<FJsonObject> HandleCreateWorldPartitionMap(const TSharedPtr<FJsonObje
     // minimap), and measures the usual cause of a failed save.
     FString SaveError;
     const bool bSaved = mcp_common::SaveAssetPackage(Package, NewWorld, SaveError);
+    // Read back: the package holds the new world as its map.
+    const bool bCreated = UWorld::FindWorldInPackage(Package) == NewWorld;
 
     TSharedPtr<FJsonObject> ResultObj = MakeShared<FJsonObject>();
     ResultObj->SetStringField(TEXT("name"), MapName);
@@ -398,7 +400,7 @@ TSharedPtr<FJsonObject> HandleCreateWorldPartitionMap(const TSharedPtr<FJsonObje
     ResultObj->SetStringField(TEXT("map_path"), FullPath);
     ResultObj->SetBoolField(TEXT("world_partition_enabled"), bWorldPartitionEnabled);
     ResultObj->SetStringField(TEXT("runtime_hash_type"), UEAgentWorldPartitionCommandsImpl::RuntimeHashTypeName(WorldPartition));
-    ResultObj->SetBoolField(TEXT("created"), true);
+    ResultObj->SetBoolField(TEXT("created"), bCreated);
     ResultObj->SetBoolField(TEXT("already_exists"), false);
     ResultObj->SetStringField(TEXT("message"), bSaved
         ? (bWorldPartitionEnabled
@@ -408,7 +410,7 @@ TSharedPtr<FJsonObject> HandleCreateWorldPartitionMap(const TSharedPtr<FJsonObje
 
     // A World Partition map is what was asked: a map saved without one is not a success.
     mcp_common::AddSaveOutcome(ResultObj, bSaved, SaveError);
-    const bool bOk = bSaved && bWorldPartitionEnabled;
+    const bool bOk = bCreated && bSaved && bWorldPartitionEnabled;
     return mcp_common::MakeOutcomeReply(ResultObj, bOk, bOk ? FString()
         : mcp_common::SavedOutcomeError(TEXT("create_world_partition_map")));
 }
@@ -453,7 +455,7 @@ TSharedPtr<FJsonObject> HandleCreateDataLayerInstance(const TSharedPtr<FJsonObje
         ExistObj->SetStringField(TEXT("data_layer_asset_path"), AssetPath);
         ExistObj->SetBoolField(TEXT("created"), false);
         ExistObj->SetBoolField(TEXT("already_exists"), true);
-        return mcp_common::MakeOkReply(ExistObj);
+        return mcp_common::MakeNoChangeReply(ExistObj, TEXT("UDataLayerEditorSubsystem::GetDataLayerInstance resolves the asset to an instance"));
     }
 
     const FScopedTransaction Transaction(FText::FromString(TEXT("MCP: Create Data Layer Instance")));

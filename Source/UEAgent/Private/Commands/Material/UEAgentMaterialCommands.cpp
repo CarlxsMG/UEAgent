@@ -651,7 +651,7 @@ TSharedPtr<FJsonObject> HandleCreateMaterial(const TSharedPtr<FJsonObject>& Para
     return Reply;
 }
 
-// MCP:create_material_instance - Create a material instance (MIC) from a parent material -- the cheap, non-destructive way to re-skin a vendor or engine material: the parent stays untouched and updatable while only your overrides are stored, and no new shader is compiled -- optionally applying a dict of parameter overrides in the same call. Idempotent (already_exists=true when it is already there; parameter_overrides are then not applied and note says so; one whose parent is not the parent given fails, left unchanged). The parent may be omitted (a parentless instance) and may be given as a bare material NAME instead of a path; resolve an ambiguous name first. Check applied_overrides_count against what you sent and re-read with get_material_parameters: a name the parent does not expose, or a value that does not read back as sent, is simply not applied (not listed). The new instance's parent is read back, and a parent other than the one given, or a failed save, makes success false (saved, save_error). Tune it later with set_material_instance_parameter, and remember static switches inherit from the parent and are set separately.
+// MCP:create_material_instance - Create a material instance (MIC) from a parent material -- the cheap, non-destructive way to re-skin a vendor or engine material: the parent stays untouched and updatable while only your overrides are stored, and no new shader is compiled -- optionally applying a dict of parameter overrides in the same call. Idempotent (already_exists=true when it is already there; parameter_overrides are then not applied and note says so; one whose parent is not the parent given fails, left unchanged). The parent may be omitted (a parentless instance) and may be given as a bare material NAME instead of a path; resolve an ambiguous name first. Check applied_overrides_count against what you sent and re-read with get_material_parameters: a name the parent does not expose, or a value that does not read back as sent, is simply not applied (not listed). The new instance's parent and its path are read back, and a parent other than the one given, a path that does not load it (created false), or a failed save, makes success false (saved, save_error). Tune it later with set_material_instance_parameter, and remember static switches inherit from the parent and are set separately.
 //   @param instance_path - Content folder for the material instance (e.g., '/Game/Materials'); defaults to /Game/MCP. The asset is created at <instance_path>/<instance_name>
 //   @param package_path - Alias of instance_path
 //   @param instance_name - Name of the material instance to create
@@ -797,18 +797,22 @@ TSharedPtr<FJsonObject> HandleCreateMaterialInstance(const TSharedPtr<FJsonObjec
         : (ParentPath.Contains(TEXT("/")) ? ParentPath : Parent->GetPathName());
     Reply->SetStringField(TEXT("parent_material_path"), ReportedParentPath);
     Reply->SetStringField(TEXT("parent_material_name"), Parent != nullptr ? Parent->GetName() : FString(TEXT("None")));
-    Reply->SetBoolField(TEXT("created"), true);
+    // Read back: the path loads the new instance.
+    const bool bCreated = LoadObject<UMaterialInstanceConstant>(nullptr, *ObjectPath) == Instance;
+    Reply->SetBoolField(TEXT("created"), bCreated);
     Reply->SetBoolField(TEXT("already_existed"), false);
     Reply->SetArrayField(TEXT("applied_overrides"), AppliedRows);
     Reply->SetNumberField(TEXT("applied_overrides_count"), AppliedRows.Num());
     // The factory's parent read back off the new instance, and the asset on disk.
     const bool bParentHolds = Instance->Parent == Parent;
-    const bool bOk = bParentHolds && bSaved;
+    const bool bOk = bCreated && bParentHolds && bSaved;
     Reply->SetBoolField(TEXT("success"), bOk);
     mcp_common::AddSaveOutcome(Reply, bSaved, SaveError);
     if (!bOk)
     {
-        Reply->SetStringField(TEXT("error"), bParentHolds ? mcp_common::SavedOutcomeError(TEXT("create_material_instance"))
+        Reply->SetStringField(TEXT("error"), !bCreated
+            ? FString::Printf(TEXT("create_material_instance: %s does not load the new instance."), *ObjectPath)
+            : bParentHolds ? mcp_common::SavedOutcomeError(TEXT("create_material_instance"))
             : FString::Printf(TEXT("create_material_instance: %s reads back parent %s, not %s."), *Instance->GetPathName(),
                 Instance->Parent ? *Instance->Parent->GetPathName() : TEXT("None"), *ReportedParentPath));
     }

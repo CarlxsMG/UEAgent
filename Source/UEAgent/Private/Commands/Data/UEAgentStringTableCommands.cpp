@@ -232,7 +232,7 @@ namespace
 // --------------------------------------------------------------------------- //
 // create_string_table
 // --------------------------------------------------------------------------- //
-// MCP:create_string_table - Creates a UStringTable asset at package_path/name with the given namespace and no entries, then saves it. A string table already there is returned unchanged (namespace not applied, already_exists true, saved false) and nothing is saved; an asset of another class there is an error naming that class. A failed save makes success false with saved=false and save_error, the new table staying in memory; so does a namespace that does not read back as set. Returns asset_path, string_table_id, namespace, entry_count, created, saved. Add entries with set_string_table_entry; list them with get_string_table_entries.
+// MCP:create_string_table - Creates a UStringTable asset at package_path/name with the given namespace and no entries, then saves it. A string table already there is returned unchanged (namespace not applied, already_exists true, saved false) and nothing is saved; an asset of another class there is an error naming that class. A failed save makes success false with saved=false and save_error, the new table staying in memory; so does a namespace that does not read back as set, or a path that does not load the new table (created false). Returns asset_path, string_table_id, namespace, entry_count, created, saved. Add entries with set_string_table_entry; list them with get_string_table_entries.
 //   @param name - Name of the new StringTable asset
 //   @param package_path - Target content path, defaults to /Game/StringTables
 //   @param namespace - Optional namespace for all entries, defaults to asset name
@@ -268,7 +268,7 @@ TSharedPtr<FJsonObject> HandleCreateStringTable(const TSharedPtr<FJsonObject>& P
         {
             TSharedPtr<FJsonObject> ExistObj = StringTable_CreatedReply(Name, PackagePath, Existing);
             DataAuthoringUtils::AddAlreadyExistsFlags(ExistObj, TEXT("StringTable"));
-            return mcp_common::MakeOkReply(ExistObj);
+            return mcp_common::MakeNoChangeReply(ExistObj, TEXT("StaticLoadObject loaded a UStringTable at that path"));
         }
         return DataAuthoringUtils::OtherClassAtPathReply(FullPath, Existing, UStringTable::StaticClass());
     }
@@ -288,19 +288,24 @@ TSharedPtr<FJsonObject> HandleCreateStringTable(const TSharedPtr<FJsonObject>& P
     FString SaveError;
     const bool bSaved = mcp_common::SaveAssetPackage(NewTable->GetOutermost(), NewTable, SaveError);
 
-    // created: NewAssetInPackage returned the new table. Its namespace is read back from it.
+    // created: the path loads the new table. Its namespace is read back from it.
+    const bool bCreated = LoadStringTableAt(FullPath) == NewTable;
     TSharedPtr<FJsonObject> ResultObj = StringTable_CreatedReply(Name, PackagePath, NewTable);
-    ResultObj->SetBoolField(TEXT("created"), true);
+    ResultObj->SetBoolField(TEXT("created"), bCreated);
     ResultObj->SetBoolField(TEXT("already_exists"), false);
     ResultObj->SetStringField(TEXT("message"), bSaved
         ? TEXT("StringTable created and saved to disk")
         : FString::Printf(TEXT("StringTable created but save failed: %s"), *SaveError));
     const FString ReadNamespace = NewTable->GetStringTable()->GetNamespace();
-    if (ReadNamespace != Namespace)
+    const FString ReadBackError = !bCreated
+        ? FString::Printf(TEXT("create_string_table: '%s' does not load as the new table."), *FullPath)
+        : ReadNamespace != Namespace
+        ? FString::Printf(TEXT("create_string_table: the new table reads namespace '%s' after setting '%s'."), *ReadNamespace, *Namespace)
+        : FString();
+    if (!ReadBackError.IsEmpty())
     {
         mcp_common::AddSaveOutcome(ResultObj, bSaved, SaveError);
-        return mcp_common::MakeOutcomeReply(ResultObj, false, FString::Printf(
-            TEXT("create_string_table: the new table reads namespace '%s' after setting '%s'."), *ReadNamespace, *Namespace));
+        return mcp_common::MakeOutcomeReply(ResultObj, false, ReadBackError);
     }
 
     return mcp_common::MakeSavedReply(ResultObj, bSaved, TEXT("create_string_table"), SaveError);
@@ -350,11 +355,11 @@ TSharedPtr<FJsonObject> HandleRemoveStringTableEntry(const TSharedPtr<FJsonObjec
         ResultObj->SetBoolField(TEXT("removed"), false);
         ResultObj->SetBoolField(TEXT("existed"), false);
         ResultObj->SetBoolField(TEXT("already_absent"), true);
-        ResultObj->SetBoolField(TEXT("verified"), true);
+        ResultObj->SetBoolField(TEXT("verified"), !bExistedBefore);
         ResultObj->SetStringField(TEXT("namespace"), Table->GetStringTable()->GetNamespace());
         ResultObj->SetNumberField(TEXT("entry_count"), CountSourceStrings(Table));
         ResultObj->SetBoolField(TEXT("saved"), false);
-        return mcp_common::MakeOkReply(ResultObj);
+        return mcp_common::MakeNoChangeReply(ResultObj, TEXT("FStringTable::GetSourceString found no entry for the key"));
     }
 
     FScopedTransaction Transaction(NSLOCTEXT("UEAgent", "RemoveStringTableEntry", "Remove String Table Entry"));

@@ -184,11 +184,11 @@ TSharedPtr<FJsonObject> HandleGetActorFolder(const TSharedPtr<FJsonObject>& Para
     return Reply;
 }
 
-// MCP:attach_actor - Attach one editor-world actor to another, both found by internal name or outliner label (first match), optionally at a socket of the parent, keeping the child's world transform, in one undo step; the level is marked dirty, not saved. A child that already has a parent moves to the new one, and repeating the same attachment changes nothing (idempotent). attached is the engine's verdict: an attachment it refuses (to the actor itself, into a cycle, a Static child under a non-Static parent) is an error naming the reason, with attached false and no undo step left. The socket name is not checked against the parent. A missing child or parent is an error. Inverse: detach_actor; for a component inside a Blueprint use attach_blueprint_component; to attach over time in a Level Sequence use add_attach_track.
+// MCP:attach_actor - Attach one editor-world actor to another, both found by internal name or outliner label (first match), optionally at a socket of the parent, keeping the child's world transform, in one undo step; the level is marked dirty, not saved. A child that already has a parent moves to the new one, and repeating the same attachment changes nothing (idempotent). attached is the engine's verdict: an attachment it refuses (to the actor itself, into a cycle, a Static child under a non-Static parent) is an error naming the reason, with attached false and no undo step left; attach_parent is the child's parent read back afterwards, and any other than parent fails the call. The socket name is not checked against the parent. A missing child or parent is an error. Inverse: detach_actor; for a component inside a Blueprint use attach_blueprint_component; to attach over time in a Level Sequence use add_attach_track.
 //   @param child_actor_name - Internal name or outliner label of the child actor to attach (first match in the editor world)
 //   @param parent_actor_name - Internal name or outliner label of the parent actor to attach to (first match in the editor world)
 //   @param socket_name - Optional socket name on the parent, not checked; omitted or empty attaches without a socket
-//   @returns { child: string, parent: string, attached: bool }
+//   @returns { child: string, parent: string, attached: bool, attach_parent: string }
 TSharedPtr<FJsonObject> HandleAttachActor(const TSharedPtr<FJsonObject>& Params)
 {
     FString ChildName, ParentName, SocketName;
@@ -228,8 +228,13 @@ TSharedPtr<FJsonObject> HandleAttachActor(const TSharedPtr<FJsonObject>& Params)
         return mcp_common::MakeOutcomeReply(Result, false, FString::Printf(TEXT("attach_actor: %s was not attached to %s: %s"),
             *Child->GetName(), *Parent->GetName(), *UEAgentSceneCommandsImpl::AttachRefusalReason(Child, Parent)));
     }
-    // AttachToActor answered true: the engine attached the child (or found it already under this parent).
-    return Result;
+    // AttachToActor answered true; the child's attach parent, read back, must now be the parent asked for.
+    const AActor* ReadParent = Child->GetAttachParentActor();
+    const bool bUnderParent = ReadParent == Parent;
+    Result->SetStringField(TEXT("attach_parent"), ReadParent ? ReadParent->GetName() : FString());
+    return mcp_common::MakeOutcomeReply(Result, bUnderParent, bUnderParent ? FString() : FString::Printf(
+        TEXT("attach_actor: AttachToActor answered true, but %s reads attach parent '%s', not %s."),
+        *Child->GetName(), ReadParent ? *ReadParent->GetName() : TEXT(""), *Parent->GetName()));
 }
 
 // MCP:detach_actor - Detach an editor-world actor from the actor it is attached to, keeping its world transform (it does not move), in one undo step; the level is marked dirty, not saved (save_level keeps it). Its own attached children stay with it. The inverse of attach_actor, which also moves an actor to a new parent directly, so detaching first is not needed for that. Idempotent: an actor with no parent is a success with was_attached=false and detached=false, and nothing changes. detached is read back after the call (former_parent names the old parent): was_attached=true with detached=false means the engine kept the attachment, and the call fails. An actor that is not found is an error.

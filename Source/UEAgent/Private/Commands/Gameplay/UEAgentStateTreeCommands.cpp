@@ -348,7 +348,8 @@ namespace
 	 * Remove Items[Index] (Owner->Modify() first, the tree saved after), add removed, remaining and saved to Data and
 	 * return Command's reply. removed is read back (the list holds one item fewer); success needs it and the save,
 	 * a failed save adding save_error. An out-of-range Index removes and saves nothing, adds OutOfRangeNote as note
-	 * and succeeds: the idempotent no-op, whose removed false and remaining are read from the untouched list.
+	 * and succeeds: the idempotent no-op, whose removed false and remaining are read from the untouched list, and
+	 * whose verification names that index read.
 	 */
 	template <typename ItemType>
 	TSharedPtr<FJsonObject> StateTree_RemoveAtIndex(const TSharedPtr<FJsonObject>& Data, UStateTree* Tree, UObject* Owner,
@@ -360,7 +361,8 @@ namespace
 			Data->SetNumberField(TEXT("remaining"), Items.Num());
 			Data->SetBoolField  (TEXT("saved"),     false);
 			Data->SetStringField(TEXT("note"),      OutOfRangeNote);
-			return mcp_common::MakeOkReply(Data);
+			return mcp_common::MakeNoChangeReply(Data, TEXT("TArray::IsValidIndex on the list holds no item at that index"),
+				FString::Printf(TEXT("Index %d is outside the %d item(s) of the list; nothing was removed or saved."), Index, Items.Num()));
 		}
 		const int32 CountBefore = Items.Num();
 		Owner->Modify();
@@ -482,7 +484,9 @@ TSharedPtr<FJsonObject> HandleAddState(
 		Data->SetStringField(TEXT("state_name"), StateName);
 		Data->SetNumberField(TEXT("state_count"), StateTree_CountAllStates(ED));
 		Data->SetBoolField(TEXT("already_existed"), true);
-		return mcp_common::MakeOkReply(Data);
+		Data->SetBoolField(TEXT("added"), false);
+		Data->SetBoolField(TEXT("saved"), false);
+		return mcp_common::MakeNoChangeReply(Data, TEXT("FindStateByName (depth-first walk of the hierarchy) found a state of that name"));
 	}
 
 	const int32 StatesBefore = StateTree_CountAllStates(ED);
@@ -696,7 +700,7 @@ TSharedPtr<FJsonObject> HandleAddTreeParameter(
 		Data->SetBoolField(TEXT("already_existed"), true);
 		Data->SetBoolField(TEXT("saved"), false);
 		Data->SetStringField(TEXT("note"), TEXT("The tree already has a parameter of that name and type; nothing was changed or saved."));
-		return mcp_common::MakeOkReply(Data);
+		return mcp_common::MakeNoChangeReply(Data, TEXT("UPropertyBag::GetPropertyDescs of the root parameters holds that name with the same type"));
 	}
 
 	// The root parameter bag lives on the editor data, which is what the StateTree editor records before it
@@ -1383,7 +1387,8 @@ TSharedPtr<FJsonObject> HandleAddStateEvaluator(
 			Data->SetNumberField(TEXT("evaluator_count"), ED->Evaluators.Num());
 			Data->SetBoolField(TEXT("already_existed"), true);
 			Data->SetBoolField(TEXT("added"), false);
-			return mcp_common::MakeOkReply(Data);
+			Data->SetBoolField(TEXT("saved"), false);
+			return mcp_common::MakeNoChangeReply(Data, TEXT("UStateTreeEditorData::Evaluators holds a node of that struct"));
 		}
 	}
 
@@ -1624,7 +1629,7 @@ TSharedPtr<FJsonObject> HandleRemoveState(
 		Data->SetNumberField(TEXT("remaining_top_level"),  ED->SubTrees.Num());
 		Data->SetBoolField  (TEXT("saved"),                false);
 		Data->SetStringField(TEXT("note"),                 TEXT("State was not present -- nothing to remove (idempotent no-op)."));
-		return mcp_common::MakeOkReply(Data);
+		return mcp_common::MakeNoChangeReply(Data, TEXT("FindStateByName (depth-first walk of the hierarchy) found no state of that name"));
 	}
 
 	bool bWithDescendants = true;
@@ -1877,7 +1882,7 @@ TSharedPtr<FJsonObject> HandleRemoveTreeParameter(
 		Data->SetNumberField(TEXT("parameter_count"), StateTree_RootParameterCount(ED));
 		Data->SetBoolField  (TEXT("saved"),           false);
 		Data->SetStringField(TEXT("note"),            TEXT("Parameter not found -- nothing removed (idempotent no-op)."));
-		return mcp_common::MakeOkReply(Data);
+		return mcp_common::MakeNoChangeReply(Data, TEXT("UPropertyBag::GetPropertyDescs of the root parameters holds no such name"));
 	}
 
 	// GetRootParametersPropertyBag() returns const& but the underlying bag is
@@ -3022,7 +3027,8 @@ TSharedPtr<FJsonObject> HandleRemoveTreeBinding(
 	{
 		// Nothing was bound to that target: no change, nothing to save.
 		Data->SetBoolField(TEXT("saved"), false);
-		return mcp_common::MakeOkReply(Data);
+		return mcp_common::MakeNoChangeReply(Data, TEXT("FPropertyBindingBindingCollection::GetBindings count is unchanged after RemoveBindings"),
+			TEXT("No binding targeted that property; nothing was removed or saved."));
 	}
 	const bool bSaved = mcp_common::SaveAssetPackage(Tree->GetPackage(), Tree);
 	return mcp_common::MakeSavedReply(Data, bSaved, TEXT("remove_state_tree_binding"));
