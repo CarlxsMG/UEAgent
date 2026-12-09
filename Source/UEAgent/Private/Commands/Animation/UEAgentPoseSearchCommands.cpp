@@ -210,11 +210,11 @@ TSharedPtr<FJsonObject> HandleCreatePoseSearchSchema(const TSharedPtr<FJsonObjec
 
     auto BuildPayload = [&](UPoseSearchSchema* Schema, bool bCreated) -> TSharedPtr<FJsonObject>
     {
-        TSharedPtr<FJsonObject> Obj = MakeShared<FJsonObject>();
-        Obj->SetStringField(TEXT("name"), Name);
-        Obj->SetStringField(TEXT("package_path"), PackagePath);
-        Obj->SetStringField(TEXT("asset_path"), Schema->GetPathName());
-        Obj->SetStringField(TEXT("schema_path"), FullPath);
+        TSharedPtr<FJsonObject> Payload = MakeShared<FJsonObject>();
+        Payload->SetStringField(TEXT("name"), Name);
+        Payload->SetStringField(TEXT("package_path"), PackagePath);
+        Payload->SetStringField(TEXT("asset_path"), Schema->GetPathName());
+        Payload->SetStringField(TEXT("schema_path"), FullPath);
         // The schema's own skeletons, read back from it rather than echoed from the request: skeleton_path is
         // the first one, skeleton_paths all of them.
         TArray<FString> SkeletonPaths;
@@ -225,19 +225,19 @@ TSharedPtr<FJsonObject> HandleCreatePoseSearchSchema(const TSharedPtr<FJsonObjec
                 SkeletonPaths.Add(RoledSkeleton.Skeleton->GetPathName());
             }
         }
-        Obj->SetStringField(TEXT("skeleton_path"), SkeletonPaths.IsEmpty() ? FString() : SkeletonPaths[0]);
+        Payload->SetStringField(TEXT("skeleton_path"), SkeletonPaths.IsEmpty() ? FString() : SkeletonPaths[0]);
         TArray<TSharedPtr<FJsonValue>> SkeletonPathsJson;
         for (const FString& Path : SkeletonPaths)
         {
             SkeletonPathsJson.Add(MakeShared<FJsonValueString>(Path));
         }
-        Obj->SetArrayField(TEXT("skeleton_paths"), SkeletonPathsJson);
-        Obj->SetNumberField(TEXT("sample_rate"), Schema->SampleRate);
-        Obj->SetNumberField(TEXT("schema_cardinality"), Schema->SchemaCardinality);
-        Obj->SetNumberField(TEXT("channel_count"), Schema->GetChannels().Num());
-        PoseSearch_AddFinalizeState(Obj, Schema);
-        Obj->SetBoolField(TEXT("created"), bCreated);
-        return Obj;
+        Payload->SetArrayField(TEXT("skeleton_paths"), SkeletonPathsJson);
+        Payload->SetNumberField(TEXT("sample_rate"), Schema->SampleRate);
+        Payload->SetNumberField(TEXT("schema_cardinality"), Schema->SchemaCardinality);
+        Payload->SetNumberField(TEXT("channel_count"), Schema->GetChannels().Num());
+        PoseSearch_AddFinalizeState(Payload, Schema);
+        Payload->SetBoolField(TEXT("created"), bCreated);
+        return Payload;
     };
 
     // Idempotent: an existing schema is returned as it is. Nothing is applied to it, so nothing is saved, and
@@ -249,7 +249,7 @@ TSharedPtr<FJsonObject> HandleCreatePoseSearchSchema(const TSharedPtr<FJsonObjec
         Obj->SetBoolField(TEXT("saved"), false);
         Obj->SetStringField(TEXT("message"),
             TEXT("UPoseSearchSchema already exists; loaded the existing asset unchanged, nothing saved"));
-        return mcp_common::MakeOkReply(Obj);
+        return mcp_common::MakeNoChangeReply(Obj, TEXT("AnimAssetUtils::FindExisting loaded a UPoseSearchSchema at that path"));
     }
     // An asset of another class at that path is refused before the skeleton is loaded.
     if (const FString Conflict = mcp_common::AssetNameConflict(FullPath, Name, UPoseSearchSchema::StaticClass()); !Conflict.IsEmpty())
@@ -324,18 +324,18 @@ TSharedPtr<FJsonObject> HandleCreatePoseSearchDatabase(const TSharedPtr<FJsonObj
 
     auto BuildPayload = [&](UPoseSearchDatabase* Database, bool bCreated) -> TSharedPtr<FJsonObject>
     {
-        TSharedPtr<FJsonObject> Obj = MakeShared<FJsonObject>();
-        Obj->SetStringField(TEXT("name"), Name);
-        Obj->SetStringField(TEXT("package_path"), PackagePath);
-        Obj->SetStringField(TEXT("asset_path"), Database->GetPathName());
-        Obj->SetStringField(TEXT("database_path"), FullPath);
+        TSharedPtr<FJsonObject> Payload = MakeShared<FJsonObject>();
+        Payload->SetStringField(TEXT("name"), Name);
+        Payload->SetStringField(TEXT("package_path"), PackagePath);
+        Payload->SetStringField(TEXT("asset_path"), Database->GetPathName());
+        Payload->SetStringField(TEXT("database_path"), FullPath);
         // The database's own schema, read back from it rather than echoed from the request.
-        Obj->SetStringField(TEXT("schema_path"), Database->Schema ? Database->Schema->GetPathName() : FString());
-        Obj->SetNumberField(TEXT("schema_cardinality"),
+        Payload->SetStringField(TEXT("schema_path"), Database->Schema ? Database->Schema->GetPathName() : FString());
+        Payload->SetNumberField(TEXT("schema_cardinality"),
             Database->Schema ? Database->Schema->SchemaCardinality : 0);
-        Obj->SetNumberField(TEXT("animation_asset_count"), Database->GetNumAnimationAssets());
-        Obj->SetBoolField(TEXT("created"), bCreated);
-        return Obj;
+        Payload->SetNumberField(TEXT("animation_asset_count"), Database->GetNumAnimationAssets());
+        Payload->SetBoolField(TEXT("created"), bCreated);
+        return Payload;
     };
 
     // Idempotent: an existing database is returned as it is. Nothing is applied to it, so nothing is saved, and
@@ -347,7 +347,7 @@ TSharedPtr<FJsonObject> HandleCreatePoseSearchDatabase(const TSharedPtr<FJsonObj
         Obj->SetBoolField(TEXT("saved"), false);
         Obj->SetStringField(TEXT("message"),
             TEXT("UPoseSearchDatabase already exists; loaded the existing asset unchanged, nothing saved"));
-        return mcp_common::MakeOkReply(Obj);
+        return mcp_common::MakeNoChangeReply(Obj, TEXT("AnimAssetUtils::FindExisting loaded a UPoseSearchDatabase at that path"));
     }
     // An asset of another class at that path is refused before the schema is loaded.
     if (const FString Conflict = mcp_common::AssetNameConflict(FullPath, Name, UPoseSearchDatabase::StaticClass()); !Conflict.IsEmpty())
@@ -430,20 +430,20 @@ TSharedPtr<FJsonObject> HandleAddPoseSearchChannelToSchema(const TSharedPtr<FJso
     {
         const float StoredWeight = WeightProp ? WeightProp->GetPropertyValue_InContainer(Channel) : 1.0f;
         bOutWeightApplied = WeightProp != nullptr && FMath::IsNearlyEqual(StoredWeight, Weight);
-        TSharedPtr<FJsonObject> Obj = MakeShared<FJsonObject>();
-        Obj->SetStringField(TEXT("schema_path"), SchemaPath);
-        Obj->SetStringField(TEXT("channel_type"), ChannelType);
-        Obj->SetStringField(TEXT("channel_class"), ChannelClass->GetName());
-        Obj->SetNumberField(TEXT("weight"), StoredWeight);
-        Obj->SetNumberField(TEXT("requested_weight"), Weight);
-        Obj->SetBoolField(TEXT("weight_applied"), bOutWeightApplied);
-        Obj->SetNumberField(TEXT("schema_cardinality"), Schema->SchemaCardinality);
-        Obj->SetNumberField(TEXT("channel_count"), Schema->GetChannels().Num());
-        PoseSearch_AddFinalizeState(Obj, Schema);
-        Obj->SetBoolField(TEXT("added"), bAdded);
-        Obj->SetBoolField(TEXT("already_existed"), bAlreadyExisted);
-        Obj->SetBoolField(TEXT("weight_updated"), bAlreadyExisted && bOutWeightApplied);
-        return Obj;
+        TSharedPtr<FJsonObject> Payload = MakeShared<FJsonObject>();
+        Payload->SetStringField(TEXT("schema_path"), SchemaPath);
+        Payload->SetStringField(TEXT("channel_type"), ChannelType);
+        Payload->SetStringField(TEXT("channel_class"), ChannelClass->GetName());
+        Payload->SetNumberField(TEXT("weight"), StoredWeight);
+        Payload->SetNumberField(TEXT("requested_weight"), Weight);
+        Payload->SetBoolField(TEXT("weight_applied"), bOutWeightApplied);
+        Payload->SetNumberField(TEXT("schema_cardinality"), Schema->SchemaCardinality);
+        Payload->SetNumberField(TEXT("channel_count"), Schema->GetChannels().Num());
+        PoseSearch_AddFinalizeState(Payload, Schema);
+        Payload->SetBoolField(TEXT("added"), bAdded);
+        Payload->SetBoolField(TEXT("already_existed"), bAlreadyExisted);
+        Payload->SetBoolField(TEXT("weight_updated"), bAlreadyExisted && bOutWeightApplied);
+        return Payload;
     };
 
     // Idempotent: if a channel of this exact class is already on the schema,
@@ -613,23 +613,23 @@ TSharedPtr<FJsonObject> HandleRemovePoseSearchChannelFromSchema(const TSharedPtr
 
     auto BuildPayload = [&](bool bRemoved) -> TSharedPtr<FJsonObject>
     {
-        TSharedPtr<FJsonObject> Obj = MakeShared<FJsonObject>();
-        Obj->SetStringField(TEXT("schema_path"), SchemaPath);
-        Obj->SetNumberField(TEXT("channel_index"), bHasIndex ? ChannelIndex : RemoveIndex);
-        Obj->SetStringField(TEXT("channel_type"), bHasType ? ChannelType : FString());
-        Obj->SetStringField(TEXT("channel_class"),
+        TSharedPtr<FJsonObject> Payload = MakeShared<FJsonObject>();
+        Payload->SetStringField(TEXT("schema_path"), SchemaPath);
+        Payload->SetNumberField(TEXT("channel_index"), bHasIndex ? ChannelIndex : RemoveIndex);
+        Payload->SetStringField(TEXT("channel_type"), bHasType ? ChannelType : FString());
+        Payload->SetStringField(TEXT("channel_class"),
             ResolvedClass ? ResolvedClass->GetName()
                           : (ChannelClass ? ChannelClass->GetName() : FString()));
-        Obj->SetNumberField(TEXT("schema_cardinality"), Schema->SchemaCardinality);
+        Payload->SetNumberField(TEXT("schema_cardinality"), Schema->SchemaCardinality);
         // channel_count and previous_count count the same list, the schema's source channels (the one channel_index
         // indexes), after and before; the finalized view, empty when finalizing fails, is finalized_channel_count.
-        Obj->SetNumberField(TEXT("channel_count"), Helper.Num());
-        Obj->SetNumberField(TEXT("previous_count"), PreviousCount);
-        Obj->SetNumberField(TEXT("finalized_channel_count"), Schema->GetChannels().Num());
-        PoseSearch_AddFinalizeState(Obj, Schema);
-        Obj->SetBoolField(TEXT("removed"), bRemoved);
-        Obj->SetBoolField(TEXT("already_absent"), !bRemoved);
-        return Obj;
+        Payload->SetNumberField(TEXT("channel_count"), Helper.Num());
+        Payload->SetNumberField(TEXT("previous_count"), PreviousCount);
+        Payload->SetNumberField(TEXT("finalized_channel_count"), Schema->GetChannels().Num());
+        PoseSearch_AddFinalizeState(Payload, Schema);
+        Payload->SetBoolField(TEXT("removed"), bRemoved);
+        Payload->SetBoolField(TEXT("already_absent"), !bRemoved);
+        return Payload;
     };
 
     // Idempotent: no matching channel (out-of-range index, or no channel of the
@@ -642,7 +642,9 @@ TSharedPtr<FJsonObject> HandleRemovePoseSearchChannelFromSchema(const TSharedPtr
         Obj->SetStringField(TEXT("message"), bHasIndex
             ? FString::Printf(TEXT("channel_index %d out of range [0, %d); nothing removed, nothing saved"), ChannelIndex, PreviousCount)
             : FString::Printf(TEXT("No channel of type '%s' on schema; nothing removed, nothing saved"), *ChannelType));
-        return mcp_common::MakeOkReply(Obj);
+        return mcp_common::MakeNoChangeReply(Obj, bHasIndex
+            ? TEXT("FScriptArrayHelper::Num of UPoseSearchSchema::Channels is at most channel_index")
+            : TEXT("UPoseSearchSchema::Channels holds no channel of that class"));
     }
 
     const FObjectPropertyBase* ChannelPtrProp = CastField<FObjectPropertyBase>(ChannelsProp->Inner);
@@ -712,7 +714,7 @@ TSharedPtr<FJsonObject> HandleAddAnimationAssetToPoseSearchDatabase(const TShare
         Obj->SetBoolField(TEXT("already_existed"), true);
         Obj->SetBoolField(TEXT("saved"), false);
         Obj->SetStringField(TEXT("message"), TEXT("Animation asset already in database; nothing added, nothing saved"));
-        return mcp_common::MakeOkReply(Obj);
+        return mcp_common::MakeNoChangeReply(Obj, TEXT("UPoseSearchDatabase::Contains found the animation asset"));
     }
 
     Database->Modify();
@@ -992,7 +994,7 @@ TSharedPtr<FJsonObject> HandleRemoveAnimationAssetFromPoseSearchDatabase(const T
         Resp->SetNumberField(TEXT("new_count"), PrevCount);
         Resp->SetStringField(TEXT("note"),
             FString::Printf(TEXT("animation_asset_index %d out of range [0, %d)"), AnimAssetIndex, PrevCount));
-        return mcp_common::MakeOkReply(Resp);
+        return mcp_common::MakeNoChangeReply(Resp, TEXT("UPoseSearchDatabase::GetNumAnimationAssets holds no entry at that index"));
     }
     Database->Modify();
     Database->RemoveAnimationAssetAt(AnimAssetIndex);
@@ -1641,7 +1643,9 @@ TSharedPtr<FJsonObject> HandleRemovePoseSearchRoledSkeleton(const TSharedPtr<FJs
         Obj->SetBoolField(TEXT("already_absent"), true);
         Obj->SetBoolField(TEXT("saved"), false);
         Obj->SetStringField(TEXT("note"), TEXT("no roled skeleton matches; nothing removed, nothing saved"));
-        return mcp_common::MakeOkReply(Obj);
+        return mcp_common::MakeNoChangeReply(Obj, bHasIndex
+            ? TEXT("FScriptArrayHelper::Num of UPoseSearchSchema::Skeletons is at most skeleton_index")
+            : TEXT("UPoseSearchSchema::GetRoledSkeletons holds no entry with that role"));
     }
 
     // Capture the removed skeleton's path (via the public getter) before erasing.
