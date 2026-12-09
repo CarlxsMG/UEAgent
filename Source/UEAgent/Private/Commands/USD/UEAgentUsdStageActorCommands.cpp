@@ -211,6 +211,7 @@ TSharedPtr<FJsonObject> HandleCreateUsdStageActor(
 	AUsdStageActor* Existing = UsdModule.FindUsdStageActor(World);
 	if (Existing)
 	{
+		// An honest no-op: the world was read and already holds a stage actor, which is what was asked for.
 		TSharedPtr<FJsonObject> Data = MakeShared<FJsonObject>();
 		Data->SetBoolField(TEXT("already_existed"), true);
 		Data->SetStringField(TEXT("actor_path"), Existing->GetPathName());
