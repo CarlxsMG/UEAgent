@@ -32,7 +32,11 @@ take it from a re-read, an engine return value or a counter, or declare what the
 - **`Tools/audit_outcome_honesty.py`** counts a flat reply's guarded `success = false` that falls through to its one
   return as a measured outcome, and audits a tool whose catalog entry declares `readOnlyHint` as read-only whatever
   its verb (`select_mesh_triangles`, `create_asset_documentation`, `create_project_overview`).
-- **The `add_gameplay_tag_redirect` description** no longer claims a `RefreshTagRedirects` call the code never made.
+- **`add_gameplay_tag_redirect`** no longer claims a `RefreshTagRedirects` call the code never made, nor that the
+  redirect is live in the editor at once: `needs_restart` is true whenever the call added a pair, in the editor too.
+  `remove_gameplay_tag_redirect` says the same of a removal.
+- **The `set_attribute_meta_on_set_class` description** says that its validation call writes the AttributeSet
+  CDO's values in memory for the session; it claimed the CDO was never written.
 
 ## 2.13.0 - 2026-11-27
 

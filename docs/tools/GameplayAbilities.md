@@ -497,7 +497,7 @@ Set the base value of one attribute on the ability system component of an actor 
 
 *Destructive, idempotent.*
 
-Author the DataTable&lt;FAttributeMetaData> that gives a UAttributeSet class its starting/min/max values, then validate it by calling InitFromMetaDataTable on that class's CDO. WHAT IT DOES NOT DO: it never writes the CDO -- only the DataTable is authored, and the running game is still expected to call CDO->InitFromMetaDataTable(DataTable) itself at character init (typically from an ASC's InitStats path). Use set_attribute_base_value to change a LIVE actor's attribute instead. success needs every metadata row imported with no problem, each found again in the DataTable by its name, and the DataTable saved (saved false with save_error otherwise).
+Author the DataTable&lt;FAttributeMetaData> that gives a UAttributeSet class its starting/min/max values, then validate it by calling InitFromMetaDataTable on that class's CDO. That call WRITES the CDO's attribute values in memory for this editor session (not saved, no undo step), so instances of the class created afterwards in this session start from them; only the DataTable is saved, and the running game is still expected to call InitFromMetaDataTable(DataTable) itself at character init (typically from an ASC's InitStats path). Use set_attribute_base_value to change a LIVE actor's attribute instead. success needs every metadata row imported with no problem, each found again in the DataTable by its name, and the DataTable saved (saved false with save_error otherwise).
 
 | Parameter | Type | Required | Description |
 |---|---|---|---|

@@ -10,7 +10,7 @@ Back to the [index](README.md).
 
 *Additive, idempotent.*
 
-Add an entry to UGameplayTagsSettings::GameplayTagRedirects (the persistent redirect config) and write DefaultGameplayTags.ini; the pair is read back from the list, and a failed ini write fails the call (saved false, save_error) with the entry in memory only. FGameplayTagRedirectors::RefreshTagRedirects() is not exported, so it is not called. Idempotent (same Old->New pair returns already_present=true, nothing written). Requires a ConfigRestartRequired=true flag — UGameplayTagsSettings flags it as such; callers should note that the running game still resolves Old to itself until next process restart in Shipping, but in the editor the redirect is live immediately.
+Add an entry to UGameplayTagsSettings::GameplayTagRedirects (the persistent redirect config) and write DefaultGameplayTags.ini; the pair is read back from the list, and a failed ini write fails the call (saved false, save_error) with the entry in memory only. FGameplayTagRedirectors::RefreshTagRedirects() is not exported, so it is not called. Idempotent (same Old->New pair returns already_present=true, nothing written). The live redirect map is built from these settings when the tag manager starts and this tool does not refresh it, so the redirect takes effect after an editor restart, in the editor as in a game: needs_restart is true when this call added the pair, false when it was already there (nothing changed).
 
 | Parameter | Type | Required | Description |
 |---|---|---|---|
@@ -177,7 +177,7 @@ Remove a gameplay tag row (by tag, the row name) from a FGameplayTagTableRow dat
 
 *Destructive.*
 
-Delete the gameplay tag redirect(s) that rewrite a given old tag name -- cleanup once every asset has been resaved and nothing references the old name any more. Removing it too early silently breaks whatever still points at the old tag, since an unresolved tag becomes empty rather than an error. If the same old name was rewritten more than once over time there will be several entries: remove_all=true clears them all, and removed_count tells you how many went. The list is read back (remaining_for_old_tag), and a removal also writes DefaultGameplayTags.ini: a failed write fails the call (saved false, save_error) with the change in memory only.
+Delete the gameplay tag redirect(s) that rewrite a given old tag name -- cleanup once every asset has been resaved and nothing references the old name any more. Removing it too early silently breaks whatever still points at the old tag, since an unresolved tag becomes empty rather than an error. If the same old name was rewritten more than once over time there will be several entries: remove_all=true clears them all, and removed_count tells you how many went. The list is read back (remaining_for_old_tag), and a removal also writes DefaultGameplayTags.ini: a failed write fails the call (saved false, save_error) with the change in memory only. Like add_gameplay_tag_redirect, it does not refresh the live redirect map: a removed redirect keeps applying until the editor restarts.
 
 | Parameter | Type | Required | Description |
 |---|---|---|---|

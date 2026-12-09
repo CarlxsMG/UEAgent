@@ -1372,9 +1372,9 @@ TSharedPtr<FJsonObject> HandleGetGameplayEffectModifiers(const TSharedPtr<FJsonO
 // Attribute metadata authoring on the AttributeSet CDO.
 //
 // Authors a DataTable<FAttributeMetaData> that UAttributeSet::InitFromMetaDataTable
-// expects at character init time. The AttributeSet CDO itself is NOT modified
-// directly — only the DataTable is created/updated (by design; the
-// runtime must call CDO->InitFromMetaDataTable(DataTable) at spawn time).
+// expects at character init time. Only the DataTable is saved; the validation call
+// InitFromMetaDataTable writes the AttributeSet CDO's values in memory for this session,
+// and the runtime must still call InitFromMetaDataTable(DataTable) at spawn time.
 //
 // Engine APIs used:
 //   FAttributeMetaData                      GameplayAbilities/Public/AttributeSet.h
@@ -1455,7 +1455,7 @@ namespace
     }
 }
 
-// MCP:set_attribute_meta_on_set_class - Author the DataTable<FAttributeMetaData> that gives a UAttributeSet class its starting/min/max values, then validate it by calling InitFromMetaDataTable on that class's CDO. WHAT IT DOES NOT DO: it never writes the CDO -- only the DataTable is authored, and the running game is still expected to call CDO->InitFromMetaDataTable(DataTable) itself at character init (typically from an ASC's InitStats path). Use set_attribute_base_value to change a LIVE actor's attribute instead. success needs every metadata row imported with no problem, each found again in the DataTable by its name, and the DataTable saved (saved false with save_error otherwise).
+// MCP:set_attribute_meta_on_set_class - Author the DataTable<FAttributeMetaData> that gives a UAttributeSet class its starting/min/max values, then validate it by calling InitFromMetaDataTable on that class's CDO. That call WRITES the CDO's attribute values in memory for this editor session (not saved, no undo step), so instances of the class created afterwards in this session start from them; only the DataTable is saved, and the running game is still expected to call InitFromMetaDataTable(DataTable) itself at character init (typically from an ASC's InitStats path). Use set_attribute_base_value to change a LIVE actor's attribute instead. success needs every metadata row imported with no problem, each found again in the DataTable by its name, and the DataTable saved (saved false with save_error otherwise).
 //   @param attribute_set_class_path - Full UAttributeSet class path (e.g. "/Script/GameplayAbilities.AbilitySystemTestAttributeSet" or "/Game/MyAS")
 //   @param data_table_path - Target asset path (default "/Game/UEAgent/AttributeMeta/<ClassName>_Meta")
 //   @param metadata_rows - Array of {attribute_name, base_value, min_value, max_value, can_stack, derived_info}

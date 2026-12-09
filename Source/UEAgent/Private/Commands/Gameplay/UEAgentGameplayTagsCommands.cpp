@@ -1030,7 +1030,7 @@ TSharedPtr<FJsonObject> HandleHasAnyGameplayTags(const TSharedPtr<FJsonObject>& 
 // ---------------------------------------------------------------------------
 // add_gameplay_tag_redirect  / remove_gameplay_tag_redirect
 // ---------------------------------------------------------------------------
-// MCP:add_gameplay_tag_redirect - Add an entry to UGameplayTagsSettings::GameplayTagRedirects (the persistent redirect config) and write DefaultGameplayTags.ini; the pair is read back from the list, and a failed ini write fails the call (saved false, save_error) with the entry in memory only. FGameplayTagRedirectors::RefreshTagRedirects() is not exported, so it is not called. Idempotent (same Old->New pair returns already_present=true, nothing written). Requires a ConfigRestartRequired=true flag — UGameplayTagsSettings flags it as such; callers should note that the running game still resolves Old to itself until next process restart in Shipping, but in the editor the redirect is live immediately.
+// MCP:add_gameplay_tag_redirect - Add an entry to UGameplayTagsSettings::GameplayTagRedirects (the persistent redirect config) and write DefaultGameplayTags.ini; the pair is read back from the list, and a failed ini write fails the call (saved false, save_error) with the entry in memory only. FGameplayTagRedirectors::RefreshTagRedirects() is not exported, so it is not called. Idempotent (same Old->New pair returns already_present=true, nothing written). The live redirect map is built from these settings when the tag manager starts and this tool does not refresh it, so the redirect takes effect after an editor restart, in the editor as in a game: needs_restart is true when this call added the pair, false when it was already there (nothing changed).
 //   @param old_tag_name - Source tag name (FName).
 //   @param new_tag_name - Destination tag name (FName).
 //   @returns { old_tag_name, new_tag_name, added: bool, already_present: bool, total_redirects: int, needs_restart: bool, saved?: bool, save_error?: string }
@@ -1075,8 +1075,9 @@ TSharedPtr<FJsonObject> HandleAddGameplayTagRedirect(const TSharedPtr<FJsonObjec
     Data->SetBoolField(TEXT("added"), !bAlready && bInList);
     Data->SetBoolField(TEXT("already_present"), bAlready);
     Data->SetNumberField(TEXT("total_redirects"), Settings->GameplayTagRedirects.Num());
-    // The redirect list is a ConfigRestartRequired setting: outside the editor it needs a restart.
-    Data->SetBoolField(TEXT("needs_restart"), !GIsEditor);
+    // The live redirect map is built from the settings at startup and RefreshTagRedirects is not exported, so a
+    // pair this call added only takes effect after a restart, in the editor too.
+    Data->SetBoolField(TEXT("needs_restart"), !bAlready && bInList);
     if (bAlready)
     {
         return mcp_common::MakeOutcomeReply(Data, bInList, bInList ? FString()
@@ -1090,7 +1091,7 @@ TSharedPtr<FJsonObject> HandleAddGameplayTagRedirect(const TSharedPtr<FJsonObjec
         : mcp_common::SavedOutcomeError(TEXT("add_gameplay_tag_redirect")));
 }
 
-// MCP:remove_gameplay_tag_redirect - Delete the gameplay tag redirect(s) that rewrite a given old tag name -- cleanup once every asset has been resaved and nothing references the old name any more. Removing it too early silently breaks whatever still points at the old tag, since an unresolved tag becomes empty rather than an error. If the same old name was rewritten more than once over time there will be several entries: remove_all=true clears them all, and removed_count tells you how many went. The list is read back (remaining_for_old_tag), and a removal also writes DefaultGameplayTags.ini: a failed write fails the call (saved false, save_error) with the change in memory only.
+// MCP:remove_gameplay_tag_redirect - Delete the gameplay tag redirect(s) that rewrite a given old tag name -- cleanup once every asset has been resaved and nothing references the old name any more. Removing it too early silently breaks whatever still points at the old tag, since an unresolved tag becomes empty rather than an error. If the same old name was rewritten more than once over time there will be several entries: remove_all=true clears them all, and removed_count tells you how many went. The list is read back (remaining_for_old_tag), and a removal also writes DefaultGameplayTags.ini: a failed write fails the call (saved false, save_error) with the change in memory only. Like add_gameplay_tag_redirect, it does not refresh the live redirect map: a removed redirect keeps applying until the editor restarts.
 //   @param old_tag_name - Source tag name to unmap.
 //   @param remove_all - If true (default false), remove every redirect with that OldTagName.
 //   @returns { old_tag_name, removed_count: int, already_absent: bool, remaining_for_old_tag: int, total_redirects: int, saved?: bool, save_error?: string }
