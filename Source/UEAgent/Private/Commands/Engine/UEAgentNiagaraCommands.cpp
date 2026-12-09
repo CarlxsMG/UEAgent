@@ -2816,7 +2816,23 @@ TSharedPtr<FJsonObject> HandleSetNiagaraSimulationStageProperties(const TSharedP
         Data->SetBoolField(TEXT("enabled"), Stage->bEnabled != 0);
     }
     Data->SetBoolField(TEXT("post_edit_fired"), bNeedsPostEdit);
+    // The write path only runs when the check above found a supplied value that differs.
     Data->SetBoolField(TEXT("changed"), true);
+
+    // Read back with the same conversion and clamp: every supplied field now holds its value (PostEditChangeProperty
+    // can re-derive one), and enabled reads the requested state after SetEnabled.
+    bool bStillDiffers = false;
+    FString RecheckError;
+    const bool bRechecked = Niagara_CheckMergeFields(MergeJson, AppliedProps, Stage, bStillDiffers, RecheckError);
+    const bool bEnabledHolds = !bHasEnabled || (Stage->bEnabled != 0) == bEnabledValue;
+    if (!bRechecked || bStillDiffers || !bEnabledHolds)
+    {
+        mcp_common::AddSaveOutcome(Data, bSaved, SaveError);
+        return mcp_common::MakeOutcomeReply(Data, false, FString::Printf(
+            TEXT("set_niagara_simulation_stage_properties: after the write the stage does not hold every supplied value (%s)"),
+            !bEnabledHolds ? TEXT("enabled reads the other state")
+                : !bRechecked ? *RecheckError : TEXT("a field reads another value; see get_niagara_simulation_stages")));
+    }
     return mcp_common::MakeSavedReply(Data, bSaved, TEXT("set_niagara_simulation_stage_properties"), SaveError);
 }
 
@@ -4667,12 +4683,13 @@ TSharedPtr<FJsonObject> HandleSetNiagaraRendererMaterial(const TSharedPtr<FJsonO
     Data->SetNumberField(TEXT("renderer_index"), RendererIndex);
     Data->SetStringField(TEXT("renderer_class"), R->GetClass()->GetName());
     // The material bound before the write ("" when none).
-    Data->SetStringField(TEXT("previous_material_path"), ReadRendererMaterialPath(R));
+    const FString PreviousPath = ReadRendererMaterialPath(R);
+    Data->SetStringField(TEXT("previous_material_path"), PreviousPath);
 
     // A renderer that already uses this material is a valid no-op: nothing is modified, dirtied or saved.
     // verified compares the bound material with the object loaded, so a package path counts as its object path.
     const FString MaterialObjectPath = Mat->GetPathName();
-    if (ReadRendererMaterialPath(R) == MaterialObjectPath)
+    if (PreviousPath == MaterialObjectPath)
     {
         Data->SetStringField(TEXT("material_path"), MaterialObjectPath);
         Data->SetBoolField(TEXT("verified"), true);
@@ -4692,10 +4709,18 @@ TSharedPtr<FJsonObject> HandleSetNiagaraRendererMaterial(const TSharedPtr<FJsonO
     const bool bSaved = SaveModifiedNiagaraSystem(System, SaveError);
 
     const FString ReadBackPath = ReadRendererMaterialPath(R);
+    const bool bVerified = ReadBackPath == MaterialObjectPath;
 
     Data->SetStringField(TEXT("material_path"), ReadBackPath);
-    Data->SetBoolField(TEXT("verified"), ReadBackPath == MaterialObjectPath);
-    Data->SetBoolField(TEXT("changed"), true);
+    Data->SetBoolField(TEXT("verified"), bVerified);
+    Data->SetBoolField(TEXT("changed"), ReadBackPath != PreviousPath);
+    if (!bVerified)
+    {
+        mcp_common::AddSaveOutcome(Data, bSaved, SaveError);
+        return mcp_common::MakeOutcomeReply(Data, false, FString::Printf(
+            TEXT("set_niagara_renderer_material: the renderer reads material '%s' after the write, not '%s'"),
+            *ReadBackPath, *MaterialObjectPath));
+    }
     return mcp_common::MakeSavedReply(Data, bSaved, TEXT("set_niagara_renderer_material"), SaveError);
 }
 
@@ -4861,7 +4886,20 @@ TSharedPtr<FJsonObject> HandleSetNiagaraRendererProperties(const TSharedPtr<FJso
     Data->SetArrayField(TEXT("not_applicable"), NotApplicable);
     Data->SetBoolField(TEXT("post_edit_fired"), bNeedsPostEdit);
     Data->SetObjectField(TEXT("properties"), PropsObj);
+    // The write path only runs when the check above found a supplied value that differs.
     Data->SetBoolField(TEXT("changed"), true);
+
+    // Read back with the same conversion and clamp: every supplied field now holds its value (PostEditChangeProperty
+    // can re-derive one).
+    bool bStillDiffers = false;
+    FString RecheckError;
+    if (!Niagara_CheckMergeFields(MergeJson, AppliedProps, R, bStillDiffers, RecheckError) || bStillDiffers)
+    {
+        mcp_common::AddSaveOutcome(Data, bSaved, SaveError);
+        return mcp_common::MakeOutcomeReply(Data, false, FString::Printf(
+            TEXT("set_niagara_renderer_properties: after the write the renderer does not hold every supplied value (%s); see properties"),
+            RecheckError.IsEmpty() ? TEXT("a field reads another value") : *RecheckError));
+    }
     return mcp_common::MakeSavedReply(Data, bSaved, TEXT("set_niagara_renderer_properties"), SaveError);
 }
 
@@ -8278,6 +8316,7 @@ TSharedPtr<FJsonObject> HandleSetNiagaraSystemProperties(const TSharedPtr<FJsonO
     Data->SetNumberField(TEXT("applied_count"), AppliedCount);
     Data->SetArrayField(TEXT("override_applied"), OverrideApplied);
     Niagara_AddSystemFlags(System, Data, nullptr);
+    // Plain reflection writes (no PostEditChange) behind the dry pass above, which proved a value differs.
     Data->SetBoolField(TEXT("changed"), true);
     UE_LOG(LogTemp, Verbose, TEXT("[MCP] set_niagara_system_properties: %s applied_count=%d saved=%d"),
         *System->GetPathName(), AppliedCount, bSaved ? 1 : 0);
