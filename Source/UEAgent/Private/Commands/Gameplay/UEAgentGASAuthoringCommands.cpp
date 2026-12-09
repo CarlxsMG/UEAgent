@@ -2508,6 +2508,54 @@ namespace
         Result->SetNumberField(TEXT("num_preallocated_instances"), CueCDO->NumPreallocatedInstances);
     }
 
+    // Whether the gameplay_cue_tag in Params, when given, reads back from a cue CDO as its GameplayCueTag and the
+    // GameplayCueName mirrored from it. Called after GASAuthoring_ApplyCueTagParam accepted the tag.
+    bool GASAuthoring_CueTagReadsBack(const TSharedPtr<FJsonObject>& Params, const FGameplayTag& CueTag, FName CueName)
+    {
+        FString CueTagStr;
+        if (!Params->TryGetStringField(TEXT("gameplay_cue_tag"), CueTagStr) || CueTagStr.IsEmpty())
+        {
+            return true;
+        }
+        const FGameplayTag Requested = UGameplayTagsManager::Get().RequestGameplayTag(FName(*CueTagStr), /*ErrorIfNotFound=*/false);
+        return Requested.IsValid() && CueTag == Requested && CueName == Requested.GetTagName();
+    }
+
+    // Whether every lifetime/instancing/override prop present in Params reads back from an AGameplayCueNotify_Actor
+    // CDO as GASAuthoring_ApplyCueActorProperties wrote it (the delay within a float tolerance).
+    bool GASAuthoring_CueActorPropertiesReadBack(const TSharedPtr<FJsonObject>& Params, const AGameplayCueNotify_Actor* CueCDO)
+    {
+        bool bAllMatch = true;
+        const auto CheckBool = [&Params, &bAllMatch](const TCHAR* Key, bool bStored)
+        {
+            bool bRequested = false;
+            if (Params->TryGetBoolField(Key, bRequested) && bRequested != bStored)
+            {
+                bAllMatch = false;
+            }
+        };
+        CheckBool(TEXT("auto_destroy_on_remove"), CueCDO->bAutoDestroyOnRemove);
+        CheckBool(TEXT("auto_attach_to_owner"), CueCDO->bAutoAttachToOwner);
+        CheckBool(TEXT("is_override"), CueCDO->IsOverride);
+        CheckBool(TEXT("unique_instance_per_instigator"), CueCDO->bUniqueInstancePerInstigator);
+        CheckBool(TEXT("unique_instance_per_source_object"), CueCDO->bUniqueInstancePerSourceObject);
+        CheckBool(TEXT("allow_multiple_on_active_events"), CueCDO->bAllowMultipleOnActiveEvents);
+        CheckBool(TEXT("allow_multiple_while_active_events"), CueCDO->bAllowMultipleWhileActiveEvents);
+        double Delay = 0.0;
+        if (Params->TryGetNumberField(TEXT("auto_destroy_delay"), Delay)
+            && !FMath::IsNearlyEqual(CueCDO->AutoDestroyDelay, static_cast<float>(Delay), KINDA_SMALL_NUMBER))
+        {
+            bAllMatch = false;
+        }
+        double Instances = 0.0;
+        if (Params->TryGetNumberField(TEXT("num_preallocated_instances"), Instances)
+            && CueCDO->NumPreallocatedInstances != static_cast<int32>(Instances))
+        {
+            bAllMatch = false;
+        }
+        return bAllMatch;
+    }
+
     // The cue notify set_gameplay_cue_notify_static_properties edits, how many properties it set, and
     // the snapshot of its CDO taken before the first write (undone on an error, kept once the edit is saved).
     struct FGASAuthoringCueEdit
@@ -2640,7 +2688,7 @@ TSharedPtr<FJsonObject> HandleCreateGameplayCueNotify(const TSharedPtr<FJsonObje
 //     IsOverride, bUniqueInstancePerInstigator/SourceObject, bAllowMultipleOnActive/WhileActiveEvents,
 //     NumPreallocatedInstances  (GameplayCueNotify_Actor.h, all public data members -> no reflection)
 
-// MCP:set_gameplay_cue_notify_actor_properties - Write the GameplayCueTag (mirrored into GameplayCueName) and the lifetime, instancing and override properties you pass on the class default object of an AGameplayCueNotify_Actor Blueprint (Looping ones included), then save it without recompiling and without an undo entry. Prefer it to set_properties on the CDO: the tag is checked against the registry, GameplayCueName stays in sync, and the edit is saved, or undone if the save fails. Properties left out keep their values; every call writes and saves even when nothing differs. Passing none, an unregistered tag, or a Blueprint of another class is an error and nothing is written. Looping and application effects (particles, sounds) are not authored. A running PIE session, a read-only root or a read-only .uasset fails before any edit. Static or Burst notifies: set_gameplay_cue_notify_static_properties; read back: get_gameplay_cue_notify_info.
+// MCP:set_gameplay_cue_notify_actor_properties - Write the GameplayCueTag (mirrored into GameplayCueName) and the lifetime, instancing and override properties you pass on the class default object of an AGameplayCueNotify_Actor Blueprint (Looping ones included), then save it without recompiling and without an undo entry. Prefer it to set_properties on the CDO: the tag is checked against the registry, GameplayCueName stays in sync, and the edit is saved, or undone if the save fails. Properties left out keep their values; every call writes and saves even when nothing differs. set is whether the tag and every property passed read back from the CDO after the save; false makes success false. Passing none, an unregistered tag, or a Blueprint of another class is an error and nothing is written. Looping and application effects (particles, sounds) are not authored. A running PIE session, a read-only root or a read-only .uasset fails before any edit. Static or Burst notifies: set_gameplay_cue_notify_static_properties; read back: get_gameplay_cue_notify_info.
 //   @retired set_properties - object_path="/Game/Path/GC_X.Default__GC_X_C", properties={"GameplayCueTag":{"TagName":".."},...}, save=true
 //   @param cue_notify_path - Full asset path of the GameplayCueNotify_Actor/_Looping Blueprint
 //   @param gameplay_cue_tag - Optional registered GameplayCue tag (sets GameplayCueTag + mirrors GameplayCueName); unregistered -> clean error
@@ -2709,8 +2757,11 @@ TSharedPtr<FJsonObject> HandleSetGameplayCueNotifyActorProperties(const TSharedP
         // LoopingEffects/ApplicationEffects are protected UObject-ref structs, never touched here.
         Result->SetStringField(TEXT("note"), TEXT("looping/application effects (particles/sounds) require asset-ref authoring; deferred"));
     }
-    Result->SetBoolField(TEXT("set"), true);
-    return mcp_common::MakeOkReply(Result);
+    const bool bSet = GASAuthoring_CueTagReadsBack(Params, CueCDO->GameplayCueTag, CueCDO->GameplayCueName)
+        && GASAuthoring_CueActorPropertiesReadBack(Params, CueCDO);
+    Result->SetBoolField(TEXT("set"), bSet);
+    return mcp_common::MakeOutcomeReply(Result, bSet, bSet ? FString()
+        : mcp_common::MeasuredOutcomeError(TEXT("set_gameplay_cue_notify_actor_properties"), TEXT("set")));
 }
 
 // GameplayCueNotify introspection + per-variant tag/override setters.
@@ -2782,7 +2833,7 @@ TSharedPtr<FJsonObject> HandleGetGameplayCueNotifyInfo(const TSharedPtr<FJsonObj
     return mcp_common::MakeOkReply(Result);
 }
 
-// MCP:set_gameplay_cue_notify_static_properties - Set GameplayCueTag (mirrored into GameplayCueName) and/or IsOverride on the CDO of a UGameplayCueNotify_Static Blueprint (UGameplayCueNotify_Burst ones included), then save it without recompiling. Prefer it to set_properties on the CDO: the tag is checked against the registry, GameplayCueName stays in sync, and the edit is saved, or undone if the save fails. Needs at least one of the two; an unregistered tag fails before anything is written. Returns properties_set and the values read back; a Burst notify's burst effects (particles, sounds) are not authored, as its note says. A running PIE session, a read-only root or a read-only .uasset fails before any edit. Actor or Looping notifies: set_gameplay_cue_notify_actor_properties.
+// MCP:set_gameplay_cue_notify_static_properties - Set GameplayCueTag (mirrored into GameplayCueName) and/or IsOverride on the CDO of a UGameplayCueNotify_Static Blueprint (UGameplayCueNotify_Burst ones included), then save it without recompiling. Prefer it to set_properties on the CDO: the tag is checked against the registry, GameplayCueName stays in sync, and the edit is saved, or undone if the save fails. Needs at least one of the two; an unregistered tag fails before anything is written. Returns properties_set and the values read back, and set: whether the tag and is_override passed read back after the save (false makes success false); a Burst notify's burst effects (particles, sounds) are not authored, as its note says. A running PIE session, a read-only root or a read-only .uasset fails before any edit. Actor or Looping notifies: set_gameplay_cue_notify_actor_properties.
 //   @retired set_properties - object_path="/Game/Path/GC_X.Default__GC_X_C", properties={"GameplayCueTag":{"TagName":".."},...}, save=true
 //   @param cue_notify_path - Asset path of the GameplayCueNotify_Static or _Burst Blueprint, e.g. "/Game/GAS/Cues/GCN_Hit".
 //   @param gameplay_cue_tag - Optional registered GameplayCue tag (sets GameplayCueTag + mirrors GameplayCueName); unregistered -> clean error
@@ -2807,8 +2858,12 @@ TSharedPtr<FJsonObject> HandleSetGameplayCueNotifyStaticProperties(const TShared
         // BurstEffects/DefaultSpawnCondition/DefaultPlacementInfo are protected UObject-ref (Niagara/Sound) structs.
         Result->SetStringField(TEXT("note"), TEXT("burst effects (particles/sounds) require asset-ref authoring; deferred"));
     }
-    Result->SetBoolField(TEXT("set"), true);
-    return mcp_common::MakeOkReply(Result);
+    bool bRequestedOverride = false;
+    const bool bSet = GASAuthoring_CueTagReadsBack(Params, Edit.CueCDO->GameplayCueTag, Edit.CueCDO->GameplayCueName)
+        && (!Params->TryGetBoolField(TEXT("is_override"), bRequestedOverride) || Edit.CueCDO->IsOverride == bRequestedOverride);
+    Result->SetBoolField(TEXT("set"), bSet);
+    return mcp_common::MakeOutcomeReply(Result, bSet, bSet ? FString()
+        : mcp_common::MeasuredOutcomeError(TEXT("set_gameplay_cue_notify_static_properties"), TEXT("set")));
 }
 
 // GameplayEffect component authoring
@@ -2991,7 +3046,7 @@ TSharedPtr<FJsonObject> HandleGetGameplayEffectComponents(const TSharedPtr<FJson
     return mcp_common::MakeOkReply(Result);
 }
 
-// MCP:remove_gameplay_effect_component - Remove a component from a GameplayEffect CDO's GEComponents array by index or by component_type/component_class (inverse of add_gameplay_effect_component), and save; the removed component is left out of the saved asset. A running PIE session, a read-only root or a .uasset read-only on disk fails before any edit, and a failed save undoes the edit.
+// MCP:remove_gameplay_effect_component - Remove a component from a GameplayEffect CDO's GEComponents array by index or by component_type/component_class (inverse of add_gameplay_effect_component), and save; the removed component is left out of the saved asset. A running PIE session, a read-only root or a .uasset read-only on disk fails before any edit, and a failed save undoes the edit. removed is read back from the array after the save (one entry fewer, the component gone); false makes success false. A component_type the effect does not have is a no-op success with removed=false.
 //   @param gameplay_effect_path - Full asset path of the GE Blueprint
 //   @param component_index - Optional index into the GEComponents array (call get_gameplay_effect_components to enumerate; 0 = first). Supply this OR component_type
 //   @param component_type - Optional friendly type (AssetTags, TargetTags, AdditionalEffects, ChanceToApply, Immunity, TargetTagRequirements, RemoveOther, CustomCanApply, BlockAbilityTags, Abilities, CancelAbilityTags). Accepts the bare type or the full class name. Supply this OR component_index
@@ -3138,8 +3193,12 @@ TSharedPtr<FJsonObject> HandleRemoveGameplayEffectComponent(const TSharedPtr<FJs
     Result->SetNumberField(TEXT("removed_index"), RemovedIndex);
     Result->SetStringField(TEXT("removed_class"), RemovedClass);
     Result->SetNumberField(TEXT("component_count"), After.Num());
-    Result->SetBoolField(TEXT("removed"), true);
-    return mcp_common::MakeSavedReply(Result, /*bSaved*/ true, TEXT("remove_gameplay_effect_component"));
+    // The re-read array is the verdict: one entry fewer, and the removed component no longer among them.
+    const bool bRemoved = After.Num() == Before.Num() - 1 && (!RemovedComponent || !After.Contains(RemovedComponent));
+    Result->SetBoolField(TEXT("removed"), bRemoved);
+    Result->SetBoolField(TEXT("saved"), true);
+    return mcp_common::MakeOutcomeReply(Result, bRemoved, bRemoved ? FString()
+        : mcp_common::MeasuredOutcomeError(TEXT("remove_gameplay_effect_component"), TEXT("removed")));
 }
 
 // ============================================================================
