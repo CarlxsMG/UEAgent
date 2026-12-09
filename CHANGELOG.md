@@ -5,9 +5,53 @@ Notable changes to UEAgent, newest first. Versions follow [Semantic Versioning](
 ## Unreleased
 
 No mutating tool answers a constant `success: true` any more: the remaining 194 on the outcome-honesty baseline now
-take it from a re-read, an engine return value or a counter, or declare what they cannot observe. The baseline is 0.
+take it from a re-read, an engine return value or a counter, or declare what they cannot observe. The gate now also
+covers the tools named after an ambiguous verb (`run_`, `play_`, `stop_`, `undo`, `execute_`...), and tracks two more
+debts: a bare success on one path of a tool that measures on another, and a "done" field written as a literal `true`.
+After a second pass over about 500 tools, the 38 ambiguous-verb tools with a constant success measure it, both new
+debts are lower (312 to 258 and 246 to 95), and the tools that declare an effect unverifiable went from 78 to 23
+among the mutating tools and from 20 to 12 among the ambiguous ones: the rest now read an engine getter.
+
+### Added
+
+- **Outcome gate over four debts.** `Tools/audit_outcome_honesty.py --check` audits the mutating and the
+  ambiguous-verb tools and fails when a tool newly carries any of `hardcoded_success`, `no_outcome_signal`,
+  `mixed_success_paths` or `literal_true_claims` (`Tools/outcome_honesty_baseline.json` lists each). It follows a
+  handler into an optional module's backend interface (the game feature tools), accepts a definition with
+  `const`/`override` after its parameters, and no longer counts a reply built with `MakeErrorReply` as a success.
 
 ### Changed
+
+- **Second pass: success comes from what was read back.** Animation Blueprints, montages, sequences, curves, notifies
+  and pose assets; pose search, skeletons and skeletal meshes; assets and collections; audio, submixes, modulation,
+  MetaSound, subtitles and sound cues; Blueprints, editor utilities, cameras, curve tables, collision settings;
+  Landscape, game features, actor state, behavior trees, blackboards and Chooser tables; Control Rig, IK Rig, Mass,
+  Smart Objects, StateTree, GAS, the dedicated server; data assets and tables, data registries, string tables, data
+  layers, transactions and undo, automation, plugins, Niagara; water, Geometry Script, HLOD, lights, textures and
+  render targets, delegate subscriptions, Enhanced Input, Interchange, play-in-editor and level instances; PCG,
+  World Partition, streaming, materials and Substrate, media, Movie Render Queue and Sequencer; timelines,
+  procedural meshes and UVs, navigation, EQS, packaging, traces, Chaos and physics assets; physics authoring, source
+  control, MVVM and Common UI, widgets and USD. Each reads the effect back and fails, with what it read, when it
+  did not land; a no-op reads the state first and says so.
+- **Calls that now fail where they reported success.** `execute_batch` when any item fails; `compile_anim_blueprint`
+  on compile errors; `create_locomotion_anim_blueprint` when a state or transition is missing (`not_built`);
+  `start_package_build` and `start_source_control_submit` while one is running, and `launch_dedicated_server`
+  while a server runs; `set_recast_navmesh_settings` without a RecastNavMesh; `activate_ability` and
+  `trigger_behavior_on_actor` when refused; `stop_sound` when the sound still plays; `pause_play_in_editor` and
+  `resume_play_in_editor` without a session; `possess_pawn` when the pawn is not possessed afterwards;
+  `play_widget_animation` without a live widget; `render_widget_preview` when headless or no file was written;
+  `focus_viewport` with no viewport; `build_lighting` when the build call fails; `undo`/`redo` when fewer steps
+  were undone than asked; `move_actors_to_level` on a partial move; `run_external_project_script` on a non-zero
+  exit; `execute_console_command` when nothing handled the command; `set_plugin_enabled` when the project file
+  does not read back the state; `set_data_layer_runtime_state` outside PIE; `set_light_properties` when the engine
+  clamps a value; the collision channel and profile tools when `DefaultEngine.ini` is not written;
+  `set_metasound_node_property` when the stored field does not match (a struct given in another JSON shape than
+  the converter writes can fail although it landed). Asynchronous work (game feature transitions, PCG generation,
+  package builds, trace stop, render cancel, server stop) succeeds as started and reports `not_verifiable` until it
+  can be read.
+- **`set_ai_sight_radius`** asks the perception system to re-read the listener's senses
+  (`RequestStimuliListenerUpdate`) after writing the radii.
+- **`call_function`** no longer writes `data.success`; without `transact` its effect is reported `not_verifiable`.
 
 - **The last hardcoded successes read back what they changed.** GAS authoring and gameplay tags, gameplay runtime
   (abilities, attributes, Mass, Smart Objects, AI, game mode), decals, reflection and scene captures, lights,
@@ -29,6 +73,16 @@ take it from a re-read, an engine return value or a counter, or declare what the
 
 ### Fixed
 
+- **`create_runtime_virtual_texture`** writes the material type: it was looked up as a byte property, which an
+  `enum class` UPROPERTY is not, so the requested type was never set.
+- **`clear_usd_payloads`** answered success, with no error, whenever USD logged a message; an unresolved prim fails.
+- **`restore_actor_state`** compares a restored property with the converter that wrote it, so a gameplay tag
+  container is not reported as mismatched.
+- **`register_smart_object_actor`** accepts a component that reads back a parameterized variation of the definition.
+- **`register_gameplay_tag_event`** decides on this listener's handle; it used to accept any bound listener.
+- **`add_widget_property_binding`** with `save=false` validates against the skeleton class, which already holds a
+  function added since the last compile.
+- **`duplicate_actor`** accepts a copy placed in its source's level (a sublevel) as well as the current one.
 - **`Tools/audit_outcome_honesty.py`** counts a flat reply's guarded `success = false` that falls through to its one
   return as a measured outcome, and audits a tool whose catalog entry declares `readOnlyHint` as read-only whatever
   its verb (`select_mesh_triangles`, `create_asset_documentation`, `create_project_overview`).
