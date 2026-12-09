@@ -683,13 +683,14 @@ TSharedPtr<FJsonObject> HandleSaveUsdStage(const TSharedPtr<FJsonObject>& Params
     }
 
     // Every dirty layer was written and reads clean. None dirty is not an error: nothing needed saving, so nothing was.
-    Result->SetBoolField(TEXT("saved"), LayersWritten > 0);
     if (LayersWritten == 0)
     {
+        Result->SetBoolField(TEXT("saved"), false);
         Result->SetStringField(TEXT("note"), FString::Printf(
             TEXT("Nothing to save: every layer of the stack of '%s' is clean, so no file was written (force=true re-writes clean file layers)."), *StageName));
+        return mcp_common::MakeNoChangeReply(Result, TEXT("UE::FSdfLayer::IsDirty is false for every layer of the stack"));
     }
-    return mcp_common::MakeOkReply(Result);
+    return mcp_common::MakeSavedReply(Result, LayersWritten > 0, TEXT("save_usd_stage"));
 }
 
 // ---------------------------------------------------------------------------

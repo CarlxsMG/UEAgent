@@ -217,7 +217,7 @@ TSharedPtr<FJsonObject> HandleCreateUsdStageActor(
 		Data->SetStringField(TEXT("actor_path"), Existing->GetPathName());
 		Data->SetStringField(TEXT("name"), Existing->GetName());
 		Data->SetArrayField(TEXT("scale"), mcp_common::VectorToJsonArray(Existing->GetActorScale3D()));
-		return mcp_common::MakeOkReply(Data);
+		return mcp_common::MakeNoChangeReply(Data, TEXT("IUsdStageModule::FindUsdStageActor found a stage actor in the editor world"));
 	}
 
 	// Spawn a new AUsdStageActor.
