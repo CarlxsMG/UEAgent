@@ -281,7 +281,7 @@ namespace UEAgentMaterialCollectionImpl
 // MCP:create_material_parameter_collection - Create a UMaterialParameterCollection asset at package_path/name and save it to disk. Idempotent: an existing collection there is returned unchanged with created=false, already_exists=true and saved=false, and nothing is saved, while another asset type at that path is an error naming it. A failed save makes success false with saved=false. Returns collection_path, scalar_count, vector_count and saved. Add parameters with add_collection_parameter (param_type scalar or vector); read them with get_collection_info.
 //   @param name - Asset name without a path, e.g. "MPC_Global"
 //   @param package_path - Content folder for the asset, e.g. "/Game/MaterialCollections" (the default)
-//   @returns { name: string, package_path: string, collection_path: string, asset_path: string, collection_class: string, scalar_count: int, vector_count: int, created: bool, already_exists: bool, success: bool, saved: bool, message: string }
+//   @returns { name: string, package_path: string, collection_path: string, asset_path: string, collection_class: string, scalar_count: int, vector_count: int, created: bool, already_exists: bool, success: bool, saved: bool, message: string, changed?: bool }
 TSharedPtr<FJsonObject> HandleCreateMaterialParameterCollection(const TSharedPtr<FJsonObject>& Params)
 {
     FString PackagePath;
@@ -305,7 +305,8 @@ TSharedPtr<FJsonObject> HandleCreateMaterialParameterCollection(const TSharedPtr
         {
             TSharedPtr<FJsonObject> ExistObj = UEAgentMaterialCollectionImpl::CreatedCollectionReply(Name, PackagePath, Existing);
             DataAuthoringUtils::AddAlreadyExistsFlags(ExistObj, TEXT("MaterialParameterCollection"));
-            return mcp_common::MakeOkReply(ExistObj);
+            return mcp_common::MakeNoChangeReply(ExistObj,
+                TEXT("UEditorAssetLibrary::DoesAssetExist, and the path loads as a UMaterialParameterCollection"));
         }
         return DataAuthoringUtils::OtherClassAtPathReply(FullPath, Existing, UMaterialParameterCollection::StaticClass());
     }
