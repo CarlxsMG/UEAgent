@@ -915,12 +915,12 @@ TSharedPtr<FJsonObject> HandleGetProjectInfo(
 //   fully public struct -- once reflection gets us the array, its elements'
 //   fields are plain public C++ member access, no further FProperty needed).
 // ---------------------------------------------------------------------------
-// MCP:add_collision_channel - Register a custom project collision channel (claims the first free ECC_GameTraceChannelN slot). Idempotent on channel_name. Inverse: remove_collision_channel.
+// MCP:add_collision_channel - Register a custom project collision channel (claims the first free ECC_GameTraceChannelN slot) and write Config/DefaultEngine.ini via TryUpdateDefaultConfigFile; the call fails when that write fails (config_written false; the channel stays in memory). Idempotent on channel_name. Inverse: remove_collision_channel.
 //   @param channel_name [string!] - Friendly name for the new channel, e.g. "Harvestable"
 //   @param default_response [string] - "Block" | "Ignore" | "Overlap". Defaults to "Block".
 //   @param trace_type [bool] - True for a trace channel, false for an object channel. Defaults to false.
 //   @param static_object [bool] - Whether this channel represents a static object type. Defaults to false.
-//   @returns { channel_name: string, channel: string, default_response: string, trace_type: bool, static_object: bool, already_existed: bool, note: string }
+//   @returns { channel_name: string, channel: string, default_response: string, trace_type: bool, static_object: bool, already_existed: bool, config_written?: bool, note?: string }
 TSharedPtr<FJsonObject> HandleAddCollisionChannel(
 	const TSharedPtr<FJsonObject>& Params)
 {
@@ -996,7 +996,7 @@ TSharedPtr<FJsonObject> HandleAddCollisionChannel(
 	NewElem->bTraceType = bTraceType;
 	NewElem->bStaticObject = bStaticObject;
 
-	Profile->TryUpdateDefaultConfigFile();
+	const bool bConfigWritten = Profile->TryUpdateDefaultConfigFile();
 
 	TSharedPtr<FJsonObject> Result = MakeShared<FJsonObject>();
 	Result->SetStringField(TEXT("channel_name"), ChannelName);
@@ -1005,8 +1005,11 @@ TSharedPtr<FJsonObject> HandleAddCollisionChannel(
 	Result->SetBoolField(TEXT("trace_type"), bTraceType);
 	Result->SetBoolField(TEXT("static_object"), bStaticObject);
 	Result->SetBoolField(TEXT("already_existed"), false);
-	Result->SetStringField(TEXT("note"), TEXT("Persisted to DefaultEngine.ini. UCollisionProfile::LoadProfileConfig is not ENGINE_API-exported, so components already live in memory won't pick this up until the editor restarts; new actors/components created after this call will see it immediately (loaded from the in-memory CDO)."));
-	return mcp_common::MakeOkReply(Result);
+	Result->SetBoolField(TEXT("config_written"), bConfigWritten);
+	Result->SetStringField(TEXT("note"), TEXT("UCollisionProfile::LoadProfileConfig is not ENGINE_API-exported, so components already live in memory won't pick this up until the editor restarts; new actors/components created after this call will see it immediately (loaded from the in-memory CDO)."));
+	return mcp_common::MakeOutcomeReply(Result, bConfigWritten, bConfigWritten ? FString() : FString::Printf(
+		TEXT("add_collision_channel: channel '%s' is in memory but TryUpdateDefaultConfigFile did not write Config/DefaultEngine.ini (read-only?)."),
+		*ChannelName));
 }
 
 // ---------------------------------------------------------------------------
@@ -1243,9 +1246,9 @@ namespace
 	}
 }
 
-// MCP:remove_collision_channel - Free a custom project collision channel that add_collision_channel registered (its ECC_GameTraceChannelN slot), as the Project Settings panel deletes one: the channel leaves DefaultChannelResponses and every collision profile drops its per-channel response to it (custom_responses_removed), then Config/DefaultEngine.ini is written via TryUpdateDefaultConfigFile. A channel that is still the object type of a profile is refused, naming the profiles, and nothing changes; a name no custom channel has is an honest no-op (removed=false). As with add_collision_channel, the engine's channel-name tables (and list_collision_channels, which reads them) keep the old name until the editor restarts; add_collision_channel sees the slot free at once. No undo step: the config file is written at once. Inverse of add_collision_channel.
+// MCP:remove_collision_channel - Free a custom project collision channel that add_collision_channel registered (its ECC_GameTraceChannelN slot), as the Project Settings panel deletes one: the channel leaves DefaultChannelResponses and every collision profile drops its per-channel response to it (custom_responses_removed), then Config/DefaultEngine.ini is written via TryUpdateDefaultConfigFile. A channel that is still the object type of a profile is refused, naming the profiles, and nothing changes; a name no custom channel has is an honest no-op (removed=false). As with add_collision_channel, the engine's channel-name tables (and list_collision_channels, which reads them) keep the old name until the editor restarts; add_collision_channel sees the slot free at once. No undo step: the config file is written at once, and the call fails when that write fails (config_written false; the removal stays in memory). Inverse of add_collision_channel.
 //   @param channel_name [string!] - Friendly name of the custom channel, as given to add_collision_channel
-//   @returns { channel_name: string, channel?: string, removed: bool, custom_responses_removed: int, profiles_updated: [string], note: string }
+//   @returns { channel_name: string, channel?: string, removed: bool, custom_responses_removed: int, profiles_updated: [string], config_written?: bool, note: string }
 TSharedPtr<FJsonObject> HandleRemoveCollisionChannel(
 	const TSharedPtr<FJsonObject>& Params)
 {
@@ -1333,7 +1336,7 @@ TSharedPtr<FJsonObject> HandleRemoveCollisionChannel(
 		}
 	}
 
-	Profile->TryUpdateDefaultConfigFile();
+	const bool bConfigWritten = Profile->TryUpdateDefaultConfigFile();
 
 	// The re-read: no custom channel carries the name any more.
 	TOptional<FScriptArrayHelper> ChannelsAfterOpt;
@@ -1350,13 +1353,16 @@ TSharedPtr<FJsonObject> HandleRemoveCollisionChannel(
 	Result->SetBoolField(TEXT("removed"), true);
 	Result->SetNumberField(TEXT("custom_responses_removed"), ResponsesRemoved);
 	Result->SetArrayField(TEXT("profiles_updated"), mcp_common::StringsToJson(Updated));
-	Result->SetStringField(TEXT("note"), TEXT("Written to DefaultEngine.ini. The engine's channel-name tables are rebuilt only at editor start (UCollisionProfile::LoadProfileConfig is not exported), so the old name lingers there until a restart."));
-	return mcp_common::MakeOkReply(Result);
+	Result->SetBoolField(TEXT("config_written"), bConfigWritten);
+	Result->SetStringField(TEXT("note"), TEXT("The engine's channel-name tables are rebuilt only at editor start (UCollisionProfile::LoadProfileConfig is not exported), so the old name lingers there until a restart."));
+	return mcp_common::MakeOutcomeReply(Result, bConfigWritten, bConfigWritten ? FString() : FString::Printf(
+		TEXT("remove_collision_channel: channel '%s' is gone from memory but TryUpdateDefaultConfigFile did not write Config/DefaultEngine.ini (read-only?)."),
+		*ChannelName));
 }
 
-// MCP:remove_collision_profile - Delete a project collision profile by name, then write Config/DefaultEngine.ini via TryUpdateDefaultConfigFile. Inverse of add_collision_profile. An engine profile the editor marks not modifiable (can_modify false, like BlockAll or Pawn) is refused, and nothing changes; a name no profile has is an honest no-op (removed=false). Components and Blueprints that still name the profile keep the name and fall back to their own settings. No undo step: the config file is written at once. Read back: get_collision_profile, which then reports it not found.
+// MCP:remove_collision_profile - Delete a project collision profile by name, then write Config/DefaultEngine.ini via TryUpdateDefaultConfigFile. Inverse of add_collision_profile. An engine profile the editor marks not modifiable (can_modify false, like BlockAll or Pawn) is refused, and nothing changes; a name no profile has is an honest no-op (removed=false). Components and Blueprints that still name the profile keep the name and fall back to their own settings. No undo step: the config file is written at once, and the call fails when that write fails (config_written false; the removal stays in memory). Read back: get_collision_profile, which then reports it not found.
 //   @param profile_name [string!] - Name of the collision profile to delete, e.g. "MyPawnProfile"
-//   @returns { profile_name: string, removed: bool, profile_count: int, note?: string }
+//   @returns { profile_name: string, removed: bool, profile_count: int, config_written?: bool, note?: string }
 TSharedPtr<FJsonObject> HandleRemoveCollisionProfile(
 	const TSharedPtr<FJsonObject>& Params)
 {
@@ -1397,7 +1403,7 @@ TSharedPtr<FJsonObject> HandleRemoveCollisionProfile(
 	}
 
 	Profiles.RemoveValues(Index, 1);
-	Profile->TryUpdateDefaultConfigFile();
+	const bool bConfigWritten = Profile->TryUpdateDefaultConfigFile();
 
 	FCollisionResponseTemplate Check;
 	if (Profile->GetProfileTemplate(ProfileFName, Check))
@@ -1406,7 +1412,10 @@ TSharedPtr<FJsonObject> HandleRemoveCollisionProfile(
 	}
 	Result->SetBoolField(TEXT("removed"), true);
 	Result->SetNumberField(TEXT("profile_count"), Profiles.Num());
-	return mcp_common::MakeOkReply(Result);
+	Result->SetBoolField(TEXT("config_written"), bConfigWritten);
+	return mcp_common::MakeOutcomeReply(Result, bConfigWritten, bConfigWritten ? FString() : FString::Printf(
+		TEXT("remove_collision_profile: profile '%s' is gone from memory but TryUpdateDefaultConfigFile did not write Config/DefaultEngine.ini (read-only?)."),
+		*ProfileName));
 }
 
 // ---------------------------------------------------------------------------
