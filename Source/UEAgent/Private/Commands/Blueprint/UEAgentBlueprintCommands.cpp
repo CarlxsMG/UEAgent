@@ -1790,12 +1790,9 @@ TSharedPtr<FJsonObject> HandleSetStaticMeshProperties(const TSharedPtr<FJsonObje
     Reply->SetStringField(TEXT("material"), HeldMaterial ? HeldMaterial->GetPathName() : FString(TEXT("None")));
     Reply->SetBoolField(TEXT("static_mesh_set"), bMeshSet);
     Reply->SetBoolField(TEXT("material_set"), bMaterialSet);
-    if ((NewMesh && !bMeshSet) || (SlotZeroMaterial && !bMaterialSet))
-    {
-        return mcp_common::MakeOutcomeReply(Reply, false,
-            TEXT("The component template did not take every value passed; static_mesh and material say what it holds"));
-    }
-    return Reply;
+    const bool bAllHeld = (!NewMesh || bMeshSet) && (!SlotZeroMaterial || bMaterialSet);
+    return mcp_common::MakeOutcomeReply(Reply, bAllHeld, bAllHeld ? FString() :
+        FString(TEXT("The component template did not take every value passed; static_mesh and material say what it holds")));
 }
 
 // MCP:set_mesh_material_color - Tint one material slot of a Blueprint component template by creating a DYNAMIC material instance (MID) over the current or given material, setting one vector parameter, and assigning the MID to the slot. A MID is a RUNTIME object, so this is a quick preview, NOT the way to author a change that must survive save/reload -- for a persistent tint make a MaterialInstanceConstant and assign it with apply_material_to_blueprint. A parameter_name the material does not declare is accepted silently and simply does nothing.
@@ -3914,7 +3911,7 @@ TSharedPtr<FJsonObject> HandleGetAIPerceptionSenses(const TSharedPtr<FJsonObject
 //   @param blueprint_name - Name of the blueprint owning the component
 //   @param component_name - Name of the AIPerceptionComponent SCS node
 //   @param sense_type - "sight", "hearing", or the short name / class name of another configured sense ("damage", "AISenseConfig_Damage")
-//   @returns { blueprint_name, component_name, sense_type, removed, removed_count, dominant_cleared, senses: [string], sense_count, saved, note? }
+//   @returns { blueprint_name, component_name, sense_type, removed, removed_count, dominant_cleared, senses: [string], sense_count, changed?, saved, note? }
 
 TSharedPtr<FJsonObject> HandleRemoveAIPerceptionSense(const TSharedPtr<FJsonObject>& Params)
 {
@@ -3990,7 +3987,8 @@ TSharedPtr<FJsonObject> HandleRemoveAIPerceptionSense(const TSharedPtr<FJsonObje
         Reply->SetNumberField(TEXT("sense_count"), Names.Num());
         Reply->SetBoolField(TEXT("saved"), false);
         Reply->SetStringField(TEXT("note"), FString::Printf(TEXT("the template configures no %s; nothing changed"), *Wanted));
-        return Reply;
+        return mcp_common::MakeNoChangeReply(Reply,
+            TEXT("UAIPerceptionComponent::SensesConfig on the template holds no config of that class"));
     }
 
     Perc->Modify();
@@ -4020,14 +4018,15 @@ TSharedPtr<FJsonObject> HandleRemoveAIPerceptionSense(const TSharedPtr<FJsonObje
             }
         }
     }
-    if (!After || Left.ContainsByPredicate([&Wanted](const FString& Name) { return Name.Equals(Wanted, ESearchCase::IgnoreCase); }))
+    const bool bGone = After && !Left.ContainsByPredicate([&Wanted](const FString& Name) { return Name.Equals(Wanted, ESearchCase::IgnoreCase); });
+    if (!bGone)
     {
         return mcp_common::MakeErrorReply(FString::Printf(TEXT("%s is still configured on the template after the removal; nothing was saved"), *Wanted));
     }
 
     FString SaveErr;
     const bool bSaved = SavePerceptionBlueprint(Blueprint, SaveErr);
-    Reply->SetBoolField(TEXT("removed"), true);
+    Reply->SetBoolField(TEXT("removed"), bGone);
     Reply->SetNumberField(TEXT("removed_count"), ToRemove.Num());
     Reply->SetBoolField(TEXT("dominant_cleared"), bDominantCleared);
     Reply->SetArrayField(TEXT("senses"), mcp_common::StringsToJson(Left));

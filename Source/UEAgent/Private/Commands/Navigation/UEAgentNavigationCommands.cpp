@@ -95,7 +95,7 @@ namespace
 // MCP:create_eqs_query - Create an empty Environment Query System asset (UEnvQuery) named name in package_path (default /Game/EQS), with no options yet, and save it. Idempotent: a query already at that path is returned as it is, with already_exists=true and saved=false, and nothing is saved; an asset of another class there is an error. A failed save (PIE running, read-only file) makes success false with saved=false, the new query kept in memory. Then give it an option and a generator with add_eqs_generator and tests with add_eqs_test, tune them with set_eqs_test_scoring, inspect it with get_eqs_query_info and run it with run_eqs_query.
 //   @param name - Asset name for the new UEnvQuery
 //   @param package_path - Target content package path where the asset is created (default /Game/EQS)
-//   @returns { name, package_path, asset_path, asset_class, query_name, has_options, option_count, already_exists, saved, success, message }
+//   @returns { name, package_path, asset_path, asset_class, query_name, has_options, option_count, already_exists, changed?, saved, success, message }
 TSharedPtr<FJsonObject> HandleCreateEQSQuery(const TSharedPtr<FJsonObject>& Params)
 {
     FString Name;
@@ -112,18 +112,20 @@ TSharedPtr<FJsonObject> HandleCreateEQSQuery(const TSharedPtr<FJsonObject>& Para
     if (TSharedPtr<FJsonObject> Invalid = mcp_common::InvalidPackageNameReply(FullPath)) { return Invalid; }
 
     // Idempotent: an existing query is returned as it is, in a stable payload shape, with nothing saved.
-    if (UEditorAssetLibrary::DoesAssetExist(FullPath))
+    UEnvQuery* Existing = UEditorAssetLibrary::DoesAssetExist(FullPath)
+        ? Cast<UEnvQuery>(StaticLoadObject(UEnvQuery::StaticClass(), nullptr, *FullPath))
+        : nullptr;
+    const bool bAlreadyExists = Existing != nullptr;
+    if (bAlreadyExists)
     {
-        if (UEnvQuery* Existing = Cast<UEnvQuery>(StaticLoadObject(UEnvQuery::StaticClass(), nullptr, *FullPath)))
-        {
-            TSharedPtr<FJsonObject> ResultObj = NavEqs_CreatedQueryReply(Name, PackagePath, Existing);
-            ResultObj->SetBoolField(TEXT("already_exists"), true);
-            ResultObj->SetBoolField(TEXT("saved"), false);
-            ResultObj->SetBoolField(TEXT("success"), true);
-            ResultObj->SetStringField(TEXT("message"),
-                TEXT("EQS query already exists (loaded, left unchanged and not saved)."));
-            return mcp_common::MakeOkReply(ResultObj);
-        }
+        TSharedPtr<FJsonObject> ResultObj = NavEqs_CreatedQueryReply(Name, PackagePath, Existing);
+        ResultObj->SetBoolField(TEXT("already_exists"), true);
+        ResultObj->SetBoolField(TEXT("saved"), false);
+        ResultObj->SetBoolField(TEXT("success"), bAlreadyExists);
+        ResultObj->SetStringField(TEXT("message"),
+            TEXT("EQS query already exists (loaded, left unchanged and not saved)."));
+        return mcp_common::MakeNoChangeReply(ResultObj,
+            TEXT("UEditorAssetLibrary::DoesAssetExist + StaticLoadObject found a UEnvQuery at the path"));
     }
 
     FString CreateError;
@@ -364,14 +366,15 @@ TSharedPtr<FJsonObject> HandleSpawnNavLinkProxy(const TSharedPtr<FJsonObject>& P
 // building on all eligible navigation data for the editor world.
 // ----------------------------------------------------------------------------
 // MCP:rebuild_navigation - Rebuild all navigation data of the editor world (UNavigationSystemV1::Build): regenerate every navmesh tile inside the NavMeshBoundsVolumes, spawning a missing RecastNavMesh, and block until the build finishes (seconds on a large map). Call it after moving geometry or nav volumes, or after changing its settings with set_properties. Diagnose first, and check the result after, with diagnose_navmesh (active_tile_count) or get_navigation_data; place bounds with spawn_box_volume (volume_class=NavMeshBoundsVolume). rebuilt=true only means the build ran and is no longer in progress (read back; otherwise the call fails): with no bounds volume, or a locked build, the engine builds nothing. A world with no navigation system is not an error: rebuilt=false, nav_system_present=false. A repeat call rebuilds again. No undo step; the level is not saved (save_level). Editor world only, never a PIE session.
-//   @returns { rebuilt, nav_system_present, message, success, nav_data_count, build_in_progress, is_navigation_dirty }
+//   @returns { rebuilt, nav_system_present, changed?, message, success, nav_data_count, build_in_progress, is_navigation_dirty }
 TSharedPtr<FJsonObject> HandleRebuildNavigation(const TSharedPtr<FJsonObject>& Params)
 {
     UWorld* World = nullptr;
     if (TSharedPtr<FJsonObject> NoWorld = mcp_common::RequireEditorWorld(World, TEXT("World not available"))) { return NoWorld; }
 
     UNavigationSystemV1* NavSys = UNavigationSystemV1::GetCurrent(World);
-    if (!NavSys)
+    const bool bNothingToBuild = NavSys == nullptr;
+    if (bNothingToBuild)
     {
         // Honest: no navigation system in this world (e.g. an empty level with no nav data).
         TSharedPtr<FJsonObject> ResultObj = MakeShared<FJsonObject>();
@@ -379,8 +382,9 @@ TSharedPtr<FJsonObject> HandleRebuildNavigation(const TSharedPtr<FJsonObject>& P
         ResultObj->SetBoolField(TEXT("nav_system_present"), false);
         ResultObj->SetStringField(TEXT("message"),
             TEXT("No navigation system present in the editor world; nothing to rebuild."));
-        ResultObj->SetBoolField(TEXT("success"), true);
-        return mcp_common::MakeOkReply(ResultObj);
+        ResultObj->SetBoolField(TEXT("success"), bNothingToBuild);
+        return mcp_common::MakeNoChangeReply(ResultObj,
+            TEXT("UNavigationSystemV1::GetCurrent returns no navigation system for the editor world"));
     }
 
     NavSys->Build();
@@ -965,7 +969,7 @@ TSharedPtr<FJsonObject> HandleAddEQSGenerator(const TSharedPtr<FJsonObject>& Par
 //   @param query_path - /Game/... path to the UEnvQuery asset (required)
 //   @param test_class - Test class name (e.g. "Distance", "Trace", "Pathfinding", "Dot") or full path
 //   @param option_index - Optional option index to target (default 0); the current option count appends a new option, a larger index is refused
-//   @returns { query_path, option_index, test_class, test_name, test_index, test_count, already_existed } — idempotent by test class within the option
+//   @returns { query_path, option_index, test_class, test_name, test_index, test_count, already_existed, changed? } — idempotent by test class within the option
 TSharedPtr<FJsonObject> HandleAddEQSTest(const TSharedPtr<FJsonObject>& Params)
 {
     FString QueryPath;
@@ -1015,7 +1019,7 @@ TSharedPtr<FJsonObject> HandleAddEQSTest(const TSharedPtr<FJsonObject>& Params)
                     Dup->SetNumberField(TEXT("test_index"), i);
                     Dup->SetNumberField(TEXT("test_count"), ExistingOption->Tests.Num());
                     Dup->SetBoolField(TEXT("already_existed"), true);
-                    return mcp_common::MakeOkReply(Dup);
+                    return mcp_common::MakeNoChangeReply(Dup, TEXT("UEnvQueryOption::Tests holds a test of this class"));
                 }
             }
         }
