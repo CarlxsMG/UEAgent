@@ -647,7 +647,7 @@ TSharedPtr<FJsonObject> HandleCreateChooserTable(const TSharedPtr<FJsonObject>& 
 	return mcp_common::MakeSavedReply(MakeReplyData(), bSaved, TEXT("create_chooser_table"), SaveError);
 }
 
-// MCP:add_chooser_column - Add a column of column_type, its input left unbound, to a UChooserTable asset as one undo step, then compile and save the table; success is false, with save_error, when the save fails. Each call adds a new column, even of a type the table already has, except Randomize: a table holds at most one, so an existing Randomize column is returned with already_existed=true and nothing changes. The column goes where the Chooser editor puts it: a filter column before the first output or Randomize column, so filters stay ahead of them; an output column at the end but before a trailing Randomize column; a Randomize column last. The columns after it move up one index; column_index is where the new column went. The new column gets one cell, its DefaultRowValue, per row already in the table, so columns and rows stay in step whichever is added first. Besides the types listed under column_type it accepts OutputFloat, OutputBool, OutputName, OutputEnum, ObjectClass, Name, MultiEnum and Randomize.
+// MCP:add_chooser_column - Add a column of column_type, its input left unbound, to a UChooserTable asset as one undo step, then compile and save the table; success is false, with save_error, when the save fails. Each call adds a new column, even of a type the table already has, except Randomize: a table holds at most one, so an existing Randomize column is returned with already_existed=true and nothing changes. The column goes where the Chooser editor puts it: a filter column before the first output or Randomize column, so filters stay ahead of them; an output column at the end but before a trailing Randomize column; a Randomize column last. The columns after it move up one index; column_index is where the new column went. The new column gets one cell, its DefaultRowValue, per row already in the table, so columns and rows stay in step whichever is added first. Both are read back after the compile: a column of another type at column_index, or a row_count other than the table's, makes success false. Besides the types listed under column_type it accepts OutputFloat, OutputBool, OutputName, OutputEnum, ObjectClass, Name, MultiEnum and Randomize.
 //   @param table_path - Long package path of an existing UChooserTable.
 //   @param column_type - Column struct to add: "FloatRange", "Bool", "Enum", "Object", or "OutputObject". Name and OutputName need UE 5.8.
 //   @param column_name - Label echoed back in the reply only; it is not stored on the column.
@@ -786,7 +786,11 @@ TSharedPtr<FJsonObject> HandleAddChooserColumnToTable(const TSharedPtr<FJsonObje
 	int32 ColumnRowCount = 0;
 	Chooser_VisitColumn(Table->ColumnsStructs[NewIndex], [&ColumnRowCount](const auto& Column) { ColumnRowCount = Chooser_RowArray(Column).Num(); });
 	Data->SetNumberField(TEXT("row_count"), ColumnRowCount);
-	return mcp_common::MakeSavedReply(Data, bSaved, TEXT("add_chooser_column"), SaveError);
+	// Re-read: the column at NewIndex is of the type asked for and has one cell per row of the table.
+	const bool bAdded = Table->ColumnsStructs[NewIndex].GetScriptStruct() == ColumnStruct && ColumnRowCount == RowCount;
+	mcp_common::AddSaveOutcome(Data, bSaved, SaveError);
+	return mcp_common::MakeOutcomeReply(Data, bAdded && bSaved,
+		(bAdded && bSaved) ? FString() : mcp_common::SavedOutcomeError(TEXT("add_chooser_column")));
 }
 
 // MCP:add_chooser_row - Add one implicit row to a UChooserTable. Grows every column's RowValues by one (using each column's DefaultRowValue where available) and grows ResultsStructs by one, as one undo step, then compiles and saves the table; success is false, with save_error, when the save fails.
@@ -1072,7 +1076,7 @@ TSharedPtr<FJsonObject> HandleDeleteChooserTable(const TSharedPtr<FJsonObject>& 
 		: FString::Printf(TEXT("delete_chooser_table: the engine did not delete %s (see the editor log for why)"), *TablePath));
 }
 
-// MCP:remove_chooser_row - Remove one implicit row from a UChooserTable (inverse of add_chooser_row). A chooser row is not a real object: this shrinks EVERY column's RowValues array by one -- at row_index if given, else the last row -- and shrinks ResultsStructs to match, as one undo step, then compiles and saves the table like add_chooser_row; success is false, with save_error, when the save fails. A table with no rows is left as it is (note, saved false). Use remove_chooser_column to drop a column instead.
+// MCP:remove_chooser_row - Remove one implicit row from a UChooserTable (inverse of add_chooser_row). A chooser row is not a real object: this shrinks EVERY column's RowValues array by one -- at row_index if given, else the last row -- and shrinks ResultsStructs to match, as one undo step, then compiles and saves the table like add_chooser_row; success is false, with save_error, when the save fails, and when new_row_count, re-read after the compile, is not one below previous_row_count. A table with no rows is left as it is (note, saved false). Use remove_chooser_column to drop a column instead.
 //   @param table_path - Long package path of an existing UChooserTable.
 //   @param row_index - Optional 0-based row index to remove (default: last row).
 //   @returns { table_path, removed_row_index, previous_row_count, new_row_count, saved, save_error?, note? }
@@ -1138,9 +1142,13 @@ TSharedPtr<FJsonObject> HandleRemoveChooserRow(const TSharedPtr<FJsonObject>& Pa
 	TSharedPtr<FJsonObject> Resp = MakeShared<FJsonObject>();
 	Resp->SetStringField(TEXT("table_path"), Table->GetPathName());
 	Resp->SetNumberField(TEXT("removed_row_index"), RowIndex);
+	const int32 RowCountAfter = EffectiveRowCount(Table);
+	const bool bRemoved = RowCountAfter == RowCountBefore - 1;
 	Resp->SetNumberField(TEXT("previous_row_count"), RowCountBefore);
-	Resp->SetNumberField(TEXT("new_row_count"), EffectiveRowCount(Table));
-	return mcp_common::MakeSavedReply(Resp, bSaved, TEXT("remove_chooser_row"), SaveError);
+	Resp->SetNumberField(TEXT("new_row_count"), RowCountAfter);
+	mcp_common::AddSaveOutcome(Resp, bSaved, SaveError);
+	return mcp_common::MakeOutcomeReply(Resp, bRemoved && bSaved,
+		(bRemoved && bSaved) ? FString() : mcp_common::SavedOutcomeError(TEXT("remove_chooser_row")));
 }
 
 // MCP:list_chooser_tables - Lists the Chooser Table assets under a content folder and all its sub-folders, found through the Asset Registry, each with its name, object path, class and row and column counts. Each match is loaded to count its rows and columns; nothing is changed or saved. A folder without Chooser Tables returns total 0, not an error, and only assets of exactly the UChooserTable class are listed. Use it to find the table_path the other chooser tools take; then get_chooser_table_info for one table's columns and result type, evaluate_chooser_table to run one, create_chooser_table to make a new one.
@@ -1194,7 +1202,7 @@ TSharedPtr<FJsonObject> HandleListChooserTables(const TSharedPtr<FJsonObject>& P
 // against the same UChooserTable pipeline; no PIE, no render.
 // ---------------------------------------------------------------------------
 
-// MCP:remove_chooser_column - Remove a column from a UChooserTable by index (inverse of add_chooser_column). The column's per-row cells go with it -- a column owns its own RowValues, so nothing needs re-syncing across the other columns and the row COUNT is unchanged (use remove_chooser_row for that). The removal is one undo step; the table is then compiled and saved, and success is false, with save_error, when the save fails. A table with no columns is left as it is (note, saved false). Omit column_index (or pass -1) to remove the LAST column, matching remove_chooser_row's default.
+// MCP:remove_chooser_column - Remove a column from a UChooserTable by index (inverse of add_chooser_column). The column's per-row cells go with it -- a column owns its own RowValues, so nothing needs re-syncing across the other columns and the row COUNT is unchanged (use remove_chooser_row for that). The removal is one undo step; the table is then compiled and saved, and success is false, with save_error, when the save fails, and when new_column_count, re-read after the compile, is not one below previous_column_count. A table with no columns is left as it is (note, saved false). Omit column_index (or pass -1) to remove the LAST column, matching remove_chooser_row's default.
 //   @param table_path - Long package path of an existing UChooserTable.
 //   @param column_index - Optional 0-based column index (default -1 = last column).
 //   @returns { table_path, removed_column_index, previous_column_count, new_column_count, column_type, saved, save_error?, note? }
@@ -1260,10 +1268,13 @@ TSharedPtr<FJsonObject> HandleRemoveChooserColumn(const TSharedPtr<FJsonObject>&
 	TSharedPtr<FJsonObject> Resp = MakeShared<FJsonObject>();
 	Resp->SetStringField(TEXT("table_path"), Table->GetPathName());
 	Resp->SetNumberField(TEXT("removed_column_index"), ColumnIndex);
+	const bool bRemoved = Table->ColumnsStructs.Num() == PreviousCount - 1;
 	Resp->SetNumberField(TEXT("previous_column_count"), PreviousCount);
 	Resp->SetNumberField(TEXT("new_column_count"), Table->ColumnsStructs.Num());
 	Resp->SetStringField(TEXT("column_type"), RemovedType);
-	return mcp_common::MakeSavedReply(Resp, bSaved, TEXT("remove_chooser_column"), SaveError);
+	mcp_common::AddSaveOutcome(Resp, bSaved, SaveError);
+	return mcp_common::MakeOutcomeReply(Resp, bRemoved && bSaved,
+		(bRemoved && bSaved) ? FString() : mcp_common::SavedOutcomeError(TEXT("remove_chooser_column")));
 }
 
 namespace
@@ -1686,27 +1697,29 @@ TSharedPtr<FJsonObject> HandleSetChooserColumnDefault(const TSharedPtr<FJsonObje
 	Resp->SetStringField(TEXT("column_type"), ColumnType);
 	Resp->SetBoolField(TEXT("already_existed"), bAlreadyExisted);
 
-	// Echo the actual set value so a caller can verify it landed: a Bool or Object column in its own
-	// shape, every other type in the cell shape of get_chooser_row_values.
+	// The default as the table holds it now (re-read from the table's column, not from the copy written), so a
+	// caller can verify it landed: a Bool or Object column in its own shape, every other type in the cell shape of
+	// get_chooser_row_values.
+	const FInstancedStruct& Stored = Table->ColumnsStructs[ColumnIndex];
 	if (ColStruct == FBoolColumn::StaticStruct())
 	{
-		Resp->SetStringField(TEXT("default_value"), Chooser_BoolCellName(Col.GetPtr<FBoolColumn>()->DefaultRowValue));
+		Resp->SetStringField(TEXT("default_value"), Chooser_BoolCellName(Stored.GetPtr<FBoolColumn>()->DefaultRowValue));
 	}
 	else if (ColStruct == FObjectColumn::StaticStruct())
 	{
-		const FObjectColumn& C = *Col.GetPtr<FObjectColumn>();
+		const FObjectColumn& C = *Stored.GetPtr<FObjectColumn>();
 		Resp->SetStringField(TEXT("asset_path"),
 			C.DefaultRowValue.Value.IsValid() ? C.DefaultRowValue.Value.ToString() : FString());
 		Resp->SetStringField(TEXT("comparison"), Chooser_ObjectComparisonName(C.DefaultRowValue.Comparison));
 	}
 	else
 	{
-		Chooser_VisitColumn(Col, [&Resp](const auto& Column) { Chooser_WriteCell(Resp, Column, Column.DefaultRowValue); });
+		Chooser_VisitColumn(Stored, [&Resp](const auto& Column) { Chooser_WriteCell(Resp, Column, Column.DefaultRowValue); });
 	}
 
 	if (!bAnyChange)
 	{
-		// Nothing was written, so nothing was saved.
+		// Chooser_ApplyCellParams read the column's default already holding the value: nothing was written or saved.
 		Resp->SetBoolField(TEXT("saved"), false);
 		return mcp_common::MakeOkReply(Resp);
 	}
@@ -1788,6 +1801,7 @@ TSharedPtr<FJsonObject> HandleSetChooserCell(const TSharedPtr<FJsonObject>& Para
 	Resp->SetBoolField(TEXT("already_existed"), bAlreadyExisted);
 	if (!bAnyChange)
 	{
+		// Chooser_ApplyCellParams read the cell already holding the value: nothing was written or saved.
 		Resp->SetBoolField(TEXT("saved"), false);
 		return mcp_common::MakeOkReply(Resp);
 	}
