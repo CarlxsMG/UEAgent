@@ -309,7 +309,7 @@ TSharedPtr<FJsonObject> HandleAddMassTrait(
 		Data->SetBoolField(TEXT("added"), false);
 		Data->SetBoolField(TEXT("already_existed"), true);
 		Data->SetBoolField(TEXT("saved"), false);
-		return mcp_common::MakeOkReply(Data);
+		return mcp_common::MakeNoChangeReply(Data, TEXT("FMassEntityConfig::FindTrait found a trait of exactly that class"));
 	}
 
 	const int32 TraitCountBefore = Config->GetConfig().GetTraits().Num();
