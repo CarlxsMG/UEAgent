@@ -449,6 +449,12 @@ namespace
         return !Type->CompareScriptStruct(Scratch.GetMemory(), Live, PPF_None);
     }
 
+    /** Whether the settings struct read back at Read (null when it is gone) already holds what Apply writes. */
+    bool IKRig_HoldsSettings(const UScriptStruct* Type, const void* Read, TFunctionRef<void(void*)> Apply)
+    {
+        return Read != nullptr && !IKRig_WouldChangeStruct(Type, Read, Apply);
+    }
+
     /** Whether the IK Rig of Controller has a retarget chain named ChainName. */
     bool IKRig_HasRetargetChain(const UIKRigController* Controller, FName ChainName)
     {
@@ -675,7 +681,7 @@ TSharedPtr<FJsonObject> HandleAddIKGoal(const TSharedPtr<FJsonObject>& Params)
 // ---------------------------------------------------------------------------
 // remove_ik_goal
 // ---------------------------------------------------------------------------
-// MCP:remove_ik_goal - Remove an IK goal from an IK Rig by name through the IK Rig controller (one undo transaction), then save the asset.  Inverse of add_ik_goal: also detaches the goal from every solver's effector and clears it from any retarget chain that referenced it. Idempotent: removing a goal that isn't present is a success with removed:false, already_absent:true, saved:false and a note, and nothing is saved. A failed save makes success false, with saved=false and save_error.
+// MCP:remove_ik_goal - Remove an IK goal from an IK Rig by name through the IK Rig controller (one undo transaction), then save the asset.  Inverse of add_ik_goal: also detaches the goal from every solver's effector and clears it from any retarget chain that referenced it. Idempotent: removing a goal that isn't present is a success with removed:false, already_absent:true, saved:false and a note, and nothing is saved. removed is read back from the rig after the call; a goal still there, or a failed save (saved=false and save_error), makes success false.
 //   @param ik_rig_path - Path to the UIKRigDefinition asset
 //   @param goal_name - Name of the goal to remove
 //   @returns { asset_path: string, goal_name: string, removed: bool, already_absent: bool, goal_count: int, saved: bool, save_error?: string, note?: string }
@@ -714,10 +720,14 @@ TSharedPtr<FJsonObject> HandleRemoveIKGoal(const TSharedPtr<FJsonObject>& Params
     FString SaveErr;
     const bool bSaved = mcp_common::SaveAssetPackage(Rig->GetOutermost(), Rig, SaveErr);
 
-    Resp->SetBoolField(TEXT("removed"), true);
+    // The rig read back: the goal is gone once no goal of that name is left.
+    const bool bRemoved = Controller->GetGoal(GoalFName) == nullptr;
+    Resp->SetBoolField(TEXT("removed"), bRemoved);
     Resp->SetBoolField(TEXT("already_absent"), false);
     Resp->SetNumberField(TEXT("goal_count"), Controller->GetAllGoals().Num());
-    return mcp_common::MakeSavedReply(Resp, bSaved, TEXT("remove_ik_goal"), SaveErr);
+    const bool bOk = bRemoved && bSaved;
+    mcp_common::AddSaveOutcome(Resp, bSaved, SaveErr);
+    return mcp_common::MakeOutcomeReply(Resp, bOk, bOk ? FString() : mcp_common::SavedOutcomeError(TEXT("remove_ik_goal")));
 }
 
 // ---------------------------------------------------------------------------
@@ -1024,7 +1034,7 @@ TSharedPtr<FJsonObject> HandleCreateIKRetargeter(const TSharedPtr<FJsonObject>& 
 // ---------------------------------------------------------------------------
 // remove_ik_solver
 // ---------------------------------------------------------------------------
-// MCP:remove_ik_solver - Remove the solver at a 0-based index from the solver stack of an IK Rig asset through the IK Rig controller (one undo transaction), then save the asset. An out-of-range index is an error. A failed save makes success false, with saved=false and save_error.
+// MCP:remove_ik_solver - Remove the solver at a 0-based index from the solver stack of an IK Rig asset through the IK Rig controller (one undo transaction), then save the asset. An out-of-range index is an error. removed is read back as the stack holding one solver fewer; false, or a failed save (saved=false and save_error), makes success false.
 //   @param ik_rig_path - Path to the UIKRigDefinition asset
 //   @param solver_index - 0-based index of the solver to remove
 //   @returns { asset_path: string, removed_solver_index: int, solver_count: int, removed: bool, saved: bool, save_error?: string }
@@ -1042,9 +1052,12 @@ TSharedPtr<FJsonObject> HandleRemoveIKSolver(const TSharedPtr<FJsonObject>& Para
 
     if (TSharedPtr<FJsonObject> Error = IKRig_CheckSolverIndex(Controller, SolverIndex, /*bShowRange=*/true)) { return Error; }
 
-    const bool bRemoved = Controller->RemoveSolver(SolverIndex);
-    if (!bRemoved)
+    const int32 SolversBefore = Controller->GetNumSolvers();
+    if (!Controller->RemoveSolver(SolverIndex))
         return mcp_common::MakeErrorReply(TEXT("RemoveSolver returned false"));
+    // The stack read back: one solver fewer.
+    const int32 SolversAfter = Controller->GetNumSolvers();
+    const bool bRemoved = SolversAfter == SolversBefore - 1;
 
     FString SaveErr;
     const bool bSaved = mcp_common::SaveAssetPackage(Rig->GetOutermost(), Rig, SaveErr);
@@ -1052,9 +1065,11 @@ TSharedPtr<FJsonObject> HandleRemoveIKSolver(const TSharedPtr<FJsonObject>& Para
     TSharedPtr<FJsonObject> Resp = MakeShared<FJsonObject>();
     Resp->SetStringField(TEXT("asset_path"), Rig->GetPathName());
     Resp->SetNumberField(TEXT("removed_solver_index"), SolverIndex);
-    Resp->SetNumberField(TEXT("solver_count"), Controller->GetNumSolvers());
-    Resp->SetBoolField(TEXT("removed"), true);
-    return mcp_common::MakeSavedReply(Resp, bSaved, TEXT("remove_ik_solver"), SaveErr);
+    Resp->SetNumberField(TEXT("solver_count"), SolversAfter);
+    Resp->SetBoolField(TEXT("removed"), bRemoved);
+    const bool bOk = bRemoved && bSaved;
+    mcp_common::AddSaveOutcome(Resp, bSaved, SaveErr);
+    return mcp_common::MakeOutcomeReply(Resp, bOk, bOk ? FString() : mcp_common::SavedOutcomeError(TEXT("remove_ik_solver")));
 }
 
 // ---------------------------------------------------------------------------
@@ -1689,7 +1704,7 @@ TSharedPtr<FJsonObject> HandleSetRetargeterChainMapping(const TSharedPtr<FJsonOb
 // ---------------------------------------------------------------------------
 // set_retarget_pose_bone_rotation
 // ---------------------------------------------------------------------------
-// MCP:set_retarget_pose_bone_rotation - Set a bone's rotation offset in the current retarget pose (euler degrees) of an IK Retargeter asset, as one undo transaction, then save the asset; the offset is read back as quat_x..quat_w. Creates a default pose if none is current. bone_name is stored as given, not checked against the skeleton. When the pose to edit is already current and already holds exactly that offset for the bone, changed is false, saved is false, a note says so and nothing is saved. A failed save makes success false, with saved=false and save_error.
+// MCP:set_retarget_pose_bone_rotation - Set a bone's rotation offset in the current retarget pose (euler degrees) of an IK Retargeter asset, as one undo transaction, then save the asset; the offset is read back as quat_x..quat_w. Creates a default pose if none is current. bone_name is stored as given, not checked against the skeleton. When the pose to edit is already current and already holds exactly that offset for the bone, changed is false, saved is false, a note says so and nothing is saved. changed is read back (the edited pose is current and holds that offset, up to quaternion sign and normalization); false, or a failed save (saved=false and save_error), makes success false.
 //   @param ik_retargeter_path - Path to the UIKRetargeter asset
 //   @param bone_name - Name of the bone to update
 //   @param source_or_target - Optional "Source" or "Target" scope; defaults to "Target"
@@ -1822,8 +1837,10 @@ TSharedPtr<FJsonObject> HandleSetRetargetPoseBoneRotation(const TSharedPtr<FJson
     // Set the rotation offset
     Controller->SetRotationOffsetForRetargetPoseBone(FName(*BoneName), Rotation, Mode);
 
-    // Read back
+    // Read back: the offset of the bone in the current pose, which must be the pose edited.
     const FQuat ActualRot = Controller->GetRotationOffsetForRetargetPoseBone(FName(*BoneName), Mode);
+    const bool bChanged = !CurrentPoseName.IsNone() && Controller->GetCurrentRetargetPoseName(Mode) == CurrentPoseName
+        && ActualRot.GetNormalized().Equals(Rotation.GetNormalized(), 1.e-4f);
 
     FString SaveErr;
     const bool bSaved = mcp_common::SaveAssetPackage(Retargeter->GetOutermost(), Retargeter, SaveErr);
@@ -1837,8 +1854,10 @@ TSharedPtr<FJsonObject> HandleSetRetargetPoseBoneRotation(const TSharedPtr<FJson
     Resp->SetNumberField(TEXT("quat_y"), ActualRot.Y);
     Resp->SetNumberField(TEXT("quat_z"), ActualRot.Z);
     Resp->SetNumberField(TEXT("quat_w"), ActualRot.W);
-    Resp->SetBoolField(TEXT("changed"), true);
-    return mcp_common::MakeSavedReply(Resp, bSaved, TEXT("set_retarget_pose_bone_rotation"), SaveErr);
+    Resp->SetBoolField(TEXT("changed"), bChanged);
+    const bool bOk = bChanged && bSaved;
+    mcp_common::AddSaveOutcome(Resp, bSaved, SaveErr);
+    return mcp_common::MakeOutcomeReply(Resp, bOk, bOk ? FString() : mcp_common::SavedOutcomeError(TEXT("set_retarget_pose_bone_rotation")));
 }
 
 // ===========================================================================
@@ -1847,7 +1866,7 @@ TSharedPtr<FJsonObject> HandleSetRetargetPoseBoneRotation(const TSharedPtr<FJson
 // ---------------------------------------------------------------------------
 // set_ik_solver_settings
 // ---------------------------------------------------------------------------
-// MCP:set_ik_solver_settings - Set detailed solver-specific settings on a solver in an IK Rig, as one undo transaction, then save the asset.  Partial update: only fields present in ``settings`` are applied (idempotent). FullBodyIK uses snake_case keys: root_bone, iterations (0-1000), sub_iterations (0-1000), mass_multiplier (0-10), allow_stretch (bool), root_behavior (enum string), global_pull_chain_alpha (0-1), max_angle (0-45), over_relaxation (1-2). Other solver types (Limb/Pole/BodyMover/SetTransform/StretchLimb) accept the camelCase names of their live settings struct; ClampMin/ClampMax bounds are enforced server-side. Settings that already have those values give changed false, saved false and a note, with nothing saved. A failed save makes success false, with saved=false and save_error.
+// MCP:set_ik_solver_settings - Set detailed solver-specific settings on a solver in an IK Rig, as one undo transaction, then save the asset.  Partial update: only fields present in ``settings`` are applied (idempotent). FullBodyIK uses snake_case keys: root_bone, iterations (0-1000), sub_iterations (0-1000), mass_multiplier (0-10), allow_stretch (bool), root_behavior (enum string), global_pull_chain_alpha (0-1), max_angle (0-45), over_relaxation (1-2). Other solver types (Limb/Pole/BodyMover/SetTransform/StretchLimb) accept the camelCase names of their live settings struct; ClampMin/ClampMax bounds are enforced server-side. Settings that already have those values give changed false, saved false and a note, with nothing saved. changed is read back (the stored settings already hold the values given); false, or a failed save (saved=false and save_error), makes success false.
 //   @param ik_rig_path - Content path to the IK Rig asset.
 //   @param solver_index - Index of the solver in the rig's solver stack.
 //   @param settings - Object with solver-type-specific fields to set.
@@ -1919,13 +1938,17 @@ TSharedPtr<FJsonObject> HandleSetIKSolverSettings(const TSharedPtr<FJsonObject>&
         Rig->Modify();
         ApplySettings(Live);
     }
+    // The solver's settings read back: applying the JSON again would change nothing.
+    const bool bChanged = IKRig_HoldsSettings(SettingsType, Base.GetSolverSettings(), ApplySettings);
 
     FString SaveErr;
     const bool bSaved = mcp_common::SaveAssetPackage(Rig->GetOutermost(), Rig, SaveErr);
 
-    Resp->SetBoolField(TEXT("success"), bSaved);
-    Resp->SetBoolField(TEXT("changed"), true);
-    return mcp_common::MakeSavedReply(Resp, bSaved, TEXT("set_ik_solver_settings"), SaveErr);
+    const bool bOk = bChanged && bSaved;
+    Resp->SetBoolField(TEXT("success"), bOk);
+    Resp->SetBoolField(TEXT("changed"), bChanged);
+    mcp_common::AddSaveOutcome(Resp, bSaved, SaveErr);
+    return mcp_common::MakeOutcomeReply(Resp, bOk, bOk ? FString() : mcp_common::SavedOutcomeError(TEXT("set_ik_solver_settings")));
 }
 
 // ---------------------------------------------------------------------------
@@ -2001,7 +2024,7 @@ TSharedPtr<FJsonObject> HandleGetIKGoalSettings(const TSharedPtr<FJsonObject>& P
 // ---------------------------------------------------------------------------
 // set_ik_goal_settings
 // ---------------------------------------------------------------------------
-// MCP:set_ik_goal_settings - Set goal-specific settings for a goal connected to a solver, as one undo transaction, then save the IK Rig asset.  Partial update (idempotent): only fields present in ``settings`` are applied. FullBodyIK uses snake_case keys: bone_name, chain_depth (0+), strength_alpha (0-1), pull_chain_alpha (0-1), pin_rotation (0-1). BodyMover uses its live goal struct's camelCase keys (influenceMultiplier 0-10, clamped server-side). Connect the goal first with connect_ik_goal_to_solver. Solvers without per-goal settings return an honest error. Settings that already have those values give changed false, saved false and a note, with nothing saved. A failed save makes success false, with saved=false and save_error.
+// MCP:set_ik_goal_settings - Set goal-specific settings for a goal connected to a solver, as one undo transaction, then save the IK Rig asset.  Partial update (idempotent): only fields present in ``settings`` are applied. FullBodyIK uses snake_case keys: bone_name, chain_depth (0+), strength_alpha (0-1), pull_chain_alpha (0-1), pin_rotation (0-1). BodyMover uses its live goal struct's camelCase keys (influenceMultiplier 0-10, clamped server-side). Connect the goal first with connect_ik_goal_to_solver. Solvers without per-goal settings return an honest error. Settings that already have those values give changed false, saved false and a note, with nothing saved. changed is read back (the stored settings already hold the values given); false, or a failed save (saved=false and save_error), makes success false.
 //   @param ik_rig_path - Content path to the IK Rig asset.
 //   @param solver_index - Index of the solver.
 //   @param goal_name - Name of the goal to modify.
@@ -2085,13 +2108,17 @@ TSharedPtr<FJsonObject> HandleSetIKGoalSettings(const TSharedPtr<FJsonObject>& P
             Base.SetGoalSettings(GoalFName, GoalBase);
         }
     }
+    // The goal's settings read back from the solver: applying the JSON again would change nothing.
+    const bool bChanged = IKRig_HoldsSettings(GoalType, Base.GetGoalSettings(GoalFName), ApplySettings);
 
     FString SaveErr;
     const bool bSaved = mcp_common::SaveAssetPackage(Rig->GetOutermost(), Rig, SaveErr);
 
-    Resp->SetBoolField(TEXT("success"), bSaved);
-    Resp->SetBoolField(TEXT("changed"), true);
-    return mcp_common::MakeSavedReply(Resp, bSaved, TEXT("set_ik_goal_settings"), SaveErr);
+    const bool bOk = bChanged && bSaved;
+    Resp->SetBoolField(TEXT("success"), bOk);
+    Resp->SetBoolField(TEXT("changed"), bChanged);
+    mcp_common::AddSaveOutcome(Resp, bSaved, SaveErr);
+    return mcp_common::MakeOutcomeReply(Resp, bOk, bOk ? FString() : mcp_common::SavedOutcomeError(TEXT("set_ik_goal_settings")));
 }
 
 // ---------------------------------------------------------------------------
@@ -2159,7 +2186,7 @@ TSharedPtr<FJsonObject> HandleGetIKBoneSettings(const TSharedPtr<FJsonObject>& P
 // ---------------------------------------------------------------------------
 // set_ik_bone_settings
 // ---------------------------------------------------------------------------
-// MCP:set_ik_bone_settings - Set bone-specific settings for a bone within a solver, as one undo transaction, then save the IK Rig asset; a failed save makes success false, with saved=false and save_error.  Partial update (idempotent): only fields present in ``settings`` are applied; bone settings are auto-created if absent (a bone the rig skeleton lacks is an error, with nothing changed), and existing settings that already have those values give changed false, saved false and a note, with nothing saved. FullBodyIK snake_case keys: rotation_stiffness (0-1), position_stiffness (0-1), limit_x/limit_y/limit_z ("Free"/"Limited"/"Locked"), min_x, max_x, min_y, max_y, min_z, max_z, use_preferred_angles (bool), preferred_x, preferred_y, preferred_z. StretchLimb uses its live bone struct's camelCase keys (squashDirection: {x,y,z}). Only FullBodyIK and StretchLimb support per-bone settings; others return an honest error.
+// MCP:set_ik_bone_settings - Set bone-specific settings for a bone within a solver, as one undo transaction, then save the IK Rig asset; changed is read back (the stored settings already hold the values given); false, or a failed save (saved=false and save_error), makes success false.  Partial update (idempotent): only fields present in ``settings`` are applied; bone settings are auto-created if absent (a bone the rig skeleton lacks is an error, with nothing changed), and existing settings that already have those values give changed false, saved false and a note, with nothing saved. FullBodyIK snake_case keys: rotation_stiffness (0-1), position_stiffness (0-1), limit_x/limit_y/limit_z ("Free"/"Limited"/"Locked"), min_x, max_x, min_y, max_y, min_z, max_z, use_preferred_angles (bool), preferred_x, preferred_y, preferred_z. StretchLimb uses its live bone struct's camelCase keys (squashDirection: {x,y,z}). Only FullBodyIK and StretchLimb support per-bone settings; others return an honest error.
 //   @param ik_rig_path - Content path to the IK Rig asset.
 //   @param solver_index - Index of the solver.
 //   @param bone_name - Name of the bone to modify.
@@ -2267,13 +2294,17 @@ TSharedPtr<FJsonObject> HandleSetIKBoneSettings(const TSharedPtr<FJsonObject>& P
         }
         ApplySettings(BoneBase);
     }
+    // The bone's settings read back through the controller: applying the JSON again would change nothing.
+    const bool bChanged = IKRig_HoldsSettings(BoneType, Controller->GetSettingsForBone(BoneFName, SolverIndex), ApplySettings);
 
     FString SaveErr;
     const bool bSaved = mcp_common::SaveAssetPackage(Rig->GetOutermost(), Rig, SaveErr);
 
-    Resp->SetBoolField(TEXT("success"), bSaved);
-    Resp->SetBoolField(TEXT("changed"), true);
-    return mcp_common::MakeSavedReply(Resp, bSaved, TEXT("set_ik_bone_settings"), SaveErr);
+    const bool bOk = bChanged && bSaved;
+    Resp->SetBoolField(TEXT("success"), bOk);
+    Resp->SetBoolField(TEXT("changed"), bChanged);
+    mcp_common::AddSaveOutcome(Resp, bSaved, SaveErr);
+    return mcp_common::MakeOutcomeReply(Resp, bOk, bOk ? FString() : mcp_common::SavedOutcomeError(TEXT("set_ik_bone_settings")));
 }
 
 // ---------------------------------------------------------------------------
@@ -2319,7 +2350,7 @@ TSharedPtr<FJsonObject> HandleCreateRetargetPose(const TSharedPtr<FJsonObject>& 
 // ---------------------------------------------------------------------------
 // remove_retarget_pose
 // ---------------------------------------------------------------------------
-// MCP:remove_retarget_pose - Remove a retarget pose from an IK Retargeter by name through its controller, then save the asset.  Inverse of create_retarget_pose. If the removed pose was the current one, the retargeter falls back to the default pose. Idempotent: removing a pose that isn't present is a success with removed:false, already_absent:true, saved:false and a note, and nothing is saved. The engine's built-in default pose cannot be removed (honest error). A failed save makes success false, with saved=false and save_error.
+// MCP:remove_retarget_pose - Remove a retarget pose from an IK Retargeter by name through its controller, then save the asset.  Inverse of create_retarget_pose. If the removed pose was the current one, the retargeter falls back to the default pose. Idempotent: removing a pose that isn't present is a success with removed:false, already_absent:true, saved:false and a note, and nothing is saved. The engine's built-in default pose cannot be removed (honest error). removed is read back from the retargeter's poses; a pose still listed, or a failed save (saved=false and save_error), makes success false.
 //   @param ik_retargeter_path - Content path to the IK Retargeter asset.
 //   @param pose_name - Name of the retarget pose to remove
 //   @param source_or_target - Optional "Source" or "Target" scope; defaults to "Target"
@@ -2366,10 +2397,14 @@ TSharedPtr<FJsonObject> HandleRemoveRetargetPose(const TSharedPtr<FJsonObject>& 
     FString SaveErr;
     const bool bSaved = mcp_common::SaveAssetPackage(Retargeter->GetOutermost(), Retargeter, SaveErr);
 
-    Resp->SetBoolField(TEXT("removed"), true);
+    // The retargeter read back: the pose is gone once that side lists no pose of that name.
+    const bool bRemoved = !Controller->GetRetargetPoses(Mode).Contains(PoseFName);
+    Resp->SetBoolField(TEXT("removed"), bRemoved);
     Resp->SetBoolField(TEXT("already_absent"), false);
-    Resp->SetBoolField(TEXT("success"), bSaved);
-    return mcp_common::MakeSavedReply(Resp, bSaved, TEXT("remove_retarget_pose"), SaveErr);
+    const bool bOk = bRemoved && bSaved;
+    Resp->SetBoolField(TEXT("success"), bOk);
+    mcp_common::AddSaveOutcome(Resp, bSaved, SaveErr);
+    return mcp_common::MakeOutcomeReply(Resp, bOk, bOk ? FString() : mcp_common::SavedOutcomeError(TEXT("remove_retarget_pose")));
 }
 
 // ===========================================================================
@@ -2586,7 +2621,7 @@ TSharedPtr<FJsonObject> HandleGetRetargeterOpInfo(const TSharedPtr<FJsonObject>&
 // ---------------------------------------------------------------------------
 // set_retargeter_op_settings
 // ---------------------------------------------------------------------------
-// MCP:set_retargeter_op_settings - Partial-merge a retarget op's live settings struct (only the JSON fields present are written -> idempotent), and optionally toggle the op enabled flag, as one undo transaction, then save the asset.  Settings keys match get_retargeter_op_info (first char lower-cased, e.g. lODThreshold). Numeric ClampMin/ClampMax metadata is enforced after the merge. The optional `enabled` flag is applied via the controller. The payload echoes the read-back settings. When neither is given, or the op already has those settings and that enabled state, changed is false, saved is false, a note says why and nothing is saved. An out-of-range op_index is an error. A failed save makes success false, with saved=false and save_error.
+// MCP:set_retargeter_op_settings - Partial-merge a retarget op's live settings struct (only the JSON fields present are written -> idempotent), and optionally toggle the op enabled flag, as one undo transaction, then save the asset.  Settings keys match get_retargeter_op_info (first char lower-cased, e.g. lODThreshold). Numeric ClampMin/ClampMax metadata is enforced after the merge. The optional `enabled` flag is applied via the controller. The payload echoes the read-back settings. When neither is given, or the op already has those settings and that enabled state, changed is false, saved is false, a note says why and nothing is saved. An out-of-range op_index is an error. changed is read back from the re-fetched op (its settings hold the values given and enabled is the one asked for); false, or a failed save (saved=false and save_error), makes success false.
 //   @param ik_retargeter_path - Content path to the UIKRetargeter asset.
 //   @param op_index [int!] - 0-based index of the op in the retargeter's op stack.
 //   @param settings [object] - Partial settings object; only present fields are written (e.g. { lODThreshold: 5 }).
@@ -2678,12 +2713,22 @@ TSharedPtr<FJsonObject> HandleSetRetargeterOpSettings(const TSharedPtr<FJsonObje
         }
     }
 
+    // The op read back (re-fetched: the enabled toggle may reinit it): its settings hold what the JSON writes
+    // and its enabled flag is the one asked for.
+    FIKRetargetOpBase* ReadOp = Controller->GetRetargetOpByIndex(OpIndex);
+    const bool bSettingsHeld = !bHasSettings || (ReadOp && ReadOp->GetSettingsType() == SettingsType
+        && IKRig_HoldsSettings(SettingsType, ReadOp->GetSettings(), ApplySettings));
+    const bool bEnabledHeld = !bHasEnabled || Controller->GetRetargetOpEnabled(OpIndex) == bEnabled;
+    const bool bChanged = bSettingsHeld && bEnabledHeld;
+
     FString SaveErr;
     const bool bSaved = mcp_common::SaveAssetPackage(Retargeter->GetOutermost(), Retargeter, SaveErr);
 
     TSharedPtr<FJsonObject> Resp = BuildResponse();
-    Resp->SetBoolField(TEXT("changed"), true);
-    return mcp_common::MakeSavedReply(Resp, bSaved, TEXT("set_retargeter_op_settings"), SaveErr);
+    Resp->SetBoolField(TEXT("changed"), bChanged);
+    const bool bOk = bChanged && bSaved;
+    mcp_common::AddSaveOutcome(Resp, bSaved, SaveErr);
+    return mcp_common::MakeOutcomeReply(Resp, bOk, bOk ? FString() : mcp_common::SavedOutcomeError(TEXT("set_retargeter_op_settings")));
 }
 
 const McpCommandFamilies::FRegistrar Registration =
