@@ -920,7 +920,7 @@ TSharedPtr<FJsonObject> HandleGetProjectInfo(
 //   @param default_response [string] - "Block" | "Ignore" | "Overlap". Defaults to "Block".
 //   @param trace_type [bool] - True for a trace channel, false for an object channel. Defaults to false.
 //   @param static_object [bool] - Whether this channel represents a static object type. Defaults to false.
-//   @returns { channel_name: string, channel: string, default_response: string, trace_type: bool, static_object: bool, already_existed: bool, config_written?: bool, note?: string }
+//   @returns { channel_name: string, channel: string, default_response: string, trace_type: bool, static_object: bool, already_existed: bool, config_written?: bool, note?: string } -- channel, default_response, trace_type and static_object are read back from the stored channel.
 TSharedPtr<FJsonObject> HandleAddCollisionChannel(
 	const TSharedPtr<FJsonObject>& Params)
 {
@@ -947,69 +947,78 @@ TSharedPtr<FJsonObject> HandleAddCollisionChannel(
 	FScriptArrayHelper& Helper = HelperOpt.GetValue();
 
 	const FName ChannelFName(*ChannelName);
-	for (int32 i = 0; i < Helper.Num(); ++i)
+	// The custom channel of that name, or nullptr: read before the add and again after it.
+	const auto FindChannel = [&Helper, &ChannelFName]() -> const FCustomChannelSetup*
 	{
-		FCustomChannelSetup* Elem = reinterpret_cast<FCustomChannelSetup*>(Helper.GetRawPtr(i));
-		if (Elem->Name == ChannelFName)
-		{
-			TSharedPtr<FJsonObject> Result = MakeShared<FJsonObject>();
-			Result->SetStringField(TEXT("channel_name"), ChannelName);
-			Result->SetStringField(TEXT("channel"), StaticEnum<ECollisionChannel>()->GetNameStringByValue((int64)Elem->Channel.GetValue()));
-			Result->SetStringField(TEXT("default_response"), ProjSettingsResponseToString(Elem->DefaultResponse));
-			Result->SetBoolField(TEXT("trace_type"), Elem->bTraceType);
-			Result->SetBoolField(TEXT("static_object"), Elem->bStaticObject);
-			Result->SetBoolField(TEXT("already_existed"), true);
-			return mcp_common::MakeOkReply(Result);
-		}
-	}
-
-	// Claim the first free ECC_GameTraceChannelN slot (N=1..50, the custom channel pool).
-	ECollisionChannel FreeChannel = ECC_MAX;
-#if UE_VERSION_OLDER_THAN(5, 8, 0)
-	for (int32 CandidateValue = (int32)ECC_GameTraceChannel1; CandidateValue <= (int32)ECC_GameTraceChannel18; ++CandidateValue) // UE 5.7: 18 custom slots
-#else
-	for (int32 CandidateValue = (int32)ECC_GameTraceChannel1; CandidateValue <= (int32)ECC_GameTraceChannel50; ++CandidateValue)
-#endif
-	{
-		bool bOccupied = false;
 		for (int32 i = 0; i < Helper.Num(); ++i)
 		{
-			FCustomChannelSetup* Elem = reinterpret_cast<FCustomChannelSetup*>(Helper.GetRawPtr(i));
-			if ((int32)Elem->Channel.GetValue() == CandidateValue) { bOccupied = true; break; }
+			const FCustomChannelSetup* Elem = reinterpret_cast<const FCustomChannelSetup*>(Helper.GetRawPtr(i));
+			if (Elem->Name == ChannelFName) { return Elem; }
 		}
-		if (!bOccupied) { FreeChannel = (ECollisionChannel)CandidateValue; break; }
-	}
-	if (FreeChannel == ECC_MAX)
+		return nullptr;
+	};
+	const bool bAlreadyExisted = (FindChannel() != nullptr);
+
+	bool bConfigWritten = false;
+	if (!bAlreadyExisted)
 	{
+		// Claim the first free ECC_GameTraceChannelN slot (N=1..50, the custom channel pool).
+		ECollisionChannel FreeChannel = ECC_MAX;
 #if UE_VERSION_OLDER_THAN(5, 8, 0)
-		return mcp_common::MakeErrorReply(TEXT("No free custom collision channel slots (all 18 GameTraceChannel slots in use)"));
+		for (int32 CandidateValue = (int32)ECC_GameTraceChannel1; CandidateValue <= (int32)ECC_GameTraceChannel18; ++CandidateValue) // UE 5.7: 18 custom slots
 #else
-		return mcp_common::MakeErrorReply(TEXT("No free custom collision channel slots (all 50 GameTraceChannel slots in use)"));
+		for (int32 CandidateValue = (int32)ECC_GameTraceChannel1; CandidateValue <= (int32)ECC_GameTraceChannel50; ++CandidateValue)
 #endif
+		{
+			bool bOccupied = false;
+			for (int32 i = 0; i < Helper.Num(); ++i)
+			{
+				const FCustomChannelSetup* Elem = reinterpret_cast<const FCustomChannelSetup*>(Helper.GetRawPtr(i));
+				if ((int32)Elem->Channel.GetValue() == CandidateValue) { bOccupied = true; break; }
+			}
+			if (!bOccupied) { FreeChannel = (ECollisionChannel)CandidateValue; break; }
+		}
+		if (FreeChannel == ECC_MAX)
+		{
+#if UE_VERSION_OLDER_THAN(5, 8, 0)
+			return mcp_common::MakeErrorReply(TEXT("No free custom collision channel slots (all 18 GameTraceChannel slots in use)"));
+#else
+			return mcp_common::MakeErrorReply(TEXT("No free custom collision channel slots (all 50 GameTraceChannel slots in use)"));
+#endif
+		}
+
+		const int32 NewIndex = Helper.AddValue();
+		FCustomChannelSetup* NewElem = reinterpret_cast<FCustomChannelSetup*>(Helper.GetRawPtr(NewIndex));
+		NewElem->Channel = FreeChannel;
+		NewElem->Name = ChannelFName;
+		NewElem->DefaultResponse = DefaultResponse;
+		NewElem->bTraceType = bTraceType;
+		NewElem->bStaticObject = bStaticObject;
+
+		bConfigWritten = Profile->TryUpdateDefaultConfigFile();
 	}
 
-	const int32 NewIndex = Helper.AddValue();
-	FCustomChannelSetup* NewElem = reinterpret_cast<FCustomChannelSetup*>(Helper.GetRawPtr(NewIndex));
-	NewElem->Channel = FreeChannel;
-	NewElem->Name = ChannelFName;
-	NewElem->DefaultResponse = DefaultResponse;
-	NewElem->bTraceType = bTraceType;
-	NewElem->bStaticObject = bStaticObject;
-
-	const bool bConfigWritten = Profile->TryUpdateDefaultConfigFile();
-
+	// The reply describes the channel read back by name, whether it was just added or already there.
+	const FCustomChannelSetup* Stored = FindChannel();
 	TSharedPtr<FJsonObject> Result = MakeShared<FJsonObject>();
 	Result->SetStringField(TEXT("channel_name"), ChannelName);
-	Result->SetStringField(TEXT("channel"), StaticEnum<ECollisionChannel>()->GetNameStringByValue((int64)FreeChannel));
-	Result->SetStringField(TEXT("default_response"), ProjSettingsResponseToString(DefaultResponse));
-	Result->SetBoolField(TEXT("trace_type"), bTraceType);
-	Result->SetBoolField(TEXT("static_object"), bStaticObject);
-	Result->SetBoolField(TEXT("already_existed"), false);
-	Result->SetBoolField(TEXT("config_written"), bConfigWritten);
-	Result->SetStringField(TEXT("note"), TEXT("UCollisionProfile::LoadProfileConfig is not ENGINE_API-exported, so components already live in memory won't pick this up until the editor restarts; new actors/components created after this call will see it immediately (loaded from the in-memory CDO)."));
-	return mcp_common::MakeOutcomeReply(Result, bConfigWritten, bConfigWritten ? FString() : FString::Printf(
-		TEXT("add_collision_channel: channel '%s' is in memory but TryUpdateDefaultConfigFile did not write Config/DefaultEngine.ini (read-only?)."),
-		*ChannelName));
+	if (Stored)
+	{
+		Result->SetStringField(TEXT("channel"), StaticEnum<ECollisionChannel>()->GetNameStringByValue((int64)Stored->Channel.GetValue()));
+		Result->SetStringField(TEXT("default_response"), ProjSettingsResponseToString(Stored->DefaultResponse));
+		Result->SetBoolField(TEXT("trace_type"), Stored->bTraceType);
+		Result->SetBoolField(TEXT("static_object"), Stored->bStaticObject);
+	}
+	Result->SetBoolField(TEXT("already_existed"), bAlreadyExisted);
+	if (!bAlreadyExisted)
+	{
+		Result->SetBoolField(TEXT("config_written"), bConfigWritten);
+		Result->SetStringField(TEXT("note"), TEXT("UCollisionProfile::LoadProfileConfig is not ENGINE_API-exported, so components already live in memory won't pick this up until the editor restarts; new actors/components created after this call will see it immediately (loaded from the in-memory CDO)."));
+	}
+	const bool bOk = Stored && (bAlreadyExisted || bConfigWritten);
+	return mcp_common::MakeOutcomeReply(Result, bOk, bOk ? FString() : !Stored
+		? FString::Printf(TEXT("add_collision_channel: channel '%s' is not in DefaultChannelResponses after adding it."), *ChannelName)
+		: FString::Printf(TEXT("add_collision_channel: channel '%s' is in memory but TryUpdateDefaultConfigFile did not write Config/DefaultEngine.ini (read-only?)."), *ChannelName));
 }
 
 // ---------------------------------------------------------------------------
@@ -1275,58 +1284,38 @@ TSharedPtr<FJsonObject> HandleRemoveCollisionChannel(
 		}
 	}
 
-	TSharedPtr<FJsonObject> Result = MakeShared<FJsonObject>();
-	Result->SetStringField(TEXT("channel_name"), ChannelName);
-	if (ChannelIndex == INDEX_NONE)
-	{
-		Result->SetBoolField(TEXT("removed"), false);
-		Result->SetNumberField(TEXT("custom_responses_removed"), 0);
-		Result->SetArrayField(TEXT("profiles_updated"), TArray<TSharedPtr<FJsonValue>>());
-		Result->SetStringField(TEXT("note"), TEXT("No custom collision channel has that name; nothing changed."));
-		return mcp_common::MakeOkReply(Result);
-	}
-
-	// A profile whose object type IS this channel would be left pointing at nothing: refused, as the panel warns.
-	TOptional<FScriptArrayHelper> ProfilesOpt;
-	if (TSharedPtr<FJsonObject> Error = ProjSettingsGetProfilesHelper(Profile, ProfilesOpt)) { return Error; }
-	FScriptArrayHelper& Profiles = ProfilesOpt.GetValue();
-	TArray<FString> Users;
-	for (int32 i = 0; i < Profiles.Num(); ++i)
-	{
-		const FCollisionResponseTemplate* Elem = reinterpret_cast<const FCollisionResponseTemplate*>(Profiles.GetRawPtr(i));
-		if (Elem->ObjectTypeName == ChannelFName)
-		{
-			Users.Add(Elem->Name.ToString());
-		}
-	}
-	if (Users.Num() > 0)
-	{
-		return mcp_common::MakeErrorReply(FString::Printf(
-			TEXT("Channel '%s' is the object type of profile(s) %s; change their object_type_name (add_collision_profile) or remove them first. Nothing was changed."),
-			*ChannelName, *FString::Join(Users, TEXT(", "))));
-	}
-
-	Channels.RemoveValues(ChannelIndex, 1);
-
-	// Every profile, and every edit of an engine profile, drops its response to the channel.
+	const bool bExisted = (ChannelIndex != INDEX_NONE);
 	int32 ResponsesRemoved = 0;
 	TArray<FString> Updated;
-	for (int32 i = 0; i < Profiles.Num(); ++i)
+	bool bConfigWritten = false;
+	if (bExisted)
 	{
-		FCollisionResponseTemplate* Elem = reinterpret_cast<FCollisionResponseTemplate*>(Profiles.GetRawPtr(i));
-		const int32 Dropped = Elem->CustomResponses.RemoveAll([&ChannelFName](const FResponseChannel& R) { return R.Channel == ChannelFName; });
-		if (Dropped > 0)
+		// A profile whose object type IS this channel would be left pointing at nothing: refused, as the panel warns.
+		TOptional<FScriptArrayHelper> ProfilesOpt;
+		if (TSharedPtr<FJsonObject> Error = ProjSettingsGetProfilesHelper(Profile, ProfilesOpt)) { return Error; }
+		FScriptArrayHelper& Profiles = ProfilesOpt.GetValue();
+		TArray<FString> Users;
+		for (int32 i = 0; i < Profiles.Num(); ++i)
 		{
-			ResponsesRemoved += Dropped;
-			Updated.AddUnique(Elem->Name.ToString());
+			const FCollisionResponseTemplate* Elem = reinterpret_cast<const FCollisionResponseTemplate*>(Profiles.GetRawPtr(i));
+			if (Elem->ObjectTypeName == ChannelFName)
+			{
+				Users.Add(Elem->Name.ToString());
+			}
 		}
-	}
-	if (FArrayProperty* EditProp = CastField<FArrayProperty>(UCollisionProfile::StaticClass()->FindPropertyByName(TEXT("EditProfiles"))))
-	{
-		FScriptArrayHelper Edits(EditProp, EditProp->ContainerPtrToValuePtr<void>(Profile));
-		for (int32 i = 0; i < Edits.Num(); ++i)
+		if (Users.Num() > 0)
 		{
-			FCustomProfile* Elem = reinterpret_cast<FCustomProfile*>(Edits.GetRawPtr(i));
+			return mcp_common::MakeErrorReply(FString::Printf(
+				TEXT("Channel '%s' is the object type of profile(s) %s; change their object_type_name (add_collision_profile) or remove them first. Nothing was changed."),
+				*ChannelName, *FString::Join(Users, TEXT(", "))));
+		}
+
+		Channels.RemoveValues(ChannelIndex, 1);
+
+		// Every profile, and every edit of an engine profile, drops its response to the channel.
+		for (int32 i = 0; i < Profiles.Num(); ++i)
+		{
+			FCollisionResponseTemplate* Elem = reinterpret_cast<FCollisionResponseTemplate*>(Profiles.GetRawPtr(i));
 			const int32 Dropped = Elem->CustomResponses.RemoveAll([&ChannelFName](const FResponseChannel& R) { return R.Channel == ChannelFName; });
 			if (Dropped > 0)
 			{
@@ -1334,30 +1323,56 @@ TSharedPtr<FJsonObject> HandleRemoveCollisionChannel(
 				Updated.AddUnique(Elem->Name.ToString());
 			}
 		}
+		if (FArrayProperty* EditProp = CastField<FArrayProperty>(UCollisionProfile::StaticClass()->FindPropertyByName(TEXT("EditProfiles"))))
+		{
+			FScriptArrayHelper Edits(EditProp, EditProp->ContainerPtrToValuePtr<void>(Profile));
+			for (int32 i = 0; i < Edits.Num(); ++i)
+			{
+				FCustomProfile* Elem = reinterpret_cast<FCustomProfile*>(Edits.GetRawPtr(i));
+				const int32 Dropped = Elem->CustomResponses.RemoveAll([&ChannelFName](const FResponseChannel& R) { return R.Channel == ChannelFName; });
+				if (Dropped > 0)
+				{
+					ResponsesRemoved += Dropped;
+					Updated.AddUnique(Elem->Name.ToString());
+				}
+			}
+		}
+
+		bConfigWritten = Profile->TryUpdateDefaultConfigFile();
 	}
 
-	const bool bConfigWritten = Profile->TryUpdateDefaultConfigFile();
-
-	// The re-read: no custom channel carries the name any more.
+	// The re-read, removal or not: no custom channel carries the name.
 	TOptional<FScriptArrayHelper> ChannelsAfterOpt;
 	if (TSharedPtr<FJsonObject> Error = ProjSettingsGetChannelArrayHelper(Profile, ChannelsAfterOpt)) { return Error; }
 	FScriptArrayHelper& ChannelsAfter = ChannelsAfterOpt.GetValue();
-	for (int32 i = 0; i < ChannelsAfter.Num(); ++i)
+	bool bStillThere = false;
+	for (int32 i = 0; i < ChannelsAfter.Num() && !bStillThere; ++i)
 	{
-		if (reinterpret_cast<const FCustomChannelSetup*>(ChannelsAfter.GetRawPtr(i))->Name == ChannelFName)
-		{
-			return mcp_common::MakeErrorReply(FString::Printf(TEXT("Channel '%s' is still in DefaultChannelResponses after the removal"), *ChannelName));
-		}
+		bStillThere = reinterpret_cast<const FCustomChannelSetup*>(ChannelsAfter.GetRawPtr(i))->Name == ChannelFName;
 	}
-	Result->SetStringField(TEXT("channel"), ChannelSlot);
-	Result->SetBoolField(TEXT("removed"), true);
+
+	TSharedPtr<FJsonObject> Result = MakeShared<FJsonObject>();
+	Result->SetStringField(TEXT("channel_name"), ChannelName);
+	if (bExisted)
+	{
+		Result->SetStringField(TEXT("channel"), ChannelSlot);
+	}
+	Result->SetBoolField(TEXT("removed"), bExisted && !bStillThere);
 	Result->SetNumberField(TEXT("custom_responses_removed"), ResponsesRemoved);
 	Result->SetArrayField(TEXT("profiles_updated"), mcp_common::StringsToJson(Updated));
-	Result->SetBoolField(TEXT("config_written"), bConfigWritten);
-	Result->SetStringField(TEXT("note"), TEXT("The engine's channel-name tables are rebuilt only at editor start (UCollisionProfile::LoadProfileConfig is not exported), so the old name lingers there until a restart."));
-	return mcp_common::MakeOutcomeReply(Result, bConfigWritten, bConfigWritten ? FString() : FString::Printf(
-		TEXT("remove_collision_channel: channel '%s' is gone from memory but TryUpdateDefaultConfigFile did not write Config/DefaultEngine.ini (read-only?)."),
-		*ChannelName));
+	if (bExisted)
+	{
+		Result->SetBoolField(TEXT("config_written"), bConfigWritten);
+		Result->SetStringField(TEXT("note"), TEXT("The engine's channel-name tables are rebuilt only at editor start (UCollisionProfile::LoadProfileConfig is not exported), so the old name lingers there until a restart."));
+	}
+	else
+	{
+		Result->SetStringField(TEXT("note"), TEXT("No custom collision channel has that name; nothing changed."));
+	}
+	const bool bOk = !bStillThere && (!bExisted || bConfigWritten);
+	return mcp_common::MakeOutcomeReply(Result, bOk, bOk ? FString() : bStillThere
+		? FString::Printf(TEXT("remove_collision_channel: channel '%s' is still in DefaultChannelResponses after the removal."), *ChannelName)
+		: FString::Printf(TEXT("remove_collision_channel: channel '%s' is gone from memory but TryUpdateDefaultConfigFile did not write Config/DefaultEngine.ini (read-only?)."), *ChannelName));
 }
 
 // MCP:remove_collision_profile - Delete a project collision profile by name, then write Config/DefaultEngine.ini via TryUpdateDefaultConfigFile. Inverse of add_collision_profile. An engine profile the editor marks not modifiable (can_modify false, like BlockAll or Pawn) is refused, and nothing changes; a name no profile has is an honest no-op (removed=false). Components and Blueprints that still name the profile keep the name and fall back to their own settings. No undo step: the config file is written at once, and the call fails when that write fails (config_written false; the removal stays in memory). Read back: get_collision_profile, which then reports it not found.
@@ -1392,30 +1407,34 @@ TSharedPtr<FJsonObject> HandleRemoveCollisionProfile(
 		}
 	}
 
+	const bool bExisted = (Index != INDEX_NONE);
+	bool bConfigWritten = false;
+	if (bExisted)
+	{
+		Profiles.RemoveValues(Index, 1);
+		bConfigWritten = Profile->TryUpdateDefaultConfigFile();
+	}
+
+	// The re-read, removal or not: no profile resolves under the name.
+	FCollisionResponseTemplate Check;
+	const bool bStillResolves = Profile->GetProfileTemplate(ProfileFName, Check);
+
 	TSharedPtr<FJsonObject> Result = MakeShared<FJsonObject>();
 	Result->SetStringField(TEXT("profile_name"), ProfileName);
-	if (Index == INDEX_NONE)
-	{
-		Result->SetBoolField(TEXT("removed"), false);
-		Result->SetNumberField(TEXT("profile_count"), Profiles.Num());
-		Result->SetStringField(TEXT("note"), TEXT("No collision profile has that name; nothing changed."));
-		return mcp_common::MakeOkReply(Result);
-	}
-
-	Profiles.RemoveValues(Index, 1);
-	const bool bConfigWritten = Profile->TryUpdateDefaultConfigFile();
-
-	FCollisionResponseTemplate Check;
-	if (Profile->GetProfileTemplate(ProfileFName, Check))
-	{
-		return mcp_common::MakeErrorReply(FString::Printf(TEXT("Collision profile '%s' still resolves after the removal"), *ProfileName));
-	}
-	Result->SetBoolField(TEXT("removed"), true);
+	Result->SetBoolField(TEXT("removed"), bExisted && !bStillResolves);
 	Result->SetNumberField(TEXT("profile_count"), Profiles.Num());
-	Result->SetBoolField(TEXT("config_written"), bConfigWritten);
-	return mcp_common::MakeOutcomeReply(Result, bConfigWritten, bConfigWritten ? FString() : FString::Printf(
-		TEXT("remove_collision_profile: profile '%s' is gone from memory but TryUpdateDefaultConfigFile did not write Config/DefaultEngine.ini (read-only?)."),
-		*ProfileName));
+	if (bExisted)
+	{
+		Result->SetBoolField(TEXT("config_written"), bConfigWritten);
+	}
+	else
+	{
+		Result->SetStringField(TEXT("note"), TEXT("No collision profile has that name; nothing changed."));
+	}
+	const bool bOk = !bStillResolves && (!bExisted || bConfigWritten);
+	return mcp_common::MakeOutcomeReply(Result, bOk, bOk ? FString() : bStillResolves
+		? FString::Printf(TEXT("remove_collision_profile: profile '%s' still resolves after the removal."), *ProfileName)
+		: FString::Printf(TEXT("remove_collision_profile: profile '%s' is gone from memory but TryUpdateDefaultConfigFile did not write Config/DefaultEngine.ini (read-only?)."), *ProfileName));
 }
 
 // ---------------------------------------------------------------------------
