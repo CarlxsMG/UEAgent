@@ -19,6 +19,9 @@ among the mutating tools and from 20 to 12 among the ambiguous ones: the rest no
   `mixed_success_paths` or `literal_true_claims` (`Tools/outcome_honesty_baseline.json` lists each). It follows a
   handler into an optional module's backend interface (the game feature tools), accepts a definition with
   `const`/`override` after its parameters, and no longer counts a reply built with `MakeErrorReply` as a success.
+- **`mcp_common::MakeNoChangeReply`** for a write that finds its target already as requested: it names the read
+  that found the state, sets `changed` false and records that read as verified evidence, where such paths answered
+  a bare success the audit could not tell from an unchecked claim.
 
 ### Changed
 
@@ -82,6 +85,8 @@ among the mutating tools and from 20 to 12 among the ambiguous ones: the rest no
 - **`register_gameplay_tag_event`** decides on this listener's handle; it used to accept any bound listener.
 - **`add_widget_property_binding`** with `save=false` validates against the skeleton class, which already holds a
   function added since the last compile.
+- **`set_light_properties`** expects the engine's clamp of `barn_door_angle` and `barn_door_length` (the setter's
+  result on a transient component) and notes the clamp, where an out-of-range request failed a correct write.
 - **`duplicate_actor`** accepts a copy placed in its source's level (a sublevel) as well as the current one.
 - **`add_blueprint_function`** reports, for an event override that already exists on another ubergraph page or in a collapsed graph, the graph that holds it, so the read-back no longer fails on it; `interchange_reset_actors` names its verification enum with its namespace (a compile error).
 - **`Tools/audit_outcome_honesty.py`** counts a flat reply's guarded `success = false` that falls through to its one

@@ -44815,13 +44815,13 @@
               "name": "barn_door_angle",
               "jsonType": "number",
               "required": false,
-              "description": "float degrees, RectLight barn-door opening angle (Rect only)."
+              "description": "float degrees, RectLight barn-door opening angle (Rect only). The engine clamps it; the read-back expects the clamped value and notes the clamp."
             },
             {
               "name": "barn_door_length",
               "jsonType": "number",
               "required": false,
-              "description": "float, RectLight barn-door length (Rect only)."
+              "description": "float, RectLight barn-door length (Rect only). Clamped like barn_door_angle."
             },
             {
               "name": "source_texture",
