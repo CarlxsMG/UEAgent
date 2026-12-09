@@ -447,10 +447,10 @@ ARecastNavMesh* ResolveDefaultRecastNavMesh(UWorld* World)
 // are used instead.
 //
 // HONEST gate: if there is no RecastNavMesh in the editor world we return
-// recast_navmesh_present=false with a note (success stays true — nothing failed,
-// there is simply nothing to configure yet).
+// recast_navmesh_present=false with a note and success=false: nothing requested
+// was written, because there is nothing to configure yet.
 // ----------------------------------------------------------------------------
-// MCP:set_recast_navmesh_settings - Change generation settings of the editor world's default RecastNavMesh: agent size, slope and step height, tile and cell size, region and simplification values. Only the params passed are written, each clamped first (requested); applied holds each value read back from the navmesh after the write and the optional rebuild, and the call fails when one differs from requested. A repeat call changes nothing more. Read current values with get_recast_navmesh_settings. Existing tiles keep the old settings until a rebuild: pass rebuild=true (synchronous, seconds on a large map) or call rebuild_navigation, then check tiles with diagnose_navmesh. One undo step; the level is marked dirty, not saved (save_level). Editor world only. Without a RecastNavMesh (no NavMeshBoundsVolume yet: spawn_box_volume with volume_class=NavMeshBoundsVolume, then rebuild_navigation) nothing changes and it answers recast_navmesh_present=false, success=true, with a note.
+// MCP:set_recast_navmesh_settings - Change generation settings of the editor world's default RecastNavMesh: agent size, slope and step height, tile and cell size, region and simplification values. Only the params passed are written, each clamped first (requested); applied holds each value read back from the navmesh after the write and the optional rebuild, and the call fails when one differs from requested. A repeat call changes nothing more. Read current values with get_recast_navmesh_settings. Existing tiles keep the old settings until a rebuild: pass rebuild=true (synchronous, seconds on a large map) or call rebuild_navigation, then check tiles with diagnose_navmesh. One undo step; the level is marked dirty, not saved (save_level). Editor world only. Without a RecastNavMesh (no NavMeshBoundsVolume yet: spawn_box_volume with volume_class=NavMeshBoundsVolume, then rebuild_navigation) nothing changes and the call fails with recast_navmesh_present=false and a note.
 //   @retired set_properties - object_path=<the RecastNavMesh actor>, properties={"AgentRadius":34,"AgentHeight":144,"AgentMaxSlope":44,"TileSizeUU":1000}, clamp=true (a generation setting rebuilds the navmesh); then save_level
 //   @param agent_radius - Optional float, cm; ARecastNavMesh::AgentRadius, e.g. 34 (>= 0; negatives become 0). When the navmesh registers again (a map reload) the navigation system's Supported Agents config writes its own radius back
 //   @param agent_height - Optional float, cm; ARecastNavMesh::AgentHeight, e.g. 144 (>= 0); like agent_radius, the Supported Agents config writes its own value back when the navmesh registers again
@@ -477,10 +477,11 @@ TSharedPtr<FJsonObject> HandleSetRecastNavMeshSettings(const TSharedPtr<FJsonObj
             TEXT("[MCP] set_recast_navmesh_settings: no RecastNavMesh in editor world; emitting honest gate."));
         TSharedPtr<FJsonObject> GateObj = MakeShared<FJsonObject>();
         GateObj->SetBoolField(TEXT("recast_navmesh_present"), false);
-        GateObj->SetBoolField(TEXT("success"), true);
+        GateObj->SetBoolField(TEXT("success"), false);
         GateObj->SetStringField(TEXT("note"),
             TEXT("No RecastNavMesh in editor world; add a NavMeshBoundsVolume and rebuild_navigation first."));
-        return mcp_common::MakeOkReply(GateObj);
+        return mcp_common::MakeOutcomeReply(GateObj, false,
+            TEXT("set_recast_navmesh_settings: the editor world has no RecastNavMesh, so nothing was written; add a NavMeshBoundsVolume and rebuild_navigation first."));
     }
 
     UE_LOG(LogTemp, Verbose, TEXT("[MCP] set_recast_navmesh_settings: applying to '%s'."), *Recast->GetName());
