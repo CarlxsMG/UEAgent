@@ -256,7 +256,7 @@ TSharedPtr<FJsonObject> HandleGetWorldPartitionInfo(const TSharedPtr<FJsonObject
     return mcp_common::MakeOkReply(ResultObj);
 }
 
-// MCP:create_world_partition_map - Creates and saves a new World Partition-enabled UWorld map asset on disk.  The editor world is NOT swapped: a new Inactive UWorld is created inside a /Game package with World Partition enabled and saved by the editor's map save as a .umap, with the actor files World Partition creates for it under __ExternalActors__. A map already at the path is returned unchanged with created=false, already_exists=true and saved=false, and nothing is saved; its world_partition_enabled says whether it has World Partition. An asset of another class there is an error. With Play-in-Editor running, or a path under a read-only content root, a new map is refused before anything is created: success false with save_error. A failed save makes success false with saved=false and save_error. Read a map's state with get_world_partition_info once it is open.
+// MCP:create_world_partition_map - Creates and saves a new World Partition-enabled UWorld map asset on disk.  The editor world is NOT swapped: a new Inactive UWorld is created inside a /Game package with World Partition enabled and saved by the editor's map save as a .umap, with the actor files World Partition creates for it under __ExternalActors__. A map already at the path is returned unchanged with created=false, already_exists=true and saved=false, and nothing is saved; its world_partition_enabled says whether it has World Partition. An asset of another class there is an error. With Play-in-Editor running, or a path under a read-only content root, a new map is refused before anything is created: success false with save_error. A failed save makes success false with saved=false and save_error, and so does a new map whose World Partition does not read back (world_partition_enabled false). Read a map's state with get_world_partition_info once it is open.
 //   @param name - Name of the new map.
 //   @param package_path - Destination /Game folder (default /Game/Maps).
 //   @param enable_streaming - bool, enable World Partition streaming (default true).
@@ -406,7 +406,11 @@ TSharedPtr<FJsonObject> HandleCreateWorldPartitionMap(const TSharedPtr<FJsonObje
             : TEXT("Map created and saved but World Partition was not enabled on it"))
         : FString::Printf(TEXT("Map created but save failed: %s"), *SaveError));
 
-    return mcp_common::MakeSavedReply(ResultObj, bSaved, TEXT("create_world_partition_map"), SaveError);
+    // A World Partition map is what was asked: a map saved without one is not a success.
+    mcp_common::AddSaveOutcome(ResultObj, bSaved, SaveError);
+    const bool bOk = bSaved && bWorldPartitionEnabled;
+    return mcp_common::MakeOutcomeReply(ResultObj, bOk, bOk ? FString()
+        : mcp_common::SavedOutcomeError(TEXT("create_world_partition_map")));
 }
 
 // MCP:create_data_layer_instance - Instances a UDataLayerAsset into the editor world's World Partition.  Uses UDataLayerEditorSubsystem::CreateDataLayerInstance. Requires the editor world to be a World Partition world; on the default non-WP map this returns an honest "requires world partition" error (no editor-world swap is done).
@@ -442,7 +446,7 @@ TSharedPtr<FJsonObject> HandleCreateDataLayerInstance(const TSharedPtr<FJsonObje
         return mcp_common::MakeErrorReply(TEXT("Data layer editor subsystem unavailable"));
     }
 
-    // Idempotent: if an instance already references this asset in the world, return it.
+    // Idempotent: the world already resolves this asset to an instance, which is returned as it is.
     if (UDataLayerInstance* Existing = Subsystem->GetDataLayerInstance(Asset))
     {
         TSharedPtr<FJsonObject> ExistObj = DataLayerInstanceToJson(Existing);
@@ -542,7 +546,7 @@ TSharedPtr<FJsonObject> HandleRemoveActorFromDataLayerInstance(const TSharedPtr<
         *Target.Actor->GetActorLabel(), *static_cast<const UObject*>(Target.Instance)->GetName(), bRemoved ? TEXT("true") : TEXT("false")));
 }
 
-// MCP:remove_data_layer_instance - Removes a data layer instance from the editor world's World Partition (inverse of create_data_layer_instance).  Uses UDataLayerEditorSubsystem::DeleteDataLayer (void), verified by read-back: after delete GetDataLayerInstance(asset) must be null. Requires a World Partition world; on a non-WP (default) map this returns an honest error (no editor-world swap). Idempotent: already_deleted=true when no instance referenced the asset before the call.
+// MCP:remove_data_layer_instance - Removes a data layer instance from the editor world's World Partition (inverse of create_data_layer_instance).  Uses UDataLayerEditorSubsystem::DeleteDataLayer (void), verified by read-back: after delete GetDataLayerInstance(asset) must be null, and an instance still there fails the call (note says why). Requires a World Partition world; on a non-WP (default) map this returns an honest error (no editor-world swap). Idempotent: already_deleted=true when no instance referenced the asset before the call.
 //   @param data_layer_asset_path - Full /Game path to the UDataLayerAsset whose instance should be removed from the world.
 //   @returns { data_layer_asset_path: string, deleted: bool, already_deleted: bool, instance_name?: string, note?: string }
 
@@ -609,17 +613,20 @@ TSharedPtr<FJsonObject> HandleRemoveDataLayerInstance(const TSharedPtr<FJsonObje
     ResultObj->SetStringField(TEXT("instance_name"), InstanceName);
     ResultObj->SetBoolField(TEXT("deleted"), bDeleted);
     ResultObj->SetBoolField(TEXT("already_deleted"), false);
+    FString NotDeleted;
     if (!bDeleted)
     {
-        ResultObj->SetStringField(TEXT("note"), bCanBeRemoved
+        NotDeleted = bCanBeRemoved
             ? TEXT("DeleteDataLayer did not remove the instance (still present on read-back)")
-            : TEXT("DeleteDataLayer silently no-ops because CanBeRemoved()==false for this instance (only external data layers can be removed); the instance is still present"));
+            : TEXT("DeleteDataLayer silently no-ops because CanBeRemoved()==false for this instance (only external data layers can be removed); the instance is still present");
+        ResultObj->SetStringField(TEXT("note"), NotDeleted);
     }
 
-    return mcp_common::MakeOkReply(ResultObj);
+    return mcp_common::MakeOutcomeReply(ResultObj, bDeleted, bDeleted ? FString()
+        : FString::Printf(TEXT("remove_data_layer_instance: '%s': %s."), *InstanceName, *NotDeleted));
 }
 
-// MCP:set_data_layer_parent - Sets (or clears) the parent of a data layer instance in the editor world's World Partition (twin of create_data_layer_instance).  Uses UDataLayerEditorSubsystem::SetParentDataLayer, verified by read-back (GetParent() must equal the requested parent). Both instances are resolved from their UDataLayerAsset paths (create the instances first via create_data_layer_instance). Pass parent_data_layer_asset_path empty/omitted to detach (reparent to root). Requires a World Partition world; on a non-WP (default) map this returns an honest error (no editor-world swap). Idempotent: already_parented=true when the instance already had the requested parent. Note: SetParentDataLayer returns false (parented=false) when the engine rejects the relationship (CanBeChildOf()==false, e.g. a runtime child under an editor parent or a cycle); the read-back reports the honest result.
+// MCP:set_data_layer_parent - Sets (or clears) the parent of a data layer instance in the editor world's World Partition (twin of create_data_layer_instance).  Uses UDataLayerEditorSubsystem::SetParentDataLayer, verified by read-back (GetParent() must equal the requested parent). Both instances are resolved from their UDataLayerAsset paths (create the instances first via create_data_layer_instance). Pass parent_data_layer_asset_path empty/omitted to detach (reparent to root). Requires a World Partition world; on a non-WP (default) map this returns an honest error (no editor-world swap). Idempotent: already_parented=true when the instance already had the requested parent. Note: SetParentDataLayer returns false (parented=false) when the engine rejects the relationship (CanBeChildOf()==false, e.g. a runtime child under an editor parent or a cycle); the read-back reports the honest result, and a parent other than the requested one fails the call.
 //   @param data_layer_asset_path - Full /Game path to the child UDataLayerAsset (its instance must exist in the world).
 //   @param parent_data_layer_asset_path - Full /Game path to the parent UDataLayerAsset (its instance must exist in the world). Omit or pass empty to clear the parent (reparent to root).
 //   @returns { data_layer_asset_path: string, parent_data_layer_asset_path: string, instance_name: string, parent_instance_name: string, parented: bool, already_parented: bool, note?: string }
@@ -685,7 +692,7 @@ TSharedPtr<FJsonObject> HandleSetDataLayerParent(const TSharedPtr<FJsonObject>& 
         }
     }
 
-    // Idempotent: if the instance already has the requested parent, return a stable payload.
+    // Idempotent: GetParent() already reads the requested parent, so nothing changes and a stable payload is returned.
     if (Instance->GetParent() == ParentInstance)
     {
         TSharedPtr<FJsonObject> ExistObj = MakeShared<FJsonObject>();
@@ -725,14 +732,17 @@ TSharedPtr<FJsonObject> HandleSetDataLayerParent(const TSharedPtr<FJsonObject>& 
 #endif
     ResultObj->SetBoolField(TEXT("parented"), bParented);
     ResultObj->SetBoolField(TEXT("already_parented"), false);
+    FString NotParented;
     if (!bParented)
     {
-        ResultObj->SetStringField(TEXT("note"), bDetach
+        NotParented = bDetach
             ? TEXT("SetParentDataLayer did not clear the parent (still present on read-back)")
-            : TEXT("SetParentDataLayer rejected the relationship (CanBeChildOf()==false: a runtime data layer cannot be a child of an editor one, and cycles are disallowed); the parent is unchanged on read-back"));
+            : TEXT("SetParentDataLayer rejected the relationship (CanBeChildOf()==false: a runtime data layer cannot be a child of an editor one, and cycles are disallowed); the parent is unchanged on read-back");
+        ResultObj->SetStringField(TEXT("note"), NotParented);
     }
 
-    return mcp_common::MakeOkReply(ResultObj);
+    return mcp_common::MakeOutcomeReply(ResultObj, bParented, bParented ? FString()
+        : FString::Printf(TEXT("set_data_layer_parent: '%s': %s."), *AssetPath, *NotParented));
 }
 
 // MCP:get_data_layer_instances - Lists the data layer instances of the level open in the editor (the editor world, not PIE): each with its object name, short and full name, type (Editor or Runtime), runtime flag and the Data Layer asset it instances. Read-only: loads and changes nothing. A map without World Partition succeeds with an empty list and is_world_partition_enabled false, which is the expected answer, not an error. asset_path is the data_layer_asset_path that assign_actor_to_data_layer_instance, set_data_layer_type, set_data_layer_initial_runtime_state and remove_data_layer_instance take. To list the Data Layer assets in the content folders, instanced or not, use get_data_layer_assets; to instance one, create_data_layer_instance; for the map's overall World Partition state, get_world_partition_info.
@@ -930,7 +940,7 @@ TSharedPtr<FJsonObject> HandleListWorldPartitionActors(const TSharedPtr<FJsonObj
     return mcp_common::MakeOkReply(ResultObj);
 }
 
-// MCP:load_world_partition_region - Load the World Partition actors inside a box of the editor world into memory and keep them there, as the editor's Load Region does, so get_actors_by_class, get_properties and the other actor tools can see actors that were unloaded. Use it on a World Partition map before reading or editing actors far from what is loaded; release them with unload_world_partition_region and the same label. It edits, spawns and saves nothing, but it is not idempotent: each call registers one more region under its label (unload releases them all). A map without World Partition, or one not initialized, and a zero-volume box are errors and nothing loads; a box that touches no cell answers loaded false. num_loaded_actors counts the loaded actors of the whole world, not only this box.
+// MCP:load_world_partition_region - Load the World Partition actors inside a box of the editor world into memory and keep them there, as the editor's Load Region does, so get_actors_by_class, get_properties and the other actor tools can see actors that were unloaded. Use it on a World Partition map before reading or editing actors far from what is loaded; release them with unload_world_partition_region and the same label. It edits, spawns and saves nothing, but it is not idempotent: each call registers one more region under its label (unload releases them all). A map without World Partition, or one not initialized, and a zero-volume box are errors and nothing loads; so is a loader adapter that is not created or not registered with the World Partition afterwards. A box that touches no cell answers loaded false (loaded is the adapter's own verdict). num_loaded_actors counts the loaded actors of the whole world, not only this box.
 //   @hints additive not-idempotent
 //   @param min - [x,y,z] one corner of the box, in centimetres (world units); min and max may come in either order, they are sorted per axis.
 //   @param max - [x,y,z] the opposite corner of the box, in centimetres; it must differ from min so the box has volume.
@@ -984,6 +994,8 @@ TSharedPtr<FJsonObject> HandleLoadWorldPartitionRegion(const TSharedPtr<FJsonObj
     // release it: releasing would immediately Unload() the region. This mirrors the editor's
     // "Load Region from Here" and keeps the region resident for subsequent inspection.
     UWorldPartitionEditorLoaderAdapter* Adapter = WP->CreateEditorLoaderAdapter<FLoaderAdapterShape>(World, Region, Label);
+    // The pin is the adapter staying registered with the World Partition.
+    const bool bRegistered = Adapter != nullptr && WP->GetRegisteredEditorLoaderAdapters().Contains(Adapter);
     bool bLoaded = false;
     if (Adapter)
     {
@@ -1020,7 +1032,9 @@ TSharedPtr<FJsonObject> HandleLoadWorldPartitionRegion(const TSharedPtr<FJsonObj
         ? TEXT("Region pinned via editor loader adapter (FLoaderAdapterShape); the adapter stays registered so the region remains resident for inspection. num_loaded_actors is the world-wide loaded-descriptor count after loading.")
         : TEXT("Loader adapter created but reported not loaded (the region may intersect no World Partition cells, or the matching actors were already resident)."));
 
-    return mcp_common::MakeOkReply(ResultObj);
+    return mcp_common::MakeOutcomeReply(ResultObj, bRegistered, bRegistered ? FString() : FString::Printf(
+        TEXT("load_world_partition_region: no editor loader adapter labelled '%s' is registered with the World Partition after CreateEditorLoaderAdapter; nothing is pinned."),
+        *Label));
 }
 
 // MCP:unload_world_partition_region - Release the region load_world_partition_region pinned under label in the editor world: its loader adapter unloads the cells it holds (the editor's Unload Region) and is unregistered, so the actors only it kept resident leave memory. Inverse of load_world_partition_region; every adapter registered under that label goes (adapters_released). A label no registered adapter has is an honest no-op (adapters_released=0, the labels in use listed); a world without World Partition, or one not initialized, is an error. Not an undo step: load_world_partition_region with the same box brings the region back. Unsaved edits on unloaded actors are the editor's to handle, as when the region is unloaded by hand: save_level first. num_loaded_actors is the world-wide loaded-descriptor count after the unload.
@@ -1103,7 +1117,7 @@ TSharedPtr<FJsonObject> HandleUnloadWorldPartitionRegion(const TSharedPtr<FJsonO
     return mcp_common::MakeOkReply(ResultObj);
 }
 
-// MCP:set_actor_spatially_loaded - Sets whether an actor of the editor world is spatially loaded by World Partition: true streams it in and out with the grid cell it sits in, false keeps it always loaded. One undo step; the actor's package (its external actor file on a World Partition map) is marked dirty, not saved: persist with save_level. A value the actor already has succeeds with changed false. Actors the engine pins as always loaded (Info actors such as World Settings, directional lights, unbound post-process volumes) cannot change: the call still succeeds with applied false, can_change false and nothing changed. An unknown actor is an error. On a map without World Partition the flag is stored but has no effect. Read the flags of all actors with list_world_partition_actors (is_spatially_loaded); assign data layers with assign_actor_to_data_layer_instance, and bring unloaded actors into the editor with load_world_partition_region.
+// MCP:set_actor_spatially_loaded - Sets whether an actor of the editor world is spatially loaded by World Partition: true streams it in and out with the grid cell it sits in, false keeps it always loaded. One undo step; the actor's package (its external actor file on a World Partition map) is marked dirty, not saved: persist with save_level. A value the actor already has succeeds with changed false. Actors the engine pins as always loaded (Info actors such as World Settings, directional lights, unbound post-process volumes) cannot change: asking them for another value fails with applied false, can_change false and nothing changed. The flag is re-read after the call, and a value other than the requested one fails it. An unknown actor is an error. On a map without World Partition the flag is stored but has no effect. Read the flags of all actors with list_world_partition_actors (is_spatially_loaded); assign data layers with assign_actor_to_data_layer_instance, and bring unloaded actors into the editor with load_world_partition_region.
 //   @param actor_name - Label or object name of the actor in the editor world (case-insensitive), e.g. "SM_Rock_12"; list_world_partition_actors gives labels even for unloaded actors, but the actor must be loaded.
 //   @param is_spatially_loaded - Required bool: true = streamed with its grid cell, false = always loaded.
 //   @returns { actor_name: string, actor_path: string, requested: bool, is_spatially_loaded: bool, applied: bool, can_change: bool, changed: bool, note: string }
@@ -1130,7 +1144,6 @@ TSharedPtr<FJsonObject> HandleSetActorSpatiallyLoaded(const TSharedPtr<FJsonObje
     const bool bBefore    = Actor->GetIsSpatiallyLoaded();
     const bool bCanChange = Actor->CanChangeIsSpatiallyLoadedFlag();
 
-    bool bApplied = false;
     if (bCanChange)
     {
         // Transaction + Modify() so the flag change dirties the actor's package (OFPA-safe;
@@ -1138,10 +1151,10 @@ TSharedPtr<FJsonObject> HandleSetActorSpatiallyLoaded(const TSharedPtr<FJsonObje
         const FScopedTransaction Transaction(FText::FromString(TEXT("MCP: Set Actor Spatially Loaded")));
         Actor->Modify();
         Actor->SetIsSpatiallyLoaded(bDesired);
-        bApplied = true;
     }
 
     const bool bAfter = Actor->GetIsSpatiallyLoaded();
+    const bool bApplied = bCanChange && bAfter == bDesired;
 
     TSharedPtr<FJsonObject> ResultObj = MakeShared<FJsonObject>();
     ResultObj->SetStringField(TEXT("actor_name"), Actor->GetActorLabel());
@@ -1157,7 +1170,11 @@ TSharedPtr<FJsonObject> HandleSetActorSpatiallyLoaded(const TSharedPtr<FJsonObje
             : TEXT("Spatial-loading flag already had the requested value; no change"))
         : TEXT("Actor forbids changing the spatial-loading flag (CanChangeIsSpatiallyLoadedFlag()==false, e.g. a non-partitioned / always-loaded actor); nothing was changed"));
 
-    return mcp_common::MakeOkReply(ResultObj);
+    const bool bHolds = bAfter == bDesired;
+    return mcp_common::MakeOutcomeReply(ResultObj, bHolds, bHolds ? FString() : FString::Printf(
+        TEXT("set_actor_spatially_loaded: '%s' reads is_spatially_loaded=%s after asking for %s%s."),
+        *Actor->GetActorLabel(), bAfter ? TEXT("true") : TEXT("false"), bDesired ? TEXT("true") : TEXT("false"),
+        bCanChange ? TEXT("") : TEXT(" (the actor forbids changing the flag)")));
 }
 
 // ==========================================================================
@@ -1394,7 +1411,7 @@ TSharedPtr<FJsonObject> HandleListOrphanedOfpaActors(const TSharedPtr<FJsonObjec
     return mcp_common::MakeOkReply(ResultObj);
 }
 
-// MCP:remove_orphaned_ofpa_actors - Honest-gated deletion of __ExternalActors__ (OFPA) orphan packages. Every entry in actor_paths is RE-VERIFIED against a fresh 3-layer scan (never trusts the caller's list, e.g. from a stale list_orphaned_ofpa_actors call) -- only a definitive classification='confirmed_orphan' is eligible for deletion; anything else (candidate_unconfirmed / registered / registered_no_file / unknown) is refused regardless of dry_run/force_save. dry_run DEFAULTS TO TRUE (deliberate deviation from a delete-by-default signature: editor crashes around OFPA + World Partition actor deletion are documented, and this tool is unexercised) and is ALWAYS forced to true -- no override parameter exists for this -- when map_path is the CURRENTLY OPEN editor world; open a different map first to actually delete (the recommended cleanup procedure). Deletion (when dry_run=false) is raw file removal of the .uasset (+ sibling .uexp/.ubulk), NOT ObjectTools::ForceDeleteObjects on a bare AActor package -- that path is untested here for a standalone-loaded actor with no owning level, and is plausibly part of why in-editor OFPA actor deletion crashes; a package still loaded in memory is refused unless force_save=true.
+// MCP:remove_orphaned_ofpa_actors - Honest-gated deletion of __ExternalActors__ (OFPA) orphan packages. Every entry in actor_paths is RE-VERIFIED against a fresh 3-layer scan (never trusts the caller's list, e.g. from a stale list_orphaned_ofpa_actors call) -- only a definitive classification='confirmed_orphan' is eligible for deletion; anything else (candidate_unconfirmed / registered / registered_no_file / unknown) is refused regardless of dry_run/force_save. dry_run DEFAULTS TO TRUE (deliberate deviation from a delete-by-default signature: editor crashes around OFPA + World Partition actor deletion are documented, and this tool is unexercised) and is ALWAYS forced to true -- no override parameter exists for this -- when map_path is the CURRENTLY OPEN editor world; open a different map first to actually delete (the recommended cleanup procedure). Deletion (when dry_run=false) is raw file removal of the .uasset (+ sibling .uexp/.ubulk), NOT ObjectTools::ForceDeleteObjects on a bare AActor package -- that path is untested here for a standalone-loaded actor with no owning level, and is plausibly part of why in-editor OFPA actor deletion crashes; a package still loaded in memory is refused unless force_save=true. Each deleted file is re-checked on disk; with dry_run=false the call fails unless every requested package was deleted (refused or failed entries say why). A dry run deletes nothing and succeeds.
 //   @param map_path - Long package name of the level whose orphans to remove (e.g. /Game/MyGame/Maps/MainMap).
 //   @param actor_paths - Array of external-actor PACKAGE path strings to remove (the 'path' field from list_orphaned_ofpa_actors).
 //   @param dry_run - Default true. When true (or forced true by the active-world gate), nothing is deleted; would_delete reports what WOULD be removed. Pass false to actually delete.
@@ -1412,6 +1429,8 @@ TSharedPtr<FJsonObject> HandleRemoveOrphanedOfpaActors(const TSharedPtr<FJsonObj
 
     bool bDryRun = true;
     Params->TryGetBoolField(TEXT("dry_run"), bDryRun);
+    // What the caller asked for, before the active-world gate below may force a dry run.
+    const bool bDeleteRequested = !bDryRun;
     bool bForceSave = false;
     Params->TryGetBoolField(TEXT("force_save"), bForceSave);
 
@@ -1435,6 +1454,7 @@ TSharedPtr<FJsonObject> HandleRemoveOrphanedOfpaActors(const TSharedPtr<FJsonObj
     TArray<TSharedPtr<FJsonValue>> RefusedNotOrphan;
     TArray<TSharedPtr<FJsonValue>> RefusedLoaded;
     int32 DeletedCount = 0;
+    int32 PathCount = 0;
 
     for (const TSharedPtr<FJsonValue>& Item : *ActorPathsArray)
     {
@@ -1443,6 +1463,7 @@ TSharedPtr<FJsonObject> HandleRemoveOrphanedOfpaActors(const TSharedPtr<FJsonObj
         {
             continue;
         }
+        ++PathCount;
         const FName PackageName(*PathStr);
 
         FTopLevelAssetPath ClassPath;
@@ -1488,7 +1509,9 @@ TSharedPtr<FJsonObject> HandleRemoveOrphanedOfpaActors(const TSharedPtr<FJsonObj
             FString DeleteError;
             if (FPackageName::TryConvertLongPackageNameToFilename(PathStr, DiskFile, TEXT(".uasset")))
             {
-                bDeleted = IFileManager::Get().Delete(*DiskFile, /*RequireExists*/ false, /*EvenReadOnly*/ true);
+                // The file read back as gone from disk is the verdict.
+                bDeleted = IFileManager::Get().Delete(*DiskFile, /*RequireExists*/ false, /*EvenReadOnly*/ true)
+                    && !FPaths::FileExists(DiskFile);
                 if (!bDeleted)
                 {
                     DeleteError = FString::Printf(TEXT("Failed to delete %s"), *DiskFile);
@@ -1535,14 +1558,18 @@ TSharedPtr<FJsonObject> HandleRemoveOrphanedOfpaActors(const TSharedPtr<FJsonObj
     ResultObj->SetArrayField(TEXT("refused_not_orphan"), RefusedNotOrphan);
     ResultObj->SetArrayField(TEXT("refused_loaded"), RefusedLoaded);
     ResultObj->SetNumberField(TEXT("deleted_count"), DeletedCount);
-    ResultObj->SetBoolField(TEXT("success"), true);
+    // A dry run changes nothing and reports; a deletion succeeds only when every requested package is gone from disk.
+    const bool bOk = !bDeleteRequested || DeletedCount == PathCount;
+    ResultObj->SetBoolField(TEXT("success"), bOk);
     ResultObj->SetStringField(TEXT("note"), bRefusedActiveWorld
         ? TEXT("map_path is the CURRENTLY OPEN editor world; this tool refuses to ever delete while that is true (documented OFPA-deletion crash history) -- forced to dry_run=true regardless of the dry_run parameter. Open a different map first, then re-run with dry_run=false.")
         : (bDryRun
             ? TEXT("dry_run=true (the default): nothing was deleted. would_delete lists the packages that WOULD be removed; re-run with dry_run=false to actually delete them.")
             : TEXT("Deleted via raw file removal (.uasset/.uexp/.ubulk), NOT ObjectTools::ForceDeleteObjects (untested on bare OFPA actor packages) -- the AssetRegistry cache may still show a stale entry until the next scan/restart.")));
 
-    return mcp_common::MakeOkReply(ResultObj);
+    return mcp_common::MakeOutcomeReply(ResultObj, bOk, bOk ? FString() : FString::Printf(
+        TEXT("remove_orphaned_ofpa_actors: %d of %d requested package(s) were deleted; refused_active_world, refused_not_orphan, refused_loaded and deleted[].error say why the rest were not."),
+        DeletedCount, PathCount));
 }
 
 const McpCommandFamilies::FRegistrar Registration =
