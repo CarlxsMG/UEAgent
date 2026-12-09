@@ -92,6 +92,36 @@ namespace
         OutTransform = FTransform(Rot, Loc, Scale);
         return true;
     }
+
+    // Whether Actor's transform is Expected: location within 0.01 units, rotation as a quaternion and scale within 1e-4.
+    bool ActorHoldsTransform(const AActor* Actor, const FTransform& Expected)
+    {
+        const FTransform Actual = Actor->GetActorTransform();
+        return Actual.GetLocation().Equals(Expected.GetLocation(), 0.01)
+            && Actual.GetRotation().Equals(Expected.GetRotation(), 1.e-4)
+            && Actual.GetScale3D().Equals(Expected.GetScale3D(), 1.e-4);
+    }
+
+    // Whether the property PropName of Actor holds Value: Value is converted into a scratch copy of the held value as
+    // SetObjectProperty converts it (FJsonObjectConverter::JsonValueToUProperty), then compared with FProperty::Identical.
+    bool ActorPropertyHoldsJson(AActor* Actor, const FString& PropName, const TSharedPtr<FJsonValue>& Value)
+    {
+        FProperty* Prop = Actor->GetClass()->FindPropertyByName(*PropName);
+        if (!Prop)
+        {
+            return false;
+        }
+        void* Expected = Prop->AllocateAndInitializeValue();
+        Prop->CopyCompleteValue(Expected, Prop->ContainerPtrToValuePtr<void>(Actor));
+        bool bHolds = FJsonObjectConverter::JsonValueToUProperty(Value, Prop, Expected, 0, 0);
+        for (int32 Element = 0; bHolds && Element < Prop->ArrayDim; ++Element)
+        {
+            bHolds = Prop->Identical(Prop->ContainerPtrToValuePtr<void>(Actor, Element),
+                static_cast<const uint8*>(Expected) + Element * Prop->GetElementSize(), PPF_None);
+        }
+        Prop->DestroyAndFreeValue(Expected);
+        return bHolds;
+    }
 }
 
 // MCP:serialize_actor_state - Save an actor's transform plus an EXPLICIT set of properties into a SaveGame slot, keyed by an identity YOU choose (stable_key, defaulting to actor_name). Nothing is captured implicitly: name the properties you want in property_names or you get the transform and only the transform. Idempotent -- re-serializing the same key overwrites that slot, it never duplicates. Pair with restore_actor_state, which takes the same key.
@@ -163,9 +193,9 @@ TSharedPtr<FJsonObject> HandleSerializeActorState(const TSharedPtr<FJsonObject>&
     return mcp_common::MakeSavedReply(Out, bSaved, TEXT("serialize_actor_state"));
 }
 
-// MCP:restore_actor_state - Restore the transform + properties a previous serialize_actor_state wrote, addressed by the SAME key it was saved under. Idempotent: restoring twice in a row re-applies the same values both times. It restores only what was captured -- if serialize_actor_state was called without property_names, this puts back the transform and nothing else.
+// MCP:restore_actor_state - Restore the transform + properties a previous serialize_actor_state wrote, addressed by the SAME key it was saved under. Idempotent: restoring twice in a row re-applies the same values both times. It restores only what was captured -- if serialize_actor_state was called without property_names, this puts back the transform and nothing else. Every write is read back: restored (and success) needs the actor's transform to equal the saved one and each saved property to hold its saved value; properties_mismatched names those that do not.
 //   @param actor_name_or_stable_key - Required. The stable_key used at serialize time (or the actor_name, when no explicit stable_key was passed to serialize_actor_state). The actor to restore ONTO is then resolved from the actor_name stored inside the saved payload, looked up in the current world.
-//   @returns { restored: bool, properties_restored: [string], transform_restored: bool }
+//   @returns { restored: bool, properties_restored: [string], properties_mismatched: [string], transform_restored: bool }
 TSharedPtr<FJsonObject> HandleRestoreActorState(const TSharedPtr<FJsonObject>& Params)
 {
     FString Key;
@@ -206,19 +236,22 @@ TSharedPtr<FJsonObject> HandleRestoreActorState(const TSharedPtr<FJsonObject>& P
     // live-correct but is silently dropped by the next save_level.
     Actor->Modify();
 
+    // A payload without a transform asks for none; one with a transform is restored only when the actor reads it back.
     bool bTransformRestored = false;
     const TSharedPtr<FJsonObject>* TransformObj = nullptr;
-    if (Payload->TryGetObjectField(TEXT("transform"), TransformObj) && TransformObj)
+    const bool bTransformSaved = Payload->TryGetObjectField(TEXT("transform"), TransformObj) && TransformObj;
+    if (bTransformSaved)
     {
         FTransform T;
         if (ParseTransformJson(*TransformObj, T))
         {
             Actor->SetActorTransform(T);
-            bTransformRestored = true;
+            bTransformRestored = ActorHoldsTransform(Actor, T);
         }
     }
 
     TArray<TSharedPtr<FJsonValue>> RestoredNames;
+    TArray<FString> MismatchedNames;
     const TSharedPtr<FJsonObject>* PropsObj = nullptr;
     if (Payload->TryGetObjectField(TEXT("properties"), PropsObj) && PropsObj)
     {
@@ -229,7 +262,14 @@ TSharedPtr<FJsonObject> HandleRestoreActorState(const TSharedPtr<FJsonObject>& P
             FString ErrorMessage;
             if (mcp_common::SetObjectProperty(Actor, PropName, PropValue, ErrorMessage))
             {
-                RestoredNames.Add(MakeShared<FJsonValueString>(PropName));
+                if (ActorPropertyHoldsJson(Actor, PropName, PropValue))
+                {
+                    RestoredNames.Add(MakeShared<FJsonValueString>(PropName));
+                }
+                else
+                {
+                    MismatchedNames.Add(PropName);
+                }
             }
             else
             {
@@ -239,11 +279,16 @@ TSharedPtr<FJsonObject> HandleRestoreActorState(const TSharedPtr<FJsonObject>& P
         }
     }
 
+    const bool bRestored = (!bTransformSaved || bTransformRestored) && MismatchedNames.Num() == 0;
     TSharedPtr<FJsonObject> Out = MakeShared<FJsonObject>();
-    Out->SetBoolField(TEXT("restored"), true);
+    Out->SetBoolField(TEXT("restored"), bRestored);
     Out->SetArrayField(TEXT("properties_restored"), RestoredNames);
+    Out->SetArrayField(TEXT("properties_mismatched"), mcp_common::StringsToJson(MismatchedNames));
     Out->SetBoolField(TEXT("transform_restored"), bTransformRestored);
-    return mcp_common::MakeOkReply(Out);
+    return mcp_common::MakeOutcomeReply(Out, bRestored, bRestored ? FString() : FString::Printf(
+        TEXT("restore_actor_state: '%s' reads back transform_restored=%s and %d propert(ies) off their saved value (%s)."),
+        *ActorName, bTransformRestored ? TEXT("true") : TEXT("false"), MismatchedNames.Num(),
+        *FString::Join(MismatchedNames, TEXT(", "))));
 }
 
 const McpCommandFamilies::FRegistrar Registration =
