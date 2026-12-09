@@ -779,10 +779,10 @@ TSharedPtr<FJsonObject> HandleGetMassTraitProperty(
 	return mcp_common::MakeOkReply(Data);
 }
 
-// MCP:set_mass_spawner_entity_types - Replace the entity types of an AMassSpawner actor in the editor world (its protected EntityTypes list, written by reflection) with the given Mass entity configs, each at proportion 1.0. It replaces, never appends: the old list is cleared first, and an empty array leaves the spawner with no types. Paths that do not load as a UMassEntityConfigAsset are skipped silently, so compare linked with the number you passed. No undo step, and the level is neither marked dirty nor saved (save_level). Place the spawner first with spawn_actor (type "MassSpawner"); set how many it spawns with set_mass_spawner_count; read back with get_mass_spawner_info; spawn with spawn_mass_entities. A missing actor_label or config_paths, or no spawner with that label, is an error and nothing changes. Idempotent: the same list gives the same result.
+// MCP:set_mass_spawner_entity_types - Replace the entity types of an AMassSpawner actor in the editor world (its protected EntityTypes list, written by reflection) with the given Mass entity configs, each at proportion 1.0. It replaces, never appends: the old list is cleared first, and an empty array leaves the spawner with no types. Paths that do not load as a UMassEntityConfigAsset are skipped (the loaded ones are still written) and listed in skipped_paths, and the call fails. The list is read back off the spawner: set is true only when it holds exactly the loaded configs, in order. No undo step, and the level is neither marked dirty nor saved (save_level). Place the spawner first with spawn_actor (type "MassSpawner"); set how many it spawns with set_mass_spawner_count; read back with get_mass_spawner_info; spawn with spawn_mass_entities. A missing actor_label or config_paths, or no spawner with that label, is an error and nothing changes. Idempotent: the same list gives the same result.
 //   @param actor_label - Editor label of the AMassSpawner actor, e.g. "CrowdSpawner"; matched case-insensitively, first match in the editor world (not PIE).
 //   @param config_paths - Array of Mass entity config asset paths, e.g. ["/Game/Mass/DA_CrowdAgent"], as create_mass_entity_config returns them (config_path); [] clears the list.
-//   @returns { actor_label, entity_type_count, linked, set }
+//   @returns { actor_label, entity_type_count, linked, set, skipped_paths?: [string] }
 TSharedPtr<FJsonObject> HandleSetMassSpawnerEntityTypes(
 	const TSharedPtr<FJsonObject>& Params)
 {
@@ -814,6 +814,8 @@ TSharedPtr<FJsonObject> HandleSetMassSpawnerEntityTypes(
 
 	Types->Reset();
 	int32 Linked = 0;
+	TArray<const UMassEntityConfigAsset*> Wanted;
+	TArray<FString> Skipped;
 	for (const TSharedPtr<FJsonValue>& V : *PathsArr)
 	{
 		FString P;
@@ -825,20 +827,39 @@ TSharedPtr<FJsonObject> HandleSetMassSpawnerEntityTypes(
 				T.EntityConfig = Cfg;
 				T.Proportion = 1.0f;
 				Types->Add(T);
+				Wanted.Add(Cfg);
 				++Linked;
+				continue;
 			}
 		}
+		Skipped.Add(P.IsEmpty() ? FString(TEXT("<not a path>")) : P);
 	}
+
+	// Read the list back off the spawner: exactly the loaded configs, in order.
+	const TArray<FMassSpawnedEntityType>* ReadTypes = ArrProp->ContainerPtrToValuePtr<TArray<FMassSpawnedEntityType>>(Spawner);
+	bool bListHeld = ReadTypes != nullptr && ReadTypes->Num() == Wanted.Num();
+	for (int32 Index = 0; bListHeld && Index < Wanted.Num(); ++Index)
+	{
+		bListHeld = (*ReadTypes)[Index].EntityConfig.Get() == Wanted[Index];
+	}
+	const bool bSet = bListHeld && Skipped.Num() == 0;
 
 	TSharedPtr<FJsonObject> Data = MakeShared<FJsonObject>();
 	Data->SetStringField(TEXT("actor_label"), ActorLabel);
-	Data->SetNumberField(TEXT("entity_type_count"), Types->Num());
+	Data->SetNumberField(TEXT("entity_type_count"), ReadTypes ? ReadTypes->Num() : 0);
 	Data->SetNumberField(TEXT("linked"), Linked);
-	Data->SetBoolField(TEXT("set"), true);
-	return mcp_common::MakeOkReply(Data);
+	Data->SetBoolField(TEXT("set"), bSet);
+	if (Skipped.Num() > 0)
+	{
+		Data->SetArrayField(TEXT("skipped_paths"), mcp_common::StringsToJson(Skipped));
+	}
+	return mcp_common::MakeOutcomeReply(Data, bSet, bSet ? FString() : !bListHeld
+		? FString::Printf(TEXT("set_mass_spawner_entity_types: '%s' does not hold the %d loaded config(s) when its EntityTypes is read back."), *ActorLabel, Wanted.Num())
+		: FString::Printf(TEXT("set_mass_spawner_entity_types: %d path(s) did not load as a Mass entity config and were skipped: %s"),
+			Skipped.Num(), *FString::Join(Skipped, TEXT(", "))));
 }
 
-// MCP:set_mass_spawner_count - Set how many entities an AMassSpawner actor in the editor world spawns (its protected Count property, written by reflection); spawn_mass_entities spawns this count, scaled by the spawner's SpawningCountScale and the scalability spawn density. No undo step, and the level is neither marked dirty nor saved (save_level). Use it before spawn_mass_entities; set the types with set_mass_spawner_entity_types; read the current count with get_mass_spawner_info. Idempotent: the same count again gives the same result. set is true when the count read back equals the requested one. A missing actor_label or count, or no spawner with that label, is an error and nothing changes; the count is not range-checked.
+// MCP:set_mass_spawner_count - Set how many entities an AMassSpawner actor in the editor world spawns (its protected Count property, written by reflection); spawn_mass_entities spawns this count, scaled by the spawner's SpawningCountScale and the scalability spawn density. No undo step, and the level is neither marked dirty nor saved (save_level). Use it before spawn_mass_entities; set the types with set_mass_spawner_entity_types; read the current count with get_mass_spawner_info. Idempotent: the same count again gives the same result. set is true when the count read back equals the requested one; false makes success false. A missing actor_label or count, or no spawner with that label, is an error and nothing changes; the count is not range-checked.
 //   @param actor_label - Editor label of the AMassSpawner actor, e.g. "CrowdSpawner"; matched case-insensitively, first match in the editor world (not PIE).
 //   @param count - Number of entities to spawn, an integer such as 100 (a fraction is truncated).
 //   @returns { actor_label, count, set }
@@ -862,13 +883,17 @@ TSharedPtr<FJsonObject> HandleSetMassSpawnerCount(
 	{
 		return mcp_common::MakeErrorReply(TEXT("Count property not found (engine layout changed)"));
 	}
-	CountProp->SetPropertyValue_InContainer(Spawner, static_cast<int32>(CountD));
+	const int32 RequestedCount = static_cast<int32>(CountD);
+	CountProp->SetPropertyValue_InContainer(Spawner, RequestedCount);
 
+	const int32 ReadCount = Spawner->GetCount();
+	const bool bSet = ReadCount == RequestedCount;
 	TSharedPtr<FJsonObject> Data = MakeShared<FJsonObject>();
 	Data->SetStringField(TEXT("actor_label"), ActorLabel);
-	Data->SetNumberField(TEXT("count"), Spawner->GetCount());
-	Data->SetBoolField(TEXT("set"), Spawner->GetCount() == static_cast<int32>(CountD));
-	return mcp_common::MakeOkReply(Data);
+	Data->SetNumberField(TEXT("count"), ReadCount);
+	Data->SetBoolField(TEXT("set"), bSet);
+	return mcp_common::MakeOutcomeReply(Data, bSet, bSet ? FString() : FString::Printf(
+		TEXT("set_mass_spawner_count: '%s' reads Count=%d after asking for %d."), *ActorLabel, ReadCount, RequestedCount));
 }
 
 // ===========================================================================
@@ -932,10 +957,13 @@ namespace
 	/**
 	 * Add (bAdd) or remove the tag param on the entity_handle param's entity by migrating its archetype, and describe
 	 * the migration in Data; returns the error reply when it cannot (TagRequiredError when tag is missing).
+	 * bOutApplied is the read-back: the entity is still valid and its archetype now has (bAdd) or lacks the tag,
+	 * measured by whether a query requiring the tag matches that archetype.
 	 */
 	TSharedPtr<FJsonObject> Mass_ChangeEntityTag(const TSharedPtr<FJsonObject>& Params, const TCHAR* TagRequiredError,
-		bool bAdd, const TSharedPtr<FJsonObject>& Data)
+		bool bAdd, const TSharedPtr<FJsonObject>& Data, bool& bOutApplied)
 	{
+		bOutApplied = false;
 		FString HandleStr;
 		FString TagName;
 		if (TSharedPtr<FJsonObject> Missing = mcp_common::ReadRequiredString(Params, TEXT("entity_handle"), HandleStr)) { return Missing; }
@@ -994,12 +1022,34 @@ namespace
 			Mgr.BatchChangeTagsForEntities(MakeArrayView(&Collection, 1), FMassTagBitSet(), Tags);
 		}
 
-		const FMassArchetypeHandle NewArch = Mgr.GetArchetypeForEntityUnsafe(Handle);
+		const bool bStillValid = Mgr.IsEntityValid(Handle);
+		const FMassArchetypeHandle NewArch = bStillValid ? Mgr.GetArchetypeForEntityUnsafe(Handle) : FMassArchetypeHandle();
+
+		// Read back: does a query that requires the tag match the archetype the entity is in now?
+		bool bTagPresent = false;
+		if (bStillValid)
+		{
+			FMassEntityQuery TagQuery(Mgr.AsShared());
+			TagQuery.AddTagRequirement(*TagStruct, EMassFragmentPresence::All);
+			TagQuery.CacheArchetypes();
+			for (const FMassArchetypeEntityCollection& Matching : TagQuery.CreateMatchingEntitiesCollection())
+			{
+				if (Matching.GetArchetype() == NewArch)
+				{
+					bTagPresent = true;
+					break;
+				}
+			}
+		}
+		bOutApplied = bStillValid && bTagPresent == bAdd;
+
 		Data->SetStringField(TEXT("entity_handle"), HandleStr);
 		Data->SetStringField(TEXT("old_archetype_id"), FString::Printf(TEXT("arch_%u"), GetTypeHash(OldArch)));
 		Data->SetStringField(TEXT("new_archetype_id"), FString::Printf(TEXT("arch_%u"), GetTypeHash(NewArch)));
 		Data->SetStringField(TEXT("tag"), TagName);
 		Data->SetBoolField(TEXT("changed"), OldArch != NewArch);
+		Data->SetBoolField(TEXT("entity_valid"), bStillValid);
+		Data->SetBoolField(TEXT("tag_present"), bTagPresent);
 		return nullptr;
 	}
 }
@@ -1007,7 +1057,7 @@ namespace
 // ---------------------------------------------------------------------------
 // delete_mass_entity
 // ---------------------------------------------------------------------------
-// MCP:delete_mass_entity - Destroy a single Mass entity by its handle (Index:SerialNumber), or with all=true every Mass entity in the editor world (not a PIE world), archetype by archetype; no undo either way. Give exactly one of entity_handle and all. To despawn what one spawner made use despawn_mass_entities.
+// MCP:delete_mass_entity - Destroy a single Mass entity by its handle (Index:SerialNumber), or with all=true every Mass entity in the editor world (not a PIE world), archetype by archetype; no undo either way. Give exactly one of entity_handle and all. The result is read back: a handle must no longer be valid afterwards (an already-dead handle is a success with already_destroyed true), and all=true needs after_count 0; otherwise the call fails. To despawn what one spawner made use despawn_mass_entities.
 //   @renamed-from destroy_mass_entity
 //   @param entity_handle - "{Index}:{SerialNumber}" string returned by spawn/query. Provide this OR all.
 //   @param all - Optional bool, default false: true destroys every entity of the editor world's entity manager instead of one. Provide this OR entity_handle.
@@ -1041,13 +1091,16 @@ TSharedPtr<FJsonObject> HandleDestroyMassEntity(const TSharedPtr<FJsonObject>& P
 			Mgr.BatchDestroyEntityChunks(C);
 		}
 		const int32 After = Mass_LiveEntityCount(Mgr);
+		const bool bAllGone = After == 0;
 
 		TSharedPtr<FJsonObject> Data = MakeShared<FJsonObject>();
 		Data->SetBoolField(TEXT("all"), true);
 		Data->SetNumberField(TEXT("destroyed_count"), Destroyed);
 		Data->SetNumberField(TEXT("before_count"), Before);
 		Data->SetNumberField(TEXT("after_count"), After);
-		return mcp_common::MakeOkReply(Data);
+		return mcp_common::MakeOutcomeReply(Data, bAllGone, bAllGone ? FString() : FString::Printf(
+			TEXT("delete_mass_entity: the editor world's entity manager still counts %d live entities after destroying every archetype (%d before)."),
+			After, Before));
 	}
 
 	if (!bHasHandle)
@@ -1066,21 +1119,19 @@ TSharedPtr<FJsonObject> HandleDestroyMassEntity(const TSharedPtr<FJsonObject>& P
 	FMassEntityManager& Mgr = MassSub->GetMutableEntityManager();
 
 	const bool bAlreadyDead = !Mgr.IsEntityValid(Handle);
-	if (bAlreadyDead)
+	if (!bAlreadyDead)
 	{
-		TSharedPtr<FJsonObject> Data = MakeShared<FJsonObject>();
-		Data->SetStringField(TEXT("entity_handle"), HandleStr);
-		Data->SetBoolField(TEXT("destroyed"), false);
-		Data->SetBoolField(TEXT("already_destroyed"), true);
-		return mcp_common::MakeOkReply(Data);
+		Mgr.DestroyEntity(Handle);
 	}
-	Mgr.DestroyEntity(Handle);
+	// Read back: the handle no longer resolves to a live entity.
+	const bool bGone = !Mgr.IsEntityValid(Handle);
 
 	TSharedPtr<FJsonObject> Data = MakeShared<FJsonObject>();
 	Data->SetStringField(TEXT("entity_handle"), HandleStr);
-	Data->SetBoolField(TEXT("destroyed"), true);
-	Data->SetBoolField(TEXT("already_destroyed"), false);
-	return mcp_common::MakeOkReply(Data);
+	Data->SetBoolField(TEXT("destroyed"), !bAlreadyDead && bGone);
+	Data->SetBoolField(TEXT("already_destroyed"), bAlreadyDead);
+	return mcp_common::MakeOutcomeReply(Data, bGone, bGone ? FString() : FString::Printf(
+		TEXT("delete_mass_entity: entity %s is still valid after DestroyEntity."), *HandleStr));
 }
 
 // ---------------------------------------------------------------------------
@@ -1190,35 +1241,39 @@ TSharedPtr<FJsonObject> HandleQueryMassEntities(const TSharedPtr<FJsonObject>& P
 // ---------------------------------------------------------------------------
 // add_mass_tag_to_entity  — HOP REPLAY
 // ---------------------------------------------------------------------------
-// MCP:add_mass_tag_to_entity - Add an FMassTag (a tag, not a trait or fragment, despite the name) to a Mass entity of the editor world (not PIE) by archetype migration. Caveat: EVERY entity sharing that archetype gets the tag, not only this one. Returns old_archetype_id, new_archetype_id and changed; inverse: remove_mass_tag_from_entity.
+// MCP:add_mass_tag_to_entity - Add an FMassTag (a tag, not a trait or fragment, despite the name) to a Mass entity of the editor world (not PIE) by archetype migration. Caveat: EVERY entity sharing that archetype gets the tag, not only this one. Returns old_archetype_id, new_archetype_id and changed (false when the archetype already had the tag); tag_present is read back (a query requiring the tag matches the entity's archetype now), and false makes success false. Inverse: remove_mass_tag_from_entity.
 //   @param entity_handle - Entity handle as "Index:SerialNumber", two integers such as "12:3" (no braces); a no-longer-valid entity is an error
 //   @param tag - Reflected name of an FMassTag struct without the F prefix, as list_mass_tag_types returns it (e.g. "MassOffLODTag"); /Script paths do not resolve
-//   @returns { entity_handle, old_archetype_id, new_archetype_id, tag, changed }
+//   @returns { entity_handle, old_archetype_id, new_archetype_id, tag, changed, entity_valid, tag_present }
 TSharedPtr<FJsonObject> HandleAddMassTraitToEntity(const TSharedPtr<FJsonObject>& Params)
 {
 	TSharedPtr<FJsonObject> Data = MakeShared<FJsonObject>();
-	if (TSharedPtr<FJsonObject> Error = Mass_ChangeEntityTag(Params, TEXT("tag is required (UScriptStruct name)"), /*bAdd*/ true, Data))
+	bool bApplied = false;
+	if (TSharedPtr<FJsonObject> Error = Mass_ChangeEntityTag(Params, TEXT("tag is required (UScriptStruct name)"), /*bAdd*/ true, Data, bApplied))
 	{
 		return Error;
 	}
-	return mcp_common::MakeOkReply(Data);
+	return mcp_common::MakeOutcomeReply(Data, bApplied, bApplied ? FString()
+		: FString(TEXT("add_mass_tag_to_entity: the entity's archetype does not have the tag when read back (or the entity is no longer valid); see entity_valid and tag_present.")));
 }
 
 // ---------------------------------------------------------------------------
 // remove_mass_tag_from_entity
 // ---------------------------------------------------------------------------
-// MCP:remove_mass_tag_from_entity - Remove an FMassTag from a Mass entity of the editor world (not PIE) by archetype migration; inverse of add_mass_tag_to_entity. Caveat: the tag is removed from EVERY entity sharing that archetype, not only this one. Returns old_archetype_id, new_archetype_id and changed (false when nothing moved).
+// MCP:remove_mass_tag_from_entity - Remove an FMassTag from a Mass entity of the editor world (not PIE) by archetype migration; inverse of add_mass_tag_to_entity. Caveat: the tag is removed from EVERY entity sharing that archetype, not only this one. Returns old_archetype_id, new_archetype_id and changed (false when nothing moved); tag_present is read back (a query requiring the tag matches the entity's archetype now), and true makes success false.
 //   @param entity_handle - Entity handle as "Index:SerialNumber", two integers such as "12:3" (no braces); a no-longer-valid entity is an error
 //   @param tag - Reflected name of the FMassTag struct to remove, without the F prefix, as list_mass_tag_types returns it (e.g. "MassOffLODTag"); /Script paths do not resolve
-//   @returns { entity_handle, old_archetype_id, new_archetype_id, tag, changed }
+//   @returns { entity_handle, old_archetype_id, new_archetype_id, tag, changed, entity_valid, tag_present }
 TSharedPtr<FJsonObject> HandleRemoveMassTraitFromEntity(const TSharedPtr<FJsonObject>& Params)
 {
 	TSharedPtr<FJsonObject> Data = MakeShared<FJsonObject>();
-	if (TSharedPtr<FJsonObject> Error = Mass_ChangeEntityTag(Params, TEXT("tag is required"), /*bAdd*/ false, Data))
+	bool bApplied = false;
+	if (TSharedPtr<FJsonObject> Error = Mass_ChangeEntityTag(Params, TEXT("tag is required"), /*bAdd*/ false, Data, bApplied))
 	{
 		return Error;
 	}
-	return mcp_common::MakeOkReply(Data);
+	return mcp_common::MakeOutcomeReply(Data, bApplied, bApplied ? FString()
+		: FString(TEXT("remove_mass_tag_from_entity: the entity's archetype still has the tag when read back (or the entity is no longer valid); see entity_valid and tag_present.")));
 }
 
 // ---------------------------------------------------------------------------

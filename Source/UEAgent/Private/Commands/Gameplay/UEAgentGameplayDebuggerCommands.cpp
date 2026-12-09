@@ -124,10 +124,10 @@ void UnregisterAllCategories()
 #endif
 }
 
-// MCP:register_gameplay_debugger_category - Register a custom Gameplay Debugger category that prints chosen properties of the selected debug actor, one line per spec (IGameplayDebugger::RegisterCategory); Blueprints cannot author debugger categories, so this is the only way from MCP. Idempotent: a repeat with the same name updates its specs to the new list (already_existed true) and registers nothing new. It lives in memory for this editor session only, nothing is saved; unregister_gameplay_debugger_category is the inverse. It draws only in PIE or a game with a debug actor selected: open the debugger with the apostrophe key or the console command gdt.Toggle; the category starts enabled. A missing name, empty specs or a spec without property_name is an error and nothing is registered, as is a build without the GameplayDebugger module.
+// MCP:register_gameplay_debugger_category - Register a custom Gameplay Debugger category that prints chosen properties of the selected debug actor, one line per spec (IGameplayDebugger::RegisterCategory); Blueprints cannot author debugger categories, so this is the only way from MCP. Idempotent: a repeat with the same name updates its specs to the new list (already_existed true) and registers nothing new. It lives in memory for this editor session only, nothing is saved; unregister_gameplay_debugger_category is the inverse. It draws only in PIE or a game with a debug actor selected: open the debugger with the apostrophe key or the console command gdt.Toggle; the category starts enabled. A missing name, empty specs or a spec without property_name is an error and nothing is registered, as is a build without the GameplayDebugger module or one where it is not loaded. registered is the re-read of this tool's registry (the name and every spec are recorded); the debugger has no getter for its categories, so verification says not_verifiable for the engine side: check it in PIE with gdt.Toggle.
 //   @param category_name - Name of the category as the debugger shows it, e.g. 'MyAI'; reusing a name this tool registered updates it.
 //   @param specs [array] - Non-empty array of {property_name, actor_class?, color?, label?}: property_name is a property of the debug actor's class (a missing one prints '<property not found>'); actor_class limits the line to actors of that class by short class name, e.g. 'Character'; color is a debugger text color such as 'white', 'red', 'green', 'yellow' or 'cyan'; label replaces the property name in the line. e.g. [{"property_name": "Health", "color": "green"}]
-//   @returns { category_name: string, spec_count: int, registered: bool, already_existed: bool }
+//   @returns { category_name: string, spec_count: int, registered: bool, already_existed: bool, verification: { status: "not_verifiable", ... }, verification_checks }
 TSharedPtr<FJsonObject> HandleRegisterGameplayDebuggerCategory(const TSharedPtr<FJsonObject>& Params)
 {
 #if !WITH_GAMEPLAY_DEBUGGER
@@ -136,6 +136,10 @@ TSharedPtr<FJsonObject> HandleRegisterGameplayDebuggerCategory(const TSharedPtr<
 #else
     FString CategoryName;
     if (TSharedPtr<FJsonObject> Missing = mcp_common::ReadRequiredString(Params, TEXT("category_name"), CategoryName)) { return Missing; }
+    if (!IGameplayDebugger::IsAvailable())
+    {
+        return mcp_common::MakeErrorReply(TEXT("The GameplayDebugger module is not loaded; nothing was registered"));
+    }
 
     const TArray<TSharedPtr<FJsonValue>>* SpecsArray = nullptr;
     if (!Params->TryGetArrayField(TEXT("specs"), SpecsArray) || !SpecsArray || SpecsArray->Num() == 0)
@@ -172,18 +176,30 @@ TSharedPtr<FJsonObject> HandleRegisterGameplayDebuggerCategory(const TSharedPtr<
         FGameplayDebuggerCategory_MCPGeneric::RegisteredCategoryNames.Add(CategoryFName);
     }
 
+    // Re-read this tool's own registry: the name is recorded as registered and holds every parsed spec.
+    const TArray<FMcpDebugPropertySpec>* Stored = FGameplayDebuggerCategory_MCPGeneric::SpecsRegistry.Find(CategoryFName);
+    const int32 StoredCount = Stored ? Stored->Num() : 0;
+    const bool bRegistered = FGameplayDebuggerCategory_MCPGeneric::RegisteredCategoryNames.Contains(CategoryFName)
+        && StoredCount == ParsedSpecs.Num();
+
     TSharedPtr<FJsonObject> Result = MakeShared<FJsonObject>();
     Result->SetStringField(TEXT("category_name"), CategoryName);
-    Result->SetNumberField(TEXT("spec_count"), ParsedSpecs.Num());
-    Result->SetBoolField(TEXT("registered"), true);
+    Result->SetNumberField(TEXT("spec_count"), StoredCount);
+    Result->SetBoolField(TEXT("registered"), bRegistered);
     Result->SetBoolField(TEXT("already_existed"), bAlreadyExisted);
-    return mcp_common::MakeOkReply(Result);
+    return mcp_common::MakeVerifiedReply(Result, bRegistered,
+        bRegistered ? mcp_common::EMcpVerification::NotVerifiable : mcp_common::EMcpVerification::Failed,
+        TEXT("IGameplayDebugger::RegisterCategory"),
+        TEXT("the MCP registry is re-read; IGameplayDebugger exposes no getter for its categories, so whether the debugger lists it is not measured -- check it in PIE with gdt.Toggle"),
+        bRegistered ? FString() : FString::Printf(
+            TEXT("register_gameplay_debugger_category: the registry holds %d spec(s) for '%s' after recording %d."),
+            StoredCount, *CategoryName, ParsedSpecs.Num()));
 #endif
 }
 
-// MCP:unregister_gameplay_debugger_category - Unregisters a named GameplayDebugger category created by register_gameplay_debugger_category (GameplayDebugger.h IGameplayDebugger::UnregisterCategory, the exact inverse of RegisterCategory). Also drops the category's stored specs. Idempotent: unregistering a category that register_gameplay_debugger_category did not create is an honest no-op reporting already_absent:true.
+// MCP:unregister_gameplay_debugger_category - Unregisters a named GameplayDebugger category created by register_gameplay_debugger_category (GameplayDebugger.h IGameplayDebugger::UnregisterCategory, the exact inverse of RegisterCategory). Also drops the category's stored specs. Idempotent: unregistering a category that register_gameplay_debugger_category did not create is an honest no-op reporting already_absent:true. The MCP registry is re-read afterwards (the name and its specs are gone, or the call fails); the debugger has no getter for its categories, so verification says not_verifiable for the engine side. A build where the GameplayDebugger module is not loaded is an error.
 //   @param category_name - Name of the debugger category to unregister (required)
-//   @returns { category_name: string, unregistered: bool, already_absent: bool }
+//   @returns { category_name: string, unregistered: bool, already_absent: bool, verification: { status: "not_verifiable", ... }, verification_checks }
 TSharedPtr<FJsonObject> HandleUnregisterGameplayDebuggerCategory(const TSharedPtr<FJsonObject>& Params)
 {
 #if !WITH_GAMEPLAY_DEBUGGER
@@ -192,6 +208,11 @@ TSharedPtr<FJsonObject> HandleUnregisterGameplayDebuggerCategory(const TSharedPt
 #else
     FString CategoryName;
     if (TSharedPtr<FJsonObject> Missing = mcp_common::ReadRequiredString(Params, TEXT("category_name"), CategoryName)) { return Missing; }
+
+    if (!IGameplayDebugger::IsAvailable())
+    {
+        return mcp_common::MakeErrorReply(TEXT("The GameplayDebugger module is not loaded; nothing was unregistered"));
+    }
 
     const FName CategoryFName(*CategoryName);
     const bool bWasRegistered = FGameplayDebuggerCategory_MCPGeneric::RegisteredCategoryNames.Contains(CategoryFName);
@@ -203,11 +224,20 @@ TSharedPtr<FJsonObject> HandleUnregisterGameplayDebuggerCategory(const TSharedPt
         FGameplayDebuggerCategory_MCPGeneric::SpecsRegistry.Remove(CategoryFName);
     }
 
+    // Re-read this tool's own registry: neither the name nor its specs remain.
+    const bool bGone = !FGameplayDebuggerCategory_MCPGeneric::RegisteredCategoryNames.Contains(CategoryFName)
+        && !FGameplayDebuggerCategory_MCPGeneric::SpecsRegistry.Contains(CategoryFName);
+
     TSharedPtr<FJsonObject> Result = MakeShared<FJsonObject>();
     Result->SetStringField(TEXT("category_name"), CategoryName);
-    Result->SetBoolField(TEXT("unregistered"), bWasRegistered);
+    Result->SetBoolField(TEXT("unregistered"), bWasRegistered && bGone);
     Result->SetBoolField(TEXT("already_absent"), !bWasRegistered);
-    return mcp_common::MakeOkReply(Result);
+    return mcp_common::MakeVerifiedReply(Result, bGone,
+        bGone ? mcp_common::EMcpVerification::NotVerifiable : mcp_common::EMcpVerification::Failed,
+        TEXT("IGameplayDebugger::UnregisterCategory"),
+        TEXT("the MCP registry is re-read; IGameplayDebugger exposes no getter for its categories, so the debugger's own list is not measured"),
+        bGone ? FString() : FString::Printf(
+            TEXT("unregister_gameplay_debugger_category: '%s' is still in the MCP registry after the unregister."), *CategoryName));
 #endif
 }
 

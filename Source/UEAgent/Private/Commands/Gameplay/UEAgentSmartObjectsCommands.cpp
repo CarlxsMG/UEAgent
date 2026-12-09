@@ -569,11 +569,11 @@ TSharedPtr<FJsonObject> HandleAddSmartObjectSlot(
 // ---------------------------------------------------------------------------
 // register_smart_object_actor
 // ---------------------------------------------------------------------------
-// MCP:register_smart_object_actor - Spawn an empty actor in the editor world, attach a USmartObjectComponent pointing at the given definition, and register it with USmartObjectSubsystem. Note: the definition must already have a behavior definition (per-slot or default) or the subsystem silently rejects the handle (see handle_valid).
+// MCP:register_smart_object_actor - Spawn an empty actor in the editor world, attach a USmartObjectComponent pointing at the given definition, and register it with USmartObjectSubsystem. Note: the definition must already have a behavior definition (per-slot or default) or the subsystem silently rejects the handle (see handle_valid). registered is read back: the actor is in the editor world with that label, the component is registered on it with that definition, and its subsystem handle is valid; false makes success false, and the spawned actor stays in the level (actor_name) to delete or reuse.
 //   @param actor_label - Editor label for the new actor
 //   @param definition_path - Path to the USmartObjectDefinition asset
 //   @param location - Optional [x, y, z] world location; defaults to (0,0,0)
-//   @returns { actor_label: string, actor_name: string, definition_path: string, has_component: bool, registered: bool, handle_valid: bool }
+//   @returns { actor_label: string, actor_name: string, definition_path: string, has_component: bool, registered: bool, handle_valid: bool, definition: string }
 
 TSharedPtr<FJsonObject> HandleRegisterSmartObjectActor(
 	const TSharedPtr<FJsonObject>& Params)
@@ -632,14 +632,27 @@ TSharedPtr<FJsonObject> HandleRegisterSmartObjectActor(
 	// first. handle_valid is the ground truth other handlers (claim/use/find) depend on.
 	const bool bHandleValid = Comp->GetRegisteredHandle().IsValid();
 
+	// Read back what was built: the actor in the editor world under that label, the component registered on it
+	// with the definition, and the subsystem handle.
+	const bool bActorHeld = IsValid(Actor) && Actor->GetWorld() == World && Actor->GetActorLabel() == ActorLabel;
+	const bool bHasComponent = Comp->GetOwner() == Actor && Comp->IsRegistered();
+	const USmartObjectDefinition* ReadDef = Comp->GetDefinition();
+	const bool bRegistered = bActorHeld && bHasComponent && ReadDef == Def && bHandleValid;
+
 	TSharedPtr<FJsonObject> Data = MakeShared<FJsonObject>();
 	Data->SetStringField(TEXT("actor_label"), Actor->GetActorLabel());
 	Data->SetStringField(TEXT("actor_name"), Actor->GetName());
 	Data->SetStringField(TEXT("definition_path"), Def->GetPathName());
-	Data->SetBoolField(TEXT("has_component"), (Comp != nullptr));
-	Data->SetBoolField(TEXT("registered"), true);
+	Data->SetStringField(TEXT("definition"), ReadDef ? ReadDef->GetPathName() : FString());
+	Data->SetBoolField(TEXT("has_component"), bHasComponent);
+	Data->SetBoolField(TEXT("registered"), bRegistered);
 	Data->SetBoolField(TEXT("handle_valid"), bHandleValid);
-	return mcp_common::MakeOkReply(Data);
+	return mcp_common::MakeOutcomeReply(Data, bRegistered, bRegistered ? FString() : !bHandleValid
+		? FString::Printf(TEXT("register_smart_object_actor: the subsystem gave '%s' no valid handle (a definition without a behavior is rejected silently); the actor %s stays in the level."),
+			*ActorLabel, *Actor->GetName())
+		: FString::Printf(TEXT("register_smart_object_actor: '%s' (%s) does not read back as built (actor in world with its label: %s, component registered: %s, definition: '%s')."),
+			*ActorLabel, *Actor->GetName(), bActorHeld ? TEXT("yes") : TEXT("no"), bHasComponent ? TEXT("yes") : TEXT("no"),
+			ReadDef ? *ReadDef->GetPathName() : TEXT("none")));
 }
 
 // ---------------------------------------------------------------------------
@@ -710,7 +723,7 @@ TSharedPtr<FJsonObject> HandleClaimSmartObject(
 // MCP:release_smart_object - Release a Smart Object claim. The only headless-safe path is to pass actor_label so the subsystem can unregister the component (which releases any claim it holds). FSmartObjectUserHandle is private in UE 5.7, so a claim_handle-only path is not possible without a C++ extension.
 //   @param actor_label - Optional editor label of the actor whose component to unregister (releases all its claims)
 //   @param claim_handle - Optional canonical claim string; documented limitation: round-trip is not public in 5.7
-//   @returns { actor_label: string, released: bool } | (error: "release_smart_object: ...")
+//   @returns { actor_label: string, released: bool, bound_to_simulation: bool, held_slot_count: int, registered: bool } | (error: "release_smart_object: ...") -- read back after the unregister: released is true when the component is no longer bound to the simulation and none of its object's slots is still claimed or occupied; false makes success false
 
 TSharedPtr<FJsonObject> HandleReleaseSmartObject(
 	const TSharedPtr<FJsonObject>& Params)
@@ -743,11 +756,34 @@ TSharedPtr<FJsonObject> HandleReleaseSmartObject(
 			return mcp_common::MakeErrorReply(
 				TEXT("Actor has no USmartObjectComponent"));
 		}
+		const FSmartObjectHandle SOHandle = Comp->GetRegisteredHandle();
 		Sub->UnregisterSmartObject(Comp);
+
+		// Read back: the component is unbound, and no slot of its object (when its runtime data survives, as for a
+		// collection-registered component) is still claimed or occupied.
+		const bool bStillBound = Comp->IsBoundToSimulation();
+		int32 HeldSlots = 0;
+		if (SOHandle.IsValid())
+		{
+			TArray<FSmartObjectSlotHandle> SlotHandles;
+			Sub->GetAllSlots(SOHandle, SlotHandles);
+			for (const FSmartObjectSlotHandle& SlotHandle : SlotHandles)
+			{
+				const ESmartObjectSlotState State = Sub->GetSlotState(SlotHandle);
+				HeldSlots += (State == ESmartObjectSlotState::Claimed || State == ESmartObjectSlotState::Occupied) ? 1 : 0;
+			}
+		}
+		const bool bReleased = !bStillBound && HeldSlots == 0;
+
 		TSharedPtr<FJsonObject> Data = MakeShared<FJsonObject>();
 		Data->SetStringField(TEXT("actor_label"), ActorLabel);
-		Data->SetBoolField(TEXT("released"), true);
-		return mcp_common::MakeOkReply(Data);
+		Data->SetBoolField(TEXT("released"), bReleased);
+		Data->SetBoolField(TEXT("bound_to_simulation"), bStillBound);
+		Data->SetNumberField(TEXT("held_slot_count"), HeldSlots);
+		Data->SetBoolField(TEXT("registered"), Comp->GetRegisteredHandle().IsValid());
+		return mcp_common::MakeOutcomeReply(Data, bReleased, bReleased ? FString() : FString::Printf(
+			TEXT("release_smart_object: after UnregisterSmartObject the component of '%s' is %s and %d slot(s) are still claimed or occupied."),
+			*ActorLabel, bStillBound ? TEXT("still bound to the simulation") : TEXT("unbound"), HeldSlots));
 	}
 
 	// No actor_label provided: document the limitation.
