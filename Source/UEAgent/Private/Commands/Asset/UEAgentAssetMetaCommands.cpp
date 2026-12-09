@@ -151,7 +151,7 @@ TSharedPtr<FJsonObject> HandleSetAssetMetadataTag(const TSharedPtr<FJsonObject>&
 // MCP:remove_asset_metadata_tag - Remove one string metadata tag (UMetaData) from an asset and save it (UEditorAssetLibrary::RemoveMetadataTag); no undo step, since package metadata is outside the undo history, and refused by the engine during PIE (the tag stays, reported as an error). Inverse of set_asset_metadata_tag. A key the asset has no tag for is an honest no-op (removed=false, nothing saved); an asset that does not exist is an error. The reply re-reads the tags (still_present, tag_count). Read: get_asset_metadata_tags.
 //   @param asset_path - /Game path to the asset (e.g. "/Game/MyGame/M_Example").
 //   @param key - Metadata tag name (FName) to remove, e.g. "Author".
-//   @returns { asset_path: string, key: string, removed: bool, still_present: bool, tag_count: int, saved: bool }
+//   @returns { asset_path: string, key: string, removed: bool, still_present: bool, tag_count: int, changed?: bool, saved: bool }
 
 TSharedPtr<FJsonObject> HandleRemoveAssetMetadataTag(const TSharedPtr<FJsonObject>& Params)
 {
@@ -175,7 +175,7 @@ TSharedPtr<FJsonObject> HandleRemoveAssetMetadataTag(const TSharedPtr<FJsonObjec
         Result->SetBoolField(TEXT("still_present"), false);
         Result->SetNumberField(TEXT("tag_count"), UEditorAssetLibrary::GetMetadataTagValues(Asset).Num());
         Result->SetBoolField(TEXT("saved"), false);
-        return mcp_common::MakeOkReply(Result);
+        return mcp_common::MakeNoChangeReply(Result, TEXT("UEditorAssetLibrary::GetMetadataTagValues has no tag with that key"));
     }
 
     UEditorAssetLibrary::RemoveMetadataTag(Asset, Tag);
@@ -187,8 +187,8 @@ TSharedPtr<FJsonObject> HandleRemoveAssetMetadataTag(const TSharedPtr<FJsonObjec
     }
     const bool bSaved = UEditorAssetLibrary::SaveLoadedAsset(Asset, /*bOnlyIfIsDirty=*/false);
 
-    Result->SetBoolField(TEXT("removed"), true);
-    Result->SetBoolField(TEXT("still_present"), false);
+    Result->SetBoolField(TEXT("removed"), !bStillPresent);
+    Result->SetBoolField(TEXT("still_present"), bStillPresent);
     Result->SetNumberField(TEXT("tag_count"), After.Num());
     return mcp_common::MakeSavedReply(Result, bSaved, TEXT("remove_asset_metadata_tag"));
 }
