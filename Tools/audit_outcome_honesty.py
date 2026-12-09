@@ -188,13 +188,18 @@ LAMBDA_OPEN_RE = re.compile(
     r"(?:->\s*[\w:<>\s]+?)?\{")
 
 
-def blank_lambdas(body: str) -> str:
+def blank_lambdas(body: str, declaring: str | None = None) -> str:
     """The body with each lambda's body blanked (same length, newlines kept), so a
-    `return X;` inside a lambda that builds a step's params is not the handler's reply."""
+    `return X;` inside a lambda that builds a step's params is not the handler's reply.
+    With `declaring`, only the lambdas that declare their own payload of that name are
+    blanked: their `return name;` returns the shadowing local, not the handler's payload."""
     out = list(body)
     for m in LAMBDA_OPEN_RE.finditer(body):
         brace = m.end() - 1
         inner = _brace_body(body, brace)
+        if declaring is not None and not re.search(
+                r'TSharedPtr\s*<\s*FJsonObject\s*>\s*' + re.escape(declaring) + r'\s*=', inner):
+            continue
         for j in range(brace + 1, brace + len(inner) - 1):
             if out[j] != "\n":
                 out[j] = " "
@@ -242,7 +247,7 @@ def find_raw_payload_return(body: str, start_line: int):
         if not re.search(r'\bif\s*\(\s*(?:const\s+)?$', body[max(0, m.start() - 24):m.start()]):
             decls.append(m.groups())
     for name, init in dict.fromkeys(decls):
-        m = re.search(r'\breturn\s+' + re.escape(name) + r'\s*;', body)
+        m = re.search(r'\breturn\s+' + re.escape(name) + r'\s*;', blank_lambdas(body, declaring=name))
         if not m:
             continue
         line = start_line + body[:m.start()].count("\n")
