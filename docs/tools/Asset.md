@@ -54,7 +54,7 @@ Fill a whole UTextureRenderTarget2D with one solid color via ClearRenderTarget2D
 
 *Additive, idempotent.*
 
-Create a static Content Browser collection named collection_name in the project's collection container, under share_type (default Local; Private or Shared otherwise, and an unrecognised value falls back to Local). Idempotent: when that name already exists under that share type nothing is created and the call succeeds with created false and already_existed true; the check looks at that share type only. The collection manager writes the collection file itself, outside the undo history, and a creation it refuses is an error carrying its reason. exists is read back afterwards. Fill it with add_asset_to_collection, list collections with get_collections and members with get_collection_assets; the inverse is delete_collection. A Material Parameter Collection is a different asset: create_material_parameter_collection.
+Create a static Content Browser collection named collection_name in the project's collection container, under share_type (default Local; Private or Shared otherwise, and an unrecognised value falls back to Local). Idempotent: when that name already exists under that share type nothing is created and the call succeeds with created false and already_existed true; the check looks at that share type only. The collection manager writes the collection file itself, outside the undo history, and a creation it refuses is an error carrying its reason. exists is read back afterwards, and the call fails when it is false. Fill it with add_asset_to_collection, list collections with get_collections and members with get_collection_assets; the inverse is delete_collection. A Material Parameter Collection is a different asset: create_material_parameter_collection.
 
 | Parameter | Type | Required | Description |
 |---|---|---|---|
@@ -160,7 +160,7 @@ Create a UTexture2D asset filled with one solid color, with no source file: it a
 
 *Destructive, idempotent.*
 
-Deletes a Content Browser collection of the project, looked up by name within share_type; only the collection goes, the assets it lists are not touched. The collection manager writes the change to its collection file itself, outside the undo history, so it cannot be undone. Idempotent: a name not found in that share type succeeds with already_absent true and nothing changes, so pass the share type the collection was created with (a wrong one reads as absent); get_collections lists names and share types. A collection that exists but that the manager fails to delete is an error. Inverse of create_collection; to take single assets out instead, use remove_asset_from_collection, and get_collection_assets to see the members first.
+Deletes a Content Browser collection of the project, looked up by name within share_type; only the collection goes, the assets it lists are not touched. The collection manager writes the change to its collection file itself, outside the undo history, so it cannot be undone. Idempotent: a name not found in that share type succeeds with already_absent true and nothing changes, so pass the share type the collection was created with (a wrong one reads as absent); get_collections lists names and share types. A collection that exists but that the manager fails to delete is an error, and so is one that exists when read back afterwards. Inverse of create_collection; to take single assets out instead, use remove_asset_from_collection, and get_collection_assets to see the members first.
 
 | Parameter | Type | Required | Description |
 |---|---|---|---|
@@ -313,14 +313,14 @@ Examples: {"search_pattern": "Grass"} finds every name that contains Grass, in a
 
 *Additive.*
 
-Render and cache an asset's thumbnail (or report the existing cached one), and write it to a PNG under &lt;Project>/Saved/MCP/Thumbnails/.  When the editor can render (FApp::CanEverRender() and the RHI is initialized), this generates a fresh thumbnail via ThumbnailTools and caches it into the package's thumbnail map. When rendering is unavailable, or the object type has no thumbnail renderer, it honestly reports the existing cached thumbnail state. file_path is set only when there is a thumbnail to write.
+Render and cache an asset's thumbnail (or report the existing cached one), and write it to a PNG under &lt;Project>/Saved/MCP/Thumbnails/.  When the editor can render (FApp::CanEverRender() and the RHI is initialized), this generates a fresh thumbnail via ThumbnailTools and caches it into the package's thumbnail map. When rendering is unavailable, or the object type has no thumbnail renderer, it honestly reports the existing cached thumbnail state (verification not_attempted). file_path is set only when there is a thumbnail to write. Fails when a rendered thumbnail is missing from the package's thumbnail map when read back (cached), or when a thumbnail's PNG cannot be written.
 
 | Parameter | Type | Required | Description |
 |---|---|---|---|
 | `asset_path` | string | yes | Object path or package path of the asset. |
 | `return_image` | boolean | no | Also return the thumbnail as an MCP image block next to this JSON (default true). |
 
-**Returns:** `{ asset_path: string, object_path: string, asset_class: string, rendered: bool, has_thumbnail: bool, width: int, height: int, compressed_bytes: int, message: string, file_path?: string, image_returned?: bool, image_width?: int, image_height?: int, image_note?: string }`
+**Returns:** `{ asset_path: string, object_path: string, asset_class: string, rendered: bool, cached?: bool, has_thumbnail: bool, width: int, height: int, compressed_bytes: int, message: string, file_path?: string, image_returned?: bool, image_width?: int, image_height?: int, image_note?: string, verification?: { status: "not_attempted", ... } (when nothing was rendered) }`
 
 ## `get_asset_by_name`
 
@@ -548,7 +548,7 @@ Reads the metadata of a UTexture2D or UTexture2DArray asset without changing it;
 
 *Destructive.*
 
-Import an external WAV file into a USoundWave asset.  Uses the legacy USoundFactory (AudioEditor module) path, no Interchange. The new sound wave is saved to disk and verified by loading it back; the response reports the resulting asset_path, duration (seconds) and num_channels.
+Import an external WAV file into a USoundWave asset.  Uses the legacy USoundFactory (AudioEditor module) path, no Interchange. The new sound wave is saved to disk and verified by loading it back; the response reports the resulting asset_path, duration (seconds) and num_channels. saved is read back (package clean and on disk): a save that did not reach disk fails the call, the sound staying in memory only.
 
 | Parameter | Type | Required | Description |
 |---|---|---|---|
@@ -557,13 +557,13 @@ Import an external WAV file into a USoundWave asset.  Uses the legacy USoundFact
 | `asset_name` | string | no | Optional destination asset name (default = source file stem). |
 | `replace_existing` | boolean | no | Optional bool, default true: overwrite an asset already at the destination. false refuses with an error when the destination already holds an asset. |
 
-**Returns:** `{ file_path: string, package_path: string, asset_path: string, asset_name: string, duration: float, num_channels: int, imported: bool }`
+**Returns:** `{ file_path: string, package_path: string, asset_path: string, asset_name: string, duration: float, num_channels: int, imported: bool, saved: bool, save_error?: string }`
 
 ## `import_texture_file`
 
 *Destructive.*
 
-Import an external image file into a UTexture2D asset.  Uses the legacy UTextureFactory path inline (no Interchange, no IAssetTools::ImportAssets, which asserts when re-entered from the engine tick). Images only -- png/jpg/jpeg/bmp/tga/dds/exr/hdr/tif/tiff/psd/pcx: any other extension is refused before anything is touched (import_sound_file for .wav, import_landscape_heightmap for terrain, import_interchange_asset for FBX/glTF meshes). The new texture is saved to disk and verified by loading it back; the response reports the resulting asset_path, width and height.
+Import an external image file into a UTexture2D asset.  Uses the legacy UTextureFactory path inline (no Interchange, no IAssetTools::ImportAssets, which asserts when re-entered from the engine tick). Images only -- png/jpg/jpeg/bmp/tga/dds/exr/hdr/tif/tiff/psd/pcx: any other extension is refused before anything is touched (import_sound_file for .wav, import_landscape_heightmap for terrain, import_interchange_asset for FBX/glTF meshes). The new texture is saved to disk and verified by loading it back; the response reports the resulting asset_path, width and height. saved is read back (package clean and on disk): a save that did not reach disk fails the call, the texture staying in memory only.
 
 | Parameter | Type | Required | Description |
 |---|---|---|---|
@@ -572,7 +572,7 @@ Import an external image file into a UTexture2D asset.  Uses the legacy UTexture
 | `asset_name` | string | no | Optional destination asset name (default = source file stem). |
 | `replace_existing` | boolean | no | Optional bool, default true: overwrite an asset already at the destination. false refuses with an error when the destination already holds an asset. |
 
-**Returns:** `{ file_path: string, package_path: string, asset_path: string, asset_name: string, width: int, height: int, imported: bool }`
+**Returns:** `{ file_path: string, package_path: string, asset_path: string, asset_name: string, width: int, height: int, imported: bool, saved: bool, save_error?: string }`
 
 ## `ingest_external_uassets`
 

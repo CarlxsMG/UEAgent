@@ -603,7 +603,7 @@ Remove one task node from a state of a StateTree asset by its 0-based index, in 
 
 *Destructive, idempotent.*
 
-Write one property of a condition node on a StateTree state by reflection and save the asset: an enter condition, or with target_kind "transition" a condition of transition transition_index. set_properties cannot reach it: the node is a struct in the state's condition list, addressed here by state_name and condition_index. Only node struct properties, not instance data. No undo step, no compile (compile_state_tree). The same value again gives value_changed false and still saves; a failed save makes success false, with saved=false and save_error. Read: get_condition_property.
+Write one property of a condition node on a StateTree state by reflection and save the asset: an enter condition, or with target_kind "transition" a condition of transition transition_index. set_properties cannot reach it: the node is a struct in the state's condition list, addressed here by state_name and condition_index. Only node struct properties, not instance data. No undo step, no compile (compile_state_tree). The same value again gives value_changed false and still saves; a failed save makes success false, with saved=false and save_error. set is read back: a value the property does not hold makes success false. Read: get_condition_property.
 
 | Parameter | Type | Required | Description |
 |---|---|---|---|
@@ -621,7 +621,7 @@ Write one property of a condition node on a StateTree state by reflection and sa
 
 *Destructive, idempotent.*
 
-Write one property of a utility consideration node of a StateTree state (state_name, consideration_index) and save the asset. set_properties cannot reach it: the node is a struct in the state's Considerations list. Node struct properties only, not instance data. No undo, no compile (compile_state_tree); the same value again gives value_changed false yet saves, and a failed save makes success false, with saved=false and save_error. Read: get_consideration_property.
+Write one property of a utility consideration node of a StateTree state (state_name, consideration_index) and save the asset. set_properties cannot reach it: the node is a struct in the state's Considerations list. Node struct properties only, not instance data. No undo, no compile (compile_state_tree); the same value again gives value_changed false yet saves, and a failed save makes success false, with saved=false and save_error. set is read back: a value the property does not hold makes success false. Read: get_consideration_property.
 
 | Parameter | Type | Required | Description |
 |---|---|---|---|
@@ -637,7 +637,7 @@ Write one property of a utility consideration node of a StateTree state (state_n
 
 *Destructive, idempotent.*
 
-Write one property of a tree-scoped evaluator node of a StateTree asset (evaluator_index) by reflection and save the asset. set_properties cannot reach it: the evaluator is a struct in the tree's Evaluators list, not an addressable object. Only node struct properties are reachable, not instance data. No undo step and no compile (compile_state_tree). value_changed false means the value was already there; the asset is saved anyway, and a failed save makes success false, with saved=false and save_error. Read: get_evaluator_property; indexes: list_evaluators.
+Write one property of a tree-scoped evaluator node of a StateTree asset (evaluator_index) by reflection and save the asset. set_properties cannot reach it: the evaluator is a struct in the tree's Evaluators list, not an addressable object. Only node struct properties are reachable, not instance data. No undo step and no compile (compile_state_tree). value_changed false means the value was already there; the asset is saved anyway, and a failed save makes success false, with saved=false and save_error. set is read back: a value the property does not hold makes success false. Read: get_evaluator_property; indexes: list_evaluators.
 
 | Parameter | Type | Required | Description |
 |---|---|---|---|
@@ -704,7 +704,7 @@ Update any subset of the fields of an existing transition of a state of a StateT
 
 *Destructive, idempotent.*
 
-Override a single UStateTree root parameter on a UStateTreeComponent living on a placed actor. CRITICAL: the implementation calls UStateTreeStateTreeReference::SetPropertyOverridden(ParamGuid, true) — without this, the runtime reads from the asset default and the per-instance value is silently dropped. The value is written via FInstancedPropertyBag::SetValueSerializedString so the engine parses the string into the parameter's actual type (Bool/Int/Float/Vector/Struct/...). The tree must already declare the parameter; add it with add_state_tree_parameter first. Use clear_overrides=true to remove the override (asset default takes over again) without writing a value. If the component has no bound tree, pass state_tree_path to auto-bind before overriding (cold-start convenience); the public UStateTreeComponent::SetStateTree(UStateTree*) handles the bind through reflection on the protected StateTreeRef member.
+Override a single UStateTree root parameter on a UStateTreeComponent living on a placed actor. CRITICAL: the implementation calls UStateTreeStateTreeReference::SetPropertyOverridden(ParamGuid, true) — without this, the runtime reads from the asset default and the per-instance value is silently dropped. The value is written via FInstancedPropertyBag::SetValueSerializedString so the engine parses the string into the parameter's actual type (Bool/Int/Float/Vector/Struct/...). The tree must already declare the parameter; add it with add_state_tree_parameter first. Use clear_overrides=true to remove the override (asset default takes over again) without writing a value. Both paths are read back: value is the serialized value the component holds (requested_value the input), and success needs it to match with the override flag set, or, when clearing, no parameter left overridden (still_overridden lists them). If the component has no bound tree, pass state_tree_path to auto-bind before overriding (cold-start convenience); the public UStateTreeComponent::SetStateTree(UStateTree*) handles the bind through reflection on the protected StateTreeRef member.
 
 | Parameter | Type | Required | Description |
 |---|---|---|---|
@@ -714,13 +714,13 @@ Override a single UStateTree root parameter on a UStateTreeComponent living on a
 | `state_tree_path` | string | no | Optional path to a UStateTree to bind the component to if no tree is already bound |
 | `clear_overrides` | boolean | no | If true, drop all per-instance overrides on the component (asset defaults take over); value is ignored |
 
-**Returns:** `{ actor_label, component_class, parameter_name, parameter_id, value, was_overridden, cleared, saved, bound_tree }`
+**Returns:** `{ actor_label, component_class, parameter_name, parameter_id, value (re-read), requested_value, was_overridden, cleared, saved, bound_tree, still_overridden? }`
 
 ## `set_state_tree_global_task_property`
 
 *Destructive, idempotent.*
 
-Write one property of an existing global task's node struct in a StateTree asset, by global_task_index, and save the asset; despite the name it adds nothing (create the task with add_state_tree_global_task). set_properties cannot reach a StateTree node, so use this; instance data is not reachable. The tree is not compiled (compile_state_tree). Returns value_changed, new_value and saved; a failed save makes success false, with saved=false and save_error.
+Write one property of an existing global task's node struct in a StateTree asset, by global_task_index, and save the asset; despite the name it adds nothing (create the task with add_state_tree_global_task). set_properties cannot reach a StateTree node, so use this; instance data is not reachable. The tree is not compiled (compile_state_tree). Returns value_changed, new_value and saved; a failed save makes success false, with saved=false and save_error. set is read back: a value the property does not hold makes success false.
 
 | Parameter | Type | Required | Description |
 |---|---|---|---|
@@ -735,7 +735,7 @@ Write one property of an existing global task's node struct in a StateTree asset
 
 *Destructive, idempotent.*
 
-Set the value of an existing root parameter of a StateTree asset and save it. Works for bool, byte, int32, int64, float, double, name, string and text parameters; array and other types return an error. Add the parameter first with add_state_tree_parameter. Returns value_changed, new_value and saved.
+Set the value of an existing root parameter of a StateTree asset and save it. Works for bool, byte, int32, int64, float, double, name, string and text parameters; array and other types return an error. Add the parameter first with add_state_tree_parameter. Returns value_changed, new_value and saved. set is read back through the bag's typed getter; a value the parameter does not hold, or a failed save (saved=false, save_error), makes success false.
 
 | Parameter | Type | Required | Description |
 |---|---|---|---|
@@ -743,7 +743,7 @@ Set the value of an existing root parameter of a StateTree asset and save it. Wo
 | `parameter` | string | yes | Name of a root parameter that already exists, as listed by get_state_tree_info (parameters[].name); an unknown name is an error. |
 | `value` | any | yes | New value as JSON matching the parameter type: true or false, a number, or a string for name, string and text parameters. |
 
-**Returns:** `{ tree_path, parameter, set, value_changed, saved, new_value? }`
+**Returns:** `{ tree_path, parameter, set, value_changed, saved, new_value?, save_error? }`
 
 ## `set_state_tree_root`
 
@@ -794,7 +794,7 @@ Set the type of one state of a StateTree asset (EStateTreeStateType: State, Grou
 
 *Destructive, idempotent.*
 
-Write one property of a task's node struct on a StateTree state (state_name + task_index) and save the tree. set_properties cannot reach a StateTree node, so use this; instance data is not reachable. value_changed is false when the value was already held (the tree is still saved). A failed save makes success false, with saved=false and save_error. No undo step, not compiled (compile_state_tree). Read with get_task_property.
+Write one property of a task's node struct on a StateTree state (state_name + task_index) and save the tree. set_properties cannot reach a StateTree node, so use this; instance data is not reachable. value_changed is false when the value was already held (the tree is still saved). A failed save makes success false, with saved=false and save_error. set is read back: a value the property does not hold makes success false. No undo step, not compiled (compile_state_tree). Read with get_task_property.
 
 | Parameter | Type | Required | Description |
 |---|---|---|---|

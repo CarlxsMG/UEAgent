@@ -456,7 +456,7 @@ TSharedPtr<FJsonObject> HandleRemoveFieldNode(
 // ---------------------------------------------------------------------------
 // 4. spawn_field_system_actor
 // ---------------------------------------------------------------------------
-// MCP:spawn_field_system_actor - Spawn a new AFieldSystemActor in the editor world (not PIE) at location, unrotated, assign an existing UFieldSystem asset to its field system component, and set its outliner label. spawn_actor has no field-system type and could not assign the asset. Every call spawns another actor; no undo step, nothing is saved (save_level). A field system asset that does not load, or no editor world, is an error and spawns nothing; has_field_system confirms the assignment by reading it back. actor_label in the reply echoes the request, and actor_name is the new actor's internal name. Create the asset with create_field_system_asset, author its commands with add_field_node and inspect them with get_field_system_info.
+// MCP:spawn_field_system_actor - Spawn a new AFieldSystemActor in the editor world (not PIE) at location, unrotated, assign an existing UFieldSystem asset to its field system component, and set its outliner label. spawn_actor has no field-system type and could not assign the asset. Every call spawns another actor; no undo step, nothing is saved (save_level). A field system asset that does not load, or no editor world, is an error and spawns nothing; has_field_system confirms the assignment by reading it back. The actor (alive in the editor world), its field system and its label are read back, and success is false when one differs. actor_label is the label read back, and actor_name is the new actor's internal name. Create the asset with create_field_system_asset, author its commands with add_field_node and inspect them with get_field_system_info.
 //   @retired spawn_actor - type="FieldSystemActor", location, properties={"FieldSystemComponent.FieldSystem":"/Game/FS_..."}
 //   @param actor_label - Outliner label for the spawned actor
 //   @param field_system_path - Asset path of an existing UFieldSystem to assign, e.g. "/Game/MyGame/FS_Example"
@@ -496,18 +496,27 @@ TSharedPtr<FJsonObject> HandleSpawnFieldSystemActor(
 	if (UFieldSystemComponent* Comp = Actor->GetFieldSystemComponent())
 	{
 		Comp->SetFieldSystem(FS);
-		bHasFieldSystem = (Comp->GetFieldSystem() != nullptr);
+		bHasFieldSystem = (Comp->GetFieldSystem() == FS);
 	}
 
 	Actor->SetActorLabel(ActorLabel);
 
+	// Read back: the actor alive in the editor world, the asset on its component, and the label (the engine trims it).
+	const bool bAlive = IsValid(Actor) && !Actor->IsActorBeingDestroyed() && Actor->GetWorld() == EditorWorld;
+	const FString LabelNow = Actor->GetActorLabel();
+	const bool bLabelHolds = LabelNow == ActorLabel.TrimStartAndEnd();
+	const bool bSpawned = bAlive && bHasFieldSystem && bLabelHolds;
+
 	TSharedPtr<FJsonObject> Data = MakeShared<FJsonObject>();
-	Data->SetStringField(TEXT("actor_label"), ActorLabel);
+	Data->SetStringField(TEXT("actor_label"), LabelNow);
 	Data->SetStringField(TEXT("field_system_path"), FieldSystemPath);
 	Data->SetStringField(TEXT("actor_name"), Actor->GetName());
 	Data->SetBoolField(TEXT("has_field_system"), bHasFieldSystem);
-	Data->SetBoolField(TEXT("success"), true);
-	return mcp_common::MakeOkReply(Data);
+	Data->SetBoolField(TEXT("success"), bSpawned);
+	return mcp_common::MakeOutcomeReply(Data, bSpawned, bSpawned ? FString() : FString::Printf(
+		TEXT("spawn_field_system_actor: '%s' reads back alive=%s, has_field_system=%s, label '%s' after asking for '%s'."),
+		*Actor->GetName(), bAlive ? TEXT("true") : TEXT("false"), bHasFieldSystem ? TEXT("true") : TEXT("false"),
+		*LabelNow, *ActorLabel));
 }
 
 // ---------------------------------------------------------------------------

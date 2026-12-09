@@ -638,11 +638,11 @@ TSharedPtr<FJsonObject> HandleExportLevelSection(const TSharedPtr<FJsonObject>& 
     return Answer;
 }
 
-// MCP:generate_asset_report - Load an asset and write a property report to a new file Saved/Reports/Assets/<Name>_Report_<YYYYMMDD_HHMMSS>.json or .txt in the project: every reflected property of its class (editable or not) with its type and value text, counts of editable and Blueprint-visible properties, and the package file size -- or, with visible_only, just the editable or Blueprint-visible properties as details-panel text. Those statistics go only into the file; the reply carries its path, size and status, and the package file size. The asset is not modified. A missing asset is an error; an unsupported format writes nothing (report_success=false). export_asset_as_text returns a canonical dump inline.
+// MCP:generate_asset_report - Load an asset and write a property report to a new file Saved/Reports/Assets/<Name>_Report_<YYYYMMDD_HHMMSS>.json or .txt in the project: every reflected property of its class (editable or not) with its type and value text, counts of editable and Blueprint-visible properties, and the package file size -- or, with visible_only, just the editable or Blueprint-visible properties as details-panel text. Those statistics go only into the file; the reply carries its path, size and status, and the package file size. The asset is not modified. A missing asset is an error; an unsupported format writes nothing (report_success=false), and the call fails whenever the report file is not on disk afterwards (re-stat of report_file_path). export_asset_as_text returns a canonical dump inline.
 //   @param asset_path - Full path to the asset to analyze (e.g., '/Game/MyAsset').
 //   @param report_format - Report format: 'json' or 'txt'.
 //   @param visible_only - Optional bool (default false): write only the editable or Blueprint-visible properties, each as its details-panel text (a JSON `properties` object of name -> text), with report_type "Visible Properties", instead of the full census.
-//   @returns { asset_path: string, report_format: string, report_success: bool, report_message: string, report_file_path: string, report_file_name: string, report_file_size_bytes: int, report_file_size_mb: number, asset_class: string, package_name: string, original_file_size_bytes: int, original_file_size_mb: number, report_timestamp: string, report_status: string, report_type: string, report_directory: string }
+//   @returns { asset_path: string, report_format: string, report_success: bool, report_message: string, report_file_path: string, report_file_name: string, report_file_size_bytes: int, report_file_size_mb: number, asset_class: string, package_name: string, original_file_size_bytes: int, original_file_size_mb: number, report_timestamp: string, report_status: string, report_type: string, report_directory: string, success: bool, error?: string }
 
 TSharedPtr<FJsonObject> HandleGenerateAssetReport(const TSharedPtr<FJsonObject>& Params)
 {
@@ -786,6 +786,14 @@ TSharedPtr<FJsonObject> HandleGenerateAssetReport(const TSharedPtr<FJsonObject>&
     Answer->SetStringField(TEXT("report_status"), File.bWritten ? TEXT("Completed") : TEXT("Failed"));
     Answer->SetStringField(TEXT("report_type"), ReportKind);
     Answer->SetStringField(TEXT("report_directory"), File.Folder);
+    // The verdict is the file: the write reported success and the re-stat finds it on disk with content.
+    const bool bReportOnDisk = File.bWritten && File.Bytes > 0;
+    Answer->SetBoolField(TEXT("success"), bReportOnDisk);
+    if (!bReportOnDisk)
+    {
+        Answer->SetStringField(TEXT("error"), FString::Printf(
+            TEXT("generate_asset_report: no report was written to %s (%s)."), *File.FullPath, *File.Status));
+    }
     return Answer;
 }
 

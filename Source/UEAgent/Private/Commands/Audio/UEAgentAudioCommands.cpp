@@ -808,13 +808,13 @@ TSharedPtr<FJsonObject> HandleSetAudioVolume(const TSharedPtr<FJsonObject>& Para
         bApplied ? FString() : mcp_common::MeasuredOutcomeError(TEXT("set_audio_volume"), TEXT("volume_set")));
 }
 
-// MCP:set_audio_3d_settings - Apply a 3D audio preset to one audio component of a placed actor in the editor world, in one undo step that dirties the level without saving it: spatialization (bAllowSpatialization) plus, for every preset but Disabled, an attenuation override sphere with the preset's inner radius and falloff distance (High 1000/2000 cm, Enabled and Medium 500/1000, Low 250/500); Disabled turns both off. audio_3d_configured is read back from the component; attenuation_falloff and the cone numbers only describe the preset. The same preset again gives the same result. The component is found by object name (case-insensitive) among EVERY audio component of every actor, so an actor's second or third audio component is reached too; a name that components of several actors carry is an error listing the owners unless actor_name (object name, not label) picks one, and the reply names the component changed (audio_component_path, audio_owner_name). A missing component or unknown preset is an error and nothing changes. Read the result with get_audio_component_properties; set_audio_volume and set_audio_sound change the rest.
+// MCP:set_audio_3d_settings - Apply a 3D audio preset to one audio component of a placed actor in the editor world, in one undo step that dirties the level without saving it: spatialization (bAllowSpatialization) plus, for every preset but Disabled, an attenuation override sphere with the preset's inner radius and falloff distance (High 1000/2000 cm, Enabled and Medium 500/1000, Low 250/500); Disabled turns both off. audio_3d_configured is read back from the component, and the call fails when it is false; attenuation_falloff and the cone numbers only describe the preset. The same preset again gives the same result. The component is found by object name (case-insensitive) among EVERY audio component of every actor, so an actor's second or third audio component is reached too; a name that components of several actors carry is an error listing the owners unless actor_name (object name, not label) picks one, and the reply names the component changed (audio_component_path, audio_owner_name). A missing component or unknown preset is an error and nothing changes. Read the result with get_audio_component_properties; set_audio_volume and set_audio_sound change the rest.
 //   @retired set_properties - object_path="<actor>.<audio component>", properties={"bAllowSpatialization":true,"bOverrideAttenuation":true,"AttenuationOverrides":{"bAttenuate":true,"bSpatialize":true,"AttenuationShape":"Sphere","AttenuationShapeExtents":{"X":500},"FalloffDistance":1000}} (the old presets: High 1000/2000, Medium 500/1000, Low 250/500 radius/falloff)
 //   @renamed-from configure_audio_3d
 //   @param audio_component_name - Object name of the audio component, compared without case against every audio component of every actor, e.g. 'AudioComponent0' (get_audio_settings lists them with their owners).
 //   @param audio_3d_settings - Preset name: 'Enabled', 'Disabled', 'High', 'Medium' or 'Low' (case-insensitive); any other name is an error.
 //   @param actor_name - Optional object name (not label) of the actor that owns the component, compared without case. Needed when several actors own an audio component of that name (every AmbientSound's is AudioComponent0); an empty one, one that names no actor, or one whose actor has no such component is an error.
-//   @returns { audio_component_name: string, audio_component_path: string, audio_owner_name: string, audio_3d_settings: string, audio_3d_configured: bool, audio_3d_message: string, old_3d_enabled: bool, new_3d_enabled: bool, attenuation_override: bool, applied_attenuation_radius?: number, applied_falloff_distance?: number, 3d_enabled: bool, spatialization_enabled: bool, attenuation_distance: number, attenuation_radius: number, attenuation_falloff: number, attenuation_cone_angle: number, attenuation_cone_feather: number, audio_3d_recommendations: [string] }
+//   @returns { audio_component_name: string, audio_component_path: string, audio_owner_name: string, audio_3d_settings: string, audio_3d_configured: bool, audio_3d_message: string, old_3d_enabled: bool, new_3d_enabled: bool, attenuation_override: bool, applied_attenuation_radius?: number, applied_falloff_distance?: number, 3d_enabled: bool, spatialization_enabled: bool, attenuation_distance: number, attenuation_radius: number, attenuation_falloff: number, attenuation_cone_angle: number, attenuation_cone_feather: number, audio_3d_recommendations: [string], success: bool, error?: string }
 
 TSharedPtr<FJsonObject> HandleConfigureAudio3D(const TSharedPtr<FJsonObject>& Params)
 {
@@ -897,6 +897,15 @@ TSharedPtr<FJsonObject> HandleConfigureAudio3D(const TSharedPtr<FJsonObject>& Pa
     UEAgentAudioImpl::AddPlaybackContext(Report, AudioComp);
     Report->SetArrayField(TEXT("audio_3d_recommendations"),
         UEAgentAudioImpl::SpatialAdvice(Preset, AudioComp->GetSound() != nullptr));
+    // The verdict is the read-back above: a component that does not hold the preset fails the call.
+    Report->SetBoolField(TEXT("success"), bConfigured);
+    if (!bConfigured)
+    {
+        Report->SetStringField(TEXT("error"), FString::Printf(
+            TEXT("set_audio_3d_settings: '%s' reads spatialization=%s, attenuation override=%s after applying preset '%s'; compare new_3d_enabled, attenuation_override and applied_* with the preset."),
+            *AudioComp->GetName(), AudioComp->bAllowSpatialization ? TEXT("true") : TEXT("false"),
+            AudioComp->bOverrideAttenuation ? TEXT("true") : TEXT("false"), *PresetName));
+    }
     return Report;
 }
 
@@ -1173,11 +1182,11 @@ TSharedPtr<FJsonObject> HandlePlaySoundAtLocation(const TSharedPtr<FJsonObject>&
     return Report;
 }
 
-// MCP:set_audio_sound - Sets the sound asset of an audio component of the editor world, found by object name (case-insensitive) among EVERY audio component of every actor, so an actor's second or third audio component is reached too; a name that components of several actors carry is an error listing the owners unless actor_name (object name, not label) picks one. Components in a running PIE world are not reached. A component that is playing restarts with the new sound unless it allows multiple instances. The change is not saved, marked dirty or undoable. A missing component or a sound that does not load is an error. previous_sound_name names the sound it replaced (None when there was none); audio_component_path and audio_owner_name name the component changed. Start playback with play_sound.
+// MCP:set_audio_sound - Sets the sound asset of an audio component of the editor world, found by object name (case-insensitive) among EVERY audio component of every actor, so an actor's second or third audio component is reached too; a name that components of several actors carry is an error listing the owners unless actor_name (object name, not label) picks one. Components in a running PIE world are not reached. A component that is playing restarts with the new sound unless it allows multiple instances. The change is not saved, marked dirty or undoable. A missing component or a sound that does not load is an error. previous_sound_name names the sound it replaced (None when there was none); sound_name is read back from the component, and the call fails when it holds another sound; audio_component_path and audio_owner_name name the component changed. Start playback with play_sound.
 //   @param audio_component_name - Object name of the audio component to modify (e.g. "AudioComponent0"), compared without case against every audio component of every actor in the editor world.
 //   @param sound_path - Full asset path to the sound (e.g. '/Game/Audio/MySound.MySound')
 //   @param actor_name - Optional object name (not label) of the actor that owns the component, compared without case. Needed when several actors own an audio component of that name (every AmbientSound's is AudioComponent0); an empty one, one that names no actor, or one whose actor has no such component is an error.
-//   @returns { audio_component_name: string, audio_component_path: string, audio_owner_name: string, sound_path: string, sound_name: string, previous_sound_name: string, sound_duration: number, success: bool }
+//   @returns { audio_component_name: string, audio_component_path: string, audio_owner_name: string, sound_path: string, sound_name: string, previous_sound_name: string, sound_duration: number, success: bool, error?: string }
 
 TSharedPtr<FJsonObject> HandleSetAudioSound(const TSharedPtr<FJsonObject>& Params)
 {
@@ -1200,14 +1209,23 @@ TSharedPtr<FJsonObject> HandleSetAudioSound(const TSharedPtr<FJsonObject>& Param
 
     USoundBase* Replaced = AudioComp->GetSound();
     AudioComp->SetSound(Sound);
+    // Read the component back: the sound it holds now is the verdict.
+    const USoundBase* SoundNow = AudioComp->GetSound();
+    const bool bSet = SoundNow == Sound;
 
     TSharedPtr<FJsonObject> Report = MakeShared<FJsonObject>();
     UEAgentAudioImpl::AddComponentIdentity(Report, AudioComp);
     Report->SetStringField(TEXT("sound_path"), AssetPath);
-    Report->SetStringField(TEXT("sound_name"), Sound->GetName());
+    Report->SetStringField(TEXT("sound_name"), SoundNow ? SoundNow->GetName() : FString(TEXT("None")));
     Report->SetStringField(TEXT("previous_sound_name"), Replaced ? Replaced->GetName() : FString(TEXT("None")));
     Report->SetNumberField(TEXT("sound_duration"), Sound->GetDuration());
-    Report->SetBoolField(TEXT("success"), true);
+    Report->SetBoolField(TEXT("success"), bSet);
+    if (!bSet)
+    {
+        Report->SetStringField(TEXT("error"), FString::Printf(
+            TEXT("set_audio_sound: '%s' holds sound '%s' after asking for '%s'."),
+            *AudioComp->GetName(), SoundNow ? *SoundNow->GetName() : TEXT("None"), *Sound->GetName()));
+    }
     return Report;
 }
 

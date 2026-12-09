@@ -10,7 +10,7 @@ Back to the [index](README.md).
 
 *Destructive.*
 
-Adds a UEnvQueryGenerator subclass to a UEnvQuery option. If the option has no generator yet, this becomes it; otherwise replaces. option_index names an existing option, or equals the option count to append one new empty option; a negative option_index, or one past the option count, is an error checked before anything changes.
+Adds a UEnvQueryGenerator subclass to a UEnvQuery option. If the option has no generator yet, this becomes it; otherwise replaces. option_index names an existing option, or equals the option count to append one new empty option; a negative option_index, or one past the option count, is an error checked before anything changes. The generator is read back off the option; the call fails when the option does not hold it.
 
 | Parameter | Type | Required | Description |
 |---|---|---|---|
@@ -18,13 +18,13 @@ Adds a UEnvQueryGenerator subclass to a UEnvQuery option. If the option has no g
 | `generator_class` | string | yes | Generator class name (e.g. "ActorsOfClass", "SimpleGrid", "PathingGrid") or full path (e.g. "/Script/AIModule.EnvQueryGenerator_ActorsOfClass") |
 | `option_index` | number | no | Optional option index to target (default 0); the current option count appends a new option, a larger index is refused |
 
-**Returns:** `{ query_path, option_index, generator_class, generator_name, replaced, saved }`
+**Returns:** `{ query_path, option_index, generator_class, generator_path, generator_name (re-read), requested_generator_class, replaced, saved }`
 
 ## `add_eqs_option`
 
 *Additive.*
 
-Append a new empty option (no generator, no tests) after the existing options of the UEnvQuery asset at query_path and return its option_index, always the last one. Each call adds another option (not idempotent). The asset is only marked dirty, not saved (save_asset), and the append is one undo step; a query that does not load is an error. An option without a generator is skipped, with an error log, when the query runs: give it one with add_eqs_generator (which can also append the option itself when option_index equals the option count), then add tests with add_eqs_test. Inspect with get_eqs_query_info; inverse: remove_eqs_option; a new query: create_eqs_query.
+Append a new empty option (no generator, no tests) after the existing options of the UEnvQuery asset at query_path and return its option_index, always the last one. Each call adds another option (not idempotent). The asset is only marked dirty, not saved (save_asset), and the append is one undo step; a query that does not load is an error, and so is an option count that does not read back one higher. An option without a generator is skipped, with an error log, when the query runs: give it one with add_eqs_generator (which can also append the option itself when option_index equals the option count), then add tests with add_eqs_test. Inspect with get_eqs_query_info; inverse: remove_eqs_option; a new query: create_eqs_query.
 
 | Parameter | Type | Required | Description |
 |---|---|---|---|
@@ -36,7 +36,7 @@ Append a new empty option (no generator, no tests) after the existing options of
 
 *Additive, idempotent.*
 
-Add a test of test_class to an option of a UEnvQuery asset, after the option's existing tests. Idempotent per class: if the option already has a test of that class, that one is returned (already_existed=true) and nothing is added, so an option holds at most one test per class. option_index names an existing option, or equals the option count to append one new empty option; a negative option_index, or one past the option count, is an error checked before anything changes. Undoable as one editor transaction; marks the asset dirty without saving (save_asset). Valid classes: list_eqs_test_types; configure the test with set_eqs_test_scoring; remove_eqs_test is the inverse.
+Add a test of test_class to an option of a UEnvQuery asset, after the option's existing tests. Idempotent per class: if the option already has a test of that class, that one is returned (already_existed=true) and nothing is added, so an option holds at most one test per class. option_index names an existing option, or equals the option count to append one new empty option; a negative option_index, or one past the option count, is an error checked before anything changes. Undoable as one editor transaction; marks the asset dirty without saving (save_asset). test_index is read back from the option's list; the call fails when the new test is not in it. Valid classes: list_eqs_test_types; configure the test with set_eqs_test_scoring; remove_eqs_test is the inverse.
 
 | Parameter | Type | Required | Description |
 |---|---|---|---|
@@ -183,17 +183,17 @@ Project a world point onto the navmesh (UNavigationSystemV1::ProjectPointToNavig
 
 *Destructive.*
 
-Rebuild all navigation data of the editor world (UNavigationSystemV1::Build): regenerate every navmesh tile inside the NavMeshBoundsVolumes, spawning a missing RecastNavMesh, and block until the build finishes (seconds on a large map). Call it after moving geometry or nav volumes, or after changing its settings with set_properties. Diagnose first, and check the result after, with diagnose_navmesh (active_tile_count) or get_navigation_data; place bounds with spawn_box_volume (volume_class=NavMeshBoundsVolume). rebuilt=true only means the build ran: with no bounds volume, or a locked build, the engine builds nothing. A world with no navigation system is not an error: rebuilt=false, nav_system_present=false. A repeat call rebuilds again. No undo step; the level is not saved (save_level). Editor world only, never a PIE session.
+Rebuild all navigation data of the editor world (UNavigationSystemV1::Build): regenerate every navmesh tile inside the NavMeshBoundsVolumes, spawning a missing RecastNavMesh, and block until the build finishes (seconds on a large map). Call it after moving geometry or nav volumes, or after changing its settings with set_properties. Diagnose first, and check the result after, with diagnose_navmesh (active_tile_count) or get_navigation_data; place bounds with spawn_box_volume (volume_class=NavMeshBoundsVolume). rebuilt=true only means the build ran and is no longer in progress (read back; otherwise the call fails): with no bounds volume, or a locked build, the engine builds nothing. A world with no navigation system is not an error: rebuilt=false, nav_system_present=false. A repeat call rebuilds again. No undo step; the level is not saved (save_level). Editor world only, never a PIE session.
 
 No parameters.
 
-**Returns:** `{ rebuilt, nav_system_present, message, success, nav_data_count }`
+**Returns:** `{ rebuilt, nav_system_present, message, success, nav_data_count, build_in_progress, is_navigation_dirty }`
 
 ## `remove_eqs_generator`
 
 *Destructive, idempotent.*
 
-Remove the generator from one option of a UEnvQuery asset, keeping the option and its tests. The inverse of add_eqs_generator; to swap generators just call add_eqs_generator, which replaces it; to drop the whole option with its tests use remove_eqs_option, and one test remove_eqs_test. get_eqs_query_info shows each option's generator before and after. An option left without a generator is skipped, with an error log, when the query runs. One undo step; the asset is marked dirty, not saved (save_asset). Idempotent: an option that already has no generator answers removed=false and nothing changes. A query that does not load, or an option_index out of range, is an error and nothing changes.
+Remove the generator from one option of a UEnvQuery asset, keeping the option and its tests. The inverse of add_eqs_generator; to swap generators just call add_eqs_generator, which replaces it; to drop the whole option with its tests use remove_eqs_option, and one test remove_eqs_test. get_eqs_query_info shows each option's generator before and after. An option left without a generator is skipped, with an error log, when the query runs. One undo step; the asset is marked dirty, not saved (save_asset). Idempotent: an option that already has no generator answers removed=false and nothing changes. A query that does not load, or an option_index out of range, is an error and nothing changes; an option that still holds a generator when read back fails the call.
 
 | Parameter | Type | Required | Description |
 |---|---|---|---|
@@ -206,7 +206,7 @@ Remove the generator from one option of a UEnvQuery asset, keeping the option an
 
 *Destructive.*
 
-Remove the option at option_index from a UEnvQuery asset loaded by asset path, together with its generator and all its tests; the options after it shift down one index, and option_count is what remains. One undo step puts it back. The asset is marked dirty, not saved: persist it with save_asset. A query that does not load, or an option_index out of range, is an error and nothing changes. Not idempotent: repeating the call removes the option that moved into that index, so read the indices with get_eqs_query_info first. Inverse: add_eqs_option; keep the option but drop its generator: remove_eqs_generator; a single test: remove_eqs_test.
+Remove the option at option_index from a UEnvQuery asset loaded by asset path, together with its generator and all its tests; the options after it shift down one index, and option_count is what remains. One undo step puts it back. The asset is marked dirty, not saved: persist it with save_asset. A query that does not load, or an option_index out of range, is an error and nothing changes; removed and option_count are read back. Not idempotent: repeating the call removes the option that moved into that index, so read the indices with get_eqs_query_info first. Inverse: add_eqs_option; keep the option but drop its generator: remove_eqs_generator; a single test: remove_eqs_test.
 
 | Parameter | Type | Required | Description |
 |---|---|---|---|
@@ -219,7 +219,7 @@ Remove the option at option_index from a UEnvQuery asset loaded by asset path, t
 
 *Destructive.*
 
-Remove the test at test_index from the option at option_index (default 0) of a UEnvQuery asset loaded by asset path; the tests after it shift down one index, and test_count is what the option keeps. One undo step puts the test back. The asset is marked dirty, not saved: persist it with save_asset. A query that does not load, or an option or test index out of range, is an error and nothing changes. Not idempotent: repeating the call removes the test that moved into that index, so read the indices with get_eqs_query_info first. Inverse: add_eqs_test; retune a test instead: set_eqs_test_scoring; a whole option: remove_eqs_option; the generator: remove_eqs_generator.
+Remove the test at test_index from the option at option_index (default 0) of a UEnvQuery asset loaded by asset path; the tests after it shift down one index, and test_count is what the option keeps. One undo step puts the test back. The asset is marked dirty, not saved: persist it with save_asset. A query that does not load, or an option or test index out of range, is an error and nothing changes; removed and test_count are read back. Not idempotent: repeating the call removes the test that moved into that index, so read the indices with get_eqs_query_info first. Inverse: add_eqs_test; retune a test instead: set_eqs_test_scoring; a whole option: remove_eqs_option; the generator: remove_eqs_generator.
 
 | Parameter | Type | Required | Description |
 |---|---|---|---|
@@ -248,7 +248,7 @@ Run a UEnvQuery once, synchronously, in the editor world (UEnvQueryManager::RunI
 
 *Destructive, idempotent.*
 
-Set properties of the generator of one option (option_index) of a UEnvQuery asset by reflection, in one undo step; only the named properties change. Use it over set_properties, which needs the generator's object path: here a class property (SearchedActorClass, SearchCenter) takes a class path such as /Script/Engine.Pawn, checked against its base class, and an FAIDataProvider value (SearchRadius, GenerateOnlyActorsInRadius) takes {"DefaultValue": number or bool}; others take their JSON value. A property that is unknown or rejects the value lands in failed without failing the call; applied echoes each stored value. A query that does not load, an option_index out of range or an option with no generator (add_eqs_generator) is an error. Marked dirty, not saved (save_asset). Scoring: set_eqs_test_scoring; classes: list_eqs_generator_types; composition: get_eqs_query_info.
+Set properties of the generator of one option (option_index) of a UEnvQuery asset by reflection, in one undo step; only the named properties change. Use it over set_properties, which needs the generator's object path: here a class property (SearchedActorClass, SearchCenter) takes a class path such as /Script/Engine.Pawn, checked against its base class, and an FAIDataProvider value (SearchRadius, GenerateOnlyActorsInRadius) takes {"DefaultValue": number or bool}; others take their JSON value. A property that is unknown or rejects the value lands in failed without failing the call; each written value is read back, and one the generator does not hold lands in failed and not_held and fails the call; applied shows each stored value. A query that does not load, an option_index out of range or an option with no generator (add_eqs_generator) is an error. Marked dirty, not saved (save_asset). Scoring: set_eqs_test_scoring; classes: list_eqs_generator_types; composition: get_eqs_query_info.
 
 | Parameter | Type | Required | Description |
 |---|---|---|---|
@@ -256,7 +256,7 @@ Set properties of the generator of one option (option_index) of a UEnvQuery asse
 | `properties` | object | yes | JSON object { PropertyName: value, ... } applied to the generator, keys as named on its class (value formats in the description) |
 | `option_index` | integer | no | Zero-based option index whose generator is edited (default 0); out of range is an error |
 
-**Returns:** `{ query_path, option_index, generator_class, set:[name], failed:[{name, error}], applied:{name: stored_value_text} }`
+**Returns:** `{ query_path, option_index, generator_class, set:[name], failed:[{name, error}], applied:{name: stored_value_text}, not_held?:[name] }`
 
 ## `set_eqs_test_scoring`
 

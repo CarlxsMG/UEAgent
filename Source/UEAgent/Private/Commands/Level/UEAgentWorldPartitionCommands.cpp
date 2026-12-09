@@ -1088,19 +1088,18 @@ TSharedPtr<FJsonObject> HandleUnloadWorldPartitionRegion(const TSharedPtr<FJsonO
             }
         }
     }
-    if (bStillRegistered)
-    {
-        return mcp_common::MakeErrorReply(FString::Printf(TEXT("An adapter labelled '%s' is still registered after the release"), *Label));
-    }
+    // The verdict is the re-read: no adapter under the label may still be registered.
+    const bool bReleased = !bStillRegistered;
 
     TSharedPtr<FJsonObject> ResultObj = MakeShared<FJsonObject>();
     ResultObj->SetStringField(TEXT("world"), World->GetName());
     ResultObj->SetStringField(TEXT("label"), Label);
     ResultObj->SetNumberField(TEXT("adapters_released"), Matching.Num());
-    ResultObj->SetBoolField(TEXT("unloaded"), Matching.Num() > 0);
+    ResultObj->SetBoolField(TEXT("unloaded"), bReleased && Matching.Num() > 0);
     ResultObj->SetNumberField(TEXT("num_loaded_actors"), NumLoadedActors);
     ResultObj->SetArrayField(TEXT("labels_in_use"), mcp_common::StringsToJson(LabelsInUse));
-    return mcp_common::MakeOkReply(ResultObj);
+    return mcp_common::MakeOutcomeReply(ResultObj, bReleased, bReleased ? FString() : FString::Printf(
+        TEXT("unload_world_partition_region: an adapter labelled '%s' is still registered after the release; see labels_in_use."), *Label));
 }
 
 // MCP:set_actor_spatially_loaded - Sets whether an actor of the editor world is spatially loaded by World Partition: true streams it in and out with the grid cell it sits in, false keeps it always loaded. One undo step; the actor's package (its external actor file on a World Partition map) is marked dirty, not saved: persist with save_level. A value the actor already has succeeds with changed false. Actors the engine pins as always loaded (Info actors such as World Settings, directional lights, unbound post-process volumes) cannot change: the call still succeeds with applied false, can_change false and nothing changed. An unknown actor is an error. On a map without World Partition the flag is stored but has no effect. Read the flags of all actors with list_world_partition_actors (is_spatially_loaded); assign data layers with assign_actor_to_data_layer_instance, and bring unloaded actors into the editor with load_world_partition_region.

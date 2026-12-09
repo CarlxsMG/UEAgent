@@ -47,14 +47,14 @@ No parameters.
 
 *Destructive, idempotent.*
 
-Remove a debugging breakpoint from a specific node within a blueprint graph via FKismetDebugUtilities::RemoveBreakpointFromNode. Idempotent (already_absent when none exists).
+Remove a debugging breakpoint from a specific node within a blueprint graph via FKismetDebugUtilities::RemoveBreakpointFromNode. Idempotent (already_absent when none exists). removed is read back from the debugger; a breakpoint still on the node afterwards fails the call.
 
 | Parameter | Type | Required | Description |
 |---|---|---|---|
 | `blueprint_path` | string | yes | Object path, package path, or bare short name of the blueprint (resolved via mcp_common::ResolveAssetFlexible; ambiguity errors out listing candidates) |
 | `node_name` | string | yes | Name or title of the graph node to remove the breakpoint from (title-contains match) |
 
-**Returns:** `{ blueprint_path: string, node_name: string, removed: bool, already_absent: bool, found_in_graph: bool, node_class?: string, node_title?: string }`
+**Returns:** `{ blueprint_path: string, node_name: string, removed: bool, already_absent: bool, found_in_graph: bool, node_class?: string, node_title?: string, success?: bool, error?: string }`
 
 ## `run_map_check`
 
@@ -73,14 +73,14 @@ Run the editor's Map Check (the MAP CHECK console command) on the level open in 
 
 *Destructive, idempotent.*
 
-Add an enabled Blueprint debugger breakpoint on one node of a Blueprint's function or event graphs, found by its title, so execution pauses there in the editor's Blueprint debugger the next time Play-in-Editor reaches it. It changes editor debug state only: the asset is not modified or saved, and there is no undo step. Idempotent: a node that already has a breakpoint answers already_existed true. The first node whose title contains node_name is used (function graphs first, then event graphs; macro graphs are not searched), so pass a distinctive part of the title; no matching node answers found_in_graph false and breakpoint_set false rather than an error. Inverse: remove_blueprint_breakpoint; find node titles with get_graph_nodes. A Blueprint that does not resolve, an asset that is not a Blueprint, or a bare name matching several Blueprints is an error.
+Add an enabled Blueprint debugger breakpoint on one node of a Blueprint's function or event graphs, found by its title, so execution pauses there in the editor's Blueprint debugger the next time Play-in-Editor reaches it. It changes editor debug state only: the asset is not modified or saved, and there is no undo step. Idempotent: a node that already has a breakpoint answers already_existed true. The first node whose title contains node_name is used (function graphs first, then event graphs; macro graphs are not searched), so pass a distinctive part of the title; no matching node answers found_in_graph false and breakpoint_set false rather than an error. breakpoint_set is read back from the debugger; a node found that has no breakpoint afterwards fails the call. Inverse: remove_blueprint_breakpoint; find node titles with get_graph_nodes. A Blueprint that does not resolve, an asset that is not a Blueprint, or a bare name matching several Blueprints is an error.
 
 | Parameter | Type | Required | Description |
 |---|---|---|---|
 | `blueprint_path` | string | yes | Blueprint to debug: object path, package path (e.g. "/Game/BP/BP_Door") or bare asset name (e.g. "BP_Door"); a bare name matching several Blueprints is an error that lists them. |
 | `node_name` | string | yes | Part of the node title as the graph shows it, e.g. "Print String" or "Event BeginPlay"; matched case-insensitively against node titles (not object names), first match wins. |
 
-**Returns:** `{ blueprint_path: string, node_name: string, breakpoint_set: bool, already_existed: bool, found_in_graph: bool, node_class?: string, node_title?: string }`
+**Returns:** `{ blueprint_path: string, node_name: string, breakpoint_set: bool, already_existed: bool, found_in_graph: bool, node_class?: string, node_title?: string, success?: bool, error?: string }`
 
 ## `validate_asset`
 

@@ -189,10 +189,10 @@ TSharedPtr<FJsonObject> HandleGetAssetDependenciesRecursive(const TSharedPtr<FJs
 // -------------------------------------------------------------------------- //
 // generate_asset_thumbnail
 // -------------------------------------------------------------------------- //
-// MCP:generate_asset_thumbnail - Render and cache an asset's thumbnail (or report the existing cached one), and write it to a PNG under <Project>/Saved/MCP/Thumbnails/.  When the editor can render (FApp::CanEverRender() and the RHI is initialized), this generates a fresh thumbnail via ThumbnailTools and caches it into the package's thumbnail map. When rendering is unavailable, or the object type has no thumbnail renderer, it honestly reports the existing cached thumbnail state. file_path is set only when there is a thumbnail to write.
+// MCP:generate_asset_thumbnail - Render and cache an asset's thumbnail (or report the existing cached one), and write it to a PNG under <Project>/Saved/MCP/Thumbnails/.  When the editor can render (FApp::CanEverRender() and the RHI is initialized), this generates a fresh thumbnail via ThumbnailTools and caches it into the package's thumbnail map. When rendering is unavailable, or the object type has no thumbnail renderer, it honestly reports the existing cached thumbnail state (verification not_attempted). file_path is set only when there is a thumbnail to write. Fails when a rendered thumbnail is missing from the package's thumbnail map when read back (cached), or when a thumbnail's PNG cannot be written.
 //   @param asset_path - Object path or package path of the asset.
 //   @param return_image [bool] - Also return the thumbnail as an MCP image block next to this JSON (default true).
-//   @returns { asset_path: string, object_path: string, asset_class: string, rendered: bool, has_thumbnail: bool, width: int, height: int, compressed_bytes: int, message: string, file_path?: string, image_returned?: bool, image_width?: int, image_height?: int, image_note?: string }
+//   @returns { asset_path: string, object_path: string, asset_class: string, rendered: bool, cached?: bool, has_thumbnail: bool, width: int, height: int, compressed_bytes: int, message: string, file_path?: string, image_returned?: bool, image_width?: int, image_height?: int, image_note?: string, verification?: { status: "not_attempted", ... } (when nothing was rendered) }
 //   @hints observes
 
 TSharedPtr<FJsonObject> HandleGenerateAssetThumbnail(const TSharedPtr<FJsonObject>& Params)
@@ -219,15 +219,15 @@ TSharedPtr<FJsonObject> HandleGenerateAssetThumbnail(const TSharedPtr<FJsonObjec
     // mirror those preconditions and otherwise honestly report the cached state.
     const bool bCanRender = FApp::CanEverRender() && GIsRHIInitialized;
 
-    // The thumbnail as a PNG the agent can open, and its image block.
-    auto WriteThumbnailFile = [&Params, &Result, Asset](const FObjectThumbnail& Thumbnail)
+    // The thumbnail as a PNG the agent can open, and its image block. Returns whether the PNG reached disk.
+    auto WriteThumbnailFile = [&Params, &Result, Asset](const FObjectThumbnail& Thumbnail) -> bool
     {
         const int32 Width = Thumbnail.GetImageWidth();
         const int32 Height = Thumbnail.GetImageHeight();
         const TArray<uint8>& Pixels = Thumbnail.GetUncompressedImageData();
         if (Width <= 0 || Height <= 0 || Pixels.Num() < static_cast<int64>(Width) * Height * 4)
         {
-            return;
+            return false;
         }
         FImage Image(Width, Height, ERawImageFormat::BGRA8, EGammaSpace::sRGB);
         FMemory::Memcpy(Image.RawData.GetData(), Pixels.GetData(), static_cast<int64>(Width) * Height * 4);
@@ -239,7 +239,9 @@ TSharedPtr<FJsonObject> HandleGenerateAssetThumbnail(const TSharedPtr<FJsonObjec
         {
             Result->SetStringField(TEXT("file_path"), FilePath);
             mcp_common::AttachImage(Result, Params, FilePath);
+            return true;
         }
+        return false;
     };
 
     if (bCanRender)
@@ -250,14 +252,22 @@ TSharedPtr<FJsonObject> HandleGenerateAssetThumbnail(const TSharedPtr<FJsonObjec
         if (Generated && !Generated->IsEmpty())
         {
             Asset->MarkPackageDirty();
+            // Read the package's thumbnail map back: the render is only useful once it is cached there.
+            const FObjectThumbnail* Cached = ThumbnailTools::GetThumbnailForObject(Asset);
+            const bool bCached = Cached != nullptr && !Cached->IsEmpty();
             Result->SetBoolField(TEXT("rendered"), true);
-            Result->SetBoolField(TEXT("has_thumbnail"), true);
+            Result->SetBoolField(TEXT("cached"), bCached);
+            Result->SetBoolField(TEXT("has_thumbnail"), bCached);
             Result->SetNumberField(TEXT("width"), Generated->GetImageWidth());
             Result->SetNumberField(TEXT("height"), Generated->GetImageHeight());
             Result->SetNumberField(TEXT("compressed_bytes"), Generated->GetCompressedDataSize());
             Result->SetStringField(TEXT("message"), TEXT("Thumbnail rendered and cached into package thumbnail map"));
-            WriteThumbnailFile(*Generated);
-            return mcp_common::MakeOkReply(Result);
+            const bool bFileWritten = WriteThumbnailFile(*Generated);
+            const bool bOk = bCached && bFileWritten;
+            return mcp_common::MakeOutcomeReply(Result, bOk, bOk ? FString() : FString::Printf(
+                TEXT("generate_asset_thumbnail: the thumbnail of '%s' rendered, but %s."), *Asset->GetPathName(),
+                !bCached ? TEXT("the package's thumbnail map has no thumbnail for it when read back")
+                         : TEXT("its PNG could not be written under Saved/MCP/Thumbnails")));
         }
 
         // No renderer for this type (e.g. data-only assets). Fall through to report the
@@ -282,7 +292,6 @@ TSharedPtr<FJsonObject> HandleGenerateAssetThumbnail(const TSharedPtr<FJsonObjec
         Result->SetNumberField(TEXT("width"), Existing->GetImageWidth());
         Result->SetNumberField(TEXT("height"), Existing->GetImageHeight());
         Result->SetNumberField(TEXT("compressed_bytes"), Existing->GetCompressedDataSize());
-        WriteThumbnailFile(*Existing);
     }
     else
     {
@@ -290,7 +299,15 @@ TSharedPtr<FJsonObject> HandleGenerateAssetThumbnail(const TSharedPtr<FJsonObjec
         Result->SetNumberField(TEXT("height"), 0);
         Result->SetNumberField(TEXT("compressed_bytes"), 0);
     }
-    return mcp_common::MakeOkReply(Result);
+    // Nothing was rendered on this path: the reply reports the cache as read, and its one write is the PNG of a
+    // cached thumbnail, which has to reach disk when there is one.
+    const bool bFileOk = !bHasThumb || WriteThumbnailFile(*Existing);
+    mcp_common::AddVerificationEvidence(Result, mcp_common::EMcpVerification::NotAttempted,
+        TEXT("ThumbnailTools::GetThumbnailForObject"),
+        TEXT("no thumbnail was rendered; has_thumbnail is the cached thumbnail as read"));
+    return mcp_common::MakeOutcomeReply(Result, bFileOk, bFileOk ? FString() : FString::Printf(
+        TEXT("generate_asset_thumbnail: the cached thumbnail of '%s' could not be written as a PNG under Saved/MCP/Thumbnails."),
+        *Asset->GetPathName()));
 }
 
 // -------------------------------------------------------------------------- //

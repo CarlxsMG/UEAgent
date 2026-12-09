@@ -10,7 +10,7 @@ Back to the [index](README.md).
 
 *Destructive, idempotent.*
 
-Empty the geometry of one section, or drop every section, of a UProceduralMeshComponent on an editor-world actor found by label, then rebuild its bounds and collision. A single cleared section keeps its slot (remaining_sections unchanged); with section_index omitted or -1 all sections go. Transient: nothing is marked dirty, saved or undoable. A missing actor or component_index is an error, and so is a section_index past the end or below -1. remove_procedural_mesh_component deletes the component itself.
+Empty the geometry of one section, or drop every section, of a UProceduralMeshComponent on an editor-world actor found by label, then rebuild its bounds and collision. A single cleared section keeps its slot (remaining_sections unchanged); with section_index omitted or -1 all sections go. The component is read back: the call fails when the section still holds geometry, or any section is left after clearing all. Transient: nothing is marked dirty, saved or undoable. A missing actor or component_index is an error, and so is a section_index past the end or below -1. remove_procedural_mesh_component deletes the component itself.
 
 | Parameter | Type | Required | Description |
 |---|---|---|---|
@@ -24,7 +24,7 @@ Empty the geometry of one section, or drop every section, of a UProceduralMeshCo
 
 *Destructive.*
 
-Generate a box mesh via UKismetProceduralMeshLibrary::GenerateBoxMesh and push it into a procedural mesh component as a single section: section_index replaces an existing section, or equals the section count to append a new one. A negative section_index, or one past the section count, is an error checked before anything changes.
+Generate a box mesh via UKismetProceduralMeshLibrary::GenerateBoxMesh and push it into a procedural mesh component as a single section: section_index replaces an existing section, or equals the section count to append a new one. A negative section_index, or one past the section count, is an error checked before anything changes. The section is read back: vertex_count and triangle_count are its own, and the call fails when they, or its collision flag, differ from what was written.
 
 | Parameter | Type | Required | Description |
 |---|---|---|---|
@@ -40,7 +40,7 @@ Generate a box mesh via UKismetProceduralMeshLibrary::GenerateBoxMesh and push i
 
 *Destructive.*
 
-Build a flat welded grid of num_x by num_y vertices spaced grid_spacing apart, centred on the component origin in its XY plane with 0-1 UVs and +Z normals, and write it into section_index of a UProceduralMeshComponent on an editor-world actor found by label, replacing that section if it exists, or appending a new one when section_index equals the section count. A missing actor or component, or a section_index that is negative or past the section count, is an error checked before anything changes. num_x * num_y is capped at 1,000,000 vertices (1000 x 1000) because each grid vertex costs about 300 bytes across the generated arrays, the section copy and the render buffers, so one call stays near 300 MB with every index far inside int32; a larger grid, or a count outside int32, is an error too. Transient: nothing is marked dirty, saved or undoable. Add the component with create_procedural_mesh_component first; create_procedural_box_mesh builds a box.
+Build a flat welded grid of num_x by num_y vertices spaced grid_spacing apart, centred on the component origin in its XY plane with 0-1 UVs and +Z normals, and write it into section_index of a UProceduralMeshComponent on an editor-world actor found by label, replacing that section if it exists, or appending a new one when section_index equals the section count. A missing actor or component, or a section_index that is negative or past the section count, is an error checked before anything changes. num_x * num_y is capped at 1,000,000 vertices (1000 x 1000) because each grid vertex costs about 300 bytes across the generated arrays, the section copy and the render buffers, so one call stays near 300 MB with every index far inside int32; a larger grid, or a count outside int32, is an error too. Transient: nothing is marked dirty, saved or undoable. The section is read back: vertex_count and triangle_count are its own, and the call fails when they, or its collision flag, differ from what was written. Add the component with create_procedural_mesh_component first; create_procedural_box_mesh builds a box.
 
 | Parameter | Type | Required | Description |
 |---|---|---|---|
@@ -58,7 +58,7 @@ Build a flat welded grid of num_x by num_y vertices spaced grid_spacing apart, c
 
 *Additive, idempotent.*
 
-Spawn a bare AActor labelled actor_label in the editor world with a new UProceduralMeshComponent as its root, the target the procedural-mesh tools find by label; spawn_actor has no bare actor, and add_component_to_actor adds a PMC to an existing one. The new actor stands at location (the origin when omitted; a location that is not 3 numbers is refused) and the PMC is an instance component, so save_level keeps both; one undo step, the level marked dirty, not saved. Idempotent: an actor already labelled actor_label that has a PMC is returned with reused:true and is not moved (location in the reply is where it stands). A label held by an actor WITHOUT a PMC is an error, since the procedural-mesh tools would find that actor first, and so is a label that is "None" or blank; nothing is spawned then.
+Spawn a bare AActor labelled actor_label in the editor world with a new UProceduralMeshComponent as its root, the target the procedural-mesh tools find by label; spawn_actor has no bare actor, and add_component_to_actor adds a PMC to an existing one. The new actor stands at location (the origin when omitted; a location that is not 3 numbers is refused) and the PMC is an instance component, so save_level keeps both; one undo step, the level marked dirty, not saved. Idempotent: an actor already labelled actor_label that has a PMC is returned with reused:true and is not moved (location in the reply is where it stands). A label held by an actor WITHOUT a PMC is an error, since the procedural-mesh tools would find that actor first, and so is a label that is "None" or blank; nothing is spawned then. The result is read back: the call fails when actor_label does not lead those tools to this registered component, or a new actor does not stand at location.
 
 | Parameter | Type | Required | Description |
 |---|---|---|---|
@@ -124,7 +124,7 @@ Assign a material to one slot of the first UProceduralMeshComponent on an editor
 
 *Destructive, idempotent.*
 
-Move the vertices of an existing section of a UProceduralMeshComponent on an editor-world actor found by label: vertices sets every position in order, while triangles, normals, UVs, colors and tangents stay as they were (normals are not recomputed). When the section has collision its collision vertices follow, and the component bounds are rebuilt. Sending the same positions again leaves the section as it was, so the call is idempotent. A missing actor or component, a negative or nonexistent section, an empty vertices array or a count different from the section's is an error before anything changes. Transient: nothing is marked dirty, saved or undoable. New geometry or topology: create_procedural_box_mesh, create_procedural_grid_mesh; read the section back: get_procedural_mesh_section_data; counts: get_procedural_mesh_info.
+Move the vertices of an existing section of a UProceduralMeshComponent on an editor-world actor found by label: vertices sets every position in order, while triangles, normals, UVs, colors and tangents stay as they were (normals are not recomputed). When the section has collision its collision vertices follow, and the component bounds are rebuilt. Sending the same positions again leaves the section as it was, so the call is idempotent. The positions are read back: the call fails when any vertex is not where it was sent (mismatched_vertex_count). A missing actor or component, a negative or nonexistent section, an empty vertices array or a count different from the section's is an error before anything changes. Transient: nothing is marked dirty, saved or undoable. New geometry or topology: create_procedural_box_mesh, create_procedural_grid_mesh; read the section back: get_procedural_mesh_section_data; counts: get_procedural_mesh_info.
 
 | Parameter | Type | Required | Description |
 |---|---|---|---|
@@ -133,13 +133,13 @@ Move the vertices of an existing section of a UProceduralMeshComponent on an edi
 | `component_index` | integer | no | Optional 0-based PMC index on the actor; defaults to 0 |
 | `section_index` | number | no | Optional target section index (>= 0); defaults to 0 |
 
-**Returns:** `{ actor_label: string, section_index: int, vertex_count: int }`
+**Returns:** `{ actor_label: string, section_index: int, vertex_count: int, mismatched_vertex_count: int }`
 
 ## `set_procedural_mesh_section_visible`
 
 *Destructive, idempotent.*
 
-Toggle the visibility of a single section on a procedural mesh component. Idempotent: sets the section's bSectionVisible flag directly.
+Toggle the visibility of a single section on a procedural mesh component. Idempotent: sets the section's bSectionVisible flag directly. visible is read back from the section; the call fails when it differs from the request.
 
 | Parameter | Type | Required | Description |
 |---|---|---|---|
@@ -154,7 +154,7 @@ Toggle the visibility of a single section on a procedural mesh component. Idempo
 
 *Destructive.*
 
-Slice a procedural mesh in place with a plane, optionally spawning the other half as a new PMC on the same actor. NOT idempotent: mutates the mesh destructively; re-running slices the already-sliced result.
+Slice a procedural mesh in place with a plane, optionally spawning the other half as a new PMC on the same actor. NOT idempotent: mutates the mesh destructively; re-running slices the already-sliced result. The result is read back against the plane the engine cuts with (in component space): sliced is true when every vertex left lies on the kept side or on the plane, and every vertex of the other half on the far side or on it; the call fails otherwise (misplaced_vertex_count). A plane that misses the mesh leaves it as it was, which is still sliced true.
 
 | Parameter | Type | Required | Description |
 |---|---|---|---|
@@ -166,4 +166,4 @@ Slice a procedural mesh in place with a plane, optionally spawning the other hal
 | `cap_option` | string | no | Optional "NoCap" \| "CreateNewSectionForCap" \| "UseLastSectionForCap"; defaults to "NoCap" |
 | `cap_material_path` | string | no | Optional /Game path to a UMaterialInterface for the cap |
 
-**Returns:** `{ actor_label, sliced, total_sections, other_half_created, other_half_component_name?, other_half_sections? }`
+**Returns:** `{ actor_label, sliced, misplaced_vertex_count, total_sections, other_half_created, other_half_component_name?, other_half_sections? }`
