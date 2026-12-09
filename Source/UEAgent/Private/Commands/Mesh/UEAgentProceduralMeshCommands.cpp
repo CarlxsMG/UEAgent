@@ -870,9 +870,9 @@ TSharedPtr<FJsonObject> HandleSliceProceduralMesh(
 // Typed component removal + material assignment.
 // ---------------------------------------------------------------------------
 
-// MCP:remove_procedural_mesh_component - Destroy the UProceduralMeshComponent on a named actor in the editor world (inverse of create_procedural_mesh_component). It removes only the FIRST such component it finds, so an actor carrying several needs one call each; the response says whether one was found at all, and whether it was the actor's root.
+// MCP:remove_procedural_mesh_component - Destroy the UProceduralMeshComponent on a named actor in the editor world (inverse of create_procedural_mesh_component). It removes only the FIRST such component it finds, so an actor carrying several needs one call each; the response says whether one was found at all, and whether it was the actor's root. An actor without one succeeds with removed false and a note. removed is read back from the actor after DestroyComponent (off its component list and being destroyed), and the call fails when it is false.
 //   @param actor_label - Editor label of the actor carrying the component
-//   @returns { actor_label, removed, component_name?, was_root? }
+//   @returns { actor_name, removed, component_name?, was_root?, note? }
 
 TSharedPtr<FJsonObject> HandleRemoveProceduralMeshComponent(const TSharedPtr<FJsonObject>& Params)
 {
@@ -887,28 +887,34 @@ TSharedPtr<FJsonObject> HandleRemoveProceduralMeshComponent(const TSharedPtr<FJs
 			FString::Printf(TEXT("Actor not found: %s"), *ActorLabel));
 	}
 	UProceduralMeshComponent* PMC = Actor->FindComponentByClass<UProceduralMeshComponent>();
-	if (!PMC)
-	{
-		TSharedPtr<FJsonObject> Resp = MakeShared<FJsonObject>();
-		Resp->SetStringField(TEXT("actor_name"), Actor->GetName());
-		Resp->SetBoolField(TEXT("removed"), false);
-		Resp->SetStringField(TEXT("note"), TEXT("Actor has no UProceduralMeshComponent"));
-		return mcp_common::MakeOkReply(Resp);
-	}
-	const bool bWasRoot = (Actor->GetRootComponent() == PMC);
-	const FString ComponentName = PMC->GetName();
-	PMC->DestroyComponent();
 	TSharedPtr<FJsonObject> Resp = MakeShared<FJsonObject>();
 	Resp->SetStringField(TEXT("actor_name"), Actor->GetName());
-	Resp->SetBoolField(TEXT("removed"), true);
-	Resp->SetStringField(TEXT("component_name"), ComponentName);
-	Resp->SetBoolField(TEXT("was_root"), bWasRoot);
-	if (bWasRoot)
+	bool bRemoved = false;
+	if (PMC)
 	{
-		Resp->SetStringField(TEXT("note"),
-			TEXT("Component was the actor's root; the actor is left without a transform until another root is assigned"));
+		const bool bWasRoot = (Actor->GetRootComponent() == PMC);
+		Resp->SetStringField(TEXT("component_name"), PMC->GetName());
+		Resp->SetBoolField(TEXT("was_root"), bWasRoot);
+		// DestroyComponent returns void, so the outcome is read back from the actor: the component must be off its
+		// component list and marked for destruction.
+		PMC->DestroyComponent();
+		const TInlineComponentArray<UProceduralMeshComponent*> Remaining(Actor);
+		bRemoved = !Remaining.Contains(PMC) && PMC->IsBeingDestroyed();
+		if (bRemoved && bWasRoot)
+		{
+			Resp->SetStringField(TEXT("note"),
+				TEXT("Component was the actor's root; the actor is left without a transform until another root is assigned"));
+		}
 	}
-	return mcp_common::MakeOkReply(Resp);
+	else
+	{
+		Resp->SetStringField(TEXT("note"), TEXT("Actor has no UProceduralMeshComponent"));
+	}
+	Resp->SetBoolField(TEXT("removed"), bRemoved);
+	// The actor read with no component to remove already is as requested; one that had it must have lost it.
+	const bool bGone = PMC == nullptr || bRemoved;
+	return mcp_common::MakeOutcomeReply(Resp, bGone, bGone ? FString()
+		: mcp_common::MeasuredOutcomeError(TEXT("remove_procedural_mesh_component"), TEXT("removed")));
 }
 
 // MCP:set_procedural_mesh_material - Assign a material to one slot of the first UProceduralMeshComponent on an editor-world actor (found by label or object name) with SetMaterial, marking the actor package dirty without saving. Returns the loaded material_path, element_index and previous_material_path when the slot had a material. element_index may name a slot the component has (one per section, or an existing override) or the next one past them; a negative one, or one further past, is an error checked before anything changes. A slot that already holds the material succeeds with material_set false and a note, touching nothing; otherwise material_set is read back from the slot and the call fails when it is false.

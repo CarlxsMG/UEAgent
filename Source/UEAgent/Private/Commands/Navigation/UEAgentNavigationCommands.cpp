@@ -193,12 +193,36 @@ namespace UEAgentNavigationCommandsImpl
             && Spawned->IsA(Class) && Spawned->GetActorLabel() == Spawned->GetName();
     }
 
-    // Records the clamped setting Value under Field in Applied and returns it, so the reply reports the value written.
-    float RecordApplied(const TSharedPtr<FJsonObject>& Applied, const TCHAR* Field, float Value)
+    // Records the clamped setting Value under Field in Requested and returns it, so what the navmesh holds afterwards
+    // can be checked against the value written.
+    float RecordRequested(const TSharedPtr<FJsonObject>& Requested, const TCHAR* Field, float Value)
     {
-        Applied->SetNumberField(Field, Value);
+        Requested->SetNumberField(Field, Value);
         return Value;
     }
+
+    // How set_recast_navmesh_settings reads each setting it writes back off the navmesh (the Default resolution for
+    // the resolution-aware ones, the getters get_recast_navmesh_settings reads).
+    struct FRecastSettingReader
+    {
+        const TCHAR* Field;
+        float (*Read)(ARecastNavMesh&);
+    };
+
+    const FRecastSettingReader RecastSettingReaders[] =
+    {
+        { TEXT("agent_radius"), [](ARecastNavMesh& Nav) { return Nav.AgentRadius; } },
+        { TEXT("agent_height"), [](ARecastNavMesh& Nav) { return Nav.AgentHeight; } },
+        { TEXT("agent_max_slope"), [](ARecastNavMesh& Nav) { return Nav.AgentMaxSlope; } },
+        { TEXT("tile_size_uu"), [](ARecastNavMesh& Nav) { return Nav.TileSizeUU; } },
+        { TEXT("merge_region_size"), [](ARecastNavMesh& Nav) { return Nav.MergeRegionSize; } },
+        { TEXT("min_region_area"), [](ARecastNavMesh& Nav) { return Nav.MinRegionArea; } },
+        { TEXT("max_simplification_error"), [](ARecastNavMesh& Nav) { return Nav.MaxSimplificationError; } },
+        { TEXT("simplification_elevation_ratio"), [](ARecastNavMesh& Nav) { return Nav.SimplificationElevationRatio; } },
+        { TEXT("cell_size"), [](ARecastNavMesh& Nav) { return Nav.GetCellSize(ENavigationDataResolution::Default); } },
+        { TEXT("cell_height"), [](ARecastNavMesh& Nav) { return Nav.GetCellHeight(ENavigationDataResolution::Default); } },
+        { TEXT("agent_max_step_height"), [](ARecastNavMesh& Nav) { return Nav.GetAgentMaxStepHeight(ENavigationDataResolution::Default); } },
+    };
 }
 
 // ----------------------------------------------------------------------------
@@ -423,10 +447,10 @@ ARecastNavMesh* ResolveDefaultRecastNavMesh(UWorld* World)
 // are used instead.
 //
 // HONEST gate: if there is no RecastNavMesh in the editor world we return
-// recast_navmesh_present=false with a note (success stays true — nothing failed,
-// there is simply nothing to configure yet).
+// recast_navmesh_present=false with a note and success=false: nothing requested
+// was written, because there is nothing to configure yet.
 // ----------------------------------------------------------------------------
-// MCP:set_recast_navmesh_settings - Change generation settings of the editor world's default RecastNavMesh: agent size, slope and step height, tile and cell size, region and simplification values. Only the params passed are written, each clamped first, and applied echoes the stored values, so a repeat call changes nothing more. Read current values with get_recast_navmesh_settings. Existing tiles keep the old settings until a rebuild: pass rebuild=true (synchronous, seconds on a large map) or call rebuild_navigation, then check tiles with diagnose_navmesh. One undo step; the level is marked dirty, not saved (save_level). Editor world only. Without a RecastNavMesh (no NavMeshBoundsVolume yet: spawn_box_volume with volume_class=NavMeshBoundsVolume, then rebuild_navigation) nothing changes and it answers recast_navmesh_present=false, success=true, with a note.
+// MCP:set_recast_navmesh_settings - Change generation settings of the editor world's default RecastNavMesh: agent size, slope and step height, tile and cell size, region and simplification values. Only the params passed are written, each clamped first (requested); applied holds each value read back from the navmesh after the write and the optional rebuild, and the call fails when one differs from requested. A repeat call changes nothing more. Read current values with get_recast_navmesh_settings. Existing tiles keep the old settings until a rebuild: pass rebuild=true (synchronous, seconds on a large map) or call rebuild_navigation, then check tiles with diagnose_navmesh. One undo step; the level is marked dirty, not saved (save_level). Editor world only. Without a RecastNavMesh (no NavMeshBoundsVolume yet: spawn_box_volume with volume_class=NavMeshBoundsVolume, then rebuild_navigation) nothing changes and the call fails with recast_navmesh_present=false and a note.
 //   @retired set_properties - object_path=<the RecastNavMesh actor>, properties={"AgentRadius":34,"AgentHeight":144,"AgentMaxSlope":44,"TileSizeUU":1000}, clamp=true (a generation setting rebuilds the navmesh); then save_level
 //   @param agent_radius - Optional float, cm; ARecastNavMesh::AgentRadius, e.g. 34 (>= 0; negatives become 0). When the navmesh registers again (a map reload) the navigation system's Supported Agents config writes its own radius back
 //   @param agent_height - Optional float, cm; ARecastNavMesh::AgentHeight, e.g. 144 (>= 0); like agent_radius, the Supported Agents config writes its own value back when the navmesh registers again
@@ -439,8 +463,8 @@ ARecastNavMesh* ResolveDefaultRecastNavMesh(UWorld* World)
 //   @param min_region_area - Optional float; ARecastNavMesh::MinRegionArea, isolated regions smaller than this are dropped, e.g. 0 (>= 0)
 //   @param max_simplification_error - Optional float; ARecastNavMesh::MaxSimplificationError, how far simplified edges may stray from the voxel outline, e.g. 1.3 (>= 0)
 //   @param simplification_elevation_ratio - Optional float; ARecastNavMesh::SimplificationElevationRatio, e.g. 0 (>= 0)
-//   @param rebuild - Optional bool (default false); true calls UNavigationSystemV1::Build() synchronously after writing so the change takes effect now; false leaves requires_rebuild=true
-//   @returns { recast_navmesh_present, navmesh_name, applied:{field:value}, requires_rebuild, rebuilt, note, success }
+//   @param rebuild - Optional bool (default false); true calls UNavigationSystemV1::Build() synchronously after writing so the change takes effect now (rebuilt is read back: the build is no longer in progress, else the call fails); false leaves requires_rebuild=true
+//   @returns { recast_navmesh_present, navmesh_name, requested:{field:value}, applied:{field:value}, mismatched?: [field], requires_rebuild, rebuilt, note, success }
 TSharedPtr<FJsonObject> HandleSetRecastNavMeshSettings(const TSharedPtr<FJsonObject>& Params)
 {
     UWorld* World = nullptr;
@@ -453,71 +477,72 @@ TSharedPtr<FJsonObject> HandleSetRecastNavMeshSettings(const TSharedPtr<FJsonObj
             TEXT("[MCP] set_recast_navmesh_settings: no RecastNavMesh in editor world; emitting honest gate."));
         TSharedPtr<FJsonObject> GateObj = MakeShared<FJsonObject>();
         GateObj->SetBoolField(TEXT("recast_navmesh_present"), false);
-        GateObj->SetBoolField(TEXT("success"), true);
+        GateObj->SetBoolField(TEXT("success"), false);
         GateObj->SetStringField(TEXT("note"),
             TEXT("No RecastNavMesh in editor world; add a NavMeshBoundsVolume and rebuild_navigation first."));
-        return mcp_common::MakeOkReply(GateObj);
+        return mcp_common::MakeOutcomeReply(GateObj, false,
+            TEXT("set_recast_navmesh_settings: the editor world has no RecastNavMesh, so nothing was written; add a NavMeshBoundsVolume and rebuild_navigation first."));
     }
 
     UE_LOG(LogTemp, Verbose, TEXT("[MCP] set_recast_navmesh_settings: applying to '%s'."), *Recast->GetName());
 
     Recast->Modify();
 
-    // Collect the applied field->value pairs for an honest echo of exactly what changed.
-    TSharedPtr<FJsonObject> Applied = MakeShared<FJsonObject>();
-    using UEAgentNavigationCommandsImpl::RecordApplied;
+    // The clamped value of each setting written, to compare with what the navmesh holds afterwards.
+    TSharedPtr<FJsonObject> Requested = MakeShared<FJsonObject>();
+    using UEAgentNavigationCommandsImpl::RecordRequested;
 
     // --- Direct public UPROPERTY floats (clamp BEFORE writing) ---------------
     double Value = 0.0;
 
     if (Params->TryGetNumberField(TEXT("agent_radius"), Value))
     {
-        Recast->AgentRadius = RecordApplied(Applied, TEXT("agent_radius"), FMath::Max(0.0f, static_cast<float>(Value)));
+        Recast->AgentRadius = RecordRequested(Requested, TEXT("agent_radius"), FMath::Max(0.0f, static_cast<float>(Value)));
     }
     if (Params->TryGetNumberField(TEXT("agent_height"), Value))
     {
-        Recast->AgentHeight = RecordApplied(Applied, TEXT("agent_height"), FMath::Max(0.0f, static_cast<float>(Value)));
+        Recast->AgentHeight = RecordRequested(Requested, TEXT("agent_height"), FMath::Max(0.0f, static_cast<float>(Value)));
     }
     if (Params->TryGetNumberField(TEXT("agent_max_slope"), Value))
     {
-        Recast->AgentMaxSlope = RecordApplied(Applied, TEXT("agent_max_slope"), FMath::Clamp(static_cast<float>(Value), 0.0f, 89.0f));
+        Recast->AgentMaxSlope = RecordRequested(Requested, TEXT("agent_max_slope"), FMath::Clamp(static_cast<float>(Value), 0.0f, 89.0f));
     }
     if (Params->TryGetNumberField(TEXT("tile_size_uu"), Value))
     {
-        Recast->TileSizeUU = RecordApplied(Applied, TEXT("tile_size_uu"), FMath::Max(300.0f, static_cast<float>(Value)));
+        Recast->TileSizeUU = RecordRequested(Requested, TEXT("tile_size_uu"), FMath::Max(300.0f, static_cast<float>(Value)));
     }
     if (Params->TryGetNumberField(TEXT("merge_region_size"), Value))
     {
-        Recast->MergeRegionSize = RecordApplied(Applied, TEXT("merge_region_size"), FMath::Max(0.0f, static_cast<float>(Value)));
+        Recast->MergeRegionSize = RecordRequested(Requested, TEXT("merge_region_size"), FMath::Max(0.0f, static_cast<float>(Value)));
     }
     if (Params->TryGetNumberField(TEXT("min_region_area"), Value))
     {
-        Recast->MinRegionArea = RecordApplied(Applied, TEXT("min_region_area"), FMath::Max(0.0f, static_cast<float>(Value)));
+        Recast->MinRegionArea = RecordRequested(Requested, TEXT("min_region_area"), FMath::Max(0.0f, static_cast<float>(Value)));
     }
     if (Params->TryGetNumberField(TEXT("max_simplification_error"), Value))
     {
-        Recast->MaxSimplificationError = RecordApplied(Applied, TEXT("max_simplification_error"), FMath::Max(0.0f, static_cast<float>(Value)));
+        Recast->MaxSimplificationError = RecordRequested(Requested, TEXT("max_simplification_error"), FMath::Max(0.0f, static_cast<float>(Value)));
     }
     if (Params->TryGetNumberField(TEXT("simplification_elevation_ratio"), Value))
     {
-        Recast->SimplificationElevationRatio = RecordApplied(Applied, TEXT("simplification_elevation_ratio"), FMath::Max(0.0f, static_cast<float>(Value)));
+        Recast->SimplificationElevationRatio = RecordRequested(Requested, TEXT("simplification_elevation_ratio"), FMath::Max(0.0f, static_cast<float>(Value)));
     }
 
     // --- Resolution-aware accessors (Default resolution) ---------------------
     if (Params->TryGetNumberField(TEXT("cell_size"), Value))
     {
         Recast->SetCellSize(ENavigationDataResolution::Default,
-            RecordApplied(Applied, TEXT("cell_size"), FMath::Clamp(static_cast<float>(Value), 1.0f, 1024.0f)));
+            RecordRequested(Requested, TEXT("cell_size"), FMath::Clamp(static_cast<float>(Value), 1.0f, 1024.0f)));
     }
     if (Params->TryGetNumberField(TEXT("cell_height"), Value))
     {
         Recast->SetCellHeight(ENavigationDataResolution::Default,
-            RecordApplied(Applied, TEXT("cell_height"), FMath::Clamp(static_cast<float>(Value), 1.0f, 1024.0f)));
+            RecordRequested(Requested, TEXT("cell_height"), FMath::Clamp(static_cast<float>(Value), 1.0f, 1024.0f)));
     }
     if (Params->TryGetNumberField(TEXT("agent_max_step_height"), Value))
     {
         Recast->SetAgentMaxStepHeight(ENavigationDataResolution::Default,
-            RecordApplied(Applied, TEXT("agent_max_step_height"), FMath::Max(0.0f, static_cast<float>(Value))));
+            RecordRequested(Requested, TEXT("agent_max_step_height"), FMath::Max(0.0f, static_cast<float>(Value))));
     }
 
     Recast->MarkPackageDirty();
@@ -537,8 +562,12 @@ TSharedPtr<FJsonObject> HandleSetRecastNavMeshSettings(const TSharedPtr<FJsonObj
             UE_LOG(LogTemp, Verbose,
                 TEXT("[MCP] set_recast_navmesh_settings: rebuild=true, triggering NavSys->Build()."));
             NavSys->Build();
-            bRebuilt = true;
-            Note = TEXT("Settings applied and navigation rebuild triggered.");
+            // Build() blocks until the build completes, so one still in progress afterwards did not finish.
+            bRebuilt = !NavSys->IsNavigationBuildInProgress();
+            bRequiresRebuild = !bRebuilt;
+            Note = bRebuilt
+                ? TEXT("Settings applied and navigation rebuilt.")
+                : TEXT("Settings applied but the navigation build is still in progress after the blocking build call.");
         }
         else
         {
@@ -552,16 +581,43 @@ TSharedPtr<FJsonObject> HandleSetRecastNavMeshSettings(const TSharedPtr<FJsonObj
         Note = TEXT("Settings applied; call rebuild_navigation to apply.");
     }
 
+    // Read every written setting back off the navmesh, after the rebuild too (a navmesh that registers again takes
+    // the Supported Agents values): applied is what it holds.
+    TSharedPtr<FJsonObject> Applied = MakeShared<FJsonObject>();
+    TArray<TSharedPtr<FJsonValue>> Mismatched;
+    for (const UEAgentNavigationCommandsImpl::FRecastSettingReader& Reader : UEAgentNavigationCommandsImpl::RecastSettingReaders)
+    {
+        double Wanted = 0.0;
+        if (!Requested->TryGetNumberField(Reader.Field, Wanted))
+        {
+            continue;
+        }
+        const float Stored = Reader.Read(*Recast);
+        Applied->SetNumberField(Reader.Field, Stored);
+        if (!FMath::IsNearlyEqual(Stored, static_cast<float>(Wanted), UE_KINDA_SMALL_NUMBER))
+        {
+            Mismatched.Add(MakeShared<FJsonValueString>(FString(Reader.Field)));
+        }
+    }
+
     TSharedPtr<FJsonObject> ResultObj = MakeShared<FJsonObject>();
     ResultObj->SetBoolField(TEXT("recast_navmesh_present"), true);
     ResultObj->SetStringField(TEXT("navmesh_name"), Recast->GetName());
+    ResultObj->SetObjectField(TEXT("requested"), Requested);
     ResultObj->SetObjectField(TEXT("applied"), Applied);
+    if (Mismatched.Num() > 0)
+    {
+        ResultObj->SetArrayField(TEXT("mismatched"), Mismatched);
+    }
     ResultObj->SetBoolField(TEXT("requires_rebuild"), bRequiresRebuild);
     ResultObj->SetBoolField(TEXT("rebuilt"), bRebuilt);
     ResultObj->SetStringField(TEXT("note"), Note);
-    ResultObj->SetBoolField(TEXT("success"), true);
+    const bool bOk = Mismatched.Num() == 0 && (!bRebuild || bRebuilt);
+    ResultObj->SetBoolField(TEXT("success"), bOk);
 
-    return mcp_common::MakeOkReply(ResultObj);
+    return mcp_common::MakeOutcomeReply(ResultObj, bOk, bOk ? FString() : FString::Printf(
+        TEXT("set_recast_navmesh_settings: '%s' reads back %d setting(s) other than written (see mismatched, requested and applied)%s."),
+        *Recast->GetName(), Mismatched.Num(), (bRebuild && !bRebuilt) ? TEXT(", and the requested rebuild did not complete") : TEXT("")));
 }
 
 // ----------------------------------------------------------------------------
@@ -1001,7 +1057,7 @@ TSharedPtr<FJsonObject> HandleAddEQSTest(const TSharedPtr<FJsonObject>& Params)
         OptionIndex, *QueryPath, *TestClass->GetName()));
 }
 
-// MCP:set_eqs_test_scoring - Set the scoring and filter settings of test test_index in option option_index of a UEnvQuery asset, in one undo step: TestPurpose, FilterType, ScoringEquation, the FloatValueMin and FloatValueMax bounds and, only when given, ScoringFactor. The first five are written on every call, so one left out goes back to its default (Score, Range, Linear, 0, 1); the reply reads the stored values back. Values equal to the stored ones are a no-op: changed=false, a note, nothing written. A changed asset is marked dirty, not saved: persist it with save_asset. An enum name the param does not list (the error names the accepted ones), a query that does not load or an index out of range is an error, and nothing changes. Add the test with add_eqs_test; read the indices with get_eqs_query_info; generator settings: set_eqs_generator_properties.
+// MCP:set_eqs_test_scoring - Set the scoring and filter settings of test test_index in option option_index of a UEnvQuery asset, in one undo step: TestPurpose, FilterType, ScoringEquation, the FloatValueMin and FloatValueMax bounds and, only when given, ScoringFactor. The first five are written on every call, so one left out goes back to its default (Score, Range, Linear, 0, 1); the reply reads the stored values back, and the call fails when they differ from the request. Values equal to the stored ones are a no-op: changed=false, a note, nothing written. A changed asset is marked dirty, not saved: persist it with save_asset. An enum name the param does not list (the error names the accepted ones), a query that does not load or an index out of range is an error, and nothing changes. Add the test with add_eqs_test; read the indices with get_eqs_query_info; generator settings: set_eqs_generator_properties.
 //   @param query_path - /Game/... path to the UEnvQuery asset (required)
 //   @param option_index - Option index (default 0)
 //   @param test_index - Test index within the option (default 0)
@@ -1063,14 +1119,18 @@ TSharedPtr<FJsonObject> HandleSetEQSTestScoring(const TSharedPtr<FJsonObject>& P
     double ScoringFactor = 0.0;
     const bool bHasScoringFactor = Params->TryGetNumberField(TEXT("scoring_factor"), ScoringFactor);
 
-    // Values that all equal the stored ones change nothing: nothing is Modify()'d, written or dirtied, so the call
-    // leaves no undo step.
-    const bool bChanged = Test->TestPurpose.GetValue() != Purpose
-        || Test->FilterType.GetValue() != FilterType
-        || Test->ScoringEquation.GetValue() != Equation
-        || Test->FloatValueMin.DefaultValue != static_cast<float>(FloatMin)
-        || Test->FloatValueMax.DefaultValue != static_cast<float>(FloatMax)
-        || (bHasScoringFactor && Test->ScoringFactor.DefaultValue != static_cast<float>(ScoringFactor));
+    // Whether the test holds every requested setting: read before the write (equal values change nothing: nothing is
+    // Modify()'d, written or dirtied, so the call leaves no undo step) and again after it, as the verdict.
+    auto HoldsRequest = [&]()
+    {
+        return Test->TestPurpose.GetValue() == Purpose
+            && Test->FilterType.GetValue() == FilterType
+            && Test->ScoringEquation.GetValue() == Equation
+            && Test->FloatValueMin.DefaultValue == static_cast<float>(FloatMin)
+            && Test->FloatValueMax.DefaultValue == static_cast<float>(FloatMax)
+            && (!bHasScoringFactor || Test->ScoringFactor.DefaultValue == static_cast<float>(ScoringFactor));
+    };
+    const bool bChanged = !HoldsRequest();
     if (bChanged)
     {
         // Modify() before the writes, so undo restores the previous scoring. A test saved without RF_Transactional
@@ -1115,7 +1175,10 @@ TSharedPtr<FJsonObject> HandleSetEQSTestScoring(const TSharedPtr<FJsonObject>& P
     Result->SetNumberField(TEXT("scoring_factor"), Test->ScoringFactor.DefaultValue);
     Result->SetNumberField(TEXT("float_value_min"), Test->FloatValueMin.DefaultValue);
     Result->SetNumberField(TEXT("float_value_max"), Test->FloatValueMax.DefaultValue);
-    return mcp_common::MakeOkReply(Result);
+    const bool bHolds = HoldsRequest();
+    return mcp_common::MakeOutcomeReply(Result, bHolds, bHolds ? FString() : FString::Printf(
+        TEXT("set_eqs_test_scoring: test %d of option %d of '%s' does not hold the requested settings when read back; the payload carries what it holds."),
+        TestIndex, OptionIndex, *QueryPath));
 }
 
 // ============================================================================

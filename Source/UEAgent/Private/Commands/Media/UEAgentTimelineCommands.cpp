@@ -496,7 +496,7 @@ TSharedPtr<FJsonObject> HandleSetSequenceFrameRate(const TSharedPtr<FJsonObject>
 // runtime commands can reach them.
 // ---------------------------------------------------------------------------
 
-// MCP:play_level_sequence_runtime - Spawn an ALevelSequenceActor with a ULevelSequencePlayer for a Level Sequence in a running PIE or game world, start it with default playback settings, and return the player_key the other runtime tools take. Every call makes a new player and actor with its own key, even for a sequence already playing; nothing in the editor level or on disk changes. No PIE or game world, a world selector naming the editor world, or no sequence of that name under /Game is an error and nothing is spawned. The key stops resolving when PIE ends. Then: pause_level_sequence_runtime, set_level_sequence_time_runtime, get_level_sequence_status_runtime, and stop_level_sequence_runtime to release the player and destroy its actor; to scrub in the editor without PIE, play_timeline or set_timeline_time.
+// MCP:play_level_sequence_runtime - Spawn an ALevelSequenceActor with a ULevelSequencePlayer for a Level Sequence in a running PIE or game world, start it with default playback settings, and return the player_key the other runtime tools take. Every call makes a new player and actor with its own key, even for a sequence already playing; nothing in the editor level or on disk changes. No PIE or game world, a world selector naming the editor world, or no sequence of that name under /Game is an error and nothing is spawned. The key stops resolving when PIE ends. playing is read right after Play: a player that is not playing then is an error that still returns the key, so stop_level_sequence_runtime can release it. Then: pause_level_sequence_runtime, set_level_sequence_time_runtime, get_level_sequence_status_runtime, and stop_level_sequence_runtime to release the player and destroy its actor; to scrub in the editor without PIE, play_timeline or set_timeline_time.
 //   @param sequence_name - Asset name of the Level Sequence, not its path, e.g. "LS_Intro"; matched case-insensitively, and the first match under /Game is used.
 //   @param world - Optional world selector: absent/'pie' (default: PlayWorld, else the first PIE context) | 'server' | 'client' | 'pie:N' | 'game' (alias of 'pie'). Runtime playback needs a PIE/Game world (an editor world has no movie-scene tick manager and would assert), so an editor world is refused here.
 //   @returns { sequence_name: string, player_key: string, playing: bool, current_time: number, world: string, world_name: string|null, world_package: string|null, world_type: string|null, net_mode: string|null, pie_instance: number }
@@ -547,19 +547,23 @@ TSharedPtr<FJsonObject> HandlePlayLevelSequenceRuntime(const TSharedPtr<FJsonObj
     RuntimeActorsByKey.Add(PlayerKey, HostActor);
 
     TSharedPtr<FJsonObject> Report = LevelSequenceUtils::NewNamePayload(SequenceName);
+    // Play defers itself while the player is evaluating, so the status read back is the verdict.
+    const bool bPlaying = Player->IsPlaying();
     Report->SetStringField(TEXT("player_key"), PlayerKey);
-    Report->SetBoolField(TEXT("playing"), Player->IsPlaying());
+    Report->SetBoolField(TEXT("playing"), bPlaying);
     Report->SetNumberField(TEXT("current_time"), Player->GetCurrentTime().AsSeconds());
     // Which world is playing it: a cinematic started in the other PIE instance would
     // otherwise look exactly like one that never started.
     Report->SetStringField(TEXT("world"), WorldSelector);
     mcp_common::AddWorldEvidence(Report, PlaybackWorld);
-    return mcp_common::MakeOkReply(Report);
+    return mcp_common::MakeOutcomeReply(Report, bPlaying, bPlaying ? FString() : FString::Printf(
+        TEXT("play_level_sequence_runtime: the player of '%s' is not playing after Play; its key '%s' is kept, release it with stop_level_sequence_runtime"),
+        *SequenceName, *PlayerKey));
 }
 
-// MCP:pause_level_sequence_runtime - Pauses, at its current position, the runtime ULevelSequencePlayer whose player_key play_level_sequence_runtime returned. Players live in the PIE or game world and stop resolving once it ends. Returns player_key, paused, playing and current_time in seconds; read it later with get_level_sequence_status_runtime. Inverse: resume_level_sequence_runtime.
+// MCP:pause_level_sequence_runtime - Pauses, at its current position, the runtime ULevelSequencePlayer whose player_key play_level_sequence_runtime returned. Players live in the PIE or game world and stop resolving once it ends. Returns player_key, paused, playing and current_time in seconds, read back after the call; a player still playing after Pause is an error. A player that was not playing (already paused or stopped) is an honest no-op: success with a note. Read it later with get_level_sequence_status_runtime. Inverse: resume_level_sequence_runtime.
 //   @param player_key - Player key returned from play_level_sequence_runtime
-//   @returns { player_key: string, paused: bool, playing: bool, current_time: number }
+//   @returns { player_key: string, paused: bool, playing: bool, current_time: number, note?: string }
 TSharedPtr<FJsonObject> HandlePauseLevelSequenceRuntime(const TSharedPtr<FJsonObject>& Params)
 {
     namespace Impl = UEAgentTimelineImpl;
@@ -572,14 +576,28 @@ TSharedPtr<FJsonObject> HandlePauseLevelSequenceRuntime(const TSharedPtr<FJsonOb
     {
         return Found.Error;
     }
-    Found.Player->Pause();
+    // Pause only acts on a playing player and defers itself while the player is evaluating, so the
+    // playing flag is read on both sides of the call.
+    const bool bWasPlaying = Found.Player->IsPlaying();
+    if (bWasPlaying)
+    {
+        Found.Player->Pause();
+    }
+    const bool bStillPlaying = Found.Player->IsPlaying();
 
     TSharedPtr<FJsonObject> Report = MakeShared<FJsonObject>();
     Report->SetStringField(TEXT("player_key"), PlayerKey);
     Report->SetBoolField(TEXT("paused"), Found.Player->IsPaused());
-    Report->SetBoolField(TEXT("playing"), Found.Player->IsPlaying());
+    Report->SetBoolField(TEXT("playing"), bStillPlaying);
     Report->SetNumberField(TEXT("current_time"), Found.Player->GetCurrentTime().AsSeconds());
-    return mcp_common::MakeOkReply(Report);
+    if (!bWasPlaying)
+    {
+        Report->SetStringField(TEXT("note"), TEXT("The player was not playing; nothing changed."));
+    }
+    return mcp_common::MakeOutcomeReply(Report, !bStillPlaying,
+        bStillPlaying
+        ? FString(TEXT("pause_level_sequence_runtime: the player is still playing after Pause (it may be mid-evaluation); call again"))
+        : FString());
 }
 
 // MCP:resume_level_sequence_runtime - Resume, from where it stopped, the runtime ULevelSequencePlayer whose player_key play_level_sequence_runtime returned, after pause_level_sequence_runtime (ULevelSequencePlayer::Play on the same player; play_level_sequence_runtime would make a new player and actor instead). A player already playing is an honest no-op (resumed=false, a note). A key that is unknown, released by stop_level_sequence_runtime or gone with its PIE session is an error. Returns playing and paused read back after the call and current_time in seconds; runtime state only, nothing saved. Read it later with get_level_sequence_status_runtime.
@@ -619,9 +637,9 @@ TSharedPtr<FJsonObject> HandleResumeLevelSequenceRuntime(const TSharedPtr<FJsonO
         bPlaying ? FString() : mcp_common::MeasuredOutcomeError(TEXT("resume_level_sequence_runtime"), TEXT("playing")));
 }
 
-// MCP:stop_level_sequence_runtime - Stops the runtime ULevelSequencePlayer whose player_key play_level_sequence_runtime returned, forgets the key and destroys the ALevelSequenceActor hosting it, so the key is invalid afterwards. Returns player_key, stopped (true when a playing or paused player was stopped, read back after Stop) and playing as read just after Stop. A player that had already stopped (it reached its end, say) is still released: success with stopped false and a note. A player still playing or paused after Stop is an error, and the key and its actor are kept. Use pause_level_sequence_runtime to keep the player.
+// MCP:stop_level_sequence_runtime - Stops the runtime ULevelSequencePlayer whose player_key play_level_sequence_runtime returned, forgets the key and destroys the ALevelSequenceActor hosting it, so the key is invalid afterwards. Returns player_key, stopped (true when a playing or paused player was stopped, read back after Stop) and playing as read just after Stop. A player that had already stopped (it reached its end, say) is still released: success with stopped false and a note. A player still playing or paused after Stop, or a host actor the engine does not destroy (actor_destroyed false), is an error, and the key and its actor are kept. Use pause_level_sequence_runtime to keep the player.
 //   @param player_key - Player key returned from play_level_sequence_runtime
-//   @returns { player_key: string, stopped: bool, playing: bool, note?: string }
+//   @returns { player_key: string, stopped: bool, playing: bool, actor_destroyed: bool, note?: string }
 TSharedPtr<FJsonObject> HandleStopLevelSequenceRuntime(const TSharedPtr<FJsonObject>& Params)
 {
     namespace Impl = UEAgentTimelineImpl;
@@ -645,29 +663,34 @@ TSharedPtr<FJsonObject> HandleStopLevelSequenceRuntime(const TSharedPtr<FJsonObj
         Report->SetStringField(TEXT("player_key"), PlayerKey);
         Report->SetBoolField(TEXT("stopped"), false);
         Report->SetBoolField(TEXT("playing"), bStillPlaying);
+        Report->SetBoolField(TEXT("actor_destroyed"), false);
         return mcp_common::MakeOutcomeReply(Report, false,
             TEXT("stop_level_sequence_runtime: the player is still playing or paused after Stop (it may be mid-evaluation); the key and its actor are kept, call again"));
     }
 
-    // Forget the player and tear down the actor that hosted it.
-    RuntimePlayersByKey.Remove(PlayerKey);
-    TWeakObjectPtr<ALevelSequenceActor> HostActor;
-    RuntimeActorsByKey.RemoveAndCopyValue(PlayerKey, HostActor);
-    if (ALevelSequenceActor* Host = HostActor.Get())
+    // Tear down the actor that hosted the player, then forget the key. Destroy answers whether the actor is now
+    // being destroyed; an actor already gone needs nothing. One the engine keeps keeps its key too.
+    const TWeakObjectPtr<ALevelSequenceActor>* HostEntry = RuntimeActorsByKey.Find(PlayerKey);
+    ALevelSequenceActor* Host = HostEntry != nullptr ? HostEntry->Get() : nullptr;
+    const bool bActorGone = Host == nullptr || Host->Destroy();
+    if (bActorGone)
     {
-        Host->Destroy();
+        RuntimePlayersByKey.Remove(PlayerKey);
+        RuntimeActorsByKey.Remove(PlayerKey);
     }
 
     TSharedPtr<FJsonObject> Report = MakeShared<FJsonObject>();
     Report->SetStringField(TEXT("player_key"), PlayerKey);
     Report->SetBoolField(TEXT("stopped"), bWasRunning);
     Report->SetBoolField(TEXT("playing"), bStillPlaying);
+    Report->SetBoolField(TEXT("actor_destroyed"), bActorGone);
     if (!bWasRunning)
     {
-        Report->SetStringField(TEXT("note"),
-            TEXT("The player was already stopped; its key was released and its actor destroyed."));
+        Report->SetStringField(TEXT("note"), TEXT("The player was already stopped; nothing to stop."));
     }
-    return mcp_common::MakeOkReply(Report);
+    return mcp_common::MakeOutcomeReply(Report, bActorGone, bActorGone ? FString() : FString::Printf(
+        TEXT("stop_level_sequence_runtime: the engine did not destroy the actor '%s' hosting the player; the key and its actor are kept"),
+        *Host->GetName()));
 }
 
 // MCP:set_level_sequence_time_runtime - Move a runtime Level Sequence player, found by the player_key play_level_sequence_runtime returned, to time seconds with SetPlaybackPosition and the Play update method: the sequence is evaluated from its current position to the new one as playback would, so events in between can fire, rather than jumping. It does not start, pause or stop the player. A negative time, or a key that is unknown, released by stop_level_sequence_runtime or gone with its PIE session, is an error. A time past the end is not refused, but the call fails unless actual_time, read back right after, is within one player frame of requested_time (past the end the player clamps, loops or stops); frame_rate is the player's. Runtime state only: nothing is saved. Read the state with get_level_sequence_status_runtime; in the editor without PIE, set_timeline_time scrubs a sequence.
@@ -975,7 +998,7 @@ TSharedPtr<FJsonObject> HandleSetTimelineTime(const TSharedPtr<FJsonObject>& Par
         Landed.Frame.FrameNumber.Value, LandedSeconds, TimeInSeconds));
 }
 
-// MCP:play_timeline - Starts playback in the editor's Sequencer on a Level Sequence found by asset name under /Game, first opening it there when it is not the sequence shown. Editor preview only, no PIE or game player (use play_level_sequence_runtime for that). Returns at once and changes no asset; calling it while playing keeps playing. playing is read right after the call. Errors when the sequence is missing or no Sequencer can show it. Pause with pause_timeline; move the playhead with set_timeline_time.
+// MCP:play_timeline - Starts playback in the editor's Sequencer on a Level Sequence found by asset name under /Game, first opening it there when it is not the sequence shown. Editor preview only, no PIE or game player (use play_level_sequence_runtime for that). Returns at once and changes no asset; calling it while playing keeps playing. playing is read right after the call, and a Sequencer that is not playing then is an error. Errors when the sequence is missing or no Sequencer can show it. Pause with pause_timeline; move the playhead with set_timeline_time.
 //   @param sequence_name - Name of the target level sequence
 //   @returns { sequence_name: string, playing: bool }
 //   @hints additive idempotent
@@ -990,12 +1013,15 @@ TSharedPtr<FJsonObject> HandlePlayTimeline(const TSharedPtr<FJsonObject>& Params
 
     ULevelSequenceEditorBlueprintLibrary::Play();
 
+    // The Sequencer's playback status read back is the verdict.
+    const bool bPlaying = ULevelSequenceEditorBlueprintLibrary::IsPlaying();
     TSharedPtr<FJsonObject> Report = LevelSequenceUtils::NewNamePayload(SequenceName);
-    Report->SetBoolField(TEXT("playing"), ULevelSequenceEditorBlueprintLibrary::IsPlaying());
-    return mcp_common::MakeOkReply(Report);
+    Report->SetBoolField(TEXT("playing"), bPlaying);
+    return mcp_common::MakeOutcomeReply(Report, bPlaying,
+        bPlaying ? FString() : mcp_common::MeasuredOutcomeError(TEXT("play_timeline"), TEXT("playing")));
 }
 
-// MCP:pause_timeline - Pause the editor Sequencer's preview playback on a Level Sequence found by asset name under /Game, first opening that sequence in the Sequencer when another one (or none) is shown; the playhead stays where it is. Editor preview only: to pause a sequence playing in PIE or a game use pause_level_sequence_runtime. Changes no asset; pausing a sequence that is not playing does nothing and still succeeds. playing and paused are read right after the call (paused is simply not playing). A sequence that is not found, or no Sequencer that can show it, is an error. Start again with play_timeline; move the playhead with set_timeline_time.
+// MCP:pause_timeline - Pause the editor Sequencer's preview playback on a Level Sequence found by asset name under /Game, first opening that sequence in the Sequencer when another one (or none) is shown; the playhead stays where it is. Editor preview only: to pause a sequence playing in PIE or a game use pause_level_sequence_runtime. Changes no asset; pausing a sequence that is not playing does nothing and still succeeds. playing and paused are read right after the call (paused is simply not playing); a Sequencer still playing then is an error. A sequence that is not found, or no Sequencer that can show it, is an error. Start again with play_timeline; move the playhead with set_timeline_time.
 //   @param sequence_name - Asset name of the Level Sequence, not its path, e.g. "LS_Intro" (case-insensitive; the first match under /Game is used), as get_level_sequences returns it (sequences[].name).
 //   @returns { sequence_name: string, playing: bool, paused: bool }
 TSharedPtr<FJsonObject> HandlePauseTimeline(const TSharedPtr<FJsonObject>& Params)
@@ -1014,7 +1040,8 @@ TSharedPtr<FJsonObject> HandlePauseTimeline(const TSharedPtr<FJsonObject>& Param
     TSharedPtr<FJsonObject> Report = LevelSequenceUtils::NewNamePayload(SequenceName);
     Report->SetBoolField(TEXT("playing"), bStillPlaying);
     Report->SetBoolField(TEXT("paused"), !bStillPlaying);
-    return mcp_common::MakeOkReply(Report);
+    return mcp_common::MakeOutcomeReply(Report, !bStillPlaying,
+        bStillPlaying ? mcp_common::MeasuredOutcomeError(TEXT("pause_timeline"), TEXT("paused")) : FString());
 }
 
 const McpCommandFamilies::FRegistrar Registration =

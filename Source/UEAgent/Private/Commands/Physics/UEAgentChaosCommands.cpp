@@ -743,7 +743,8 @@ TSharedPtr<FJsonObject> HandleSetGeometryCollectionMass(const TSharedPtr<FJsonOb
     Result->SetBoolField(TEXT("mass_as_density"), GC->bMassAsDensity);
     Result->SetNumberField(TEXT("minimum_mass_clamp"), GC->MinimumMassClamp);
     Result->SetBoolField(TEXT("density_from_physics_material"), GC->bDensityFromPhysicsMaterial);
-    Result->SetBoolField(TEXT("success"), true);
+    // The reply's verdict is the save's (MakeSavedReply), so the payload carries the same one.
+    Result->SetBoolField(TEXT("success"), bSaved);
     return mcp_common::MakeSavedReply(Result, bSaved, TEXT("set_geometry_collection_mass"));
 }
 
@@ -923,7 +924,8 @@ TSharedPtr<FJsonObject> HandleRemoveGeometryCollectionSource(const TSharedPtr<FJ
     Result->SetBoolField(TEXT("removed"), true);
     Result->SetBoolField(TEXT("already_absent"), false);
     Result->SetNumberField(TEXT("num_sources"), GC->GeometrySource.Num());
-    Result->SetBoolField(TEXT("success"), true);
+    // The reply's verdict is the save's (MakeSavedReply), so the payload carries the same one.
+    Result->SetBoolField(TEXT("success"), bSaved);
     return mcp_common::MakeSavedReply(Result, bSaved, TEXT("remove_geometry_collection_source"));
 }
 
@@ -1105,9 +1107,9 @@ TSharedPtr<FJsonObject> HandleSliceFracture(const TSharedPtr<FJsonObject>& Param
 // ---------------------------------------------------------------------------
 // compute_geometry_collection_proximity
 // ---------------------------------------------------------------------------
-// MCP:compute_geometry_collection_proximity - Rebuilds the proximity (adjacency) graph of a UGeometryCollection asset in place and saves it; undoable. Returns proximity_pairs (unordered pairs of neighboring pieces, from a precise proximity pass), transform_count, success and saved; fails when the save fails. Afterwards get_geometry_collection_hierarchy reports proximity_computed true.
+// MCP:compute_geometry_collection_proximity - Rebuilds the proximity (adjacency) graph of a UGeometryCollection asset in place and saves it; undoable. Returns proximity_pairs (unordered pairs of neighboring pieces, from a precise proximity pass), transform_count, proximity_computed (the collection's Proximity attribute read back after the update), success and saved; fails when proximity_computed is false or the save fails. get_geometry_collection_hierarchy reads proximity_computed the same way.
 //   @param geometry_collection_path - Asset path of the UGeometryCollection
-//   @returns { geometry_collection_path: string, proximity_pairs: int, transform_count: int, success: bool, saved: bool }
+//   @returns { geometry_collection_path: string, proximity_pairs: int, transform_count: int, proximity_computed: bool, success: bool, saved: bool }
 TSharedPtr<FJsonObject> HandleComputeGCProximity(const TSharedPtr<FJsonObject>& Params)
 {
     FString GCPath;
@@ -1141,10 +1143,20 @@ TSharedPtr<FJsonObject> HandleComputeGCProximity(const TSharedPtr<FJsonObject>& 
 
     const int32 NumTransforms = FGC->NumElements(FGeometryCollection::TransformGroup);
 
+    // UpdateProximity writes the Proximity attribute of the geometry group: the same read get_geometry_collection_hierarchy makes.
+    const bool bProximityComputed = FGC->HasAttribute(TEXT("Proximity"), FGeometryCollection::GeometryGroup);
+
     TSharedPtr<FJsonObject> Result = Chaos_StartReply(GCPath);
     Result->SetNumberField(TEXT("proximity_pairs"), ProximityPairs);
     Result->SetNumberField(TEXT("transform_count"), NumTransforms);
-    Result->SetBoolField(TEXT("success"), true);
+    Result->SetBoolField(TEXT("proximity_computed"), bProximityComputed);
+    Result->SetBoolField(TEXT("success"), bProximityComputed && bSaved);
+    if (!bProximityComputed)
+    {
+        Result->SetBoolField(TEXT("saved"), bSaved);
+        return mcp_common::MakeOutcomeReply(Result, false,
+            mcp_common::MeasuredOutcomeError(TEXT("compute_geometry_collection_proximity"), TEXT("proximity_computed")));
+    }
     return mcp_common::MakeSavedReply(Result, bSaved, TEXT("compute_geometry_collection_proximity"));
 }
 
@@ -1212,7 +1224,8 @@ TSharedPtr<FJsonObject> HandleSetGCConnectionSettings(const TSharedPtr<FJsonObje
     Result->SetStringField(TEXT("cluster_connection_type"), ClusterConnectionTypeToString(GC->ClusterConnectionType));
     Result->SetBoolField(TEXT("enable_clustering"), GC->EnableClustering);
     Result->SetNumberField(TEXT("max_cluster_level"), GC->MaxClusterLevel);
-    Result->SetBoolField(TEXT("success"), true);
+    // The reply's verdict is the save's (MakeSavedReply), so the payload carries the same one.
+    Result->SetBoolField(TEXT("success"), bSaved);
     return mcp_common::MakeSavedReply(Result, bSaved, TEXT("set_geometry_collection_connection_settings"));
 }
 
