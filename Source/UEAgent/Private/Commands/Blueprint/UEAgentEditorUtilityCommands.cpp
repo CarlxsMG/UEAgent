@@ -213,7 +213,8 @@ TSharedPtr<FJsonObject> HandleCreateEditorUtilityBlueprint(const TSharedPtr<FJso
         Resp->SetBoolField(TEXT("created"), false);
         Resp->SetBoolField(TEXT("already_existed"), true);
         Resp->SetBoolField(TEXT("saved"), false);
-        return mcp_common::MakeOkReply(Resp);
+        return mcp_common::MakeNoChangeReply(Resp,
+            TEXT("UEditorAssetLibrary::LoadAsset found an Editor Utility Blueprint at the path"));
     }
 
     // Create via the real editor factory. IAssetTools::CreateAsset does NOT call
@@ -228,7 +229,8 @@ TSharedPtr<FJsonObject> HandleCreateEditorUtilityBlueprint(const TSharedPtr<FJso
 
     UObject* NewAsset = AssetTools.CreateAsset(Name, NormalizedPath, UEditorUtilityBlueprint::StaticClass(), Factory);
     UEditorUtilityBlueprint* NewBP = Cast<UEditorUtilityBlueprint>(NewAsset);
-    if (!NewBP)
+    const bool bCreated = NewBP != nullptr;
+    if (!bCreated)
     {
         return mcp_common::MakeErrorReply(
             FString::Printf(TEXT("Failed to create Editor Utility Blueprint at %s"), *FullPath));
@@ -240,7 +242,7 @@ TSharedPtr<FJsonObject> HandleCreateEditorUtilityBlueprint(const TSharedPtr<FJso
     const bool bParentHeld = NewBP->ParentClass.Get() == ParentClass;
 
     TSharedPtr<FJsonObject> Resp = BlueprintReply_EditorUtility(Name, PackagePath, NewBP);
-    Resp->SetBoolField(TEXT("created"), true);
+    Resp->SetBoolField(TEXT("created"), bCreated);
     Resp->SetBoolField(TEXT("already_existed"), false);
     mcp_common::AddSaveOutcome(Resp, bSaved, SaveErr);
     return mcp_common::MakeOutcomeReply(Resp, bParentHeld && bSaved, !bParentHeld
@@ -296,7 +298,8 @@ TSharedPtr<FJsonObject> HandleCreateEditorUtilityWidgetBlueprint(const TSharedPt
         Resp->SetBoolField(TEXT("already_existed"), true);
         Resp->SetBoolField(TEXT("root_created"), false);
         Resp->SetBoolField(TEXT("saved"), false);
-        return mcp_common::MakeOkReply(Resp);
+        return mcp_common::MakeNoChangeReply(Resp,
+            TEXT("UEditorAssetLibrary::LoadAsset found an Editor Utility Widget Blueprint at the path"));
     }
 
     // Create via the real editor factory. We set ParentClass (UEditorUtilityWidget)
@@ -314,7 +317,8 @@ TSharedPtr<FJsonObject> HandleCreateEditorUtilityWidgetBlueprint(const TSharedPt
 
     UObject* NewAsset = AssetTools.CreateAsset(Name, NormalizedPath, UEditorUtilityWidgetBlueprint::StaticClass(), Factory);
     UEditorUtilityWidgetBlueprint* NewBP = Cast<UEditorUtilityWidgetBlueprint>(NewAsset);
-    if (!NewBP)
+    const bool bCreated = NewBP != nullptr;
+    if (!bCreated)
     {
         return mcp_common::MakeErrorReply(
             FString::Printf(TEXT("Failed to create Editor Utility Widget Blueprint at %s"), *FullPath));
@@ -351,7 +355,7 @@ TSharedPtr<FJsonObject> HandleCreateEditorUtilityWidgetBlueprint(const TSharedPt
     const bool bShaped = bParentHeld && RootWidget != nullptr;
 
     TSharedPtr<FJsonObject> Resp = BlueprintReply_EditorUtility(Name, PackagePath, NewBP);
-    Resp->SetBoolField(TEXT("created"), true);
+    Resp->SetBoolField(TEXT("created"), bCreated);
     Resp->SetBoolField(TEXT("already_existed"), false);
     Resp->SetBoolField(TEXT("root_created"), bCreatedRoot);
     Resp->SetStringField(TEXT("root_widget"), RootWidget ? RootWidget->GetName() : TEXT(""));
