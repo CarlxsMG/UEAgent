@@ -189,9 +189,23 @@ def blank_lambdas(body: str) -> str:
 
 def computed_success_on(body: str, name: str) -> bool:
     """True when `name` gets its `success` from a computed boolean: returning it is then
-    the measured outcome, not the bridge's unconditional status:success."""
-    return re.search(re.escape(name) + r'\s*->\s*SetBoolField\s*\(\s*TEXT\("success"\)\s*,'
-                     r'(?!\s*(?:true|false)\s*\))', body) is not None
+    the measured outcome, not the bridge's unconditional status:success.
+
+    Two shapes count: `name->SetBoolField(TEXT("success"), bOk)`, and the guarded failure
+    `if (!bOk) { ...name->SetBoolField(TEXT("success"), false)... }` with no `return` in the
+    block, so the reply falls through to the same `return name;` either way and its
+    outcome is bOk. A block that returns is an early exit, not the final verdict."""
+    n = re.escape(name)
+    if re.search(n + r'\s*->\s*SetBoolField\s*\(\s*TEXT\("success"\)\s*,'
+                 r'(?!\s*(?:true|false)\s*\))', body):
+        return True
+    for m in re.finditer(r'\bif\s*\(\s*!\s*[A-Za-z_][\w.]*\s*\)\s*\{([^{}]*)\}', body):
+        block = m.group(1)
+        if re.search(r'\breturn\b', block):
+            continue
+        if re.search(n + r'\s*->\s*SetBoolField\s*\(\s*TEXT\("success"\)\s*,\s*false\s*\)', block):
+            return True
+    return False
 
 
 def find_raw_payload_return(body: str, start_line: int):
