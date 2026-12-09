@@ -70,6 +70,25 @@ namespace UEAgentSceneCommandsImpl
         }
         return TEXT("the engine refused the attachment (its reason is in the editor log)");
     }
+
+    // The end of a focus_viewport reply: the level viewports MoveViewportCamerasToActor reaches are counted
+    // (none open fails the call); the framing itself is a camera transition played over the next ticks, so it
+    // is declared not verifiable.
+    TSharedPtr<FJsonObject> FinishFocusReply(const TSharedPtr<FJsonObject>& Result)
+    {
+        const int32 ViewportCount = GEditor->GetLevelViewportClients().Num();
+        Result->SetNumberField(TEXT("viewport_count"), ViewportCount);
+        Result->SetBoolField(TEXT("success"), ViewportCount > 0);
+        if (ViewportCount == 0)
+        {
+            Result->SetStringField(TEXT("error"), TEXT("focus_viewport: no level editor viewport is open, so no camera was moved."));
+            return Result;
+        }
+        mcp_common::AddVerificationEvidence(Result, mcp_common::EMcpVerification::NotVerifiable,
+            TEXT("UEditorEngine::MoveViewportCamerasToActor"),
+            TEXT("the level viewports it reaches are counted; the camera framing is a transition played over the next editor ticks and is not read back (get_viewport_state reads it then)"));
+        return Result;
+    }
 }
 
 // MCP:set_actor_label - Set the outliner label of an editor-world actor found by internal name or current label (first match). The engine trims it and keeps the old label when the new one is invalid, for example empty: then the call fails, and label in the reply is the one the actor kept. Marks the level dirty without an undo entry.
@@ -209,10 +228,11 @@ TSharedPtr<FJsonObject> HandleAttachActor(const TSharedPtr<FJsonObject>& Params)
         return mcp_common::MakeOutcomeReply(Result, false, FString::Printf(TEXT("attach_actor: %s was not attached to %s: %s"),
             *Child->GetName(), *Parent->GetName(), *UEAgentSceneCommandsImpl::AttachRefusalReason(Child, Parent)));
     }
+    // AttachToActor answered true: the engine attached the child (or found it already under this parent).
     return Result;
 }
 
-// MCP:detach_actor - Detach an editor-world actor from the actor it is attached to, keeping its world transform (it does not move), in one undo step; the level is marked dirty, not saved (save_level keeps it). Its own attached children stay with it. The inverse of attach_actor, which also moves an actor to a new parent directly, so detaching first is not needed for that. Idempotent: an actor with no parent is a success with was_attached=false and detached=false, and nothing changes. detached is read back after the call (former_parent names the old parent), so was_attached=true with detached=false means the engine kept the attachment, still answered as a success. An actor that is not found is an error.
+// MCP:detach_actor - Detach an editor-world actor from the actor it is attached to, keeping its world transform (it does not move), in one undo step; the level is marked dirty, not saved (save_level keeps it). Its own attached children stay with it. The inverse of attach_actor, which also moves an actor to a new parent directly, so detaching first is not needed for that. Idempotent: an actor with no parent is a success with was_attached=false and detached=false, and nothing changes. detached is read back after the call (former_parent names the old parent): was_attached=true with detached=false means the engine kept the attachment, and the call fails. An actor that is not found is an error.
 //   @param actor_name - Internal name or outliner label of the editor-world actor, e.g. "SM_Lamp_3" or "Lamp"; get_actors_in_level or find_actors_by_name list them.
 //   @returns { actor: string, was_attached: bool, detached: bool, former_parent: string }
 TSharedPtr<FJsonObject> HandleDetachActor(const TSharedPtr<FJsonObject>& Params)
@@ -257,6 +277,12 @@ TSharedPtr<FJsonObject> HandleDetachActor(const TSharedPtr<FJsonObject>& Params)
 
     Result->SetBoolField(TEXT("was_attached"), true);
     Result->SetBoolField(TEXT("detached"), bDetached);
+    Result->SetBoolField(TEXT("success"), bDetached);
+    if (!bDetached)
+    {
+        Result->SetStringField(TEXT("error"), FString::Printf(
+            TEXT("detach_actor: '%s' is still attached to '%s' after DetachFromActor."), *Actor->GetName(), *FormerParent));
+    }
     return Result;
 }
 
@@ -313,9 +339,9 @@ TSharedPtr<FJsonObject> HandleSetActorMaterial(const TSharedPtr<FJsonObject>& Pa
         SlotIndex, *MeshComp->GetName(), MaterialNow ? *MaterialNow->GetName() : TEXT("None"), *Material->GetName()));
 }
 
-// MCP:focus_viewport - Move the camera of every level editor viewport to frame one actor of the editor world, found by internal name or outliner label (first match), or, when actor_name is omitted, the actors currently selected. Only the viewport cameras change: nothing in the level, no undo entry, nothing saved, and the selection stays as it is. An actor_name that matches nothing, or no actor_name with an empty selection, is an error. The reply has focused_actor (the internal name) in actor mode or focused_count in selection mode, never both. To place the camera at an exact location and rotation use set_viewport_settings, read it back with get_viewport_state, and select actors first with select_actors.
+// MCP:focus_viewport - Move the camera of every level editor viewport to frame one actor of the editor world, found by internal name or outliner label (first match), or, when actor_name is omitted, the actors currently selected. Only the viewport cameras change: nothing in the level, no undo entry, nothing saved, and the selection stays as it is. An actor_name that matches nothing, or no actor_name with an empty selection, is an error. The reply has focused_actor (the internal name) in actor mode or focused_count in selection mode, never both, and viewport_count, the level viewports reached: none open fails the call. The framing is an animated camera transition and is not read back (verification not_verifiable). To place the camera at an exact location and rotation use set_viewport_settings, read it back with get_viewport_state, and select actors first with select_actors.
 //   @param actor_name - Optional internal name or outliner label of the actor to frame; omitted, the current selection is framed
-//   @returns { focused_actor?: string, focused_count?: int }
+//   @returns { focused_actor?: string, focused_count?: int, viewport_count: int, verification?: { status, ... }, verification_checks? }
 //   @hints additive idempotent
 TSharedPtr<FJsonObject> HandleFocusViewport(const TSharedPtr<FJsonObject>& Params)
 {
@@ -331,7 +357,7 @@ TSharedPtr<FJsonObject> HandleFocusViewport(const TSharedPtr<FJsonObject>& Param
 
         TSharedPtr<FJsonObject> Result = MakeShared<FJsonObject>();
         Result->SetStringField(TEXT("focused_actor"), Actor->GetName());
-        return Result;
+        return UEAgentSceneCommandsImpl::FinishFocusReply(Result);
     }
 
     // No actor: focus on the current selection.
@@ -352,12 +378,12 @@ TSharedPtr<FJsonObject> HandleFocusViewport(const TSharedPtr<FJsonObject>& Param
 
     TSharedPtr<FJsonObject> Result = MakeShared<FJsonObject>();
     Result->SetNumberField(TEXT("focused_count"), Selected.Num());
-    return Result;
+    return UEAgentSceneCommandsImpl::FinishFocusReply(Result);
 }
 
-// MCP:build_lighting - Start an asynchronous static lighting build of all levels in the editor world (not only the current one) and return started without waiting for the result. Side effect: writes the quality and OnlyBuildCurrentLevel=false into LightingBuildOptions of the editor per-project settings.
+// MCP:build_lighting - Start an asynchronous static lighting build of all levels in the editor world (not only the current one) and return started without waiting for the result. started is FEditorBuildUtils::EditorBuild's verdict: a build it did not start fails the call. building reads whether a lighting build is running right after; the built lighting itself is not read back (verification not_verifiable). Side effect: writes the quality and OnlyBuildCurrentLevel=false into LightingBuildOptions of the editor per-project settings.
 //   @param quality - Preview, Medium, High or Production (case-insensitive); any other value silently builds at Preview. Default Preview.
-//   @returns { quality: string, started: bool, note: string }
+//   @returns { quality: string, started: bool, building: bool, note: string, verification?: { status, ... }, verification_checks? }
 TSharedPtr<FJsonObject> HandleBuildLighting(const TSharedPtr<FJsonObject>& Params)
 {
     UWorld* World = nullptr;
@@ -380,7 +406,17 @@ TSharedPtr<FJsonObject> HandleBuildLighting(const TSharedPtr<FJsonObject>& Param
     TSharedPtr<FJsonObject> Result = MakeShared<FJsonObject>();
     Result->SetStringField(TEXT("quality"), Quality);
     Result->SetBoolField(TEXT("started"), bSuccess);
+    Result->SetBoolField(TEXT("building"), GEditor != nullptr && GEditor->IsLightingBuildCurrentlyRunning());
     Result->SetStringField(TEXT("note"), TEXT("Lighting builds run asynchronously; this returns once the build is kicked off."));
+    Result->SetBoolField(TEXT("success"), bSuccess);
+    if (!bSuccess)
+    {
+        Result->SetStringField(TEXT("error"), TEXT("build_lighting: FEditorBuildUtils::EditorBuild did not start the lighting build (another build running, or the build was refused)."));
+        return Result;
+    }
+    mcp_common::AddVerificationEvidence(Result, mcp_common::EMcpVerification::NotVerifiable,
+        TEXT("FEditorBuildUtils::EditorBuild"),
+        TEXT("the start of the build is measured; the lightmaps it produces arrive asynchronously and are not read back"));
     return Result;
 }
 

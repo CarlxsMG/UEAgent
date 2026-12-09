@@ -1632,7 +1632,7 @@ TSharedPtr<FJsonObject> HandleSetMaterialFunctionOutputProps(const TSharedPtr<FJ
     return Result;
 }
 
-// MCP:create_post_process_material - Create a UMaterial named name in package_path through the editor factory, configured as a post-process material (domain PostProcess, blended after tonemapping), then recompile and save it. Idempotent create or convert: an existing UMaterial at that path has those two settings overwritten, is recompiled and saved, and answers created=false, already_exists=true and a note with its old domain; one that already has them is left as it is (changed=false, saved=false, a note), nothing recompiled or saved. Another asset class there, or an invalid path, is an error. A failed save makes success false with saved=false and save_error, the material kept in memory. Add nodes with add_graph_node and wire them to the output with connect_pins (target_node_id=@output); another domain: set_material_domain.
+// MCP:create_post_process_material - Create a UMaterial named name in package_path through the editor factory, configured as a post-process material (domain PostProcess, blended after tonemapping), then recompile and save it. Idempotent create or convert: an existing UMaterial at that path has those two settings overwritten, is recompiled and saved, and answers created=false, already_exists=true and a note with its old domain; one that already has them is left as it is (changed=false, saved=false, a note), nothing recompiled or saved. Another asset class there, or an invalid path, is an error. The domain and blendable location are read back after the change: a value other than the post-process settings, or a failed save, makes success false (saved, save_error), the material kept in memory. Add nodes with add_graph_node and wire them to the output with connect_pins (target_node_id=@output); another domain: set_material_domain.
 //   @param package_path - /Game package directory, e.g. '/Game/MyGame'
 //   @param name - Asset name for the new material
 //   @returns { material_path: string, name: string, package_path: string, domain: string, blendable_location: number, is_post_process: bool, created: bool, already_exists: bool, changed: bool, saved: bool, save_error?: string, note?: string }
@@ -1705,6 +1705,7 @@ TSharedPtr<FJsonObject> HandleCreatePostProcessMaterial(const TSharedPtr<FJsonOb
     Result->SetBoolField(TEXT("changed"), !bAlreadyConfigured);
     if (bAlreadyConfigured)
     {
+        // Read off the existing material above: it already has both settings, so nothing was changed or saved.
         Result->SetBoolField(TEXT("saved"), false);
         Result->SetStringField(TEXT("note"), TEXT("The material is already a post-process material blended after tonemapping; nothing was changed or saved."));
         return mcp_common::MakeOkReply(Result);
@@ -1715,7 +1716,12 @@ TSharedPtr<FJsonObject> HandleCreatePostProcessMaterial(const TSharedPtr<FJsonOb
             TEXT("The existing material was converted to a post-process material blended after tonemapping (its domain was %s)."),
             MaterialDomainToString(PreviousDomain)));
     }
-    return mcp_common::MakeSavedReply(Result, bSaved, TEXT("create_post_process_material"), SaveError);
+    // Both settings read back after PostEditChange, and the save.
+    const bool bConfigured = Material->MaterialDomain == MD_PostProcess
+        && Material->BlendableLocation == BL_SceneColorAfterTonemapping;
+    mcp_common::AddSaveOutcome(Result, bSaved, SaveError);
+    const bool bOk = bConfigured && bSaved;
+    return mcp_common::MakeOutcomeReply(Result, bOk, bOk ? FString() : mcp_common::SavedOutcomeError(TEXT("create_post_process_material")));
 }
 
 // MCP:set_material_domain - Set the material domain (EMaterialDomain) of a UMaterial asset, then recompile it and mark its package dirty, without saving and without an undo transaction. domain is matched without case and also accepts spellings such as post_process, decal or light function; an unknown domain is an error before the material loads, and a material instance or a path that does not load is an error (Material not found). Setting the domain it already has still recompiles. previous_domain and domain are read back, and domain_set confirms the change took, and false fails the call. Persist with save_asset; a new post-process material is create_post_process_material; a recompile alone is compile_material.
@@ -2139,7 +2145,7 @@ TSharedPtr<FJsonObject> HandleConnectMaterialFunctionPins(const TSharedPtr<FJson
     return mcp_common::MakeSavedReply(Result, bSaved, TEXT("connect_material_function_pins"));
 }
 
-// MCP:create_material_function_instance - Create a UMaterialFunctionInstance asset named instance_name in package_path through the editor factory, parented to the material function or function instance at parent_function_path, then save it. package_path is any long package path, such as /Game/Materials or a plugin's /MyPlugin/Funcs; a relative folder is read under /Game, a missing folder is made, and an unmounted or malformed path is an error. Idempotent: an instance already at that path is returned unchanged with already_existed=true, created=false and saved=false, its own parent in parent_function_path (the requested one is ignored) and nothing saved; another asset class there is an error. A parent that does not load is an error and nothing, not even the folder, is created; a failed save (PIE running, read-only file) makes success false with saved=false and save_error, the new instance kept in memory. Re-parent later: set_material_function_instance_parent; a new base function: create_material_function.
+// MCP:create_material_function_instance - Create a UMaterialFunctionInstance asset named instance_name in package_path through the editor factory, parented to the material function or function instance at parent_function_path, then save it. package_path is any long package path, such as /Game/Materials or a plugin's /MyPlugin/Funcs; a relative folder is read under /Game, a missing folder is made, and an unmounted or malformed path is an error. Idempotent: an instance already at that path is returned unchanged with already_existed=true, created=false and saved=false, its own parent in parent_function_path (the requested one is ignored) and nothing saved; another asset class there is an error. A parent that does not load is an error and nothing, not even the folder, is created; parent_function_path is read back off the new instance, and a parent other than the requested one, or a failed save (PIE running, read-only file), makes success false (saved, save_error), the new instance kept in memory. Re-parent later: set_material_function_instance_parent; a new base function: create_material_function.
 //   @param package_path - Target folder as a long package path, e.g. /Game/Materials or /MyPlugin/Funcs; a relative folder is read under /Game
 //   @param instance_name - Name for the new UMaterialFunctionInstance asset
 //   @param parent_function_path - Asset path of the parent UMaterialFunctionInterface
@@ -2169,7 +2175,7 @@ TSharedPtr<FJsonObject> HandleCreateMaterialFunctionInstance(const TSharedPtr<FJ
 
     if (UEditorAssetLibrary::DoesAssetExist(FullPath))
     {
-        // Idempotent: return the existing instance unchanged and unsaved, like create_material_function does.
+        // Idempotent: an instance loads from that path, so it is returned unchanged and unsaved, like create_material_function does.
         UMaterialFunctionInstance* Existing = LoadObject<UMaterialFunctionInstance>(nullptr, *FullPath);
         if (!Existing)
         {
@@ -2218,17 +2224,23 @@ TSharedPtr<FJsonObject> HandleCreateMaterialFunctionInstance(const TSharedPtr<FJ
 
     FString SaveError;
     const bool bSaved = UEAgentMaterialExtraImpl::SaveOwningPackage(CreatedAsset, SaveError);
+    // The parent the factory set, read back off the new instance.
+    const UMaterialFunctionInstance* NewInstance = Cast<UMaterialFunctionInstance>(CreatedAsset);
+    const UMaterialFunctionInterface* ParentNow = NewInstance ? NewInstance->Parent.Get() : nullptr;
+    const bool bParentHolds = ParentNow == Parent;
 
     TSharedPtr<FJsonObject> Result = MakeShared<FJsonObject>();
     Result->SetStringField(TEXT("asset_path"), FullPath);
     Result->SetStringField(TEXT("instance_name"), InstanceName);
-    Result->SetStringField(TEXT("parent_function_path"), Parent->GetPathName());
+    Result->SetStringField(TEXT("parent_function_path"), ParentNow ? ParentNow->GetPathName() : FString());
     Result->SetBoolField(TEXT("created"), true);
     Result->SetBoolField(TEXT("already_existed"), false);
-    return mcp_common::MakeSavedReply(Result, bSaved, TEXT("create_material_function_instance"), SaveError);
+    mcp_common::AddSaveOutcome(Result, bSaved, SaveError);
+    const bool bOk = bParentHolds && bSaved;
+    return mcp_common::MakeOutcomeReply(Result, bOk, bOk ? FString() : mcp_common::SavedOutcomeError(TEXT("create_material_function_instance")));
 }
 
-// MCP:set_material_function_instance_parent - Re-parent a UMaterialFunctionInstance asset loaded from instance_path to the material function or function instance at parent_function_path, in one undo step, then save it. old_parent and new_parent are read back from the asset ("(none)" when empty), and applied is true once the parent is set. Success requires the save: a failed save (PIE running, read-only file) makes success false with saved=false and save_error, the new parent kept in memory. A path containing // is refused before anything loads, and an instance or parent that does not load is an error; nothing changes then. The parent it already has is a success with applied=false, saved=false and a note, nothing changed or saved. Create an instance with create_material_function_instance; recompile it with recompile_material_function.
+// MCP:set_material_function_instance_parent - Re-parent a UMaterialFunctionInstance asset loaded from instance_path to the material function or function instance at parent_function_path, in one undo step, then save it. old_parent and new_parent are read back from the asset ("(none)" when empty), and applied is true once the parent reads back as the requested one; a parent that does not fails the call, unsaved. Success requires the save: a failed save (PIE running, read-only file) makes success false with saved=false and save_error, the new parent kept in memory. A path containing // is refused before anything loads, and an instance or parent that does not load is an error; nothing changes then. The parent it already has is a success with applied=false, saved=false and a note, nothing changed or saved. Create an instance with create_material_function_instance; recompile it with recompile_material_function.
 //   @param instance_path - Asset path of the UMaterialFunctionInstance to re-parent
 //   @param parent_function_path - Asset path of the new parent UMaterialFunctionInterface
 //   @returns { instance_path: string, old_parent: string, new_parent: string, applied: bool, saved: bool, save_error?: string, note?: string }
@@ -2274,15 +2286,23 @@ TSharedPtr<FJsonObject> HandleSetMaterialFunctionInstanceParent(const TSharedPtr
     const FScopedTransaction Transaction(NSLOCTEXT("UEAgent", "SetMaterialFunctionInstanceParent", "Set Material Function Instance Parent (MCP)"));
     Instance->Modify();
     Instance->SetParent(Parent);
-
-    FString SaveError;
-    const bool bSaved = UEAgentMaterialExtraImpl::SaveOwningPackage(Instance, SaveError);
+    const bool bApplied = Instance->Parent == Parent;
 
     TSharedPtr<FJsonObject> Result = MakeShared<FJsonObject>();
     Result->SetStringField(TEXT("instance_path"), Instance->GetPathName());
     Result->SetStringField(TEXT("old_parent"), OldParent);
     Result->SetStringField(TEXT("new_parent"), Instance->Parent ? Instance->Parent->GetPathName() : TEXT("(none)"));
-    Result->SetBoolField(TEXT("applied"), true);
+    Result->SetBoolField(TEXT("applied"), bApplied);
+    if (!bApplied)
+    {
+        Result->SetBoolField(TEXT("saved"), false);
+        return mcp_common::MakeOutcomeReply(Result, false, FString::Printf(
+            TEXT("set_material_function_instance_parent: %s reads back parent %s after SetParent(%s); nothing was saved."),
+            *Instance->GetPathName(), Instance->Parent ? *Instance->Parent->GetPathName() : TEXT("(none)"), *Parent->GetPathName()));
+    }
+
+    FString SaveError;
+    const bool bSaved = UEAgentMaterialExtraImpl::SaveOwningPackage(Instance, SaveError);
     return mcp_common::MakeSavedReply(Result, bSaved, TEXT("set_material_function_instance_parent"), SaveError);
 }
 

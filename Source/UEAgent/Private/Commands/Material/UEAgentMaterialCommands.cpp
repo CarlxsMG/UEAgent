@@ -394,6 +394,8 @@ namespace UEAgentMaterialCommandsImpl
     const TCHAR* ApplyParameterOverride(UMaterialInstanceConstant* Instance, const FString& ParamName, const FJsonValue& Value)
     {
         const FName Name(*ParamName);
+        // The setters' bool says nothing (set_material_instance_parameter notes it): the value read back is the verdict.
+        const EMaterialParameterAssociation Global = EMaterialParameterAssociation::GlobalParameter;
         switch (Value.Type)
         {
         case EJson::Number:
@@ -402,16 +404,20 @@ namespace UEAgentMaterialCommandsImpl
             {
                 return nullptr;
             }
-            UMaterialEditingLibrary::SetMaterialInstanceScalarParameterValue(Instance, Name, static_cast<float>(Value.AsNumber()));
-            return TEXT("scalar");
+            const float Requested = static_cast<float>(Value.AsNumber());
+            UMaterialEditingLibrary::SetMaterialInstanceScalarParameterValue(Instance, Name, Requested, Global);
+            const float After = UMaterialEditingLibrary::GetMaterialInstanceScalarParameterValue(Instance, Name, Global);
+            return FMath::IsNearlyEqual(After, Requested, FMath::Max(UE_KINDA_SMALL_NUMBER, FMath::Abs(Requested) * 1.e-5f))
+                ? TEXT("scalar") : nullptr;
         }
         case EJson::Boolean:
             if (!InstanceExposesParameter(Instance, EMaterialParameterType::StaticSwitch, Name))
             {
                 return nullptr;
             }
-            UMaterialEditingLibrary::SetMaterialInstanceStaticSwitchParameterValue(Instance, Name, Value.AsBool());
-            return TEXT("static_switch");
+            UMaterialEditingLibrary::SetMaterialInstanceStaticSwitchParameterValue(Instance, Name, Value.AsBool(), Global);
+            return UMaterialEditingLibrary::GetMaterialInstanceStaticSwitchParameterValue(Instance, Name, Global) == Value.AsBool()
+                ? TEXT("static_switch") : nullptr;
         case EJson::Object:
         {
             const TSharedPtr<FJsonObject> Channels = Value.AsObject();
@@ -423,8 +429,10 @@ namespace UEAgentMaterialCommandsImpl
             const float Green = static_cast<float>(Channels->GetNumberField(TEXT("g")));
             const float Blue = static_cast<float>(Channels->GetNumberField(TEXT("b")));
             const float Alpha = Channels->HasField(TEXT("a")) ? static_cast<float>(Channels->GetNumberField(TEXT("a"))) : 1.0f;
-            UMaterialEditingLibrary::SetMaterialInstanceVectorParameterValue(Instance, Name, FLinearColor(Red, Green, Blue, Alpha));
-            return TEXT("vector");
+            const FLinearColor Requested(Red, Green, Blue, Alpha);
+            UMaterialEditingLibrary::SetMaterialInstanceVectorParameterValue(Instance, Name, Requested, Global);
+            return UMaterialEditingLibrary::GetMaterialInstanceVectorParameterValue(Instance, Name, Global).Equals(Requested, 1.e-4f)
+                ? TEXT("vector") : nullptr;
         }
         default:
             return nullptr;
@@ -643,14 +651,14 @@ TSharedPtr<FJsonObject> HandleCreateMaterial(const TSharedPtr<FJsonObject>& Para
     return Reply;
 }
 
-// MCP:create_material_instance - Create a material instance (MIC) from a parent material -- the cheap, non-destructive way to re-skin a vendor or engine material: the parent stays untouched and updatable while only your overrides are stored, and no new shader is compiled -- optionally applying a dict of parameter overrides in the same call. Idempotent (already_exists=true when it is already there; parameter_overrides are then not applied and note says so). The parent may be omitted (a parentless instance) and may be given as a bare material NAME instead of a path; resolve an ambiguous name first. Check applied_overrides_count against what you sent and re-read with get_material_parameters: a name the parent does not expose is simply not applied. Tune it later with set_material_instance_parameter, and remember static switches inherit from the parent and are set separately.
+// MCP:create_material_instance - Create a material instance (MIC) from a parent material -- the cheap, non-destructive way to re-skin a vendor or engine material: the parent stays untouched and updatable while only your overrides are stored, and no new shader is compiled -- optionally applying a dict of parameter overrides in the same call. Idempotent (already_exists=true when it is already there; parameter_overrides are then not applied and note says so; one whose parent is not the parent given fails, left unchanged). The parent may be omitted (a parentless instance) and may be given as a bare material NAME instead of a path; resolve an ambiguous name first. Check applied_overrides_count against what you sent and re-read with get_material_parameters: a name the parent does not expose, or a value that does not read back as sent, is simply not applied (not listed). The new instance's parent is read back, and a parent other than the one given, or a failed save, makes success false (saved, save_error). Tune it later with set_material_instance_parameter, and remember static switches inherit from the parent and are set separately.
 //   @param instance_path - Content folder for the material instance (e.g., '/Game/Materials'); defaults to /Game/MCP. The asset is created at <instance_path>/<instance_name>
 //   @param package_path - Alias of instance_path
 //   @param instance_name - Name of the material instance to create
 //   @param name - Alias of instance_name
 //   @param parent_material_path - Optional parent material: a full path ('/Game/Materials/MyMaterial.MyMaterial') or a bare material asset name looked up under /Game; omit it for a parentless instance
 //   @param parameter_overrides - Optional dict {param_name: scalar_number | {r,g,b[,a]} vector object | static_switch_bool} applied to the new instance before it is saved
-//   @returns { instance_path: string, instance_name: string, material_instance_path: string, material_instance_name: string, parent_material?: string, parent_material_path: string, parent_material_name: string, created: bool, already_existed: bool, applied_overrides: [{name, type}], applied_overrides_count: int, success: bool, already_exists?: bool, note?: string, saved: bool, save_error?: string }
+//   @returns { instance_path: string, instance_name: string, material_instance_path: string, material_instance_name: string, parent_material?: string, parent_material_path: string, parent_material_name: string, created: bool, already_existed: bool, applied_overrides: [{name, type}], applied_overrides_count: int, success: bool, error?: string, already_exists?: bool, note?: string, saved: bool, save_error?: string }
 
 TSharedPtr<FJsonObject> HandleCreateMaterialInstance(const TSharedPtr<FJsonObject>& Params)
 {
@@ -696,7 +704,7 @@ TSharedPtr<FJsonObject> HandleCreateMaterialInstance(const TSharedPtr<FJsonObjec
     if (TSharedPtr<FJsonObject> Invalid = mcp_common::InvalidPackageNameReply(ObjectPath)) { return Invalid; }
     if (UEditorAssetLibrary::DoesAssetExist(ObjectPath))
     {
-        // Idempotent create: an instance that is already there is reported, not recreated or edited.
+        // Idempotent create: an instance that loads from that path is reported, not recreated or edited.
         const UMaterialInstanceConstant* Existing = LoadObject<UMaterialInstanceConstant>(nullptr, *ObjectPath);
         if (Existing == nullptr)
         {
@@ -720,7 +728,11 @@ TSharedPtr<FJsonObject> HandleCreateMaterialInstance(const TSharedPtr<FJsonObjec
         {
             ExistingInfo->SetStringField(TEXT("note"), TEXT("The instance already existed: it was left unchanged and parameter_overrides were not applied."));
         }
-        return mcp_common::MakeOkReply(ExistingInfo);
+        // The instance found is what was asked for only when its parent is the one given (any parent when none was).
+        const bool bParentMatches = Parent == nullptr || Existing->Parent == Parent;
+        return mcp_common::MakeOutcomeReply(ExistingInfo, bParentMatches, bParentMatches ? FString() : FString::Printf(
+            TEXT("create_material_instance: %s already exists with parent %s, not %s; it was left unchanged."),
+            *ObjectPath, Existing->Parent ? *ExistingParentPath : TEXT("None"), *Parent->GetPathName()));
     }
 
     IAssetTools& Tools = UEAgentMaterialCommandsImpl::AssetToolsApi();
@@ -789,8 +801,17 @@ TSharedPtr<FJsonObject> HandleCreateMaterialInstance(const TSharedPtr<FJsonObjec
     Reply->SetBoolField(TEXT("already_existed"), false);
     Reply->SetArrayField(TEXT("applied_overrides"), AppliedRows);
     Reply->SetNumberField(TEXT("applied_overrides_count"), AppliedRows.Num());
-    Reply->SetBoolField(TEXT("success"), true);
+    // The factory's parent read back off the new instance, and the asset on disk.
+    const bool bParentHolds = Instance->Parent == Parent;
+    const bool bOk = bParentHolds && bSaved;
+    Reply->SetBoolField(TEXT("success"), bOk);
     mcp_common::AddSaveOutcome(Reply, bSaved, SaveError);
+    if (!bOk)
+    {
+        Reply->SetStringField(TEXT("error"), bParentHolds ? mcp_common::SavedOutcomeError(TEXT("create_material_instance"))
+            : FString::Printf(TEXT("create_material_instance: %s reads back parent %s, not %s."), *Instance->GetPathName(),
+                Instance->Parent ? *Instance->Parent->GetPathName() : TEXT("None"), *ReportedParentPath));
+    }
     return Reply;
 }
 

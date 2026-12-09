@@ -666,7 +666,7 @@ static FString ResolveParamType(const TSharedPtr<FJsonObject>& Params)
     return Type;
 }
 
-// MCP:remove_collection_parameter - Remove one parameter from a Material Parameter Collection asset by name and save it, or with all=true clear every parameter of a kind (or both kinds) at once. Errors when param_name is not in the array param_type selects. Reports the scalar and vector counts before and after.
+// MCP:remove_collection_parameter - Remove one parameter from a Material Parameter Collection asset by name and save it, or with all=true clear every parameter of a kind (or both kinds) at once. Errors when param_name is not in the array param_type selects. Reports the scalar and vector counts before and after; removed and cleared are re-read from the arrays, and the call fails when the parameter is still there or the save fails (saved false).
 //   @param collection_path - Full /Game path to the MPC asset
 //   @param param_name - Name of the parameter to remove. Required unless all is true, and must be omitted with all=true
 //   @param param_type - Which array: "scalar" or "vector" (default scalar); with all=true also "all" (the default then) for both arrays. Other values: scalar without all, an error with all=true
@@ -724,22 +724,28 @@ TSharedPtr<FJsonObject> HandleRemoveCollectionParam(const TSharedPtr<FJsonObject
     const int32 VectorsBefore = Collection->VectorParameters.Num();
 
     TSharedPtr<FJsonObject> Result;
+    bool bEffect = false;
     if (bAll)
     {
-        if (Type == TEXT("scalar") || Type == TEXT("all"))
+        const bool bClearScalars = Type == TEXT("scalar") || Type == TEXT("all");
+        const bool bClearVectors = Type == TEXT("vector") || Type == TEXT("all");
+        if (bClearScalars)
         {
             Collection->ScalarParameters.Reset();
             NotifyCollectionPropertyChanged(Collection, TEXT("ScalarParameters"));
         }
-        if (Type == TEXT("vector") || Type == TEXT("all"))
+        if (bClearVectors)
         {
             Collection->VectorParameters.Reset();
             NotifyCollectionPropertyChanged(Collection, TEXT("VectorParameters"));
         }
+        // The arrays read back empty once the change notifications ran.
+        bEffect = (!bClearScalars || Collection->ScalarParameters.Num() == 0)
+            && (!bClearVectors || Collection->VectorParameters.Num() == 0);
         Result = MakeShared<FJsonObject>();
         Result->SetStringField(TEXT("collection_path"), CollectionPath);
         Result->SetStringField(TEXT("param_type"), Type);
-        Result->SetBoolField(TEXT("cleared"), true);
+        Result->SetBoolField(TEXT("cleared"), bEffect);
     }
     else
     {
@@ -752,8 +758,13 @@ TSharedPtr<FJsonObject> HandleRemoveCollectionParam(const TSharedPtr<FJsonObject
         {
             return UEAgentMaterialCollectionImpl::ParamNotFound(ParamName, Type);
         }
+        // No parameter of that name is left in the array it was removed from.
+        const int32 IndexLeft = Type == TEXT("scalar")
+            ? UEAgentMaterialCollectionImpl::FindParameterIndex(Collection->ScalarParameters, ParamFName)
+            : UEAgentMaterialCollectionImpl::FindParameterIndex(Collection->VectorParameters, ParamFName);
+        bEffect = IndexLeft == INDEX_NONE;
         Result = UEAgentMaterialCollectionImpl::ParamReply(CollectionPath, ParamName, Type);
-        Result->SetBoolField(TEXT("removed"), true);
+        Result->SetBoolField(TEXT("removed"), bEffect);
     }
 
     FString SaveError;
@@ -763,7 +774,9 @@ TSharedPtr<FJsonObject> HandleRemoveCollectionParam(const TSharedPtr<FJsonObject
     Result->SetNumberField(TEXT("vector_count_before"), VectorsBefore);
     Result->SetNumberField(TEXT("scalar_count"), Collection->ScalarParameters.Num());
     Result->SetNumberField(TEXT("vector_count"), Collection->VectorParameters.Num());
-    return mcp_common::MakeSavedReply(Result, bSaved, TEXT("remove_collection_parameter"), SaveError);
+    mcp_common::AddSaveOutcome(Result, bSaved, SaveError);
+    const bool bOk = bEffect && bSaved;
+    return mcp_common::MakeOutcomeReply(Result, bOk, bOk ? FString() : mcp_common::SavedOutcomeError(TEXT("remove_collection_parameter")));
 }
 
 // MCP:rename_collection_parameter - Rename one scalar or vector parameter of a Material Parameter Collection asset, keeping its Id so the materials that read it keep resolving it, in one undo step, then save the asset. Use it rather than remove_collection_parameter plus add_collection_parameter, which gives the parameter a new Id that those materials do not know; to give it a new Id on purpose use regenerate_collection_parameter_id. A new_name already used in the same array, the parameter's own name included (names compare case-insensitively), is refused, so repeating a rename fails; a param_name that is not in the array param_type selects is an error; nothing changes in either case. A collection that does not load is an error; a failed save makes success false, with saved false, save_error and the rename only in memory. List the names with get_collection_info.

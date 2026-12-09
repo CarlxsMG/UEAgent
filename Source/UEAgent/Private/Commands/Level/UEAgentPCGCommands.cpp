@@ -1100,10 +1100,10 @@ TSharedPtr<FJsonObject> HandleAddPCGComponent(const TSharedPtr<FJsonObject>& Par
         (Graph == nullptr || bGraphAssigned) ? TEXT("true") : TEXT("false")));
 }
 
-// MCP:generate_pcg_component - Triggers PCG generation on an actor's UPCGComponent. Generation is ASYNCHRONOUS (scheduled on the PCG subsystem, resolved over subsequent editor ticks) — this returns the scheduled task id, NOT a finished result. Poll get_pcg_component_info / get_pcg_generated_data for completion (honest).
+// MCP:generate_pcg_component - Triggers PCG generation on an actor's UPCGComponent. Generation is ASYNCHRONOUS (scheduled on the PCG subsystem, resolved over subsequent editor ticks) — this returns the scheduled task id, NOT a finished result. Poll get_pcg_component_info / get_pcg_generated_data for completion (honest). The call fails when no task was scheduled and the component is neither generating nor (with force=false) already generated; a scheduled task carries verification not_verifiable, since its output does not exist yet.
 //   @param actor_name - Actor holding the UPCGComponent (required)
 //   @param force - Optional; force regeneration even if already generated (default true)
-//   @returns { actor_name, scheduled, task_id, is_generating, generated, note }
+//   @returns { actor_name, scheduled, task_id, is_generating, generated, note, verification, verification_checks }
 TSharedPtr<FJsonObject> HandleGeneratePCGComponent(const TSharedPtr<FJsonObject>& Params)
 {
     FString ActorName;
@@ -1121,21 +1121,34 @@ TSharedPtr<FJsonObject> HandleGeneratePCGComponent(const TSharedPtr<FJsonObject>
     Params->TryGetBoolField(TEXT("force"), bForce);
 
     const FPCGTaskId TaskId = Comp->GenerateLocalGetTaskId(bForce);
+    const bool bScheduled = TaskId != InvalidPCGTaskId;
+    const bool bGenerating = Comp->IsGenerating();
+    // No new task, but a generation already in flight, or (without force) an output already there, is what was asked.
+    const bool bAlreadyGenerated = !bScheduled && !bGenerating && !bForce && Comp->bGenerated;
+    const bool bOk = bScheduled || bGenerating || bAlreadyGenerated;
 
     TSharedPtr<FJsonObject> Data = MakeShared<FJsonObject>();
     Data->SetStringField(TEXT("actor_name"), Actor->GetName());
-    Data->SetBoolField(TEXT("scheduled"), TaskId != InvalidPCGTaskId);
+    Data->SetBoolField(TEXT("scheduled"), bScheduled);
     Data->SetNumberField(TEXT("task_id"), static_cast<double>(TaskId));
-    Data->SetBoolField(TEXT("is_generating"), Comp->IsGenerating());
+    Data->SetBoolField(TEXT("is_generating"), bGenerating);
     Data->SetBoolField(TEXT("generated"), Comp->bGenerated);
     Data->SetStringField(TEXT("note"), TEXT("PCG generation is asynchronous; poll get_pcg_component_info / get_pcg_generated_data for completion."));
-    return mcp_common::MakeOkReply(Data);
+    return mcp_common::MakeVerifiedReply(Data, bOk,
+        bAlreadyGenerated ? mcp_common::EMcpVerification::Verified
+            : (bOk ? mcp_common::EMcpVerification::NotVerifiable : mcp_common::EMcpVerification::Failed),
+        TEXT("UPCGComponent::GenerateLocalGetTaskId task id, IsGenerating and bGenerated"),
+        bAlreadyGenerated ? FString(TEXT("force=false and the component already reads generated: nothing to schedule"))
+            : FString(TEXT("the scheduled task (or the generation in flight) is measured; its output is not, until the PCG subsystem finishes it")),
+        bOk ? FString() : FString::Printf(
+            TEXT("generate_pcg_component: the PCG subsystem scheduled no generation for '%s' and the component is not generating (inactive, unregistered, or no PCG subsystem in its world)."),
+            *ActorName));
 }
 
-// MCP:cleanup_pcg_component - Wipe a PCG component's generated output synchronously -- and the step you must not skip after editing a graph: a plain generate_pcg_component with force reuses the CACHED result, so the world keeps the STALE meshes and settings while every flag reads generated:true. Call this with remove_components=true FIRST, then generate, then verify by re-reading the actor's spawned components rather than the generated flag. Also the way to clear procedural content before moving or resizing the volume.
+// MCP:cleanup_pcg_component - Wipe a PCG component's generated output synchronously -- and the step you must not skip after editing a graph: a plain generate_pcg_component with force reuses the CACHED result, so the world keeps the STALE meshes and settings while every flag reads generated:true. Call this with remove_components=true FIRST, then generate, then verify by re-reading the actor's spawned components rather than the generated flag. Also the way to clear procedural content before moving or resizing the volume. cleaned is the component's generated flag re-read after the cleanup: the call fails when it still reads generated. components_removed counts the actor's components before and after.
 //   @param actor_name - Actor holding the UPCGComponent (required)
 //   @param remove_components - Optional; also remove spawned managed components (default false)
-//   @returns { actor_name, cleaned, generated }
+//   @returns { actor_name, cleaned, generated, components_removed }
 TSharedPtr<FJsonObject> HandleCleanupPCGComponent(const TSharedPtr<FJsonObject>& Params)
 {
     FString ActorName;
@@ -1149,13 +1162,18 @@ TSharedPtr<FJsonObject> HandleCleanupPCGComponent(const TSharedPtr<FJsonObject>&
 
     bool bRemoveComponents = false;
     Params->TryGetBoolField(TEXT("remove_components"), bRemoveComponents);
+    const int32 ComponentsBefore = Actor->GetComponents().Num();
     Comp->CleanupLocalImmediate(bRemoveComponents);
+    // The cleanup is synchronous: the component no longer reads generated once its output is gone.
+    const bool bCleaned = !Comp->bGenerated;
 
     TSharedPtr<FJsonObject> Data = MakeShared<FJsonObject>();
     Data->SetStringField(TEXT("actor_name"), Actor->GetName());
-    Data->SetBoolField(TEXT("cleaned"), true);
+    Data->SetBoolField(TEXT("cleaned"), bCleaned);
     Data->SetBoolField(TEXT("generated"), Comp->bGenerated);
-    return mcp_common::MakeOkReply(Data);
+    Data->SetNumberField(TEXT("components_removed"), ComponentsBefore - Actor->GetComponents().Num());
+    return mcp_common::MakeOutcomeReply(Data, bCleaned, bCleaned ? FString() : FString::Printf(
+        TEXT("cleanup_pcg_component: the PCG component of '%s' still reads generated after CleanupLocalImmediate."), *ActorName));
 }
 
 // MCP:set_pcg_component_properties - Write UPROPERTYs (Seed, bActivated, GenerationTrigger, ...) on the PCG component of an editor-world actor found by label or name, reading each stored value back. Over set_properties: no component path and no edit gate, but no PostEditChange is sent, so the component is not refreshed -- run generate_pcg_component. Nothing is saved. Any key that is not written (listed in failed) makes success false; the others stay written.
@@ -1454,10 +1472,10 @@ TSharedPtr<FJsonObject> HandleSetPCGGraphParameter(const TSharedPtr<FJsonObject>
         bSet ? TEXT("reads back a value other than the one written") : TEXT("refused the value (type mismatch or an unsupported parameter type)")));
 }
 
-// MCP:remove_pcg_graph_parameter - Remove a user parameter from a PCG graph asset, in one undo step, and delete the Get Parameter nodes that read it, as the PCG editor does when a parameter goes (getter_nodes_removed); the graph is marked dirty, not saved, as add_pcg_graph_parameter leaves it. Inverse of add_pcg_graph_parameter. A name the graph has no parameter for is an honest no-op (removed=false); a graph that does not load is an error (a PCGGraphInstance is not accepted, as for set_pcg_graph_parameter). The reply re-reads the parameters (parameters). Generated output is not refreshed: cleanup_pcg_component then generate_pcg_component. Read: get_pcg_graph_parameters.
+// MCP:remove_pcg_graph_parameter - Remove a user parameter from a PCG graph asset, in one undo step, and delete the Get Parameter nodes that read it, as the PCG editor does when a parameter goes (getter_nodes_removed); the call fails when the parameter or one of those nodes (getter_nodes_left) is still there after it. The graph is marked dirty, not saved, as add_pcg_graph_parameter leaves it. Inverse of add_pcg_graph_parameter. A name the graph has no parameter for is an honest no-op (removed=false); a graph that does not load is an error (a PCGGraphInstance is not accepted, as for set_pcg_graph_parameter). The reply re-reads the parameters (parameters). Generated output is not refreshed: cleanup_pcg_component then generate_pcg_component. Read: get_pcg_graph_parameters.
 //   @param pcg_graph_path - /Game/... path to the UPCGGraph (required)
 //   @param name - Parameter name to remove (required)
-//   @returns { pcg_graph_path, name, removed, getter_nodes_removed, parameter_count, parameters: [string], note? }
+//   @returns { pcg_graph_path, name, removed, getter_nodes_removed, getter_nodes_left?, parameter_count, parameters: [string], note? }
 TSharedPtr<FJsonObject> HandleRemovePCGGraphParameter(const TSharedPtr<FJsonObject>& Params)
 {
     FString GraphPath, Name;
@@ -1500,40 +1518,52 @@ TSharedPtr<FJsonObject> HandleRemovePCGGraphParameter(const TSharedPtr<FJsonObje
     TSharedPtr<FJsonObject> Data = MakeShared<FJsonObject>();
     Data->SetStringField(TEXT("pcg_graph_path"), GraphPath);
     Data->SetStringField(TEXT("name"), Name);
+    // An absent parameter is an honest no-op: nothing is removed, and the verdict is the same re-read below.
     const FInstancedPropertyBag* Bag = Graph->GetUserParametersStruct();
-    if (!Bag || !Bag->FindPropertyDescByName(ParamName))
-    {
-        const TArray<FString> Names = ParameterNames();
-        Data->SetBoolField(TEXT("removed"), false);
-        Data->SetNumberField(TEXT("getter_nodes_removed"), 0);
-        Data->SetNumberField(TEXT("parameter_count"), Names.Num());
-        Data->SetArrayField(TEXT("parameters"), mcp_common::StringsToJson(Names));
-        Data->SetStringField(TEXT("note"), TEXT("the graph has no parameter of that name; nothing changed"));
-        return mcp_common::MakeOkReply(Data);
-    }
-
+    const bool bPresentBefore = Bag && Bag->FindPropertyDescByName(ParamName);
     const int32 GettersBefore = CountGetters();
-    FScopedTransaction Transaction(NSLOCTEXT("UEAgent", "RemovePCGGraphParameter", "Remove PCG Graph Parameter"));
-    Graph->Modify();
-    Graph->UpdateUserParametersStruct([&ParamName](FInstancedPropertyBag& MutableBag)
+    if (bPresentBefore)
     {
-        MutableBag.RemovePropertyByName(ParamName);
-    });
-    // The event the PCG editor raises when a parameter goes: it deletes the Get Parameter nodes left without one.
-    Graph->OnGraphParametersChanged(GettersBefore > 0 ? EPCGGraphParameterEvent::RemovedUsed : EPCGGraphParameterEvent::RemovedUnused, ParamName);
-    Graph->MarkPackageDirty();
+        FScopedTransaction Transaction(NSLOCTEXT("UEAgent", "RemovePCGGraphParameter", "Remove PCG Graph Parameter"));
+        Graph->Modify();
+        Graph->UpdateUserParametersStruct([&ParamName](FInstancedPropertyBag& MutableBag)
+        {
+            MutableBag.RemovePropertyByName(ParamName);
+        });
+        // The event the PCG editor raises when a parameter goes: it deletes the Get Parameter nodes left without one.
+        Graph->OnGraphParametersChanged(GettersBefore > 0 ? EPCGGraphParameterEvent::RemovedUsed : EPCGGraphParameterEvent::RemovedUnused, ParamName);
+        Graph->MarkPackageDirty();
+    }
 
     const FInstancedPropertyBag* After = Graph->GetUserParametersStruct();
-    if (After && After->FindPropertyDescByName(ParamName))
-    {
-        return mcp_common::MakeErrorReply(FString::Printf(TEXT("Parameter '%s' is still on the graph after the removal"), *Name));
-    }
+    const bool bGone = !(After && After->FindPropertyDescByName(ParamName));
+    const int32 GettersLeft = CountGetters();
     const TArray<FString> Names = ParameterNames();
-    Data->SetBoolField(TEXT("removed"), true);
-    Data->SetNumberField(TEXT("getter_nodes_removed"), GettersBefore - CountGetters());
+    Data->SetBoolField(TEXT("removed"), bPresentBefore && bGone);
+    Data->SetNumberField(TEXT("getter_nodes_removed"), GettersBefore - GettersLeft);
+    if (bPresentBefore)
+    {
+        Data->SetNumberField(TEXT("getter_nodes_left"), GettersLeft);
+    }
+    else
+    {
+        Data->SetStringField(TEXT("note"), TEXT("the graph has no parameter of that name; nothing changed"));
+    }
     Data->SetNumberField(TEXT("parameter_count"), Names.Num());
     Data->SetArrayField(TEXT("parameters"), mcp_common::StringsToJson(Names));
-    return mcp_common::MakeOkReply(Data);
+    // Getter nodes are this call's to delete only when it removed the parameter.
+    const bool bOk = bGone && (!bPresentBefore || GettersLeft == 0);
+    FString OutcomeError;
+    if (!bGone)
+    {
+        OutcomeError = FString::Printf(TEXT("remove_pcg_graph_parameter: parameter '%s' is still on the graph after the removal."), *Name);
+    }
+    else if (!bOk)
+    {
+        OutcomeError = FString::Printf(TEXT("remove_pcg_graph_parameter: '%s' is gone but %d Get Parameter node(s) still read it (getter_nodes_left)."),
+            *Name, GettersLeft);
+    }
+    return mcp_common::MakeOutcomeReply(Data, bOk, OutcomeError);
 }
 
 // MCP:get_pcg_generated_data - Report what the PCG component of an editor-world actor produced in its last generation, without changing anything: per output item its pin, tags and data class (e.g. PCGPointData). Generation is asynchronous, so the list is empty, with a note, until a generate_pcg_component run has completed: poll this or get_pcg_component_info after triggering it. An actor without a PCG component answers has_component false and an empty list rather than an error; an actor that is not found is an error. For the component's graph, seed and generating state use get_pcg_component_info; for the graph's nodes get_graph_nodes; to clear the output cleanup_pcg_component.
@@ -1696,6 +1726,7 @@ TSharedPtr<FJsonObject> HandleConnectPCGNodes(const TSharedPtr<FJsonObject>& Par
 #endif
     if (bAlready)
     {
+        // PCGEdgeExists read this edge in the graph before the call: nothing to add or save.
         Data->SetBoolField(TEXT("saved"), false);
         return mcp_common::MakeOkReply(Data);
     }
@@ -1784,7 +1815,7 @@ TSharedPtr<FJsonObject> HandleDisconnectPCGNodes(const TSharedPtr<FJsonObject>& 
 // the endpoint to the transient package and leaves UPCGGraph::InputNode/OutputNode
 // dangling (silent corruption, not an exception). We reject that up front.
 // ---------------------------------------------------------------------------
-// MCP:remove_pcg_node - Removes a user-added node from a PCG graph by name.  Uses UPCGGraph::RemoveNode, which auto-breaks the node's edges and notifies its neighbours; the graph is re-saved after the mutation. The implicit Input/Output endpoint nodes cannot be removed (doing so would silently corrupt the graph) and are rejected with an honest error. Idempotent: a node that is not present reports already_removed without error.
+// MCP:remove_pcg_node - Removes a user-added node from a PCG graph by name.  Uses UPCGGraph::RemoveNode, which auto-breaks the node's edges and notifies its neighbours; the graph is re-saved after the mutation. The implicit Input/Output endpoint nodes cannot be removed (doing so would silently corrupt the graph) and are rejected with an honest error. Idempotent: a node that is not present reports already_removed without error. removed is re-read from the graph's nodes: a node still there fails the call, and nothing is saved.
 //   @retired remove_graph_node - asset_path=<PCG graph>, node_id=<node_name>
 //   @param pcg_graph_path - Asset path of the PCG Graph (e.g. "/Game/PCG/PCG_Example" or fully-qualified "/Game/PCG/PCG_Example.PCG_Example").
 //   @param node_name - The node_name from get_pcg_graph_info of the node to remove. The tokens "Input"/"Output" (and the endpoints' real names) are rejected: the implicit graph endpoints cannot be removed.
@@ -1808,7 +1839,7 @@ TSharedPtr<FJsonObject> HandleRemovePCGNode(const TSharedPtr<FJsonObject>& Param
 
     UPCGNode* Node = ResolvePCGNode(Graph, NodeName);
 
-    // Idempotent: an unresolvable node is reported as already-removed, not an error.
+    // Idempotent: no node of that name is in the graph, so it is reported as already-removed, not an error.
     if (!Node)
     {
         TSharedPtr<FJsonObject> Data = PCG_NewGraphData(Graph);
@@ -1834,15 +1865,22 @@ TSharedPtr<FJsonObject> HandleRemovePCGNode(const TSharedPtr<FJsonObject>& Param
     FScopedTransaction Transaction(NSLOCTEXT("UEAgent", "RemovePCGNode", "Remove PCG Node"));
     Graph->Modify();
     Graph->RemoveNode(Node);   // PCG_API: auto-breaks edges + notifies neighbours.
-
-    FString SaveError;
-    const bool bSaved = PCG_SaveGraph(Graph, SaveError);
+    const bool bRemoved = !Graph->GetNodes().Contains(Node);
 
     TSharedPtr<FJsonObject> Data = PCG_NewGraphData(Graph);
     Data->SetStringField(TEXT("node_name"), RemovedName);
-    Data->SetBoolField(TEXT("removed"), true);
+    Data->SetBoolField(TEXT("removed"), bRemoved);
     Data->SetBoolField(TEXT("already_removed"), false);
     Data->SetNumberField(TEXT("node_count"), Graph->GetNodes().Num());
+    if (!bRemoved)
+    {
+        Data->SetBoolField(TEXT("saved"), false);
+        return mcp_common::MakeOutcomeReply(Data, false, FString::Printf(
+            TEXT("remove_pcg_node: '%s' is still among the graph's nodes after UPCGGraph::RemoveNode; nothing was saved."), *RemovedName));
+    }
+
+    FString SaveError;
+    const bool bSaved = PCG_SaveGraph(Graph, SaveError);
     if (!bSaved && !SaveError.IsEmpty())
     {
         Data->SetStringField(TEXT("save_error"), SaveError);

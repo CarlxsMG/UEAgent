@@ -462,6 +462,7 @@ TSharedPtr<FJsonObject> HandleRemoveStreamingLevel(const TSharedPtr<FJsonObject>
             *PackageName, *Method, bRemoved ? TEXT("true") : TEXT("false"),
             bUnloadRequested ? TEXT("; its should-be-loaded and should-be-visible requests were set to false") : TEXT("")));
     }
+    // Reached only when the re-read above found the wrapper gone from the world's sub-levels.
     return mcp_common::MakeOkReply(Data);
 }
 
@@ -478,7 +479,7 @@ TSharedPtr<FJsonObject> HandleRemoveStreamingLevel(const TSharedPtr<FJsonObject>
 // runtime/PIE behaviour driven by a viewpoint entering the volume, so headless this is an
 // honest data-only creation (see the "note" field).
 // ---------------------------------------------------------------------------
-// MCP:spawn_level_streaming_volume - Spawn an ALevelStreamingVolume in the editor world with a real box brush (half-extent extent) and bind it to an existing streaming sub-level, setting its usage, editor_pre_vis_only and disabled flags, in one undo step. Over spawn_box_volume(volume_class='LevelStreamingVolume') it adds the binding: the volume is appended to the sub-level's EditorStreamingVolumes, which no other tool writes. Each call spawns a NEW volume; an extent axis of 0 or less becomes 100; an unknown usage or sub-level is an error before anything spawns. A path matches only the sub-level with exactly that package, and a bare name only when one sub-level has it (two are refused, listing them). Not saved (save_level). The load/unload itself happens only at PIE/runtime, when a viewpoint enters the volume.
+// MCP:spawn_level_streaming_volume - Spawn an ALevelStreamingVolume in the editor world with a real box brush (half-extent extent) and bind it to an existing streaming sub-level, setting its usage, editor_pre_vis_only and disabled flags, in one undo step. Over spawn_box_volume(volume_class='LevelStreamingVolume') it adds the binding: the volume is appended to the sub-level's EditorStreamingVolumes, which no other tool writes. Each call spawns a NEW volume; an extent axis of 0 or less becomes 100; an unknown usage or sub-level is an error before anything spawns. A path matches only the sub-level with exactly that package, and a bare name only when one sub-level has it (two are refused, listing them). Not saved (save_level). The brush, the three flags, the label and the binding are read back, and the call fails when one disagrees. The load/unload itself happens only at PIE/runtime, when a viewpoint enters the volume, and is not verified (note).
 //   @param streaming_level_name - Package path of an existing streaming sub-level to bind the volume to, or its bare name when no other sub-level has it.
 //   @param location - [x, y, z] world location for the volume (default [0,0,0]).
 //   @param extent - Optional [x, y, z] box half-extent (default [100,100,100]); each axis is clamped > 0.
@@ -563,7 +564,8 @@ TSharedPtr<FJsonObject> HandleSpawnLevelStreamingVolume(const TSharedPtr<FJsonOb
     Volume->bDisabled = bDisabled ? 1 : 0;
 
     FString ActorLabel;
-    if (Params->TryGetStringField(TEXT("actor_label"), ActorLabel) && !ActorLabel.IsEmpty())
+    const bool bLabelRequested = Params->TryGetStringField(TEXT("actor_label"), ActorLabel) && !ActorLabel.IsEmpty();
+    if (bLabelRequested)
     {
         Volume->SetActorLabel(ActorLabel);
     }
@@ -604,11 +606,21 @@ TSharedPtr<FJsonObject> HandleSpawnLevelStreamingVolume(const TSharedPtr<FJsonOb
     ResultObj->SetBoolField(TEXT("bound"), bBound);
     ResultObj->SetBoolField(TEXT("already_bound"), bAlreadyBound);
     ResultObj->SetArrayField(TEXT("streaming_level_names"), NamesArray);
-    ResultObj->SetBoolField(TEXT("success"), true);
+
+    // What the call wrote, read back off the volume: the engine trims a label, as set_actor_label checks.
+    const bool bFlagsHold = Volume->StreamingUsage == Usage
+        && (Volume->bEditorPreVisOnly != 0) == bEditorPreVisOnly
+        && (Volume->bDisabled != 0) == bDisabled;
+    const bool bLabelHolds = !bLabelRequested || Volume->GetActorLabel() == ActorLabel.TrimStartAndEnd();
+    const bool bOk = bBrushBuilt && bBound && bFlagsHold && bLabelHolds;
+    ResultObj->SetBoolField(TEXT("success"), bOk);
     ResultObj->SetStringField(TEXT("note"),
         TEXT("Volume + binding created (data-only). The actual load/unload trigger runs at PIE/runtime when a viewpoint enters the volume; not exercised headless."));
 
-    return mcp_common::MakeOkReply(ResultObj);
+    return mcp_common::MakeOutcomeReply(ResultObj, bOk, bOk ? FString() : FString::Printf(
+        TEXT("spawn_level_streaming_volume: '%s' reads back brush_built=%s, bound=%s, flags as asked=%s, label as asked=%s; the volume stays spawned (undo removes it)."),
+        *Volume->GetName(), bBrushBuilt ? TEXT("true") : TEXT("false"), bBound ? TEXT("true") : TEXT("false"),
+        bFlagsHold ? TEXT("true") : TEXT("false"), bLabelHolds ? TEXT("true") : TEXT("false")));
 }
 
 const McpCommandFamilies::FRegistrar Registration =
