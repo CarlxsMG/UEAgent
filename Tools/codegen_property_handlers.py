@@ -100,7 +100,7 @@ COLOR_TYPES = {"linear_color", "color_bytes"}
 
 # The names a set handler declares itself; a field's variable (its json name in CamelCase) must not take one.
 RESERVED_NAMES = {"Params", "ActorName", "Error", "Component", "Malformed", "Refused", "AppliedCount", "Transaction",
-                  "Result"}
+                  "Result", "Mismatched", "bApplied"}
 
 # The helpers of a typed_setter region: the resolver, the reader of each field type its fields use, and the
 # refusal of a static component when a descriptor asks for it.
@@ -323,12 +323,51 @@ REFUSE_STATIC = """\
     }"""
 
 
+FLOAT_HOLDS = """\
+    // Whether a float field reads back as the value written, to a tolerance relative to its size: a setter that
+    // clamps or ignores the value fails the comparison.
+    bool PropertyHandlers_FloatHolds(double Stored, double Wanted)
+    {
+        return FMath::IsNearlyEqual(Stored, Wanted, 1.e-4 * FMath::Max(1.0, FMath::Abs(Wanted)));
+    }"""
+
+COLOR_HOLDS = """\
+    // Whether a linear color field reads back as the value written: an FLinearColor to a small tolerance, and a field
+    // the engine stores as an sRGB FColor (SetLightColor) against the request quantized the way the setter stores it.
+    bool PropertyHandlers_ColorHolds(const FLinearColor& Stored, const FLinearColor& Wanted)
+    {
+        return Stored.Equals(Wanted, 1.e-4f);
+    }
+
+    bool PropertyHandlers_ColorHolds(const FColor& Stored, const FLinearColor& Wanted)
+    {
+        return Stored == Wanted.ToFColor(/*bSRGB=*/true);
+    }"""
+
+
+def holds_expr(field: dict, variable: str) -> str:
+    """The C++ test that one supplied field reads back from the component as it was written."""
+    stored = f"Component->{field['readback']}"
+    ftype = field["type"]
+    if ftype == "float":
+        return f"{PREFIX}FloatHolds({stored}, *{variable})"
+    if ftype == "linear_color":
+        return f"{PREFIX}ColorHolds({stored}, *{variable})"
+    if ftype == "bool":
+        return f"({stored} != 0) == *{variable}"
+    return f"{stored} == *{variable}"
+
+
 def typed_setter_prelude(descriptors: list[dict]) -> str:
     types = {f["type"] for d in descriptors for f in d["fields"]}
     helpers = [RESOLVE_COMPONENT, COUNT_SUPPLIED]
     if types - {"linear_color"}:
         helpers.append(DESCRIBE_JSON)
     helpers += [READERS[FIELD_TYPES[t]["reader"]] for t in FIELD_TYPES if t in types]
+    if "float" in types:
+        helpers.append(FLOAT_HOLDS)
+    if "linear_color" in types:
+        helpers.append(COLOR_HOLDS)
     if any(d.get("refuse_static") for d in descriptors):
         helpers.append(REFUSE_STATIC)
     return "namespace\n{\n" + "\n\n".join(helpers) + "\n}"
@@ -399,7 +438,7 @@ def typed_setter_unit(d: dict) -> list[str]:
     out += retired_lines(d, "set_retired")
     out.append(f"//   @param actor_name - Label/name of the target {kind} actor.")
     out += [f"//   @param {f['json']} [{FIELD_TYPES[f['type']]['hint']}] - {f['desc']}" for f in fields]
-    out.append("//   @returns { actor_name: string, properties: object, applied_count: int, applied: bool }")
+    out.append("//   @returns { actor_name: string, properties: object, applied_count: int, applied: bool, mismatched_fields?: [string] }")
     out.append(f"TSharedPtr<FJsonObject> HandleSet{camel}Properties(const TSharedPtr<FJsonObject>& Params)")
     out.append("{")
     out += resolve("")
@@ -435,12 +474,31 @@ def typed_setter_unit(d: dict) -> list[str]:
         ]
     out += [
         "",
+        "    // Every supplied field is read back from the component: one a setter clamped or ignored is listed.",
+        "    TArray<FString> Mismatched;",
+    ]
+    for field, variable in zip(fields, variables):
+        out += [
+            f"    if ({variable} && !({holds_expr(field, variable)}))",
+            "    {",
+            f'        Mismatched.Add(TEXT("{field["json"]}"));',
+            "    }",
+        ]
+    out += [
+        "    const bool bApplied = Mismatched.Num() == 0;",
+        "",
         "    TSharedPtr<FJsonObject> Result = MakeShared<FJsonObject>();",
         '    Result->SetStringField(TEXT("actor_name"), ActorName);',
         f'    Result->SetObjectField(TEXT("properties"), {reader}(Component));',
         '    Result->SetNumberField(TEXT("applied_count"), AppliedCount);',
-        '    Result->SetBoolField(TEXT("applied"), true);',
-        "    return mcp_common::MakeOkReply(Result);",
+        '    Result->SetBoolField(TEXT("applied"), bApplied);',
+        "    if (!bApplied)",
+        "    {",
+        '        Result->SetArrayField(TEXT("mismatched_fields"), mcp_common::StringsToJson(Mismatched));',
+        "    }",
+        "    return mcp_common::MakeOutcomeReply(Result, bApplied, bApplied ? FString() : FString::Printf(",
+        f'        TEXT("set_{base}_properties: \'%s\' reads back other values than the ones written for: %s; properties holds what it reads."),',
+        '        *ActorName, *FString::Join(Mismatched, TEXT(", "))));',
         "}",
         "",
     ]
