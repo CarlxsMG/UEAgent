@@ -320,8 +320,8 @@ def check_edits(s: Session) -> None:
     print("== an impulse on a body that does not simulate")
     s.call("spawn_actor", {"type": "StaticMeshActor", "name": "SmokeImpulse"})
     _, kicked = s.call("add_impulse_to_actor", {"actor_name": "SmokeImpulse", "impulse": [0, 0, 1000]})
-    data = kicked.get("data", {})
-    s.check("it answers applied=false with a note", kicked.get("success") is True and data.get("applied") is False
+    data = reply_data(kicked)
+    s.check("it fails with applied=false and a note", kicked.get("success") is False and data.get("applied") is False
             and data.get("simulating_physics") is False and data.get("world") == "editor" and data.get("note"), kicked)
 
     print("== a level load in the middle of a call")
@@ -423,6 +423,15 @@ def reset_policy_settings(project: Path) -> None:
             ini.write_text("\n".join(kept) + "\n", encoding="utf-8")
 
 
+def reply_data(payload: dict) -> dict:
+    """The handler's data in a tool's answer: at the top on success; under result when the call failed, where the
+    bridge keeps the handler's own reply. A flat reply (no data object) is its own data."""
+    inner = payload.get("result") if payload.get("success") is False else payload
+    inner = inner if isinstance(inner, dict) else {}
+    data = inner.get("data")
+    return data if isinstance(data, dict) else inner
+
+
 def refusal_of(payload: dict) -> dict:
     """The policy refusal a tool answered, or {}."""
     result = payload.get("result")
@@ -469,7 +478,7 @@ def check_policy(s: Session, catalog: dict) -> None:
     s.check("a tool of the domain is refused (disabled_domain)", is_error and refusal_of(reply).get("policy") == "disabled_domain", reply)
     _, batch = s.call("execute_batch", {"commands": [{"command_type": "get_project_info"},
                                                      {"command_type": "spawn_actor", "params": {"type": "PointLight"}}]})
-    items = batch.get("results", batch.get("data", {}).get("results", []))
+    items = reply_data(batch).get("results", [])
     s.check("an execute_batch item is refused, the others run", [i.get("ok") for i in items] == [True, False]
             and "REFUSED" in (items[1].get("error", "") if len(items) > 1 else ""), batch)
     _, written = s.call("set_properties", {"object_path": light_name, "property_name": "bHidden", "value": True})
@@ -532,7 +541,7 @@ def check_read_only(s: Session, catalog: dict) -> None:
         s.check(f"a write is refused {how}", is_error and refusal_of(reply).get("policy") == "read_only", reply)
     _, batch = s.call("execute_batch", {"commands": [{"command_type": "get_project_info"},
                                                      {"command_type": "spawn_actor", "params": {"type": "PointLight"}}]})
-    items = batch.get("results", batch.get("data", {}).get("results", []))
+    items = reply_data(batch).get("results", [])
     s.check("as an execute_batch item", [i.get("ok") for i in items] == [True, False]
             and "read-only" in (items[1].get("error", "") if len(items) > 1 else ""), batch)
     is_error, reply = s.call("get_project_info")
@@ -544,8 +553,8 @@ def check_read_only(s: Session, catalog: dict) -> None:
 def check_tests_and_pie(s: Session) -> None:
     print("== tests and Play-in-Editor control, with nothing running")
     _, paused = s.call("pause_play_in_editor")
-    data = paused.get("data", {})
-    s.check("pause_play_in_editor without PIE answers pie_active false", paused.get("success") is True
+    data = reply_data(paused)
+    s.check("pause_play_in_editor without PIE fails with pie_active false", paused.get("success") is False
             and data.get("pie_active") is False and data.get("paused") is False, paused)
     _, canceled = s.call("cancel_automation_test")
     data = canceled.get("data", {})

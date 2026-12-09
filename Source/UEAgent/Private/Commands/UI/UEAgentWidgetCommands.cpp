@@ -6537,7 +6537,10 @@ TSharedPtr<FJsonObject> HandleAddWidgetPropertyBinding(const TSharedPtr<FJsonObj
     // engine's validator accepts it against the class as it now stands. With save, that is the class the save just
     // compiled; with save=false nothing was compiled, so it is the skeleton class MarkBlueprintAsStructurallyModified
     // regenerated (the generated class may predate a function added since the last compile).
-    const FDelegateEditorBinding* Stored = WidgetBP->Bindings.FindByKey(NewBinding);
+    const FDelegateEditorBinding* Stored = WidgetBP->Bindings.FindByPredicate([&NewBinding](const FDelegateEditorBinding& Binding)
+    {
+        return Binding.ObjectName == NewBinding.ObjectName && Binding.PropertyName == NewBinding.PropertyName;
+    });
     const bool bBound = Stored != nullptr && Stored->FunctionName == NewBinding.FunctionName
         && Stored->Kind == EBindingKind::Function;
     bool bValid = false;

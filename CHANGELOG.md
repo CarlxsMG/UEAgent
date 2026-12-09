@@ -126,6 +126,8 @@ rest now read an engine getter. All four baseline lists are empty, so a new tool
   **`bind_widget_to_viewmodel`** on a Blueprint without MVVM support carries its error message.
 - **`duplicate_actor`** accepts a copy placed in its source's level (a sublevel) as well as the current one.
 - **`add_blueprint_function`** reports, for an event override that already exists on another ubergraph page or in a collapsed graph, the graph that holds it, so the read-back no longer fails on it; `interchange_reset_actors` names its verification enum with its namespace (a compile error).
+- **`Tools/smoke_test.py`** expects the calls that now fail on purpose (`add_impulse_to_actor` in the editor world,
+  `execute_batch` with a refused item, `pause_play_in_editor` without PIE) and reads their data under `result`.
 - **`Tools/audit_outcome_honesty.py`** no longer reads a builder lambda's own payload of the same name
   (`return Data;` inside the lambda) as the handler returning its payload raw.
 - **`Tools/audit_outcome_honesty.py`** counts a flat reply's guarded `success = false` that falls through to its one

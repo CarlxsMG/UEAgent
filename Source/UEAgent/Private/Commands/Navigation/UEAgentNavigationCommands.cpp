@@ -213,17 +213,17 @@ namespace UEAgentNavigationCommandsImpl
 
     const FRecastSettingReader RecastSettingReaders[] =
     {
-        { TEXT("agent_radius"), [](ARecastNavMesh& Nav) { return Nav.AgentRadius; } },
-        { TEXT("agent_height"), [](ARecastNavMesh& Nav) { return Nav.AgentHeight; } },
-        { TEXT("agent_max_slope"), [](ARecastNavMesh& Nav) { return Nav.AgentMaxSlope; } },
-        { TEXT("tile_size_uu"), [](ARecastNavMesh& Nav) { return Nav.TileSizeUU; } },
-        { TEXT("merge_region_size"), [](ARecastNavMesh& Nav) { return Nav.MergeRegionSize; } },
-        { TEXT("min_region_area"), [](ARecastNavMesh& Nav) { return Nav.MinRegionArea; } },
-        { TEXT("max_simplification_error"), [](ARecastNavMesh& Nav) { return Nav.MaxSimplificationError; } },
-        { TEXT("simplification_elevation_ratio"), [](ARecastNavMesh& Nav) { return Nav.SimplificationElevationRatio; } },
-        { TEXT("cell_size"), [](ARecastNavMesh& Nav) { return Nav.GetCellSize(ENavigationDataResolution::Default); } },
-        { TEXT("cell_height"), [](ARecastNavMesh& Nav) { return Nav.GetCellHeight(ENavigationDataResolution::Default); } },
-        { TEXT("agent_max_step_height"), [](ARecastNavMesh& Nav) { return Nav.GetAgentMaxStepHeight(ENavigationDataResolution::Default); } },
+        { TEXT("agent_radius"), [](ARecastNavMesh& Nav) -> float { return Nav.AgentRadius; } },
+        { TEXT("agent_height"), [](ARecastNavMesh& Nav) -> float { return Nav.AgentHeight; } },
+        { TEXT("agent_max_slope"), [](ARecastNavMesh& Nav) -> float { return Nav.AgentMaxSlope; } },
+        { TEXT("tile_size_uu"), [](ARecastNavMesh& Nav) -> float { return Nav.TileSizeUU; } },
+        { TEXT("merge_region_size"), [](ARecastNavMesh& Nav) -> float { return Nav.MergeRegionSize; } },
+        { TEXT("min_region_area"), [](ARecastNavMesh& Nav) -> float { return Nav.MinRegionArea; } },
+        { TEXT("max_simplification_error"), [](ARecastNavMesh& Nav) -> float { return Nav.MaxSimplificationError; } },
+        { TEXT("simplification_elevation_ratio"), [](ARecastNavMesh& Nav) -> float { return Nav.SimplificationElevationRatio; } },
+        { TEXT("cell_size"), [](ARecastNavMesh& Nav) -> float { return Nav.GetCellSize(ENavigationDataResolution::Default); } },
+        { TEXT("cell_height"), [](ARecastNavMesh& Nav) -> float { return Nav.GetCellHeight(ENavigationDataResolution::Default); } },
+        { TEXT("agent_max_step_height"), [](ARecastNavMesh& Nav) -> float { return Nav.GetAgentMaxStepHeight(ENavigationDataResolution::Default); } },
     };
 }
 
