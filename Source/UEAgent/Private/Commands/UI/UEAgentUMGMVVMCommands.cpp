@@ -115,6 +115,24 @@ namespace
         return mcp_common::MakeSavedReply(Out, /*bSaved=*/false, Command, SaveError);
     }
 
+    /**
+     * SavedReply_MVVM for an edit whose effect was re-read as bApplied: one that landed is SavedReply_MVVM; one that
+     * did not keeps the reply flat and fails with Error, whatever the save did (saved and save_error still say what
+     * reached disk).
+     */
+    TSharedPtr<FJsonObject> MeasuredSavedReply_MVVM(const TSharedPtr<FJsonObject>& Out, bool bApplied, const FString& Error,
+                                                    bool bSaved, const TCHAR* Command, const FString& SaveError)
+    {
+        if (bApplied)
+        {
+            return SavedReply_MVVM(Out, bSaved, Command, SaveError);
+        }
+        Out->SetBoolField(TEXT("success"), false);
+        Out->SetStringField(TEXT("error"), Error);
+        mcp_common::AddSaveOutcome(Out, bSaved, SaveError);
+        return Out;
+    }
+
     // The note of the reply to a Widget Blueprint without MVVM authoring support.
     const TCHAR* const NoMvvmSupportNote_MVVM =
         TEXT("Widget does not have MVVM panel support -- enable 'Supports Extensions' on the widget BP class settings.");
@@ -625,7 +643,7 @@ namespace
 // add_viewmodel -- append a FMVVMBlueprintViewModelContext to the widget BP's
 // MVVM authoring extension. Idempotent by ContextName.
 // =============================================================================
-// MCP:add_viewmodel - Add a view-model context named context_name, of class view_model_class, to the MVVM view of a Widget Blueprint loaded by asset path, then compile and save the Blueprint, in one undo step. creation_type says how the widget gets its instance at runtime: CreateInstance by default, PropertyPath from source_property_path, GlobalViewModelCollection by global_identifier, or Manual (supplied at runtime, e.g. by set_viewmodel_field). Idempotent by context_name: a context of that name and class is kept as it is, answered with its own creation_type, already_existed=true, saved=false and a note, nothing changed, compiled or saved; one of another class is an error. A Blueprint without MVVM support fails with a note; a bad class or creation_type is an error; a failed save makes success false with saved=false and save_error, the edit kept in memory. Refused during PIE unless force=true. Undo it with remove_viewmodel; bind fields with bind_widget_to_viewmodel.
+// MCP:add_viewmodel - Add a view-model context named context_name, of class view_model_class, to the MVVM view of a Widget Blueprint loaded by asset path, then compile and save the Blueprint, in one undo step. creation_type says how the widget gets its instance at runtime: CreateInstance by default, PropertyPath from source_property_path, GlobalViewModelCollection by global_identifier, or Manual (supplied at runtime, e.g. by set_viewmodel_field). Idempotent by context_name: a context of that name and class is kept as it is, answered with its own creation_type, already_existed=true, saved=false and a note, nothing changed, compiled or saved; one of another class is an error. A new context is found again by name after the add, and one missing or of another class or creation type makes success false. A Blueprint without MVVM support fails with a note; a bad class or creation_type is an error; a failed save makes success false with saved=false and save_error, the edit kept in memory. Refused during PIE unless force=true. Undo it with remove_viewmodel; bind fields with bind_widget_to_viewmodel.
 //   @param widget_blueprint_name - /Game path of the Widget Blueprint asset, e.g. "/Game/UI/WBP_HUD".
 //   @param view_model_class - View model class: asset path (/Game/...) or /Script/<Module>.<ClassName>
 //   @param context_name - FName identifying this context (idempotency key)
@@ -757,11 +775,14 @@ TSharedPtr<FJsonObject> HandleAddViewModel(const TSharedPtr<FJsonObject>& Params
            *ContextName.ToString(), *VMClass->GetName(), *WidgetBPName, *CreationTypeStr);
 
     const int32 NewCount = BlueprintView->GetViewModels().Num();
+    // Measured: the context is found again by name, with the class and creation type written.
+    const FMVVMBlueprintViewModelContext* Added = BlueprintView->FindViewModel(ContextName);
+    const bool bAdded = Added && Added->GetViewModelClass() == VMClass && Added->CreationType == CreationType;
 
     FString SaveErr;
     const bool bSaved = SaveWidgetBlueprint(WidgetBP, SaveErr);
 
-    TSharedPtr<FJsonObject> Out = StartReply_MVVM(true, WidgetBPName);
+    TSharedPtr<FJsonObject> Out = StartReply_MVVM(bAdded, WidgetBPName);
     Out->SetStringField(TEXT("view_model_class"), VMClass->GetPathName());
     Out->SetStringField(TEXT("context_name"), ContextName.ToString());
     Out->SetStringField(TEXT("creation_type"), CreationTypeStr);
@@ -776,7 +797,9 @@ TSharedPtr<FJsonObject> HandleAddViewModel(const TSharedPtr<FJsonObject>& Params
     Out->SetBoolField(TEXT("already_existed"), false);
     Out->SetNumberField(TEXT("view_model_count"), NewCount);
     Out->SetBoolField(TEXT("has_mvvm_extension"), true);
-    return SavedReply_MVVM(Out, bSaved, TEXT("add_viewmodel"), SaveErr);
+    return MeasuredSavedReply_MVVM(Out, bAdded, FString::Printf(
+        TEXT("add_viewmodel: after the add, the MVVM view of %s has no context %s of class %s and creation type %s."),
+        *WidgetBPName, *ContextName.ToString(), *VMClass->GetName(), *CreationTypeStr), bSaved, TEXT("add_viewmodel"), SaveErr);
 }
 
 // =============================================================================
@@ -784,7 +807,7 @@ TSharedPtr<FJsonObject> HandleAddViewModel(const TSharedPtr<FJsonObject>& Params
 // FMVVMBlueprintViewModelContext from the widget BP's MVVM authoring extension
 // by FGuid. Idempotent: already-absent is an honest success, not an error.
 // =============================================================================
-// MCP:remove_viewmodel - Remove the view-model context named context_name from the MVVM view of a Widget Blueprint loaded by asset path, then compile and save the Blueprint in one undo step; view_model_count is what the view keeps. Idempotent: a name that matches no context, or a Blueprint with no MVVM view at all (has_mvvm_extension=false), is a success with removed=false, saved=false and a note, and nothing is changed or saved. A missing Blueprint is an error; a failed save makes success false with saved=false and save_error, the removal kept in memory. Refused during PIE unless force=true. Inverse: add_viewmodel; drop a single binding instead: unbind_widget_from_viewmodel.
+// MCP:remove_viewmodel - Remove the view-model context named context_name from the MVVM view of a Widget Blueprint loaded by asset path, then compile and save the Blueprint in one undo step; view_model_count is what the view keeps. Idempotent: a name that matches no context, or a Blueprint with no MVVM view at all (has_mvvm_extension=false), is a success with removed=false, saved=false and a note, and nothing is changed or saved. removed is measured (the engine reports it and the view holds one context fewer); false makes success false. A missing Blueprint is an error; a failed save makes success false with saved=false and save_error, the removal kept in memory. Refused during PIE unless force=true. Inverse: add_viewmodel; drop a single binding instead: unbind_widget_from_viewmodel.
 //   @param widget_blueprint_name - /Game path of the Widget Blueprint asset (string)
 //   @param context_name - FName identifying the context to remove (idempotency key)
 //   @returns { widget_blueprint_name, context_name, already_existed, removed, view_model_count, has_mvvm_extension, saved, save_error?, note? }
@@ -846,28 +869,32 @@ TSharedPtr<FJsonObject> HandleRemoveViewModel(const TSharedPtr<FJsonObject>& Par
     }
 
     const FGuid Id = Vm->GetViewModelId();
+    const int32 OldCount = BlueprintView->GetViewModels().Num();
 
     FScopedTransaction Transaction(NSLOCTEXT("UEAgent", "MVVM_RemoveViewModel", "MCP: Remove MVVM ViewModel Context"));
     WidgetBP->Modify();
     MvvmExt->Modify();
     BlueprintView->Modify();
 
-    const bool bRemoved = BlueprintView->RemoveViewModel(Id);
+    const bool bRemoveReported = BlueprintView->RemoveViewModel(Id);
+    const int32 NewCount = BlueprintView->GetViewModels().Num();
+    // Measured: the engine reports the removal and the view holds one context fewer.
+    const bool bRemoved = bRemoveReported && NewCount == OldCount - 1;
     UE_LOG(LogTemp, Verbose, TEXT("[MCP] remove_viewmodel: removed=%d %s (%s) from %s"),
            bRemoved ? 1 : 0, *ContextName.ToString(), *Id.ToString(), *WidgetBPName);
-
-    const int32 NewCount = BlueprintView->GetViewModels().Num();
 
     FString SaveErr;
     const bool bSaved = SaveWidgetBlueprint(WidgetBP, SaveErr);
 
-    TSharedPtr<FJsonObject> Out = StartReply_MVVM(true, WidgetBPName);
+    TSharedPtr<FJsonObject> Out = StartReply_MVVM(bRemoved, WidgetBPName);
     Out->SetStringField(TEXT("context_name"), ContextName.ToString());
     Out->SetBoolField(TEXT("already_existed"), true);
     Out->SetBoolField(TEXT("removed"), bRemoved);
     Out->SetNumberField(TEXT("view_model_count"), NewCount);
     Out->SetBoolField(TEXT("has_mvvm_extension"), true);
-    return SavedReply_MVVM(Out, bSaved, TEXT("remove_viewmodel"), SaveErr);
+    return MeasuredSavedReply_MVVM(Out, bRemoved, FString::Printf(
+        TEXT("remove_viewmodel: the MVVM view of %s still holds %d context(s) after removing %s (it held %d)."),
+        *WidgetBPName, NewCount, *ContextName.ToString(), OldCount), bSaved, TEXT("remove_viewmodel"), SaveErr);
 }
 
 // =============================================================================
@@ -1263,6 +1290,7 @@ TSharedPtr<FJsonObject> HandleBindWidgetToViewModel(const TSharedPtr<FJsonObject
     FString SaveErr;
     const bool bSaved = SaveWidgetBlueprint(WidgetBP, SaveErr);
 
+    // Only reached once the re-read above found both paths written on the binding: created is that check's result.
     TSharedPtr<FJsonObject> Out = StartReply_MVVM(true, WidgetBPName);
     Out->SetStringField(TEXT("source_path"), SourcePath);
     Out->SetStringField(TEXT("destination_path"), DestinationPath);
@@ -1282,7 +1310,7 @@ TSharedPtr<FJsonObject> HandleBindWidgetToViewModel(const TSharedPtr<FJsonObject
 // Identified by index (primary, always usable) or by binding GUID (optional).
 // Idempotent: out-of-range / unknown-GUID is an honest already-absent success.
 // =============================================================================
-// MCP:unbind_widget_from_viewmodel - Remove one binding from the MVVM view of a Widget Blueprint loaded by asset path, picked by binding_index or, when no index is given, by binding_id, then compile and save the Blueprint in one undo step; binding_count is what the view keeps. A binding that is not there (an index out of range, an id no binding has, or a Blueprint with no MVVM view: has_mvvm_extension=false) is a success with removed=false, saved=false and a note, and nothing is changed or saved. By index a repeat call removes the binding that moved into that index. Neither identifier, a binding_id that is not a GUID, or a missing Blueprint is an error. A failed save makes success false with saved=false and save_error, the removal kept in memory. Refused during PIE unless force=true. Inverse: bind_widget_to_viewmodel; a whole context: remove_viewmodel.
+// MCP:unbind_widget_from_viewmodel - Remove one binding from the MVVM view of a Widget Blueprint loaded by asset path, picked by binding_index or, when no index is given, by binding_id, then compile and save the Blueprint in one undo step; binding_count is what the view keeps. A binding that is not there (an index out of range, an id no binding has, or a Blueprint with no MVVM view: has_mvvm_extension=false) is a success with removed=false, saved=false and a note, and nothing is changed or saved. By index a repeat call removes the binding that moved into that index. removed is measured (one binding fewer, none with the removed id); false makes success false. Neither identifier, a binding_id that is not a GUID, or a missing Blueprint is an error. A failed save makes success false with saved=false and save_error, the removal kept in memory. Refused during PIE unless force=true. Inverse: bind_widget_to_viewmodel; a whole context: remove_viewmodel.
 //   @param widget_blueprint_name - /Game path of the Widget Blueprint asset
 //   @param binding_index - int index of the binding to remove (primary identifier; one of binding_index / binding_id required)
 //   @param binding_id - optional GUID string of the binding to remove (alternative to binding_index)
@@ -1377,6 +1405,10 @@ TSharedPtr<FJsonObject> HandleUnbindWidgetFromViewModel(const TSharedPtr<FJsonOb
         return Out;
     }
 
+    // Captured before the removal, which frees the binding: what the re-read looks for.
+    const FGuid RemovedId = Binding->BindingId;
+    const int32 OldCount = BlueprintView->GetNumBindings();
+
     FScopedTransaction Transaction(NSLOCTEXT("UEAgent", "MVVM_UnbindWidget", "MCP: Remove MVVM Binding"));
     WidgetBP->Modify();
     MvvmExt->Modify();
@@ -1392,19 +1424,23 @@ TSharedPtr<FJsonObject> HandleUnbindWidgetFromViewModel(const TSharedPtr<FJsonOb
     }
 
     const int32 BindingCount = BlueprintView->GetNumBindings();
+    // Measured: the view holds one binding fewer and none with the removed binding's id.
+    const bool bRemoved = BindingCount == OldCount - 1 && BlueprintView->GetBinding(RemovedId) == nullptr;
 
-    UE_LOG(LogTemp, Verbose, TEXT("[MCP] unbind_widget_from_viewmodel: removed (by %s) on %s (count=%d)"),
-           bUseIndex ? TEXT("index") : TEXT("guid"), *WidgetBPName, BindingCount);
+    UE_LOG(LogTemp, Verbose, TEXT("[MCP] unbind_widget_from_viewmodel: removed=%d (by %s) on %s (count=%d)"),
+           bRemoved ? 1 : 0, bUseIndex ? TEXT("index") : TEXT("guid"), *WidgetBPName, BindingCount);
 
     FString SaveErr;
     const bool bSaved = SaveWidgetBlueprint(WidgetBP, SaveErr);
 
     TSharedPtr<FJsonObject> Out = StartUnbindReply();
     Out->SetBoolField(TEXT("already_existed"), true);
-    Out->SetBoolField(TEXT("removed"), true);
+    Out->SetBoolField(TEXT("removed"), bRemoved);
     Out->SetNumberField(TEXT("binding_count"), BindingCount);
     Out->SetBoolField(TEXT("has_mvvm_extension"), true);
-    return SavedReply_MVVM(Out, bSaved, TEXT("unbind_widget_from_viewmodel"), SaveErr);
+    return MeasuredSavedReply_MVVM(Out, bRemoved, FString::Printf(
+        TEXT("unbind_widget_from_viewmodel: the MVVM view of %s still holds binding %s (%d binding(s), it held %d)."),
+        *WidgetBPName, *RemovedId.ToString(), BindingCount, OldCount), bSaved, TEXT("unbind_widget_from_viewmodel"), SaveErr);
 }
 
 // =============================================================================
@@ -1420,7 +1456,7 @@ TSharedPtr<FJsonObject> HandleUnbindWidgetFromViewModel(const TSharedPtr<FJsonOb
 // dynamic delegate wired in the widget BP graph -- neither is something this
 // reflection-based authoring tool can set.
 // =============================================================================
-// MCP:add_list_view - Construct a list-type view -- a UListView, a UTileView (view_type=Tile) or a UTreeView (view_type=Tree) -- named list_view_name in the tree of a Widget Blueprint loaded by asset path, with EntryWidgetClass from entry_widget_class when given, under the panel parent_widget_name or else the root canvas or panel, then compile and save the Blueprint in one undo step. In an empty tree it becomes the root; a parent or root that is not a panel, or a full single-child panel, is an error. Idempotent by name: a view of the requested class already called list_view_name is left untouched (already_existed=true, widget_added=false, saved=false, a note, its own entry_widget_class), nothing compiled or saved; that name held by anything else is an error, and so is a missing Blueprint, an unknown view_type or a non-UUserWidget entry class. A failed save makes success false with saved=false and save_error, the edit kept in memory. Refused during PIE unless force=true. Authoring only: a tree view's items and their children are supplied at runtime; fill a list or tile view in PIE with set_pie_list_view_items. Inverse: remove_widget_from_blueprint.
+// MCP:add_list_view - Construct a list-type view -- a UListView, a UTileView (view_type=Tile) or a UTreeView (view_type=Tree) -- named list_view_name in the tree of a Widget Blueprint loaded by asset path, with EntryWidgetClass from entry_widget_class when given, under the panel parent_widget_name or else the root canvas or panel, then compile and save the Blueprint in one undo step. In an empty tree it becomes the root; a parent or root that is not a panel, or a full single-child panel, is an error. widget_added is read back from the tree (under the requested parent, with the entry class), and a mismatch makes success false. Idempotent by name: a view of the requested class already called list_view_name is left untouched (already_existed=true, widget_added=false, saved=false, a note, its own entry_widget_class), nothing compiled or saved; that name held by anything else is an error, and so is a missing Blueprint, an unknown view_type or a non-UUserWidget entry class. A failed save makes success false with saved=false and save_error, the edit kept in memory. Refused during PIE unless force=true. Authoring only: a tree view's items and their children are supplied at runtime; fill a list or tile view in PIE with set_pie_list_view_items. Inverse: remove_widget_from_blueprint.
 //   @param widget_blueprint_name - /Game path of the Widget Blueprint, e.g. "/Game/UI/WBP_Inventory"
 //   @param list_view_name - FName of the new view widget in the tree; also the idempotency key
 //   @param widget_name - Alias of list_view_name, read only when list_view_name is absent
@@ -1539,12 +1575,19 @@ TSharedPtr<FJsonObject> HandleAddListView(const TSharedPtr<FJsonObject>& Params)
             TEXT("Tree->ConstructWidget<%s%s> returned null"), ViewClass->GetPrefixCPP(), *ViewClass->GetName()));
     }
 
+    // Measured: the tree's hierarchy now yields the view under its name, under the requested panel, with the entry class.
+    const bool bInTree = FindWidgetInTreeByName(View.Tree, View.ViewName) == NewView
+        && (ParentPanel == nullptr || NewView->GetParent() == ParentPanel);
+    const UClass* ReadEntryClass = NewView->GetEntryWidgetClass().Get();
+    const bool bEntryOk = View.EntryClass == nullptr || ReadEntryClass == View.EntryClass;
+    const bool bAdded = bInTree && bEntryOk;
+
     FString SaveErr;
     const bool bSaved = SaveWidgetBlueprint(View.WidgetBP, SaveErr);
 
-    UE_LOG(LogTemp, Verbose, TEXT("[MCP] add_list_view: %s (%s) added on %s"), *ListViewName, *ViewType, *WidgetBPName);
+    UE_LOG(LogTemp, Verbose, TEXT("[MCP] add_list_view: %s (%s) added=%d on %s"), *ListViewName, *ViewType, bAdded ? 1 : 0, *WidgetBPName);
 
-    TSharedPtr<FJsonObject> Out = StartReply_MVVM(true, WidgetBPName);
+    TSharedPtr<FJsonObject> Out = StartReply_MVVM(bAdded, WidgetBPName);
     Out->SetStringField(TEXT("list_view_name"), ListViewName);
     AddViewClassFields_MVVM(Out, TEXT("list_view_class"), NewView);
     Out->SetStringField(TEXT("view_type"), ViewType);
@@ -1553,13 +1596,17 @@ TSharedPtr<FJsonObject> HandleAddListView(const TSharedPtr<FJsonObject>& Params)
     {
         Out->SetStringField(TEXT("parent_widget_name"), ParentWidgetName);
     }
-    Out->SetBoolField(TEXT("widget_added"), true);
+    Out->SetBoolField(TEXT("widget_added"), bInTree);
     if (ViewClass == UTreeView::StaticClass())
     {
         Out->SetStringField(TEXT("note"),
             TEXT("Authoring only: constructs the UTreeView + EntryWidgetClass. Populating the tree (SetTreeItemsSource + the OnGetItemChildren delegate that supplies each node's children) is out of scope -- that delegate is a native TSlateDelegates callback, not reflectively assignable; wire it in the widget BP graph or drive it live in PIE."));
     }
-    return SavedReply_MVVM(Out, bSaved, TEXT("add_list_view"), SaveErr);
+    return MeasuredSavedReply_MVVM(Out, bAdded, FString::Printf(
+        TEXT("add_list_view: after the add, the tree of %s reads widget_added=%s and entry class %s (asked for %s)."),
+        *WidgetBPName, bInTree ? TEXT("true") : TEXT("false"),
+        ReadEntryClass ? *ReadEntryClass->GetPathName() : TEXT("none"),
+        View.EntryClass ? *View.EntryClass->GetPathName() : TEXT("none")), bSaved, TEXT("add_list_view"), SaveErr);
 }
 
 // =============================================================================
@@ -1571,7 +1618,7 @@ TSharedPtr<FJsonObject> HandleAddListView(const TSharedPtr<FJsonObject>& Params)
 // graph event node; this command returns the honest gap rather than
 // fabricating a property that doesn't exist.
 // =============================================================================
-// MCP:set_widget_drag_drop - Set DragDropOperationClass on a widget found by name in the tree of a Widget Blueprint, then compile and save the Blueprint in one undo step (set=true, changed=true, property_set); a failed save makes success false with saved=false and save_error, the class kept in memory. A widget already holding that class is left as it is (changed=false, saved=false, a note), nothing compiled or saved. Only list, tile and tree views (UListViewBase) have that property; any other widget gets set=false and a note, nothing written: its drag and drop is the OnDragDetected and OnDrop events of a User Widget graph, authored with build_blueprint_graph after list_overridable_functions. operation_class defaults to /Script/UMG.DragDropOperation; a class that does not load or is no UDragDropOperation, or a missing Blueprint or widget, is an error, nothing written. Refused during PIE unless force=true. Make the view with add_list_view (view_type List, Tile or Tree).
+// MCP:set_widget_drag_drop - Set DragDropOperationClass on a widget found by name in the tree of a Widget Blueprint, then compile and save the Blueprint in one undo step (set=true, changed=true, property_set; set is the property read back, and false makes success false); a failed save makes success false with saved=false and save_error, the class kept in memory. A widget already holding that class is left as it is (changed=false, saved=false, a note), nothing compiled or saved. Only list, tile and tree views (UListViewBase) have that property; any other widget gets set=false, a note and success false, nothing written: its drag and drop is the OnDragDetected and OnDrop events of a User Widget graph, authored with build_blueprint_graph after list_overridable_functions. operation_class defaults to /Script/UMG.DragDropOperation; a class that does not load or is no UDragDropOperation, or a missing Blueprint or widget, is an error, nothing written. Refused during PIE unless force=true. Make the view with add_list_view (view_type List, Tile or Tree).
 //   @param widget_blueprint_name - /Game path of the Widget Blueprint, e.g. "/Game/UI/WBP_Inventory".
 //   @param widget_name - Name of the widget in the tree of that Blueprint, e.g. "ItemTiles"; only a list, tile or tree view can take the class.
 //   @param operation_class - Class path of a UDragDropOperation subclass, e.g. "/Script/UMG.DragDropOperation" or "/Game/UI/DDO_Item.DDO_Item_C"; defaults to /Script/UMG.DragDropOperation.
@@ -1643,67 +1690,57 @@ TSharedPtr<FJsonObject> HandleSetWidgetDragDrop(const TSharedPtr<FJsonObject>& P
     }
 
     TSharedPtr<FJsonObject> Out = MakeShared<FJsonObject>();
-    bool bWritten = false;
-    bool bSaved = false;
-    FString SaveErr;
-    if (bHasProp)
-    {
-        FProperty* P = Target->GetClass()->FindPropertyByName(*PropName);
-        FClassProperty* AsClassProp = CastField<FClassProperty>(P);
-        if (AsClassProp && AsClassProp->MetaClass && OpClass->IsChildOf(AsClassProp->MetaClass))
-        {
-            Out->SetBoolField(TEXT("success"), true);
-            Out->SetBoolField(TEXT("set"), true);
-            Out->SetStringField(TEXT("property_set"), PropName);
-            if (AsClassProp->GetObjectPropertyValue_InContainer(Target) == OpClass)
-            {
-                // The widget already holds that class: nothing is modified, compiled or saved.
-                Out->SetBoolField(TEXT("changed"), false);
-                Out->SetBoolField(TEXT("saved"), false);
-                Out->SetStringField(TEXT("note"), FString::Printf(
-                    TEXT("%s already holds %s; nothing was written or saved"), *PropName, *OpClass->GetName()));
-            }
-            else
-            {
-                FScopedTransaction Transaction(NSLOCTEXT("UEAgent", "MVVM_SetDragDrop", "MCP: Set Widget DragDrop"));
-                WidgetBP->Modify();
-                Tree->Modify();
-                Target->Modify();
-                AsClassProp->SetPropertyValue_InContainer(Target, OpClass);
-
-                bWritten = true;
-                bSaved = SaveWidgetBlueprint(WidgetBP, SaveErr);
-
-                Out->SetBoolField(TEXT("changed"), true);
-            }
-        }
-        else
-        {
-            Out->SetBoolField(TEXT("set"), false);
-            Out->SetBoolField(TEXT("changed"), false);
-            Out->SetStringField(TEXT("note"), FString::Printf(
-                TEXT("Widget has a property named %s, but it is not a class property that takes %s; nothing was written"),
-                *PropName, *OpClass->GetName()));
-        }
-    }
-    else
-    {
-        Out->SetBoolField(TEXT("set"), false);
-        Out->SetBoolField(TEXT("changed"), false);
-        Out->SetStringField(TEXT("note"),
-            TEXT("Target widget has no DragDropOperationClass UPROPERTY. OnDragDetected/OnDrop are DECLARE_DYNAMIC_MULTICAST_DELEGATEs -- must be wired in the widget BP graph event node, not via reflection."));
-    }
-
     Out->SetStringField(TEXT("widget_blueprint_name"), WidgetBPName);
     Out->SetStringField(TEXT("widget_name"), WidgetName);
     Out->SetStringField(TEXT("operation_class"), OperationClassRef);
     Out->SetBoolField(TEXT("has_drag_drop_property"), bHasProp);
     Out->SetBoolField(TEXT("operation_class_loaded"), OpClass != nullptr);
-    if (bWritten)
+
+    FClassProperty* AsClassProp = bHasProp ? CastField<FClassProperty>(Target->GetClass()->FindPropertyByName(*PropName)) : nullptr;
+    if (!AsClassProp || !AsClassProp->MetaClass || !OpClass->IsChildOf(AsClassProp->MetaClass))
     {
-        return SavedReply_MVVM(Out, bSaved, TEXT("set_widget_drag_drop"), SaveErr);
+        // Nothing can take the class on this widget: the request is refused and nothing is written.
+        const FString Refusal = bHasProp
+            ? FString::Printf(TEXT("Widget has a property named %s, but it is not a class property that takes %s; nothing was written"),
+                *PropName, *OpClass->GetName())
+            : FString(TEXT("Target widget has no DragDropOperationClass UPROPERTY. OnDragDetected/OnDrop are DECLARE_DYNAMIC_MULTICAST_DELEGATEs -- must be wired in the widget BP graph event node, not via reflection."));
+        Out->SetBoolField(TEXT("success"), false);
+        Out->SetBoolField(TEXT("set"), false);
+        Out->SetBoolField(TEXT("changed"), false);
+        Out->SetStringField(TEXT("note"), Refusal);
+        Out->SetStringField(TEXT("error"), FString::Printf(TEXT("set_widget_drag_drop: '%s' cannot take a drag-drop operation class: %s"),
+            *WidgetName, *Refusal));
+        return Out;
     }
-    return Out;
+
+    Out->SetStringField(TEXT("property_set"), PropName);
+    const bool bAlreadyHeld = AsClassProp->GetObjectPropertyValue_InContainer(Target) == OpClass;
+    if (!bAlreadyHeld)
+    {
+        FScopedTransaction Transaction(NSLOCTEXT("UEAgent", "MVVM_SetDragDrop", "MCP: Set Widget DragDrop"));
+        WidgetBP->Modify();
+        Tree->Modify();
+        Target->Modify();
+        AsClassProp->SetPropertyValue_InContainer(Target, OpClass);
+    }
+    // Measured: the widget's property is re-read (for a widget that already held the class this is the read that
+    // made the call a no-op).
+    const bool bSet = AsClassProp->GetObjectPropertyValue_InContainer(Target) == OpClass;
+    Out->SetBoolField(TEXT("success"), bSet);
+    Out->SetBoolField(TEXT("set"), bSet);
+    Out->SetBoolField(TEXT("changed"), !bAlreadyHeld && bSet);
+    if (bAlreadyHeld)
+    {
+        Out->SetBoolField(TEXT("saved"), false);
+        Out->SetStringField(TEXT("note"), FString::Printf(
+            TEXT("%s already holds %s; nothing was written or saved"), *PropName, *OpClass->GetName()));
+        return Out;
+    }
+
+    FString SaveErr;
+    const bool bSaved = SaveWidgetBlueprint(WidgetBP, SaveErr);
+    return MeasuredSavedReply_MVVM(Out, bSet, FString::Printf(TEXT("set_widget_drag_drop: %s on '%s' does not read back %s after the write."),
+        *PropName, *WidgetName, *OpClass->GetName()), bSaved, TEXT("set_widget_drag_drop"), SaveErr);
 }
 
 // =============================================================================
@@ -1717,7 +1754,7 @@ TSharedPtr<FJsonObject> HandleSetWidgetDragDrop(const TSharedPtr<FJsonObject>& P
 // AddWidget(TSubclassOf<UCommonActivatableWidget>) (CommonActivatableWidgetContainer.h).
 // root_class is optional; omitted = the base UCommonActivatableWidgetStack.
 // =============================================================================
-// MCP:create_common_ui_stack - Make a UCommonActivatableWidgetStack the root of the empty tree of a Widget Blueprint loaded by asset path, then compile and save the Blueprint in one undo step. root_class picks the UCommonActivatableWidgetStack subclass to construct; one that does not resolve, or is not such a subclass, falls back to the base class with root_class_resolved=false and root_class_note. The stack is named CommonActivatableWidgetStack, made unique when an object of the tree holds that name. Idempotent: a root that is already a stack is kept as it is (already_existed=true, root_changed=false, saved=false, a note), nothing compiled or saved. Any other root, or a missing Blueprint, is an error and nothing changes. A failed save makes success false with saved=false and save_error, the edit kept in memory. Refused during PIE unless force=true. Screens go on the stack at runtime: push_common_ui_widget and pop_common_ui_widget; read it with list_pie_widgets. Inverse: remove_widget_from_blueprint.
+// MCP:create_common_ui_stack - Make a UCommonActivatableWidgetStack the root of the empty tree of a Widget Blueprint loaded by asset path, then compile and save the Blueprint in one undo step. root_class picks the UCommonActivatableWidgetStack subclass to construct; one that does not resolve, or is not such a subclass, falls back to the base class with root_class_resolved=false and root_class_note. The stack is named CommonActivatableWidgetStack, made unique when an object of the tree holds that name; root_changed is read back (the root is the new stack, of that class), and false makes success false. Idempotent: a root that is already a stack is kept as it is (already_existed=true, root_changed=false, saved=false, a note), nothing compiled or saved. Any other root, or a missing Blueprint, is an error and nothing changes. A failed save makes success false with saved=false and save_error, the edit kept in memory. Refused during PIE unless force=true. Screens go on the stack at runtime: push_common_ui_widget and pop_common_ui_widget; read it with list_pie_widgets. Inverse: remove_widget_from_blueprint.
 //   @param widget_blueprint_name - /Game path of the Widget Blueprint
 //   @param root_class - Optional. Asset path (/Game/...) or /Script/<Module>.<ClassName> of a UCommonActivatableWidgetStack subclass. Omitted = base UCommonActivatableWidgetStack.
 //   @returns { widget_blueprint_name, root_class?, already_existed, stack_class, root_class_requested, root_class_resolved, root_class_note?, root_changed, root_widget, root_widget_class, saved, save_error?, note? }
@@ -1837,14 +1874,18 @@ TSharedPtr<FJsonObject> HandleCreateCommonUIStack(const TSharedPtr<FJsonObject>&
     Tree->RootWidget = NewStack;
     // Registered as a Blueprint variable, as add_list_view registers its view, so the widget compiler finds its GUID.
     WidgetBP->OnVariableAdded(NewStack->GetFName());
+    // Measured: the tree's root is the new stack, of the class asked for.
+    const bool bRootSet = Tree->RootWidget.Get() == NewStack && NewStack->GetClass() == StackClass;
 
     FString SaveErr;
     const bool bSaved = SaveWidgetBlueprint(WidgetBP, SaveErr);
 
-    UE_LOG(LogTemp, Verbose, TEXT("[MCP] create_common_ui_stack: %s (root_changed=1, root_class_resolved=%d)"),
-           *WidgetBPName, bRootClassResolved ? 1 : 0);
+    UE_LOG(LogTemp, Verbose, TEXT("[MCP] create_common_ui_stack: %s (root_changed=%d, root_class_resolved=%d)"),
+           *WidgetBPName, bRootSet ? 1 : 0, bRootClassResolved ? 1 : 0);
 
-    return SavedReply_MVVM(StartStackReply(/*bRootChanged=*/true), bSaved, TEXT("create_common_ui_stack"), SaveErr);
+    return MeasuredSavedReply_MVVM(StartStackReply(bRootSet), bRootSet, FString::Printf(
+        TEXT("create_common_ui_stack: the root of %s is not the new %s after the write."), *WidgetBPName, *StackClass->GetName()),
+        bSaved, TEXT("create_common_ui_stack"), SaveErr);
 }
 
 // =============================================================================
@@ -2043,7 +2084,7 @@ TSharedPtr<FJsonObject> HandleSetPieListViewItems(const TSharedPtr<FJsonObject>&
 // Transient (CommonActivatableWidgetContainer.h): in the editor without PIE there is
 // nothing to push, and the command says so instead of pretending it did something.
 // ---------------------------------------------------------------------------
-// MCP:push_common_ui_widget - Push a screen onto a LIVE CommonUI activatable stack in the running PIE session -- the operation that lets a menu state machine be driven to a specific state and then asserted. create_common_ui_stack only puts the stack in place; its contents are populated at runtime with AddWidget, which this calls headless, so "open the pause menu, then the options page, now check the back button" is reproducible. WARNING: RUNTIME ONLY: the container's widget list and its widget pool are Transient, so with no PIE session there is genuinely nothing to push onto and this says so rather than pretending. The pushed widget is activated by the stack itself; read the result with get_common_ui_stack or list_pie_widgets, and move focus into it with set_pie_widget_focus.
+// MCP:push_common_ui_widget - Push a screen onto a LIVE CommonUI activatable stack in the running PIE session -- the operation that lets a menu state machine be driven to a specific state and then asserted. create_common_ui_stack only puts the stack in place; its contents are populated at runtime with AddWidget, which this calls headless, so "open the pause menu, then the options page, now check the back button" is reproducible. WARNING: RUNTIME ONLY: the container's widget list and its widget pool are Transient, so with no PIE session there is genuinely nothing to push onto and this says so rather than pretending. Success means the stack's widget count grew by one; the pushed widget is activated by the stack itself, after its transition; read the result with get_common_ui_stack or list_pie_widgets, and move focus into it with set_pie_widget_focus.
 //   @param stack_widget_name [string!] - Name of the live UCommonActivatableWidgetStack (or any activatable container) in the running session. Resolved like click_pie_widget, nested Widget Blueprints included.
 //   @param widget_class [string!] - The UCommonActivatableWidget class to push: a /Game Widget Blueprint path, its generated-class path, or a native class path.
 //   @param player_index - Optional local player index whose viewport widgets are searched (default 0).
@@ -2072,6 +2113,7 @@ TSharedPtr<FJsonObject> HandlePushCommonUIWidget(const TSharedPtr<FJsonObject>& 
 
     // AddWidget is a template ONLY in its return type; the parameter is a TSubclassOf, so a
     // class resolved at runtime goes in without any problem.
+    const int32 CountBefore = Stack->GetNumWidgets();
     UCommonActivatableWidget* Pushed =
         Stack->AddWidget<UCommonActivatableWidget>(TSubclassOf<UCommonActivatableWidget>(PushClass));
 
@@ -2082,22 +2124,28 @@ TSharedPtr<FJsonObject> HandlePushCommonUIWidget(const TSharedPtr<FJsonObject>& 
     }
 
     UCommonActivatableWidget* Active = Stack->GetActiveWidget();
+    // Measured: the container's widget list grew by the pushed widget (AddWidget appends it at once; activating it
+    // waits for the stack's transition, so active_widget is reported, not required).
+    const int32 CountAfter = Stack->GetNumWidgets();
+    const bool bPushed = CountAfter == CountBefore + 1;
 
     TSharedPtr<FJsonObject> R = MakeShared<FJsonObject>();
     R->SetStringField(TEXT("stack_widget_name"), StackName);
     R->SetStringField(TEXT("pushed_class"), PushClass->GetName());
     R->SetStringField(TEXT("pushed_widget"), Pushed->GetName());
-    R->SetNumberField(TEXT("widget_count"), Stack->GetNumWidgets());
+    R->SetNumberField(TEXT("widget_count"), CountAfter);
     R->SetStringField(TEXT("active_widget"), Active ? Active->GetName() : FString());
-    return mcp_common::MakeOkReply(R);
+    return mcp_common::MakeOutcomeReply(R, bPushed, bPushed ? FString() : FString::Printf(
+        TEXT("push_common_ui_widget: '%s' holds %d widget(s) after pushing %s (it held %d)."),
+        *StackName, CountAfter, *Pushed->GetName(), CountBefore));
 }
 
-// MCP:pop_common_ui_widget - Pop the ACTIVE screen off a live CommonUI stack, or clear the whole stack -- the inverse of push_common_ui_widget and the other half of driving a menu state machine headless (open, go deeper, come back, assert what is on top). WARNING: RUNTIME ONLY, same as the push: with no PIE session there is nothing on any stack. Popping an empty stack is an honest success with popped:false, not an error.
+// MCP:pop_common_ui_widget - Pop the ACTIVE screen off a live CommonUI stack, or clear the whole stack -- the inverse of push_common_ui_widget and the other half of driving a menu state machine headless (open, go deeper, come back, assert what is on top). WARNING: RUNTIME ONLY, same as the push: with no PIE session there is nothing on any stack. Popping an empty stack is an honest success with popped:false, not an error. The stack removes its active widget by deactivating it and drops it from its list when its transition ends: a widget (or a clear_all) still listed comes back removal_pending:true with verification not_verifiable; a single pop whose widget stays active and listed fails.
 //   @param stack_widget_name [string!] - Name of the live activatable container in the running session.
 //   @param clear_all [bool] - Remove EVERY widget instead of just the active one (default false).
 //   @param player_index - Optional local player index whose viewport widgets are searched (default 0).
 //   @param world - Optional world selector: absent/'pie' | 'server' | 'client' | 'pie:N'.
-//   @returns { stack_widget_name, popped: bool, popped_widget: string, cleared_all: bool, widget_count: int, active_widget: string } -- widget_count and active_widget are read AFTER the operation; popped:false with widget_count:0 means the stack was already empty.
+//   @returns { stack_widget_name, popped: bool, popped_widget: string, cleared_all: bool, removal_pending: bool, widget_count: int, active_widget: string } -- widget_count and active_widget are read AFTER the operation; popped:false with widget_count:0 means the stack was already empty.
 TSharedPtr<FJsonObject> HandlePopCommonUIWidget(const TSharedPtr<FJsonObject>& Params)
 {
     FString StackName;
@@ -2111,31 +2159,63 @@ TSharedPtr<FJsonObject> HandlePopCommonUIWidget(const TSharedPtr<FJsonObject>& P
     bool bClearAll = false;
     Params->TryGetBoolField(TEXT("clear_all"), bClearAll);
 
+    UCommonActivatableWidget* const Active = bClearAll ? nullptr : Stack->GetActiveWidget();
+    const int32 CountBefore = Stack->GetNumWidgets();
     FString PoppedName;
-    bool bPopped = false;
-
     if (bClearAll)
     {
-        bPopped = Stack->GetNumWidgets() > 0;
         Stack->ClearWidgets();
     }
-    else if (UCommonActivatableWidget* Active = Stack->GetActiveWidget())
+    else if (Active)
     {
         PoppedName = Active->GetName();
         Stack->RemoveWidget(*Active);
-        bPopped = true;
     }
 
+    const int32 CountAfter = Stack->GetNumWidgets();
     UCommonActivatableWidget* NowActive = Stack->GetActiveWidget();
+
+    // Read before the call: an empty stack (or one with no active widget) has nothing to pop.
+    const bool bNothingToPop = bClearAll ? CountBefore == 0 : Active == nullptr;
+    // Measured: the widget list shrank (emptied, for clear_all). The stack removes its active widget by deactivating
+    // it and drops it from the list when its transition ends, so a deactivated widget still listed is pending.
+    const bool bRemoved = bClearAll ? CountAfter == 0 : CountAfter < CountBefore;
+    const bool bDeactivated = Active && !Active->IsActivated();
+    const bool bPopped = !bNothingToPop && (bRemoved || bDeactivated);
+    const bool bPending = !bNothingToPop && !bRemoved;
 
     TSharedPtr<FJsonObject> R = MakeShared<FJsonObject>();
     R->SetStringField(TEXT("stack_widget_name"), StackName);
     R->SetBoolField(TEXT("popped"), bPopped);
     R->SetStringField(TEXT("popped_widget"), PoppedName);
     R->SetBoolField(TEXT("cleared_all"), bClearAll);
-    R->SetNumberField(TEXT("widget_count"), Stack->GetNumWidgets());
+    R->SetBoolField(TEXT("removal_pending"), bPending);
+    R->SetNumberField(TEXT("widget_count"), CountAfter);
     R->SetStringField(TEXT("active_widget"), NowActive ? NowActive->GetName() : FString());
-    return mcp_common::MakeOkReply(R);
+    if (bNothingToPop)
+    {
+        // An honest no-op: the stack was read before the call and held nothing to pop.
+        return mcp_common::MakeOkReply(R);
+    }
+
+    // A single pop whose widget neither left the list nor deactivated did not happen; a clear_all, or a deactivated
+    // widget, still listed is waiting for the stack's transition, which this call cannot wait for.
+    const bool bFailed = !bClearAll && !bPopped;
+    mcp_common::EMcpVerification Verification = mcp_common::EMcpVerification::Verified;
+    if (bFailed)
+    {
+        Verification = mcp_common::EMcpVerification::Failed;
+    }
+    else if (bPending)
+    {
+        Verification = mcp_common::EMcpVerification::NotVerifiable;
+    }
+    return mcp_common::MakeVerifiedReply(R, !bFailed, Verification,
+        TEXT("the container's widget count and the popped widget's IsActivated, read after the call"),
+        bPending
+            ? FString(TEXT("The stack drops the widget(s) from its list when its transition ends, after this call: the removal is not observed yet -- read the stack again with get_common_ui_stack or list_pie_widgets."))
+            : FString(TEXT("The widget list shrank as asked.")),
+        bFailed ? FString::Printf(TEXT("pop_common_ui_widget: '%s' is still listed and active on '%s' after the pop."), *PoppedName, *StackName) : FString());
 }
 
 const McpCommandFamilies::FRegistrar Registration =
