@@ -216,7 +216,7 @@ TSharedPtr<FJsonObject> HandleAddStreamingLevel(const TSharedPtr<FJsonObject>& P
         Data->SetBoolField(TEXT("added"), false);
         Data->SetBoolField(TEXT("already_present"), true);
         Data->SetNumberField(TEXT("streaming_level_count"), World->GetStreamingLevels().Num());
-        return mcp_common::MakeOkReply(Data);
+        return mcp_common::MakeNoChangeReply(Data, TEXT("UWorld::GetStreamingLevels holds a streaming level of that package"));
     }
 
     const FScopedTransaction Transaction(LOCTEXT("AddStreamingLevel", "Add Streaming Level"));
@@ -454,16 +454,11 @@ TSharedPtr<FJsonObject> HandleRemoveStreamingLevel(const TSharedPtr<FJsonObject>
     Data->SetBoolField(TEXT("removed"), bRemovedVerified);
     Data->SetStringField(TEXT("method"), Method);
     Data->SetNumberField(TEXT("streaming_level_count"), World->GetStreamingLevels().Num());
-    if (!bRemovedVerified)
-    {
-        return mcp_common::MakeOutcomeReply(Data, false, FString::Printf(
-            TEXT("remove_streaming_level: %s is still a streaming sub-level of the editor world after %s (it returned %s)%s, ")
-            TEXT("and the map is marked dirty. get_streaming_levels shows its state."),
-            *PackageName, *Method, bRemoved ? TEXT("true") : TEXT("false"),
-            bUnloadRequested ? TEXT("; its should-be-loaded and should-be-visible requests were set to false") : TEXT("")));
-    }
-    // Reached only when the re-read above found the wrapper gone from the world's sub-levels.
-    return mcp_common::MakeOkReply(Data);
+    return mcp_common::MakeOutcomeReply(Data, bRemovedVerified, bRemovedVerified ? FString() : FString::Printf(
+        TEXT("remove_streaming_level: %s is still a streaming sub-level of the editor world after %s (it returned %s)%s, ")
+        TEXT("and the map is marked dirty. get_streaming_levels shows its state."),
+        *PackageName, *Method, bRemoved ? TEXT("true") : TEXT("false"),
+        bUnloadRequested ? TEXT("; its should-be-loaded and should-be-visible requests were set to false") : TEXT("")));
 }
 
 // ---------------------------------------------------------------------------
