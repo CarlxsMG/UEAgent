@@ -37,7 +37,7 @@ Add one FGameplayAttributeData member variable to an AttributeSet Blueprint, wit
 
 *Additive, idempotent.*
 
-Add one empty UGameplayEffectComponent of a standard type to the GEComponents array of a GameplayEffect Blueprint's CDO and save without recompiling. GE components are instanced subobjects of the effect, not actor components, so add_component_to_blueprint and add_component_to_actor cannot add them. Idempotent: an existing component of that type returns already_existed=true. Configure it with the set_gameplay_effect_component_* tools; get_gameplay_effect_components lists them. A running PIE session, a read-only root or a .uasset read-only on disk fails before any edit, and a failed save undoes the edit.
+Add one empty UGameplayEffectComponent of a standard type to the GEComponents array of a GameplayEffect Blueprint's CDO and save without recompiling. GE components are instanced subobjects of the effect, not actor components, so add_component_to_blueprint and add_component_to_actor cannot add them. Idempotent: an existing component of that type returns already_existed=true and saves nothing. The GEComponents array is read back: success is false unless it holds the component (and, after an add, one more entry than before). Configure it with the set_gameplay_effect_component_* tools; get_gameplay_effect_components lists them. A running PIE session, a read-only root or a .uasset read-only on disk fails before any edit, and a failed save undoes the edit.
 
 | Parameter | Type | Required | Description |
 |---|---|---|---|
@@ -50,7 +50,7 @@ Add one empty UGameplayEffectComponent of a standard type to the GEComponents ar
 
 *Additive.*
 
-Append one modifier with a constant magnitude to the Modifiers array on the class default object of a GameplayEffect Blueprint, then save it without recompiling and without an undo entry. attribute_name is looked up across every loaded AttributeSet class; an unknown attribute or modifier_op, a running PIE session, a read-only root or a .uasset read-only on disk fails before any edit, and a failed save undoes the edit. Each call appends a new entry, even an identical one; modifier_index says where it went. Change its magnitude type with set_gameplay_effect_modifier; remove_gameplay_effect_modifier drops it; get_gameplay_effect_modifiers lists them.
+Append one modifier with a constant magnitude to the Modifiers array on the class default object of a GameplayEffect Blueprint, then save it without recompiling and without an undo entry. attribute_name is looked up across every loaded AttributeSet class; an unknown attribute or modifier_op, a running PIE session, a read-only root or a .uasset read-only on disk fails before any edit, and a failed save undoes the edit. Each call appends a new entry, even an identical one; modifier_index says where it went. The entry is read back after the save: added (and success) is false unless the array grew by one and the entry holds the attribute, operation and magnitude asked for. Change its magnitude type with set_gameplay_effect_modifier; remove_gameplay_effect_modifier drops it; get_gameplay_effect_modifiers lists them.
 
 | Parameter | Type | Required | Description |
 |---|---|---|---|
@@ -106,20 +106,20 @@ Create a Blueprint parented to UAttributeSet at package_path/name, compile and s
 
 *Additive.*
 
-Create a Blueprint parented to UGameplayAbility at package_path/name, compile and save it; returns asset_path, generated_class and is_gameplay_ability. A GameplayAbility Blueprint already at that path is returned untouched (created false, already_existed true); a Blueprint of another class there is an error. Refused during PIE.
+Create a Blueprint parented to UGameplayAbility at package_path/name, compile and save it; returns asset_path, generated_class and is_gameplay_ability. A GameplayAbility Blueprint already at that path is returned untouched (created false, already_existed true); a Blueprint of another class there is an error. Refused during PIE. The Blueprint is read back: success is false unless it loads again from asset_path with a generated class derived from UGameplayAbility and, when new, its package file is on disk.
 
 | Parameter | Type | Required | Description |
 |---|---|---|---|
 | `name` | string | yes | Asset name without a path, e.g. "GA_Fireball". |
 | `package_path` | string | no | Content folder for the new asset, e.g. "/Game/GAS/Abilities"; defaults to /Game/Blueprints. |
 
-**Returns:** `{ name: string, asset_path: string, parent_class: string, generated_class: string, is_gameplay_ability: bool, already_existed: bool, created: bool }`
+**Returns:** `{ name: string, asset_path: string, parent_class: string, generated_class: string, is_gameplay_ability: bool, already_existed: bool, created: bool, found_by_path: bool, file_on_disk: bool }`
 
 ## `create_gameplay_cue_notify`
 
 *Additive.*
 
-Create a GameplayCueNotify Blueprint of the kind notify_type names -- Static (UGameplayCueNotify_Static, non-instanced one-shot, the default), Burst (UGameplayCueNotify_Burst, modern non-instanced one-shot), Actor (AGameplayCueNotify_Actor, a spawned, instanced cue actor) or Looping (AGameplayCueNotify_Looping, modern instanced looping notify) -- at package_path/name, compile and save it, or reuse the one of that class already there (created false, already_existed true); a Blueprint of another class there, or an unknown notify_type, is an error. A registered gameplay_cue_tag is written to the CDO and saved: a read-only root or a .uasset read-only on disk refuses that write and a failed save undoes it; an unregistered tag only yields cue_tag_set=false. Refused during PIE. Edit it with set_properties (Static, Burst) or set_properties (Actor, Looping).
+Create a GameplayCueNotify Blueprint of the kind notify_type names -- Static (UGameplayCueNotify_Static, non-instanced one-shot, the default), Burst (UGameplayCueNotify_Burst, modern non-instanced one-shot), Actor (AGameplayCueNotify_Actor, a spawned, instanced cue actor) or Looping (AGameplayCueNotify_Looping, modern instanced looping notify) -- at package_path/name, compile and save it, or reuse the one of that class already there (created false, already_existed true); a Blueprint of another class there, or an unknown notify_type, is an error. A registered gameplay_cue_tag is written to the CDO and saved: a read-only root or a .uasset read-only on disk refuses that write and a failed save undoes it; an unregistered tag only yields cue_tag_set=false. Refused during PIE. Read back: success is false unless the Blueprint loads again from asset_path with a generated class of that kind and, when new, its file is on disk, and a registered tag reads back from the CDO (cue_tag_set). Edit it with set_properties (Static, Burst) or set_properties (Actor, Looping).
 
 | Parameter | Type | Required | Description |
 |---|---|---|---|
@@ -128,13 +128,13 @@ Create a GameplayCueNotify Blueprint of the kind notify_type names -- Static (UG
 | `notify_type` | string | no | Optional kind of notify, any case: Static (default), Burst, Actor or Looping. |
 | `gameplay_cue_tag` | string | no | Registered gameplay tag written as GameplayCueTag and GameplayCueName, e.g. "GameplayCue.Hit"; an unregistered tag is skipped (cue_tag_set=false), not an error. |
 
-**Returns:** `{ name: string, asset_path: string, parent_class: string, generated_class: string, notify_type: string, is_gameplay_cue_notify: bool, cue_tag_set: bool, cue_tag_requested: string, cue_tag: string, already_existed: bool, created: bool }`
+**Returns:** `{ name: string, asset_path: string, parent_class: string, generated_class: string, notify_type: string, is_gameplay_cue_notify: bool, cue_tag_set: bool, cue_tag_requested: string, cue_tag: string, already_existed: bool, created: bool, found_by_path: bool, file_on_disk: bool }`
 
 ## `create_gameplay_effect_asset`
 
 *Additive, idempotent.*
 
-Create a native UGameplayEffect data asset (not a Blueprint, and not a container) at package_path/name with the given duration policy, and save it; no undo transaction. apply_gameplay_effect needs a class, so for an effect you will apply use create_gameplay_effect_blueprint instead; read the result back with get_gameplay_effect_info. Idempotent: a GameplayEffect already at that path, native or Blueprint, is returned untouched with already_existed=true and nothing saved; its duration_policy and duration_magnitude are read from the asset, and requested_duration_policy echoes the request that was not applied. An asset of another class there is refused. An unknown duration_policy is an error and nothing is created. A failed save (always while PIE runs) is an error, and the new asset stays in memory unsaved.
+Create a native UGameplayEffect data asset (not a Blueprint, and not a container) at package_path/name with the given duration policy, and save it; no undo transaction. apply_gameplay_effect needs a class, so for an effect you will apply use create_gameplay_effect_blueprint instead; read the result back with get_gameplay_effect_info. Idempotent: a GameplayEffect already at that path, native or Blueprint, is returned untouched with already_existed=true and nothing saved; its duration_policy and duration_magnitude are read from the asset, and requested_duration_policy echoes the request that was not applied. An asset of another class there is refused. An unknown duration_policy is an error and nothing is created. A new asset is found again by its path and its duration policy (and HasDuration magnitude) read back; a mismatch, or a failed save (always while PIE runs, saved false with save_error), makes success false, and the new asset stays in memory unsaved.
 
 | Parameter | Type | Required | Description |
 |---|---|---|---|
@@ -143,33 +143,33 @@ Create a native UGameplayEffect data asset (not a Blueprint, and not a container
 | `duration_policy` | string | no | "Instant", "HasDuration" or "Infinite", case ignored (default Instant). |
 | `duration_magnitude` | number | no | Duration in seconds as a constant magnitude, e.g. 5.0; used only with HasDuration and ignored otherwise (default 0.0). |
 
-**Returns:** `{ name, asset_path, already_existed, duration_policy, duration_magnitude?, requested_duration_policy?, created? }`
+**Returns:** `{ name, asset_path, already_existed, duration_policy, duration_magnitude?, requested_duration_policy?, created?, saved?, save_error? } -- created: the asset loads back from asset_path with the requested duration`
 
 ## `create_gameplay_effect_blueprint`
 
 *Additive.*
 
-Create a Blueprint parented to UGameplayEffect at package_path/name, compile and save it; returns asset_path, generated_class and is_gameplay_effect. A GameplayEffect Blueprint already at that path is returned untouched (created false, already_existed true); a Blueprint of another class there is an error. Refused during PIE.
+Create a Blueprint parented to UGameplayEffect at package_path/name, compile and save it; returns asset_path, generated_class and is_gameplay_effect. A GameplayEffect Blueprint already at that path is returned untouched (created false, already_existed true); a Blueprint of another class there is an error. Refused during PIE. The Blueprint is read back: success is false unless it loads again from asset_path with a generated class derived from UGameplayEffect and, when new, its package file is on disk.
 
 | Parameter | Type | Required | Description |
 |---|---|---|---|
 | `name` | string | yes | Asset name without a path, e.g. "GE_Damage". |
 | `package_path` | string | no | Content folder for the new asset, e.g. "/Game/GAS/Effects"; defaults to /Game/Blueprints. |
 
-**Returns:** `{ name: string, asset_path: string, parent_class: string, generated_class: string, is_gameplay_effect: bool, already_existed: bool, created: bool }`
+**Returns:** `{ name: string, asset_path: string, parent_class: string, generated_class: string, is_gameplay_effect: bool, already_existed: bool, created: bool, found_by_path: bool, file_on_disk: bool }`
 
 ## `create_gameplay_mod_magnitude_calculation_blueprint`
 
 *Additive.*
 
-Create a Blueprint parented to UGameplayModMagnitudeCalculation (a custom magnitude calc class for GE modifiers), compile and save it. A Blueprint of that class already at the path is returned untouched (created false, already_existed true); one of another class there is an error.
+Create a Blueprint parented to UGameplayModMagnitudeCalculation (a custom magnitude calc class for GE modifiers), compile and save it. A Blueprint of that class already at the path is returned untouched (created false, already_existed true); one of another class there is an error. The Blueprint is read back: success is false unless it loads again from asset_path with a generated class derived from UGameplayModMagnitudeCalculation and, when new, its package file is on disk.
 
 | Parameter | Type | Required | Description |
 |---|---|---|---|
 | `name` | string | yes | Asset name, e.g. MMC_Damage |
 | `package_path` | string | no | Target content path, defaults to /Game/Blueprints |
 
-**Returns:** `{ name: string, asset_path: string, parent_class: string, generated_class: string, is_mod_magnitude_calculation: bool, already_existed: bool, created: bool }`
+**Returns:** `{ name: string, asset_path: string, parent_class: string, generated_class: string, is_mod_magnitude_calculation: bool, already_existed: bool, created: bool, found_by_path: bool, file_on_disk: bool }`
 
 ## `get_ability_asset_tags`
 
@@ -335,7 +335,7 @@ Read the attribute modifiers authored on a GameplayEffect asset (a native UGamep
 
 *Additive.*
 
-Grant a gameplay ability class to the ability system component of an actor in the editor world (not a PIE session) with GiveAbility at a whole-number level; granted says whether a valid spec handle came back, and false is still a success. Runtime state only: no undo step, nothing saved with the level. Not idempotent: granting the same class again adds another spec. Then run it with activate_ability, list the grants with get_active_abilities, and take one away with remove_ability. To grant it only while an effect is active, use set_gameplay_effect_component (component granted_abilities) on a GameplayEffect Blueprint instead. An unknown actor, an actor without an ability system component, or a class that does not load as a UGameplayAbility is an error and nothing is granted.
+Grant a gameplay ability class to the ability system component of an actor in the editor world (not a PIE session) with GiveAbility at a whole-number level; granted is read back: the component finds a spec of that class under the returned handle, and false (the component refused the grant, e.g. its owner has no authority) makes success false. Runtime state only: no undo step, nothing saved with the level. Not idempotent: granting the same class again adds another spec. Then run it with activate_ability, list the grants with get_active_abilities, and take one away with remove_ability. To grant it only while an effect is active, use set_gameplay_effect_component (component granted_abilities) on a GameplayEffect Blueprint instead. An unknown actor, an actor without an ability system component, or a class that does not load as a UGameplayAbility is an error and nothing is granted.
 
 | Parameter | Type | Required | Description |
 |---|---|---|---|
@@ -360,9 +360,9 @@ Reads fires recorded for a register_gameplay_tag_event subscription since a curs
 
 ## `register_gameplay_tag_event`
 
-*Additive, idempotent.*
+*Destructive, idempotent.*
 
-Registers a REAL listener on a target actor's UAbilitySystemComponent for a gameplay tag's count changes (UAbilitySystemComponent::RegisterGameplayTagEvent, AbilitySystemComponent.h), binding an actual callback (.AddLambda) and keeping its FDelegateHandle so unregister_gameplay_tag_event can honestly undo it later. Idempotent: re-registering the same (actor, tag, event_type) returns the existing subscription_id instead of stacking a duplicate listener. Poll fires with poll_gameplay_tag_events.
+Registers a REAL listener on a target actor's UAbilitySystemComponent for a gameplay tag's count changes (UAbilitySystemComponent::RegisterGameplayTagEvent, AbilitySystemComponent.h), binding an actual callback (.AddLambda) and keeping its FDelegateHandle so unregister_gameplay_tag_event can honestly undo it later. Idempotent: re-registering the same (actor, tag, event_type) returns the existing subscription_id instead of stacking a duplicate listener. registered is read back: the subscription's handle is valid and the component's delegate for that tag and event type is bound; false (an existing subscription left on another or destroyed component: unregister it first) makes success false. Poll fires with poll_gameplay_tag_events.
 
 | Parameter | Type | Required | Description |
 |---|---|---|---|
@@ -417,7 +417,7 @@ Remove a component from a GameplayEffect CDO's GEComponents array by index or by
 
 *Destructive.*
 
-Remove a modifier from a GameplayEffect CDO's Modifiers array by index (the D in add/set CRUD). A running PIE session, a read-only root or a .uasset read-only on disk fails before any edit, and a failed save undoes the edit.
+Remove a modifier from a GameplayEffect CDO's Modifiers array by index (the D in add/set CRUD); removed is read back after the save (the array holds one entry fewer), and false makes success false. A running PIE session, a read-only root or a .uasset read-only on disk fails before any edit, and a failed save undoes the edit.
 
 | Parameter | Type | Required | Description |
 |---|---|---|---|
@@ -444,7 +444,7 @@ Send a gameplay event to an editor-world actor's ability system component (UAbil
 
 *Destructive, idempotent.*
 
-Replace the asset tags on the class default object of a GameplayAbility Blueprint, loaded by asset path, with the registered tags in asset_tags, then save the asset without recompiling. The list is the whole new set: tags already there and not listed are dropped, an empty list clears them all, and a string that is not a registered tag is skipped and listed in unknown_tags instead of failing the call. Every call writes and saves, even when the tags are unchanged. A path that is not a GameplayAbility Blueprint, a running PIE session, a read-only root or a .uasset read-only on disk fails before any edit, and a failed save undoes the edit. Read back: get_ability_asset_tags; register a tag first: create_gameplay_tag; tags a GameplayEffect owns: set_gameplay_effect_component.
+Replace the asset tags on the class default object of a GameplayAbility Blueprint, loaded by asset path, with the registered tags in asset_tags, then save the asset without recompiling. The list is the whole new set: tags already there and not listed are dropped, an empty list clears them all, and a string that is not a registered tag is skipped and listed in unknown_tags instead of failing the call. Every call writes and saves, even when the tags are unchanged. A path that is not a GameplayAbility Blueprint, a running PIE session, a read-only root or a .uasset read-only on disk fails before any edit, and a failed save undoes the edit. The tags are read back after the save: configured (and success) is false unless the ability holds exactly the resolved tags. Read back: get_ability_asset_tags; register a tag first: create_gameplay_tag; tags a GameplayEffect owns: set_gameplay_effect_component.
 
 | Parameter | Type | Required | Description |
 |---|---|---|---|
@@ -483,7 +483,7 @@ Point CostGameplayEffectClass on the class defaults of a GameplayAbility Bluepri
 
 *Destructive, idempotent.*
 
-Set the base value of one attribute on the ability system component of an actor in the editor world (not a PIE session) with SetNumericAttributeBase; active modifiers keep applying on top, so value (the current value) can differ from base_value, both read back after the write. Use it to set a starting value directly; to change it through gameplay rules (modifiers, duration) apply a GameplayEffect with apply_gameplay_effect, and to change an attribute set class's metadata use set_attribute_meta_on_set_class. Read it with get_attribute_value, all attributes with get_attributes. Runtime state only: no undo step, the level is not marked dirty. When no registered attribute set has that attribute it is still a success with set=false, value echoing the request and no base_value; an unknown actor or one without an ability system component is an error. Repeating the call writes the same base again.
+Set the base value of one attribute on the ability system component of an actor in the editor world (not a PIE session) with SetNumericAttributeBase; active modifiers keep applying on top, so value (the current value) can differ from base_value, both read back after the write. Use it to set a starting value directly; to change it through gameplay rules (modifiers, duration) apply a GameplayEffect with apply_gameplay_effect, and to change an attribute set class's metadata use set_attribute_meta_on_set_class. Read it with get_attribute_value, all attributes with get_attributes. Runtime state only: no undo step, the level is not marked dirty. When no registered attribute set has that attribute nothing is written and the call fails with set=false, value echoing the request and no base_value; when base_value reads back different from value (the attribute set's PreAttributeBaseChange clamped or refused it) set is false and the call fails, base_value saying what it holds. An unknown actor or one without an ability system component is an error. Repeating the call writes the same base again.
 
 | Parameter | Type | Required | Description |
 |---|---|---|---|
@@ -491,13 +491,13 @@ Set the base value of one attribute on the ability system component of an actor 
 | `attribute_name` | string | yes | Attribute name ("Health") or "SetClass.Attribute" ("MyAttributeSet.Health"), case-insensitive, as get_attributes lists them; the first registered attribute that matches wins |
 | `value` | number | yes | The new base value, a number such as 100 or 0.5; the tool does not clamp it, but the attribute set's own PreAttributeBaseChange may, so check base_value. |
 
-**Returns:** `{ actor_name, attribute_name, value, set, base_value }`
+**Returns:** `{ actor_name, attribute_name, value, set, base_value, requested_value } -- set: the base value reads back equal to the request`
 
 ## `set_attribute_meta_on_set_class`
 
 *Destructive, idempotent.*
 
-Author the DataTable&lt;FAttributeMetaData> that gives a UAttributeSet class its starting/min/max values, then validate it by calling InitFromMetaDataTable on that class's CDO. WHAT IT DOES NOT DO: it never writes the CDO -- only the DataTable is authored, and the running game is still expected to call CDO->InitFromMetaDataTable(DataTable) itself at character init (typically from an ASC's InitStats path). Use set_attribute_base_value to change a LIVE actor's attribute instead.
+Author the DataTable&lt;FAttributeMetaData> that gives a UAttributeSet class its starting/min/max values, then validate it by calling InitFromMetaDataTable on that class's CDO. WHAT IT DOES NOT DO: it never writes the CDO -- only the DataTable is authored, and the running game is still expected to call CDO->InitFromMetaDataTable(DataTable) itself at character init (typically from an ASC's InitStats path). Use set_attribute_base_value to change a LIVE actor's attribute instead. success needs every metadata row imported with no problem, each found again in the DataTable by its name, and the DataTable saved (saved false with save_error otherwise).
 
 | Parameter | Type | Required | Description |
 |---|---|---|---|
@@ -505,7 +505,7 @@ Author the DataTable&lt;FAttributeMetaData> that gives a UAttributeSet class its
 | `metadata_rows` | array | yes | Array of {attribute_name, base_value, min_value, max_value, can_stack, derived_info} |
 | `data_table_path` | string | no | Target asset path (default "/Game/UEAgent/AttributeMeta/&lt;ClassName>_Meta") |
 
-**Returns:** `{ attribute_set_class, data_table_path, row_count, rows_imported, init_from_meta_succeeded, saved, problems }`
+**Returns:** `{ attribute_set_class, data_table_path, row_count, rows_imported, rows_held, init_from_meta_succeeded, saved, save_error?, problems } -- rows_held: imported rows found again in the DataTable`
 
 ## `set_gameplay_effect_component`
 
@@ -534,7 +534,7 @@ Configure one GameplayEffectComponent of a GameplayEffect Blueprint, adding it t
 
 *Destructive, idempotent.*
 
-Set DurationPolicy on a GameplayEffect -- the class default object of a GameplayEffect Blueprint, or a native UGameplayEffect asset when no Blueprint is at that path -- and, for HasDuration, a constant DurationMagnitude of duration_seconds (Instant and Infinite leave the stored magnitude as it was), then save the asset without recompiling and without an undo entry. A bad policy, HasDuration without duration_seconds, a Blueprint that is not a GE, a path with neither, a running PIE session, a read-only root or a .uasset read-only on disk fails before any edit, and a failed save undoes the edit. old_duration_policy is read before the write; duration_seconds and duration_readback_ok come back only for HasDuration. For periodic ticks, set_gameplay_effect_period.
+Set DurationPolicy on a GameplayEffect -- the class default object of a GameplayEffect Blueprint, or a native UGameplayEffect asset when no Blueprint is at that path -- and, for HasDuration, a constant DurationMagnitude of duration_seconds (Instant and Infinite leave the stored magnitude as it was), then save the asset without recompiling and without an undo entry. A bad policy, HasDuration without duration_seconds, a Blueprint that is not a GE, a path with neither, a running PIE session, a read-only root or a .uasset read-only on disk fails before any edit, and a failed save undoes the edit. old_duration_policy is read before the write; duration_seconds and duration_readback_ok come back only for HasDuration. set (and success) is false when the policy, or for HasDuration the duration, reads back different after the save. For periodic ticks, set_gameplay_effect_period.
 
 | Parameter | Type | Required | Description |
 |---|---|---|---|
@@ -578,7 +578,7 @@ Set how the modifier at modifier_index of a GameplayEffect Blueprint computes it
 
 *Destructive, idempotent.*
 
-Set Period (seconds between periodic executions, 0 = not periodic) and bExecutePeriodicEffectOnApplication on the class default object of a GameplayEffect Blueprint, then save it without recompiling and without an undo entry. execute_on_application is always written, so leaving it out sets false. A non-GE Blueprint, a running PIE session, a read-only root or a .uasset read-only on disk fails before any edit, and a failed save undoes the edit. For damage or heal over time also give the effect a duration with set_gameplay_effect_duration; stacking is set_gameplay_effect_stacking.
+Set Period (seconds between periodic executions, 0 = not periodic) and bExecutePeriodicEffectOnApplication on the class default object of a GameplayEffect Blueprint, then save it without recompiling and without an undo entry. execute_on_application is always written, so leaving it out sets false. A non-GE Blueprint, a running PIE session, a read-only root or a .uasset read-only on disk fails before any edit, and a failed save undoes the edit. Both values are read back after the save; set (and success) is false when either differs. For damage or heal over time also give the effect a duration with set_gameplay_effect_duration; stacking is set_gameplay_effect_stacking.
 
 | Parameter | Type | Required | Description |
 |---|---|---|---|
@@ -592,7 +592,7 @@ Set Period (seconds between periodic executions, 0 = not periodic) and bExecuteP
 
 *Destructive, idempotent.*
 
-Write the stacking policy on the class default object of a GameplayEffect Blueprint, loaded by asset path: StackingType always, and StackLimitCount, StackDurationRefreshPolicy and StackPeriodResetPolicy only when given (omitted ones keep their values), then save it without recompiling. Policy strings match case-insensitively. Every call writes and saves, even with the same values; stacking_type, stack_limit and stacking_matches are read back. An unknown stacking_type or policy, a non-GE Blueprint, a running PIE session, a read-only root or a .uasset read-only on disk fails before any edit, and a failed save undoes the edit. Stacking only matters for effects that last: give it a duration with set_gameplay_effect_duration and a tick with set_gameplay_effect_period; the modifiers are add_gameplay_effect_modifier.
+Write the stacking policy on the class default object of a GameplayEffect Blueprint, loaded by asset path: StackingType always, and StackLimitCount, StackDurationRefreshPolicy and StackPeriodResetPolicy only when given (omitted ones keep their values), then save it without recompiling. Policy strings match case-insensitively. Every call writes and saves, even with the same values; stacking_type, stack_limit and stacking_matches are read back (an Instant effect reads stacking_type None while stored_stacking_type keeps the value written). set (and success) is false when the stored stacking type, or a given limit or policy, reads back different after the save. An unknown stacking_type or policy, a non-GE Blueprint, a running PIE session, a read-only root or a .uasset read-only on disk fails before any edit, and a failed save undoes the edit. Stacking only matters for effects that last: give it a duration with set_gameplay_effect_duration and a tick with set_gameplay_effect_period; the modifiers are add_gameplay_effect_modifier.
 
 | Parameter | Type | Required | Description |
 |---|---|---|---|
@@ -602,16 +602,16 @@ Write the stacking policy on the class default object of a GameplayEffect Bluepr
 | `duration_refresh_policy` | string | no | Optional: RefreshOnSuccessfulApplication \| NeverRefresh. |
 | `period_reset_policy` | string | no | Optional: ResetOnSuccessfulApplication \| NeverReset. |
 
-**Returns:** `{ ge_blueprint_path, stacking_type, stack_limit, stacking_matches, set }`
+**Returns:** `{ ge_blueprint_path, stacking_type, stored_stacking_type, stack_limit, stacking_matches, set }`
 
 ## `unregister_gameplay_tag_event`
 
 *Destructive, idempotent.*
 
-Honestly unbinds a register_gameplay_tag_event subscription (UAbilitySystemComponent::UnregisterGameplayTagEvent, AbilitySystemComponent.h) using the real FDelegateHandle captured at register time, and removes it from the registry. Idempotent: an unknown/already-removed subscription_id is a success with removed:false, not an error.
+Honestly unbinds a register_gameplay_tag_event subscription (UAbilitySystemComponent::UnregisterGameplayTagEvent, AbilitySystemComponent.h) using the real FDelegateHandle captured at register time, and removes it from the registry. Idempotent: an unknown/already-removed subscription_id is a success with removed:false, not an error. Read back afterwards: the registry no longer holds the id, and a second UnregisterGameplayTagEvent with the same handle finds nothing to remove (listener_gone); either failing makes success false.
 
 | Parameter | Type | Required | Description |
 |---|---|---|---|
 | `subscription_id` | number | yes | subscription_id returned by register_gameplay_tag_event (required) |
 
-**Returns:** `{ subscription_id: number, removed: bool, was_registered: bool, engine_unregister_ok: bool }`
+**Returns:** `{ subscription_id: number, removed: bool, was_registered: bool, engine_unregister_ok: bool, listener_gone: bool }`

@@ -30,13 +30,13 @@ Mark an existing actor as a registered spawn point for the project (sets PlayerS
 | `actor_name` | string | yes | Name or label of the actor to mark as a spawn point. |
 | `player_start_tag` | string | no | Optional FName tag (e.g. "Red"/"Blue" for team filtering; "Respawn" for general spawn anchors). |
 
-**Returns:** `{ actor_name, was_player_start, promoted_to_player_start: bool, player_start_tag }`
+**Returns:** `{ actor_name, was_player_start, promoted_to_player_start: bool, player_start_tag, tag_applied: bool } -- player_start_tag is re-read off the actor; tag_applied false (the tag does not read back) makes success false`
 
 ## `set_game_mode_classes`
 
 *Destructive, idempotent.*
 
-Write one or more class slots -- DefaultPawnClass, HUDClass, PlayerStateClass, GameStateClass, SpectatorClass, PlayerControllerClass -- on the class default object (CDO) of an AGameModeBase subclass, picked by game_mode_class_path or else game_mode_class (one is required). Pass at least one slot param; each must resolve to a class deriving from that slot's base, and every one is checked before anything is written, so a bad one writes nothing. A slot that already holds the class is left alone (idempotent). GameModes spawned later (the next PIE) use the new classes. A Blueprint GameMode's CDO is modified and its package marked dirty but not saved: persist it with save_asset (persistable true). A native GameMode class has no savable package, so its values last only until the editor closes (persistable false). Each slot written is read back from the CDO. Read every slot with get_game_mode_info; set_game_mode_override picks the GameMode of the level.
+Write one or more class slots -- DefaultPawnClass, HUDClass, PlayerStateClass, GameStateClass, SpectatorClass, PlayerControllerClass -- on the class default object (CDO) of an AGameModeBase subclass, picked by game_mode_class_path or else game_mode_class (one is required). Pass at least one slot param; each must resolve to a class deriving from that slot's base, and every one is checked before anything is written, so a bad one writes nothing. A slot that already holds the class is left alone (idempotent). GameModes spawned later (the next PIE) use the new classes. A Blueprint GameMode's CDO is modified and its package marked dirty but not saved: persist it with save_asset (persistable true). A native GameMode class has no savable package, so its values last only until the editor closes (persistable false). Each slot written is read back from the CDO: a slot that does not hold the requested class afterwards is listed in slots_not_held and the call fails. Read every slot with get_game_mode_info; set_game_mode_override picks the GameMode of the level.
 
 | Parameter | Type | Required | Description |
 |---|---|---|---|
@@ -49,19 +49,19 @@ Write one or more class slots -- DefaultPawnClass, HUDClass, PlayerStateClass, G
 | `spectator_class` | string | no | Optional ASpectatorPawn-derivative class for SpectatorClass |
 | `player_controller_class` | string | no | Optional APlayerController-derivative class for PlayerControllerClass |
 
-**Returns:** `{ game_mode_class: string, persistable: bool, default_pawn_class?: string, hud_class?: string, player_state_class?: string, game_state_class?: string, spectator_class?: string, player_controller_class?: string, already_set: bool, slots_written: [string] } -- one read-back field per slot that was passed; already_set is true when every requested slot already held its class (nothing written), and slots_written names the reply fields of the slots that changed.`
+**Returns:** `{ game_mode_class: string, persistable: bool, default_pawn_class?: string, hud_class?: string, player_state_class?: string, game_state_class?: string, spectator_class?: string, player_controller_class?: string, already_set: bool, slots_written: [string], slots_not_held?: [string] } -- one read-back field per slot that was passed; already_set is true when every requested slot already held its class (nothing written), and slots_written names the reply fields of the slots that changed.`
 
 ## `set_game_mode_override`
 
 *Destructive, idempotent.*
 
-Set -- or, with game_mode_class "" or "None", clear -- the GameMode override in the World Settings of the current editor world (AWorldSettings::DefaultGameMode), the GameMode this level uses instead of the project default; a cleared override falls back to the engine's URL/INI DefaultGameMode on the next world load. game_mode_class can be a native class name, a /Script/ path or a Blueprint GameMode asset path, and must derive from AGameModeBase (AGameMode too; is_multiplayer says which). The World Settings actor is modified as part of the call's undo step and the level is marked dirty but not saved: persist it with save_level. Repeating the call leaves the same state (idempotent). An unknown or non-GameMode class, or no editor world, is an error. Read it back with get_game_mode_info; the GameMode's own class slots are set with set_game_mode_classes, and a GameMode Blueprint is made with create_blueprint (parent_class "GameModeBase").
+Set -- or, with game_mode_class "" or "None", clear -- the GameMode override in the World Settings of the current editor world (AWorldSettings::DefaultGameMode), the GameMode this level uses instead of the project default; a cleared override falls back to the engine's URL/INI DefaultGameMode on the next world load. game_mode_class can be a native class name, a /Script/ path or a Blueprint GameMode asset path, and must derive from AGameModeBase (AGameMode too; is_multiplayer says which). The World Settings actor is modified as part of the call's undo step and the level is marked dirty but not saved: persist it with save_level. Repeating the call leaves the same state (idempotent). An unknown or non-GameMode class, or no editor world, is an error. default_game_mode is re-read off World Settings: when it differs from the request, applied is false and the call fails. Read it back with get_game_mode_info; the GameMode's own class slots are set with set_game_mode_classes, and a GameMode Blueprint is made with create_blueprint (parent_class "GameModeBase").
 
 | Parameter | Type | Required | Description |
 |---|---|---|---|
 | `game_mode_class` | string | yes | AGameModeBase-derivative class: a native short name (e.g. "GameModeBase"), a /Script/ path, or a Blueprint GameMode asset path (e.g. "/Game/Core/BP_MyGameMode"). An empty string or "None" clears the override. |
 
-**Returns:** `{ world_settings_path: string, world_name: string, default_game_mode: string, previous_default_game_mode: string, reset: bool, is_multiplayer?: bool } -- default_game_mode is "" and reset true when the override was cleared; previous_default_game_mode is the path of the override before the call ("" when there was none); is_multiplayer only when a class was set.`
+**Returns:** `{ world_settings_path: string, world_name: string, default_game_mode: string, previous_default_game_mode: string, reset: bool, applied: bool, is_multiplayer?: bool } -- default_game_mode is "" and reset true when the override was cleared; previous_default_game_mode is the path of the override before the call ("" when there was none); is_multiplayer only when a class was set.`
 
 ## `spawn_player_start`
 

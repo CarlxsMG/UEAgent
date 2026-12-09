@@ -743,7 +743,7 @@ Change the channel layout (AudioBusChannels) of an existing UAudioBus asset and 
 
 *Destructive, idempotent.*
 
-Sets the sound asset of an audio component of the editor world, found by object name (case-insensitive) among EVERY audio component of every actor, so an actor's second or third audio component is reached too; a name that components of several actors carry is an error listing the owners unless actor_name (object name, not label) picks one. Components in a running PIE world are not reached. A component that is playing restarts with the new sound unless it allows multiple instances. The change is not saved, marked dirty or undoable. A missing component or a sound that does not load is an error. previous_sound_name names the sound it replaced (None when there was none); audio_component_path and audio_owner_name name the component changed. Start playback with play_sound.
+Sets the sound asset of an audio component of the editor world, found by object name (case-insensitive) among EVERY audio component of every actor, so an actor's second or third audio component is reached too; a name that components of several actors carry is an error listing the owners unless actor_name (object name, not label) picks one. Components in a running PIE world are not reached. A component that is playing restarts with the new sound unless it allows multiple instances. The change is not saved, marked dirty or undoable. A missing component or a sound that does not load is an error. previous_sound_name names the sound it replaced (None when there was none); sound_name is read back from the component, and the call fails when it holds another sound; audio_component_path and audio_owner_name name the component changed. Start playback with play_sound.
 
 | Parameter | Type | Required | Description |
 |---|---|---|---|
@@ -751,7 +751,7 @@ Sets the sound asset of an audio component of the editor world, found by object 
 | `sound_path` | string | yes | Full asset path to the sound (e.g. '/Game/Audio/MySound.MySound') |
 | `actor_name` | string | no | Optional object name (not label) of the actor that owns the component, compared without case. Needed when several actors own an audio component of that name (every AmbientSound's is AudioComponent0); an empty one, one that names no actor, or one whose actor has no such component is an error. |
 
-**Returns:** `{ audio_component_name: string, audio_component_path: string, audio_owner_name: string, sound_path: string, sound_name: string, previous_sound_name: string, sound_duration: number, success: bool }`
+**Returns:** `{ audio_component_name: string, audio_component_path: string, audio_owner_name: string, sound_path: string, sound_name: string, previous_sound_name: string, sound_duration: number, success: bool, error?: string }`
 
 ## `set_audio_volume`
 
@@ -862,14 +862,14 @@ Sets the output USoundModulationParameter of a USoundModulationPatch asset, or c
 
 *Destructive, idempotent.*
 
-Make one USoundClass the child of another, wiring ParentClass and ChildClasses, and save both packages. A previous parent loses the child in memory but is not saved; only self-parenting is refused, not cycles. Returns child_count, saved_parent and saved_child, succeeding even when a save fails.
+Make one USoundClass the child of another, wiring ParentClass and ChildClasses, and save both packages. A previous parent loses the child in memory but is not saved; only self-parenting is refused, not cycles. Returns child_count, linked (the child's ParentClass read back) and saved_parent / saved_child; the call fails when linked is false or either save fails, the change then staying in memory.
 
 | Parameter | Type | Required | Description |
 |---|---|---|---|
 | `child_sound_class_path` | string | yes | Asset path of the USoundClass to re-parent, e.g. "/Game/Audio/SC_Footsteps.SC_Footsteps". |
 | `parent_sound_class_path` | string | yes | Asset path of the USoundClass that becomes its parent, e.g. "/Game/Audio/SC_SFX.SC_SFX". |
 
-**Returns:** `{ child: string, parent: string, child_path: string, parent_path: string, child_count: int, saved_parent: bool, saved_child: bool }`
+**Returns:** `{ child: string, parent: string, child_path: string, parent_path: string, child_count: int, linked: bool, saved_parent: bool, saved_child: bool, save_error_parent?: string, save_error_child?: string }`
 
 ## `set_sound_mix_class_override`
 

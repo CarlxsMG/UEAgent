@@ -10,7 +10,7 @@ Back to the [index](README.md).
 
 *Additive.*
 
-Append a Box, Sphere, Cylinder or Cone to the live dynamic mesh of a DynamicMeshActor in the editor world, keeping the geometry already there: size is the box edge or the diameter and height of the round shapes, centred at location in mesh-local space. Each call adds another copy as one undo step: undo puts the mesh back as it was. Nothing is saved to an asset. An unknown actor or primitive is an error that leaves the mesh as it was; appended is true when the triangle count grew. To merge another actor's mesh use add_mesh_to_dynamic_mesh; to persist the result, copy_dynamic_mesh_to_static_mesh.
+Append a Box, Sphere, Cylinder or Cone to the live dynamic mesh of a DynamicMeshActor in the editor world, keeping the geometry already there: size is the box edge or the diameter and height of the round shapes, centred at location in mesh-local space. Each call adds another copy as one undo step: undo puts the mesh back as it was. Nothing is saved to an asset. An unknown actor or primitive is an error that leaves the mesh as it was. The mesh is read back: appended is true when the triangle count grew and every added triangle carries material_id; otherwise the call fails and the mesh is put back as it was. To merge another actor's mesh use add_mesh_to_dynamic_mesh; to persist the result, copy_dynamic_mesh_to_static_mesh.
 
 | Parameter | Type | Required | Description |
 |---|---|---|---|
@@ -21,7 +21,7 @@ Append a Box, Sphere, Cylinder or Cone to the live dynamic mesh of a DynamicMesh
 | `dimensions` | number | no | Fallback alias for size when size is omitted (cm) |
 | `material_id` | number | no | Optional MaterialID stamped on the appended triangles (default 0). Non-zero enables the mesh MaterialID attribute first, so a later copy_dynamic_mesh_to_static_mesh (bUseSectionMaterials=true) emits this piece as its own section/material slot. This is how one dynamic mesh becomes a multi-slot static mesh. |
 
-**Returns:** `{ actor_name: string, primitive: string, size: number, material_id: int, triangle_count: int, triangles_added: int, vertex_count: int, appended: bool }`
+**Returns:** `{ actor_name: string, primitive: string, size: number, material_id: int, triangle_count: int, triangles_added: int, material_id_triangles_added: int, vertex_count: int, appended: bool }`
 
 ## `add_mesh_to_dynamic_mesh`
 
@@ -41,7 +41,7 @@ Appends a copy of another DynamicMeshActor's live dynamic mesh to the live dynam
 
 *Destructive.*
 
-Adaptive-remesh the live dynamic mesh of a DynamicMeshActor in the editor world, found by label or name, toward max_edge_length, with the edge length scaled per vertex by a weight map and relative_density, as one undo step that restores the mesh; nothing is saved. The engine needs that weight map: without weight_map_name, or with a name the mesh has no weight layer for, it reports an error, remeshed is false and the call fails with the mesh unchanged (weight_map_resolved says whether the name was found). A missing or non-positive max_edge_length or an unknown actor is an error. remeshed is true when the triangle or vertex count changed. For uniform density use apply_uniform_remesh; to only reduce triangles, simplify_mesh. Needs Unreal Engine 5.8 or later.
+Adaptive-remesh the live dynamic mesh of a DynamicMeshActor in the editor world, found by label or name, toward max_edge_length, with the edge length scaled per vertex by a weight map and relative_density, as one undo step that restores the mesh; nothing is saved. The engine needs that weight map: without weight_map_name, or with a name the mesh has no weight layer for, it reports an error, remeshed is false and the call fails with the mesh unchanged (weight_map_resolved says whether the name was found); a result with no triangles from a mesh that had some fails the same way. A missing or non-positive max_edge_length or an unknown actor is an error. remeshed is true when the triangle or vertex count changed. For uniform density use apply_uniform_remesh; to only reduce triangles, simplify_mesh. Needs Unreal Engine 5.8 or later.
 
 | Parameter | Type | Required | Description |
 |---|---|---|---|
@@ -122,7 +122,7 @@ Voxel-wrap the live dynamic mesh of a DynamicMeshActor in the editor world, foun
 
 *Destructive.*
 
-Remesh the live dynamic mesh of a DynamicMeshActor in the editor world into evenly sized triangles, aiming at target_edge_length (cm) or target_tri_count: exactly one is required, else an error. The mesh changes in place as one undo step that restores it, and the actor's package is marked dirty, not saved. smoothing_type picks uniform, UV-preserving or mixed smoothing; an unknown value is an error. The reply echoes the settings the engine was given. remeshed is true when the triangle or vertex count changed. For variable density use apply_adaptive_remesh; to only reduce triangles, simplify_mesh.
+Remesh the live dynamic mesh of a DynamicMeshActor in the editor world into evenly sized triangles, aiming at target_edge_length (cm) or target_tri_count: exactly one is required, else an error. The mesh changes in place as one undo step that restores it, and the actor's package is marked dirty, not saved. smoothing_type picks uniform, UV-preserving or mixed smoothing; an unknown value is an error. The reply echoes the settings the engine was given. remeshed is true when the triangle or vertex count changed. The mesh is read back: an error the engine reports, or no triangles left of a mesh that had some, fails the call and puts the mesh back as it was. For variable density use apply_adaptive_remesh; to only reduce triangles, simplify_mesh.
 
 | Parameter | Type | Required | Description |
 |---|---|---|---|
@@ -152,7 +152,7 @@ Build a BVH (bounding volume hierarchy) for the live dynamic mesh of a DynamicMe
 
 *Destructive, idempotent.*
 
-Empty a DynamicMeshActor's live UDynamicMesh in place (keep the actor, drop the geometry). One undo step restores the geometry; an already empty mesh adds no undo step.
+Empty a DynamicMeshActor's live UDynamicMesh in place (keep the actor, drop the geometry). One undo step restores the geometry; an already empty mesh adds no undo step. cleared is read back (no triangle or vertex left); the call fails when it is false.
 
 | Parameter | Type | Required | Description |
 |---|---|---|---|
@@ -164,7 +164,7 @@ Empty a DynamicMeshActor's live UDynamicMesh in place (keep the actor, drop the 
 
 *Destructive, idempotent.*
 
-Compact a DynamicMeshActor's live dynamic mesh in the editor world (actor found by label or object name): renumber its vertex, triangle and edge IDs into dense ranges, dropping the free ID slots that deletions leave. Geometry and the vertex and triangle counts stay the same, but IDs move, so vertex or triangle IDs read before (select_mesh_triangles, get_mesh_components_detail) are stale afterwards. Idempotent: compacted is true when any ID moved, and one undo step restores the old IDs; an already compact mesh is a success with compacted=false and adds no undo step. Nothing is saved; an unknown actor is an error. Run it after remove_mesh_triangles or remove_unused_vertices, and before the xatlas method of unwrap_mesh_uvs.
+Compact a DynamicMeshActor's live dynamic mesh in the editor world (actor found by label or object name): renumber its vertex, triangle and edge IDs into dense ranges, dropping the free ID slots that deletions leave. Geometry and the vertex and triangle counts stay the same, but IDs move, so vertex or triangle IDs read before (select_mesh_triangles, get_mesh_components_detail) are stale afterwards. Idempotent: compacted is true when any ID moved, and one undo step restores the old IDs; an already compact mesh is a success with compacted=false and adds no undo step. The mesh is read back: an ID gap left over, or a changed vertex or triangle count, fails the call and puts the mesh back as it was. Nothing is saved; an unknown actor is an error. Run it after remove_mesh_triangles or remove_unused_vertices, and before the xatlas method of unwrap_mesh_uvs.
 
 | Parameter | Type | Required | Description |
 |---|---|---|---|
@@ -176,7 +176,7 @@ Compact a DynamicMeshActor's live dynamic mesh in the editor world (actor found 
 
 *Destructive, idempotent.*
 
-Write the live dynamic mesh of a DynamicMeshActor INTO an EXISTING /Game UStaticMesh asset's LOD via UGeometryScriptLibrary_StaticMeshFunctions::CopyMeshToStaticMesh (7-arg V2, bUseSectionMaterials=true; engine-default options). Editor-only (the engine function is WITH_EDITOR-gated and touches GEditor + FlushRenderingCommands). Idempotent: overwrites the target LOD in place, no duplication. HONEST GATES: the target asset must already exist (create it first, e.g. duplicate_asset of /Engine/BasicShapes/Cube into /Game) and must NOT live under /Engine/ (the engine refuses to modify built-in engine assets). A lod_index outside 0 to 7 (a static mesh has at most 8 LODs) is an error checked before anything changes; one past the asset's last LOD adds the LODs in between, which the engine sets up to be reduced from an earlier LOD.
+Write the live dynamic mesh of a DynamicMeshActor INTO an EXISTING /Game UStaticMesh asset's LOD via UGeometryScriptLibrary_StaticMeshFunctions::CopyMeshToStaticMesh (7-arg V2, bUseSectionMaterials=true; engine-default options). Editor-only (the engine function is WITH_EDITOR-gated and touches GEditor + FlushRenderingCommands). Idempotent: overwrites the target LOD in place, no duplication. HONEST GATES: the target asset must already exist (create it first, e.g. duplicate_asset of /Engine/BasicShapes/Cube into /Game) and must NOT live under /Engine/ (the engine refuses to modify built-in engine assets). A lod_index outside 0 to 7 (a static mesh has at most 8 LODs) is an error checked before anything changes; one past the asset's last LOD adds the LODs in between, which the engine sets up to be reduced from an earlier LOD. wrote is read back from the asset: the target LOD exists and its mesh description holds triangles exactly when the source mesh has some (written_triangle_count); the call fails otherwise.
 
 | Parameter | Type | Required | Description |
 |---|---|---|---|
@@ -186,7 +186,7 @@ Write the live dynamic mesh of a DynamicMeshActor INTO an EXISTING /Game UStatic
 | `materials` | array | no | Optional ordered list of UMaterialInterface content paths, one per MaterialID (index 0 = MaterialID 0). Supplying it flips bReplaceMaterials on, so the target asset gets exactly these material slots. WITHOUT this the asset keeps its existing slots and a multi-MaterialID mesh collapses into whatever slots already existed — this is the parameter that makes per-triangle MaterialIDs visible on the saved asset. |
 | `material_slot_names` | array | no | Optional slot names matching materials 1:1 (default: the engine names them). Ignored when materials is absent. |
 
-**Returns:** `{ actor_name, target_static_mesh_path, lod_index, outcome_success: bool, source_triangle_count, material_count: int, replaced_materials: bool, wrote: bool }. NOTE: this marks the target package dirty (transaction) but does NOT save to disk — persistence requires a separate save (e.g. via save_asset).`
+**Returns:** `{ actor_name, target_static_mesh_path, lod_index, outcome_success: bool, source_triangle_count, written_triangle_count: int, material_count: int, replaced_materials: bool, wrote: bool }. NOTE: this marks the target package dirty (transaction) but does NOT save to disk — persistence requires a separate save (e.g. via save_asset).`
 
 ## `copy_mesh_uv_channel`
 
@@ -206,7 +206,7 @@ Copy UV data from one UV channel to another on the same mesh. A dest_channel the
 
 *Destructive, idempotent.*
 
-Copy the geometry of a UStaticMesh asset INTO the live dynamic mesh of a DynamicMeshActor via UGeometryScriptLibrary_StaticMeshFunctions::CopyMeshFromStaticMesh (engine-default options: build settings applied, tangents on). Destructive replace of the actor's current mesh. Idempotent-ish: re-running re-extracts the same source geometry. It reads LOD lod_index (default 0) from its source model, or from its render data when that LOD has no source geometry, as a reduced one (read_render_data); a LOD the mesh does not have, or a mesh with no geometry to read, is an error checked before the actor is touched. One undo step restores the previous mesh, a failed copy leaves it as it was, and nothing is saved. Write back to an asset: copy_dynamic_mesh_to_static_mesh; query an asset without a copy: get_static_mesh_geometry_stats.
+Copy the geometry of a UStaticMesh asset INTO the live dynamic mesh of a DynamicMeshActor via UGeometryScriptLibrary_StaticMeshFunctions::CopyMeshFromStaticMesh (engine-default options: build settings applied, tangents on). Destructive replace of the actor's current mesh. Idempotent-ish: re-running re-extracts the same source geometry. It reads LOD lod_index (default 0) from its source model, or from its render data when that LOD has no source geometry, as a reduced one (read_render_data); a LOD the mesh does not have, or a mesh with no geometry to read, is an error checked before the actor is touched. copied is read back (the actor's mesh holds triangles after the copy); a copy the engine refuses, or one that leaves the mesh empty, fails the call. One undo step restores the previous mesh, a failed copy leaves it as it was, and nothing is saved. Write back to an asset: copy_dynamic_mesh_to_static_mesh; query an asset without a copy: get_static_mesh_geometry_stats.
 
 | Parameter | Type | Required | Description |
 |---|---|---|---|
@@ -378,7 +378,7 @@ Destroy a DynamicMeshActor in the editor world, found by label or object name, i
 
 *Destructive.*
 
-Delete the listed triangle IDs (triangle_ids, or a single triangle_id) from a DynamicMeshActor's live dynamic mesh in the editor world; IDs that do not exist are skipped, so compare num_deleted with requested_count (a missing ID is not an error: deleted just comes back false). One undo step restores the triangles, and a call that deletes none adds no undo step; reply actor_name is the component name, not the actor label.
+Delete the listed triangle IDs (triangle_ids, or a single triangle_id) from a DynamicMeshActor's live dynamic mesh in the editor world; IDs that do not exist are skipped, so compare num_deleted with requested_count (a missing ID is not an error: deleted just comes back false). The mesh is read back: when a live listed triangle is still there, or the triangle count did not drop by exactly those, the call fails and the mesh is put back as it was. One undo step restores the triangles, and a call that deletes none adds no undo step; reply actor_name is the component name, not the actor label.
 
 | Parameter | Type | Required | Description |
 |---|---|---|---|
@@ -392,13 +392,13 @@ Delete the listed triangle IDs (triangle_ids, or a single triangle_id) from a Dy
 
 *Destructive.*
 
-Deletes the orphan vertices (those no triangle uses) of a DynamicMeshActor's live dynamic mesh in the editor world and refreshes its render data; triangles and their shape are untouched. Remaining vertex IDs are not renumbered: run compact_mesh afterwards for dense IDs. A mesh without orphan vertices is a success with removed false and adds no undo step; otherwise one undo step restores the mesh. The level is marked dirty, nothing is saved to an asset; an unknown actor or one without a dynamic mesh is an error. Typical after remove_mesh_triangles or apply_mesh_boolean; open seams are closed by weld_mesh_edges, overlaps by repair_mesh_self_intersections, and get_dynamic_mesh_info reads the counts.
+Deletes the orphan vertices (those no triangle uses) of a DynamicMeshActor's live dynamic mesh in the editor world and refreshes its render data; triangles and their shape are untouched. Remaining vertex IDs are not renumbered: run compact_mesh afterwards for dense IDs. A mesh without orphan vertices is a success with removed false and adds no undo step; otherwise one undo step restores the mesh. The mesh is read back: an orphan vertex left over, or a changed triangle count, fails the call and puts the mesh back as it was. The level is marked dirty, nothing is saved to an asset; an unknown actor or one without a dynamic mesh is an error. Typical after remove_mesh_triangles or apply_mesh_boolean; open seams are closed by weld_mesh_edges, overlaps by repair_mesh_self_intersections, and get_dynamic_mesh_info reads the counts.
 
 | Parameter | Type | Required | Description |
 |---|---|---|---|
 | `actor_name` | string | yes | Label or object name (case-insensitive) of the target DynamicMeshActor in the editor world; create one with spawn_actor. |
 
-**Returns:** `{ actor_name: string, triangle_count: int, vertex_count: int, vertex_count_before: int, vertices_removed: int, removed: bool }`
+**Returns:** `{ actor_name: string, triangle_count: int, vertex_count: int, vertex_count_before: int, vertices_removed: int, unused_vertices_left: int, removed: bool }`
 
 ## `repack_mesh_uvs`
 
@@ -419,7 +419,7 @@ Pack existing UV islands on a UV channel into standard UV space. A channel the m
 
 *Destructive.*
 
-Boolean-union a DynamicMeshActor's dynamic mesh with itself to repair self-intersections, remove internal/floating geometry and resolve non-manifold overlaps (UGeometryScriptLibrary_MeshBooleanFunctions::ApplyMeshSelfUnion). Convergent: the first pass mutates the mesh, but a second pass on the already-cleaned mesh is a no-op (repaired reports false). One undo step restores the mesh, and a pass that changes nothing adds no undo step. NOTE: the engine impl ignores its internal success flag and always returns the target mesh, so success is measured by comparing the triangle count, not by the return value.
+Boolean-union a DynamicMeshActor's dynamic mesh with itself to repair self-intersections, remove internal/floating geometry and resolve non-manifold overlaps (UGeometryScriptLibrary_MeshBooleanFunctions::ApplyMeshSelfUnion). Convergent: the first pass mutates the mesh, but a second pass on the already-cleaned mesh is a no-op (repaired reports false). One undo step restores the mesh, and a pass that changes nothing adds no undo step. NOTE: the engine impl ignores its internal success flag and always returns the target mesh, so the mesh is read back instead: an error the engine reports, or a result with no triangles from a mesh that had some (an open or flat mesh has no inside to keep), fails the call and puts the mesh back as it was.
 
 | Parameter | Type | Required | Description |
 |---|---|---|---|
@@ -435,7 +435,7 @@ Boolean-union a DynamicMeshActor's dynamic mesh with itself to repair self-inter
 
 *Destructive.*
 
-Rotate all UVs of one channel on a DynamicMeshActor's live dynamic mesh in the editor world by an angle in degrees around a UV-space pivot; 0 degrees changes nothing (rotated false) and adds no undo step. One undo step restores the UVs; reply actor_name is the component name, not the actor label.
+Rotate all UVs of one channel on a DynamicMeshActor's live dynamic mesh in the editor world by an angle in degrees around a UV-space pivot; 0 degrees, or a channel that holds no UVs, changes nothing (rotated false) and adds no undo step. The first UV of the channel is read back: when it is not where the rotation puts it, the call fails and the UVs are put back as they were. One undo step restores the UVs; reply actor_name is the component name, not the actor label.
 
 | Parameter | Type | Required | Description |
 |---|---|---|---|
@@ -535,7 +535,7 @@ Stamp a MaterialID onto triangles of a DynamicMeshActor's live dynamic mesh. sco
 
 *Destructive, idempotent.*
 
-Set the (u, v) of one element of a UV channel overlay on a DynamicMeshActor's live dynamic mesh in the editor world; an invalid element ID writes nothing, adds no undo step and returns is_valid_element false, not an error. One undo step restores the element; reply actor_name is the component name, not the actor label.
+Set the (u, v) of one element of a UV channel overlay on a DynamicMeshActor's live dynamic mesh in the editor world; an invalid element ID writes nothing, adds no undo step and returns is_valid_element false, not an error. The element is read back into new_position: when it does not hold the requested (u, v), set is false, the call fails and the element is put back as it was. One undo step restores the element; reply actor_name is the component name, not the actor label.
 
 | Parameter | Type | Required | Description |
 |---|---|---|---|
@@ -545,7 +545,7 @@ Set the (u, v) of one element of a UV channel overlay on a DynamicMeshActor's li
 | `u` | number | yes | New U coordinate of the element. |
 | `v` | number | yes | New V coordinate of the element. |
 
-**Returns:** `{ actor_name, uv_channel, element_id, new_position: {u, v}, is_valid_element, set: bool }`
+**Returns:** `{ actor_name, uv_channel, element_id, new_position?: {u, v}, requested_position: {u, v}, is_valid_element, set: bool } -- new_position is read back, absent when the element is invalid`
 
 ## `set_mesh_uvs_from_projection`
 
@@ -608,7 +608,7 @@ Set how many UV channels the live dynamic mesh of a DynamicMeshActor in the edit
 
 *Destructive.*
 
-Simplifies the live dynamic mesh of a DynamicMeshActor in the editor world down toward target_triangle_count with attribute-aware QEM edge collapse, the shape kept as close as the count allows; the engine stops early when no further collapse is allowed, so triangle_count_after can stay above the target. A target at or above the current count, or an empty mesh, changes nothing (simplified false) and adds no undo step; otherwise one undo step restores the mesh. The level is marked dirty, nothing is saved to an asset. An unknown actor or a target of 0 or less is an error. For evenly sized triangles use apply_uniform_remesh, for density driven by a weight map apply_adaptive_remesh; read counts with get_dynamic_mesh_info and keep the result with copy_dynamic_mesh_to_static_mesh.
+Simplifies the live dynamic mesh of a DynamicMeshActor in the editor world down toward target_triangle_count with attribute-aware QEM edge collapse, the shape kept as close as the count allows; the engine stops early when no further collapse is allowed, so triangle_count_after can stay above the target. A target at or above the current count, or an empty mesh, changes nothing (simplified false) and adds no undo step; otherwise one undo step restores the mesh. The counts are read back: an error the engine reports, more triangles than before, or none left of a mesh that had some fails the call and puts the mesh back as it was. The level is marked dirty, nothing is saved to an asset. An unknown actor or a target of 0 or less is an error. For evenly sized triangles use apply_uniform_remesh, for density driven by a weight map apply_adaptive_remesh; read counts with get_dynamic_mesh_info and keep the result with copy_dynamic_mesh_to_static_mesh.
 
 | Parameter | Type | Required | Description |
 |---|---|---|---|
@@ -637,7 +637,7 @@ Move, rotate and/or scale every vertex of the live dynamic mesh of a DynamicMesh
 
 *Destructive.*
 
-Offset every UV of one channel on a DynamicMeshActor's live dynamic mesh in the editor world by (translate_u, translate_v), as one undo step that restores the UVs; the level is marked dirty and nothing is saved. Each call adds its offset again, so a retry shifts twice. A zero offset changes nothing (translated false) and adds no undo step. An unknown actor or a channel the mesh lacks is an error and nothing changes. The reply's actor_name is the component name, not the actor label. Scale or rotate the same channel with scale_mesh_uvs or rotate_mesh_uvs; to lay new UVs instead use set_mesh_uvs_from_projection or unwrap_mesh_uvs; get_dynamic_mesh_info shows the channels the mesh has.
+Offset every UV of one channel on a DynamicMeshActor's live dynamic mesh in the editor world by (translate_u, translate_v), as one undo step that restores the UVs; the level is marked dirty and nothing is saved. Each call adds its offset again, so a retry shifts twice. A zero offset, or a channel that holds no UVs, changes nothing (translated false) and adds no undo step. The first UV of the channel is read back: when it did not move by the offset, the call fails and the UVs are put back as they were. An unknown actor or a channel the mesh lacks is an error and nothing changes. The reply's actor_name is the component name, not the actor label. Scale or rotate the same channel with scale_mesh_uvs or rotate_mesh_uvs; to lay new UVs instead use set_mesh_uvs_from_projection or unwrap_mesh_uvs; get_dynamic_mesh_info shows the channels the mesh has.
 
 | Parameter | Type | Required | Description |
 |---|---|---|---|

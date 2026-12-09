@@ -47,7 +47,7 @@ Create a NEW function graph on a Blueprint, or with override=true a real OVERRID
 
 *Additive.*
 
-Add a track to a Timeline of a Blueprint, with optional keys, as the Timeline editor's "+ Track" does: a float, vector, color or event track whose curve is made inside the Blueprint, then the timeline node is reconstructed (a float/vector/color track gets an output pin of its name, an event track an exec output) and the Blueprint compiled; one undo step (the compile is not undone). The reply re-reads the timeline (tracks, output_pins). keys is [[time, value], ...]: value a number for float, [x,y,z] for vector, [r,g,b] or [r,g,b,a] for color, nothing for event ([time] or a bare time). A track name already used on the timeline, a malformed key or an unknown track_type is an error and nothing changes; so is a missing Blueprint or timeline. Keys past the timeline length stay but play only if length grows. Refused during PIE unless force=true. Timelines come from add_timeline_to_blueprint; read: get_blueprint_timeline_info; inverse: remove_blueprint_timeline_track.
+Add a track to a Timeline of a Blueprint, with optional keys, as the Timeline editor's "+ Track" does: a float, vector, color or event track whose curve is made inside the Blueprint, then the timeline node is reconstructed (a float/vector/color track gets an output pin of its name, an event track an exec output) and the Blueprint compiled; one undo step (the compile is not undone). The reply re-reads the timeline (tracks, output_pins). keys is [[time, value], ...]: value a number for float, [x,y,z] for vector, [r,g,b] or [r,g,b,a] for color, nothing for event ([time] or a bare time). A track name already used on the timeline, a malformed key or an unknown track_type is an error and nothing changes; so is a missing Blueprint or timeline. Keys past the timeline length stay but play only if length grows. Refused during PIE unless force=true. added is read back after the compile (the track is on the timeline and its node has the track's output pin); the call fails when it is false. Timelines come from add_timeline_to_blueprint; read: get_blueprint_timeline_info; inverse: remove_blueprint_timeline_track.
 
 | Parameter | Type | Required | Description |
 |---|---|---|---|
@@ -58,7 +58,7 @@ Add a track to a Timeline of a Blueprint, with optional keys, as the Timeline ed
 | `keys` | array | no | Optional keys, [[time, value], ...] (see the description for value by track type). |
 | `interpolation` | string | no | Optional key interpolation for float/vector/color: "linear" (default) \| "cubic" \| "constant". |
 
-**Returns:** `{ blueprint_name, timeline_name, track_name, track_type, added, keys_added, curve, length, length_mode, auto_play, loop, replicated, ignore_time_dilation, track_count, tracks: [{track_name, track_type, curve, external_curve, key_count, keys: [{time, value}]}], node_id, graph_name, output_pins: [string] }`
+**Returns:** `{ blueprint_name, timeline_name, track_name, track_type, added, keys_added, curve, length, length_mode, auto_play, loop, replicated, ignore_time_dilation, track_count, tracks: [{track_name, track_type, curve, external_curve, key_count, keys: [{time, value}]}], node_id, graph_name, output_pins: [string], success, error? }`
 
 ## `add_blueprint_variable`
 

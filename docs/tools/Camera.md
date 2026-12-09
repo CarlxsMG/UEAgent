@@ -10,7 +10,7 @@ Back to the [index](README.md).
 
 *Destructive.*
 
-Add a UCameraComponent to an actor placed in the editor world, found by name or label, attached to its root or to parent_component (e.g. a boom from add_spring_arm), and set FOV, projection, aspect, transform, rotation flags and post-process in one undo step. Pick it over add_component_to_actor for a non-root parent or for post_process_settings: each value it sets also turns on its bOverride_ flag, which a plain property write does not, so it takes effect; for a Blueprint's camera use add_component_to_blueprint. If the actor already has a camera component, that first one is configured instead, whatever its name, overwriting only the fields you pass. The level is marked dirty, not saved. An invalid projection_mode or a post_process_settings key that names no property is an error and nothing is created or written.
+Add a UCameraComponent to an actor placed in the editor world, found by name or label, attached to its root or to parent_component (e.g. a boom from add_spring_arm), and set FOV, projection, aspect, transform, rotation flags and post-process in one undo step. Pick it over add_component_to_actor for a non-root parent or for post_process_settings: each value it sets also turns on its bOverride_ flag, which a plain property write does not, so it takes effect; for a Blueprint's camera use add_component_to_blueprint. If the actor already has a camera component, that first one is configured instead, whatever its name, overwriting only the fields you pass. The level is marked dirty, not saved. An invalid projection_mode or a post_process_settings key that names no property is an error and nothing is created or written. The component, its parent and every field written are read back: success is false, with not_applied naming the fields, when one does not hold.
 
 | Parameter | Type | Required | Description |
 |---|---|---|---|
@@ -29,7 +29,7 @@ Add a UCameraComponent to an actor placed in the editor world, found by name or 
 | `post_process_settings` | object | no | Optional object of FPostProcessSettings fields by property name, e.g. {"BloomIntensity": 2}; each value also turns on its bOverride_ companion unless the object sets that companion itself; a key that names no property is an error. |
 | `post_process_blend_weight` | number | no | Optional float. Weight of post-process (0..1). 0 means post-process disabled. |
 
-**Returns:** `{ actor_name, component_name, parent_component, already_existed, applied_count, field_of_view, aspect_ratio, projection_mode, location: [x,y,z], rotation: [pitch,yaw,roll], post_process_blend_weight }`
+**Returns:** `{ actor_name, component_name, parent_component, already_existed, applied_count, not_applied?: [string], field_of_view, aspect_ratio, projection_mode, location: [x,y,z], rotation: [pitch,yaw,roll], post_process_blend_weight }`
 
 ## `add_camera_node_child`
 
@@ -49,7 +49,7 @@ Populates the Children of a composite rig node (the rig RootNode must be a UArra
 
 *Additive, idempotent.*
 
-Add a UGameplayCameraComponent to an editor-world actor (name or label) and point it at a UCameraAsset via SetCameraAsset, which also rebuilds its parameter overrides; add_component_to_actor does neither. A new one is an instance component attached to the actor's root (an actor without a root takes it as its root), in one undo step; parent_component and is_root say where it went. Idempotent: an actor that already has one has that first one re-pointed, its attachment kept, and when it already points at the asset nothing is written (changed false). A camera asset that does not load is an error and nothing changes. The level is marked dirty, not saved (save_level). Activation needs a running game or PIE.
+Add a UGameplayCameraComponent to an editor-world actor (name or label) and point it at a UCameraAsset via SetCameraAsset, which also rebuilds its parameter overrides; add_component_to_actor does neither. A new one is an instance component attached to the actor's root (an actor without a root takes it as its root), in one undo step; parent_component and is_root say where it went. Idempotent: an actor that already has one has that first one re-pointed, its attachment kept, and when it already points at the asset nothing is written (changed false). A camera asset that does not load is an error and nothing changes. The level is marked dirty, not saved (save_level). Activation needs a running game or PIE. camera_set and the component's place on the actor are read back; success is false when either does not hold.
 
 | Parameter | Type | Required | Description |
 |---|---|---|---|
@@ -62,7 +62,7 @@ Add a UGameplayCameraComponent to an editor-world actor (name or label) and poin
 
 *Destructive.*
 
-Add a USpringArmComponent (camera boom) to an actor placed in the editor world, found by name or label; if the actor already has a spring arm, that first one is configured instead, whatever its name, overwriting only the fields you pass. A new arm becomes an instance component attached to the root. One undo step; the level is marked dirty, not saved. Negative lengths, sizes and speeds clamp to 0; an unknown probe_channel is an error and nothing is created or written. Attach a camera with add_camera_component (parent_component = the returned component_name); for a Blueprint asset use add_component_to_blueprint.
+Add a USpringArmComponent (camera boom) to an actor placed in the editor world, found by name or label; if the actor already has a spring arm, that first one is configured instead, whatever its name, overwriting only the fields you pass. A new arm becomes an instance component attached to the root. One undo step; the level is marked dirty, not saved. Negative lengths, sizes and speeds clamp to 0; an unknown probe_channel is an error and nothing is created or written. The arm and every field written are read back: success is false, with not_applied naming the fields, when one does not hold. Attach a camera with add_camera_component (parent_component = the returned component_name); for a Blueprint asset use add_component_to_blueprint.
 
 | Parameter | Type | Required | Description |
 |---|---|---|---|
@@ -83,7 +83,7 @@ Add a USpringArmComponent (camera boom) to an actor placed in the editor world, 
 | `camera_lag_speed` | number | no | Optional float. Positional lag speed (units/sec). |
 | `camera_rotation_lag_speed` | number | no | Optional float. Rotational lag speed (deg/sec). |
 
-**Returns:** `{ actor_name, component_name, already_existed, applied_count, target_arm_length, socket_offset: [x,y,z], target_offset: [x,y,z], probe_size, probe_channel, b_do_collision_test, b_use_pawn_control_rotation, b_inherit_pitch, b_inherit_yaw, b_inherit_roll, b_enable_camera_lag, b_enable_camera_rotation_lag, camera_lag_speed, camera_rotation_lag_speed }`
+**Returns:** `{ actor_name, component_name, already_existed, applied_count, not_applied?: [string], target_arm_length, socket_offset: [x,y,z], target_offset: [x,y,z], probe_size, probe_channel, b_do_collision_test, b_use_pawn_control_rotation, b_inherit_pitch, b_inherit_yaw, b_inherit_roll, b_enable_camera_lag, b_enable_camera_rotation_lag, camera_lag_speed, camera_rotation_lag_speed }`
 
 ## `build_camera_rig`
 
@@ -127,14 +127,14 @@ Create an empty camera rig asset (UCameraRigAsset, from the Experimental Gamepla
 
 *Additive, idempotent.*
 
-Create a Blueprint asset parented to UCameraShakeBase, compile and save it.  UCameraShakeBase is abstract but Blueprintable; the generated Blueprint subclass is concrete. Idempotent: if the asset already exists it is loaded and returned.
+Create a Blueprint asset parented to UCameraShakeBase, compile and save it.  UCameraShakeBase is abstract but Blueprintable; the generated Blueprint subclass is concrete. Idempotent: if the asset already exists it is loaded and returned (created false). The asset is found again by path and its class read back: success is false when it is missing or, for a Blueprint already there, not a camera shake.
 
 | Parameter | Type | Required | Description |
 |---|---|---|---|
 | `name` | string | yes | Asset name (e.g. BP_ExplosionShake) |
 | `package_path` | string | no | Target /Game package path (optional, default "/Game/Blueprints") |
 
-**Returns:** `{ name: string, asset_path: string, parent_class: string, generated_class: string, is_camera_shake: bool, already_existed: bool, created: bool }`
+**Returns:** `{ name: string, asset_path: string, parent_class: string (read back), generated_class: string, is_camera_shake: bool, already_existed: bool, created: bool (this call created it) }`
 
 ## `get_camera_asset_info`
 

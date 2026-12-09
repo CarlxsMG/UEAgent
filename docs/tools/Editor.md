@@ -429,7 +429,7 @@ Copy one editor-world actor in place through the editor's duplicate path, keepin
 |---|---|---|---|
 | `actor_name` | string | yes | Actor's internal name (GetName), case-insensitive whole-string. Editor labels are NOT accepted; resolve one with find_actors_by_name first. |
 
-**Returns:** `{ duplicated_actor: actor JSON (its auto-assigned name lives here), original_actor: actor JSON }`
+**Returns:** `{ duplicated_actor: actor JSON (its auto-assigned name lives here), original_actor: actor JSON, success: bool (the copy reads back as a live actor of the source's class in the current level), error?: string }`
 
 ## `end_transaction`
 
