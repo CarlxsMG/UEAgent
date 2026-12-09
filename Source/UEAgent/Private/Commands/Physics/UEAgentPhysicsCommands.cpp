@@ -873,7 +873,7 @@ TSharedPtr<FJsonObject> HandleAddInstancedStaticMeshComponent(const TSharedPtr<F
         Result->SetNumberField(TEXT("num_instances"), Existing->GetInstanceCount());
         Result->SetStringField(TEXT("static_mesh"), MeshPathOf(Existing));
         Result->SetBoolField(TEXT("already_existed"), true);
-        return mcp_common::MakeOkReply(Result);
+        return mcp_common::MakeNoChangeReply(Result, TEXT("AActor::FindComponentByClass<UInstancedStaticMeshComponent> found one on the actor"));
     }
 
     const FScopedTransaction Transaction(LOCTEXT("AddISMComponent", "MCP: Add InstancedStaticMeshComponent"));
