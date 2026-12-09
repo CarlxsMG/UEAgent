@@ -171,46 +171,45 @@ TSharedPtr<FJsonObject> HandleCreateSubstrateSlabNode(
 	Params->TryGetNumberField(TEXT("node_pos_y"), NodePosY);
 
 	// Idempotency: a slab node found among the material's expressions is reused as it is, nothing saved.
-	if (UMaterialExpressionSubstrateSlabBSDF* Existing = FindSlabNode(Material))
+	UMaterialExpressionSubstrateSlabBSDF* Slab = FindSlabNode(Material);
+	const bool bAlreadyExisted = (Slab != nullptr);
+	if (!bAlreadyExisted)
 	{
-		TSharedPtr<FJsonObject> Data = MakeShared<FJsonObject>();
-		Data->SetStringField(TEXT("material_path"), Material->GetPathName());
-		Data->SetStringField(TEXT("material_name"), Material->GetName());
-		Data->SetStringField(TEXT("node_id"), Existing->GetName());
-		Data->SetStringField(TEXT("node_class"), Existing->GetClass()->GetName());
-		Data->SetBoolField(TEXT("created"), false);
-		Data->SetBoolField(TEXT("already_existed"), true);
-		FillSubstrateState(Data);
-		return mcp_common::MakeOkReply(Data);
+		UMaterialExpression* NewExpr = UMaterialEditingLibrary::CreateMaterialExpression(
+			Material, UMaterialExpressionSubstrateSlabBSDF::StaticClass(),
+			(int32)NodePosX, (int32)NodePosY);
+		Slab = Cast<UMaterialExpressionSubstrateSlabBSDF>(NewExpr);
+		if (!Slab)
+		{
+			return mcp_common::MakeErrorReply(
+				TEXT("Failed to create SubstrateSlabBSDF expression"));
+		}
+		Slab->PostEditChange();
+		Material->PostEditChange();
+		Material->MarkPackageDirty();
 	}
-
-	UMaterialExpression* NewExpr = UMaterialEditingLibrary::CreateMaterialExpression(
-		Material, UMaterialExpressionSubstrateSlabBSDF::StaticClass(),
-		(int32)NodePosX, (int32)NodePosY);
-	UMaterialExpressionSubstrateSlabBSDF* Slab = Cast<UMaterialExpressionSubstrateSlabBSDF>(NewExpr);
-	if (!Slab)
-	{
-		return mcp_common::MakeErrorReply(
-			TEXT("Failed to create SubstrateSlabBSDF expression"));
-	}
-	Slab->PostEditChange();
-	Material->PostEditChange();
-	Material->MarkPackageDirty();
-	// The new node read back among the material's expressions, then the save.
+	// The slab read back among the material's expressions; a new one must also reach disk.
 	const bool bInGraph = Material->GetExpressions().Contains(Slab);
+	bool bSaved = false;
 	FString SaveError;
-	const bool bSaved = mcp_common::SaveAssetPackage(Material->GetPackage(), Material, SaveError);
+	if (!bAlreadyExisted)
+	{
+		bSaved = mcp_common::SaveAssetPackage(Material->GetPackage(), Material, SaveError);
+	}
 
 	TSharedPtr<FJsonObject> Data = MakeShared<FJsonObject>();
 	Data->SetStringField(TEXT("material_path"), Material->GetPathName());
 	Data->SetStringField(TEXT("material_name"), Material->GetName());
 	Data->SetStringField(TEXT("node_id"), Slab->GetName());
 	Data->SetStringField(TEXT("node_class"), Slab->GetClass()->GetName());
-	Data->SetBoolField(TEXT("created"), bInGraph);
-	Data->SetBoolField(TEXT("already_existed"), false);
-	mcp_common::AddSaveOutcome(Data, bSaved, SaveError);
+	Data->SetBoolField(TEXT("created"), !bAlreadyExisted && bInGraph);
+	Data->SetBoolField(TEXT("already_existed"), bAlreadyExisted);
+	if (!bAlreadyExisted)
+	{
+		mcp_common::AddSaveOutcome(Data, bSaved, SaveError);
+	}
 	FillSubstrateState(Data);
-	const bool bOk = bInGraph && bSaved;
+	const bool bOk = bInGraph && (bAlreadyExisted || bSaved);
 	return mcp_common::MakeOutcomeReply(Data, bOk, bOk ? FString() : mcp_common::SavedOutcomeError(TEXT("create_substrate_slab_node")));
 }
 
