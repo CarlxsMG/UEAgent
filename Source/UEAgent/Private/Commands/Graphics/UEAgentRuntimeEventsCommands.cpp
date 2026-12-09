@@ -209,7 +209,7 @@ UObject* ResolveObjectForEvents(const FString& ObjectPath)
     return Resolved;
 }
 
-// MCP:subscribe_to_delegate - Start recording a dynamic multicast delegate (an event such as OnComponentHit or a Blueprint event dispatcher, with any number of parameters) of a live object: a rooted observer is bound to it and every fire is kept with its parameters as text, the latest 512 per subscription. It is the first of three steps: read the fires with poll_delegate_events (subscription_id plus a cursor), and stop with unsubscribe_delegate, which frees the observer; the subscription otherwise stays until the editor closes, and stops recording when the object goes away. Find event names with get_component_events, or get_event_dispatchers for a Blueprint; for gameplay tag count changes use register_gameplay_tag_event instead. It observes only: nothing in the object or level changes, and nothing is saved. Idempotent per resolved object and delegate: any spelling that resolves to the same object (its full path, "Actor.Component", the actor's name) and the same delegate property returns the existing subscription_id with already_existed=true, and the reply's object_path and delegate_name give the resolved pair; a target that no longer exists is subscribed afresh. An object that is not found, a delegate_name that is not a multicast delegate of its class, or a SPARSE engine delegate (OnComponentHit, OnComponentBeginOverlap, OnActorHit, OnTakeAnyDamage and the like, which would crash the editor) is an error and nothing is subscribed.
+// MCP:subscribe_to_delegate - Start recording a dynamic multicast delegate (an event such as OnComponentHit or a Blueprint event dispatcher, with any number of parameters) of a live object: a rooted observer is bound to it and every fire is kept with its parameters as text, the latest 512 per subscription. It is the first of three steps: read the fires with poll_delegate_events (subscription_id plus a cursor), and stop with unsubscribe_delegate, which frees the observer; the subscription otherwise stays until the editor closes, and stops recording when the object goes away. Find event names with get_component_events, or get_event_dispatchers for a Blueprint; for gameplay tag count changes use register_gameplay_tag_event instead. It observes only: nothing in the object or level changes, and nothing is saved. Idempotent per resolved object and delegate: any spelling that resolves to the same object (its full path, "Actor.Component", the actor's name) and the same delegate property returns the existing subscription_id with already_existed=true, and the reply's object_path and delegate_name give the resolved pair; a target that is gone, or whose delegate dropped the observer, is subscribed afresh; a binding the delegate does not list fails. An object that is not found, a delegate_name that is not a multicast delegate of its class, or a SPARSE engine delegate (OnComponentHit, OnComponentBeginOverlap, OnActorHit, OnTakeAnyDamage and the like, which would crash the editor) is an error and nothing is subscribed.
 //   @param object_path - Object owning the delegate: a full object path (an asset, or a live object's path, including a PIE actor's), the internal name of an editor-world actor ("BP_Door_C_1"), or "Actor.Component" for one of its components ("BP_Door_C_1.TriggerBox"). Bare names search the editor world only.
 //   @param delegate_name - Exact name of the dynamic multicast delegate property on that object's class, e.g. "OnComponentBeginOverlap" or "OnDoorOpened", as get_component_events or get_event_dispatchers list it.
 //   @returns { subscription_id: int, signature: string, object_path: string, delegate_name: string, already_existed: bool }
@@ -262,10 +262,15 @@ TSharedPtr<FJsonObject> HandleSubscribeToDelegate(const TSharedPtr<FJsonObject>&
     const FString ResolvedPath = Object->GetPathName();
     const FString ResolvedDelegate = Property->GetName();
     const FString Key = MakeSubscriptionKey(ResolvedPath, ResolvedDelegate);
+    void* PropertyValuePtr = Property->ContainerPtrToValuePtr<void>(Object);
     if (const int64* ExistingId = GKeyToSubscriptionId.Find(Key))
     {
         FMcpDelegateSubscription* Existing = GSubscriptions.Find(*ExistingId);
-        if (Existing && Existing->TargetObject.IsValid() && Existing->TargetObject.Get() == Object)
+        // Already existing means the registry holds it for this object AND the delegate, read now, still calls its
+        // observer (something may have cleared the delegate since).
+        const FMulticastScriptDelegate* Current = Property->GetMulticastDelegate(PropertyValuePtr);
+        if (Existing && Existing->TargetObject.IsValid() && Existing->TargetObject.Get() == Object
+            && Current && Current->Contains(Existing->BoundDelegate))
         {
             TSharedPtr<FJsonObject> Out = MakeShared<FJsonObject>();
             Out->SetNumberField(TEXT("subscription_id"), static_cast<double>(*ExistingId));
@@ -275,8 +280,15 @@ TSharedPtr<FJsonObject> HandleSubscribeToDelegate(const TSharedPtr<FJsonObject>&
             Out->SetBoolField(TEXT("already_existed"), true);
             return mcp_common::MakeOkReply(Out);
         }
-        // Stale entry (target object was destroyed since) -- clean up and re-subscribe below.
-        if (Existing) { GSubscriptions.Remove(*ExistingId); }
+        // Stale entry (target object destroyed or delegate cleared since) -- clean up and re-subscribe below.
+        if (Existing)
+        {
+            if (Existing->Observer.IsValid())
+            {
+                Existing->Observer->RemoveFromRoot();
+            }
+            GSubscriptions.Remove(*ExistingId);
+        }
         GKeyToSubscriptionId.Remove(Key);
     }
 
@@ -285,7 +297,6 @@ TSharedPtr<FJsonObject> HandleSubscribeToDelegate(const TSharedPtr<FJsonObject>&
     const int64 SubscriptionId = ++GNextSubscriptionId;
     Observer->SubscriptionId = SubscriptionId;
 
-    void* PropertyValuePtr = Property->ContainerPtrToValuePtr<void>(Object);
     UFunction* DynamicObserverFunction = GetOrCreateDynamicObserverFunction(Signature);
     FScriptDelegate Delegate;
     Delegate.BindUFunction(Observer, DynamicObserverFunction->GetFName());
@@ -300,8 +311,18 @@ TSharedPtr<FJsonObject> HandleSubscribeToDelegate(const TSharedPtr<FJsonObject>&
     Sub.Observer = Observer;
 
     Property->AddDelegate(MoveTemp(Delegate), Object, PropertyValuePtr);
-    GSubscriptions.Add(SubscriptionId, MoveTemp(Sub));
-    GKeyToSubscriptionId.Add(Key, SubscriptionId);
+    // The binding read back off the delegate's invocation list: only a bound observer is registered.
+    const FMulticastScriptDelegate* Bound = Property->GetMulticastDelegate(PropertyValuePtr);
+    const bool bBound = Bound && Bound->Contains(Sub.BoundDelegate);
+    if (bBound)
+    {
+        GSubscriptions.Add(SubscriptionId, MoveTemp(Sub));
+        GKeyToSubscriptionId.Add(Key, SubscriptionId);
+    }
+    else
+    {
+        Observer->RemoveFromRoot();
+    }
 
     TSharedPtr<FJsonObject> Out = MakeShared<FJsonObject>();
     Out->SetNumberField(TEXT("subscription_id"), static_cast<double>(SubscriptionId));
@@ -309,7 +330,9 @@ TSharedPtr<FJsonObject> HandleSubscribeToDelegate(const TSharedPtr<FJsonObject>&
     Out->SetStringField(TEXT("object_path"), ResolvedPath);
     Out->SetStringField(TEXT("delegate_name"), ResolvedDelegate);
     Out->SetBoolField(TEXT("already_existed"), false);
-    return mcp_common::MakeOkReply(Out);
+    return mcp_common::MakeOutcomeReply(Out, bBound, bBound ? FString() : FString::Printf(
+        TEXT("subscribe_to_delegate: after AddDelegate, '%s' on %s does not list the observer; nothing was subscribed"),
+        *ResolvedDelegate, *ResolvedPath));
 }
 
 // MCP:poll_delegate_events - Return the fires a subscribe_to_delegate subscription has recorded after cursor, oldest first, each with its sequence_id, a timestamp in seconds (FPlatformTime::Seconds) and the delegate's parameters as payload. It does not wait for new fires and does not consume what it returns, so the same cursor gives the same events again; pass next_cursor back to read only newer ones. Only the latest 512 fires per subscription are kept. subscription_active false means the target object is gone: recorded fires still come back, but no new ones will arrive. An unknown subscription_id is an error. unsubscribe_delegate ends the subscription; poll_gameplay_tag_events is the same reader for register_gameplay_tag_event.
@@ -358,7 +381,7 @@ TSharedPtr<FJsonObject> HandlePollDelegateEvents(const TSharedPtr<FJsonObject>& 
     return mcp_common::MakeOkReply(Out);
 }
 
-// MCP:unsubscribe_delegate - Remove a subscription: unbinds the observer from the delegate and frees it. Idempotent (removing an unknown/already-removed subscription_id is a no-op success, not an error).
+// MCP:unsubscribe_delegate - Remove a subscription: unbinds the observer from the delegate and frees it. Idempotent (removing an unknown/already-removed subscription_id is a no-op success, not an error). The unbinding is read back off the delegate: one that still lists the observer fails the call and keeps the subscription.
 //   @param subscription_id - The id returned by subscribe_to_delegate
 //   @returns { removed: bool }
 
@@ -372,26 +395,36 @@ TSharedPtr<FJsonObject> HandleUnsubscribeDelegate(const TSharedPtr<FJsonObject>&
     FMcpDelegateSubscription* Sub = GSubscriptions.Find(SubscriptionId);
     if (!Sub)
     {
+        // The registry holds no such subscription: nothing to remove, which is what was asked.
         TSharedPtr<FJsonObject> Out = MakeShared<FJsonObject>();
         Out->SetBoolField(TEXT("removed"), false);
         return mcp_common::MakeOkReply(Out);
     }
 
+    // The unbinding read back off the delegate's invocation list (a target that is gone calls nothing). A delegate
+    // that still lists the observer keeps the subscription, so a retry can remove it.
+    bool bUnbound = true;
     if (Sub->TargetObject.IsValid() && Sub->Property)
     {
         Sub->Property->RemoveDelegate(Sub->BoundDelegate, Sub->TargetObject.Get(), Sub->PropertyValuePtr);
+        const FMulticastScriptDelegate* Current = Sub->Property->GetMulticastDelegate(Sub->PropertyValuePtr);
+        bUnbound = !Current || !Current->Contains(Sub->BoundDelegate);
     }
-    if (Sub->Observer.IsValid())
+    if (bUnbound)
     {
-        Sub->Observer->RemoveFromRoot();
+        if (Sub->Observer.IsValid())
+        {
+            Sub->Observer->RemoveFromRoot();
+        }
+        GKeyToSubscriptionId.Remove(MakeSubscriptionKey(Sub->ObjectPath, Sub->DelegateName));
+        GSubscriptions.Remove(SubscriptionId);
     }
-
-    GKeyToSubscriptionId.Remove(MakeSubscriptionKey(Sub->ObjectPath, Sub->DelegateName));
-    GSubscriptions.Remove(SubscriptionId);
 
     TSharedPtr<FJsonObject> Out = MakeShared<FJsonObject>();
-    Out->SetBoolField(TEXT("removed"), true);
-    return mcp_common::MakeOkReply(Out);
+    Out->SetBoolField(TEXT("removed"), bUnbound);
+    return mcp_common::MakeOutcomeReply(Out, bUnbound, bUnbound ? FString() : FString::Printf(
+        TEXT("unsubscribe_delegate: after RemoveDelegate the delegate still lists the observer of subscription %lld; it is kept"),
+        SubscriptionId));
 }
 
 // get_component_events' reflection of a component class's multicast delegates, plus its actor/component lookup.
