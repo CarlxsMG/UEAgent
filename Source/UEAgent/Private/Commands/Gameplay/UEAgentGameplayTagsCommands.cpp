@@ -136,6 +136,15 @@ namespace UEAgentGameplayTagsImpl
         return Strings;
     }
 
+    // Whether the object reports Tag (exact match, no parent matching) through IGameplayTagAssetInterface: the
+    // read-back of an add/remove, which writes the first FGameplayTagContainer property behind the interface.
+    bool ReportsTagExact(const IGameplayTagAssetInterface& Holder, const FGameplayTag& Tag)
+    {
+        FGameplayTagContainer Owned;
+        Holder.GetOwnedGameplayTags(Owned);
+        return Owned.HasTagExact(Tag);
+    }
+
     // Runs Edit on the object's tag storage as one undoable step (editor builds) and flags
     // the package dirty. Only called when the container is really about to change.
     void EditOwnedTags(UObject* Holder, const FText& UndoLabel, TFunctionRef<void()> Edit)
@@ -250,11 +259,11 @@ namespace UEAgentGameplayTagsImpl
 
 // --- Single tags: create in the ini, inspect, search -------------------------------
 
-// MCP:create_gameplay_tag - Add a new gameplay tag to the project's DefaultGameplayTags.ini AND register it LIVE in this editor session -- that live half is why you must call this before writing the tag into a DataTable row or a property, since an unregistered tag string is silently reset to None by the importers. But it REWRITES THE WHOLE INI: the list comes back alphabetised, every comment block is deleted, and other tags' DevComments are re-serialised and normalised, so adding one tag can produce a diff full of unrelated insertions and deletions. Copy the ini first; the oracle is `git diff --stat` showing your N insertions and ZERO deletions, and if not, git checkout the ini and re-insert only your line (the tag stays registered live either way -- confirm with get_gameplay_tag_info).
+// MCP:create_gameplay_tag - Add a new gameplay tag to the project's DefaultGameplayTags.ini AND register it LIVE in this editor session -- that live half is why you must call this before writing the tag into a DataTable row or a property, since an unregistered tag string is silently reset to None by the importers. But it REWRITES THE WHOLE INI: the list comes back alphabetised, every comment block is deleted, and other tags' DevComments are re-serialised and normalised, so adding one tag can produce a diff full of unrelated insertions and deletions. Copy the ini first; the oracle is `git diff --stat` showing your N insertions and ZERO deletions, and if not, git checkout the ini and re-insert only your line (the tag stays registered live either way -- confirm with get_gameplay_tag_info). The tag is read back from the live registry: success is false when it does not resolve after the add.
 //   @param tag_name - Name of the gameplay tag to create or check
 //   @param dev_comment - Optional developer comment for the tag
 //   @param source_name - Optional explicit source INI name
-//   @returns { tag_name: string, success: bool, tag_string: string, message: string }
+//   @returns { tag_name: string, success: bool, already_existed: bool, tag_string: string, message: string }
 TSharedPtr<FJsonObject> HandleCreateGameplayTag(const TSharedPtr<FJsonObject>& Params)
 {
     FString TagName;
@@ -271,47 +280,48 @@ TSharedPtr<FJsonObject> HandleCreateGameplayTag(const TSharedPtr<FJsonObject>& P
     Params->TryGetStringField(TEXT("source_name"), SourceName);
 
     UGameplayTagsManager& Tags = UGameplayTagsManager::Get();
-    // Both successful outcomes leave the tag registered; tag_string is its registered spelling.
-    const auto Registered = [&TagName](const FString& TagString, const TCHAR* What)
-    {
-        TSharedPtr<FJsonObject> Data = MakeShared<FJsonObject>();
-        Data->SetStringField(TEXT("message"), What);
-        Data->SetStringField(TEXT("tag_string"), TagString);
-        Data->SetBoolField(TEXT("success"), true);
-        Data->SetStringField(TEXT("tag_name"), TagName);
-        return mcp_common::MakeOkReply(Data);
-    };
-
     const FGameplayTag Existing = Tags.RequestGameplayTag(*TagName, /*ErrorIfNotFound=*/false);
-    if (Existing.IsValid())
+    if (!Existing.IsValid())
     {
-        return Registered(Existing.ToString(), TEXT("Tag already exists"));
-    }
-
-    // An invalid string is refused here, with the reason and the engine's suggested fix, where the editor module
-    // would only show a notification and fail.
-    FText Invalid;
-    FString Suggested;
-    if (!Tags.IsValidGameplayTagString(TagName, &Invalid, &Suggested))
-    {
-        FString Message = FString::Printf(TEXT("Invalid gameplay tag string: %s"), *Invalid.ToString());
-        if (!Suggested.IsEmpty())
+        // An invalid string is refused here, with the reason and the engine's suggested fix, where the editor module
+        // would only show a notification and fail.
+        FText Invalid;
+        FString Suggested;
+        if (!Tags.IsValidGameplayTagString(TagName, &Invalid, &Suggested))
         {
-            Message += FString::Printf(TEXT(" (suggested: %s)"), *Suggested);
+            FString Message = FString::Printf(TEXT("Invalid gameplay tag string: %s"), *Invalid.ToString());
+            if (!Suggested.IsEmpty())
+            {
+                Message += FString::Printf(TEXT(" (suggested: %s)"), *Suggested);
+            }
+            return mcp_common::MakeErrorReply(Message);
         }
-        return mcp_common::MakeErrorReply(Message);
+
+        // The path of the editor's "Add New Gameplay Tag" widget: the tag joins the project's list in the .ini and the
+        // tag tree is refreshed, so find_gameplay_tags lists it.
+        const FName SourceFName = SourceName.IsEmpty() ? NAME_None : FName(*SourceName);
+        if (!IGameplayTagsEditorModule::Get().AddNewGameplayTagToINI(TagName, DevComment, SourceFName))
+        {
+            return mcp_common::MakeErrorReply(
+                TEXT("Failed to register gameplay tag. The project may not import tags from INI, or the name conflicts with an existing tag/redirector."));
+        }
     }
 
-    // The path of the editor's "Add New Gameplay Tag" widget: the tag joins the project's list in the .ini and the
-    // tag tree is refreshed, so find_gameplay_tags lists it.
-    const FName SourceFName = SourceName.IsEmpty() ? NAME_None : FName(*SourceName);
-    if (!IGameplayTagsEditorModule::Get().AddNewGameplayTagToINI(TagName, DevComment, SourceFName))
-    {
-        return mcp_common::MakeErrorReply(
-            TEXT("Failed to register gameplay tag. The project may not import tags from INI, or the name conflicts with an existing tag/redirector."));
-    }
-    const FGameplayTag Created = Tags.RequestGameplayTag(*TagName, /*ErrorIfNotFound=*/false);
-    return Registered(Created.IsValid() ? Created.ToString() : TagName, TEXT("Gameplay tag created and registered in INI"));
+    // Both successful outcomes leave the tag registered: read it back from the live registry, and tag_string is
+    // its registered spelling.
+    const FGameplayTag Registered = Tags.RequestGameplayTag(*TagName, /*ErrorIfNotFound=*/false);
+    const bool bRegistered = Registered.IsValid();
+    TSharedPtr<FJsonObject> Data = MakeShared<FJsonObject>();
+    Data->SetStringField(TEXT("message"), Existing.IsValid() ? TEXT("Tag already exists")
+        : bRegistered ? TEXT("Gameplay tag created and registered in INI")
+        : TEXT("The INI accepted the tag but the live registry does not resolve it"));
+    Data->SetStringField(TEXT("tag_string"), bRegistered ? Registered.ToString() : FString());
+    Data->SetBoolField(TEXT("success"), bRegistered);
+    Data->SetBoolField(TEXT("already_existed"), Existing.IsValid());
+    Data->SetStringField(TEXT("tag_name"), TagName);
+    return mcp_common::MakeOutcomeReply(Data, bRegistered, bRegistered ? FString() : FString::Printf(
+        TEXT("create_gameplay_tag: '%s' was added to the INI but does not resolve in the live tag registry afterwards; check it with get_gameplay_tag_info."),
+        *TagName));
 }
 
 // MCP:get_gameplay_tag_info - Does this exact tag string exist and resolve right now, and if so its detail: its PARENT tag and where it is defined. found=false is a normal answer, not an error -- the precondition to check BEFORE using a tag anywhere: an unregistered tag is not an error in UE, it silently becomes an empty/None tag, and a query made with an empty tag fails exactly like a valid tag that does not match. The parent is how you walk the hierarchy (Material.Wood.Oak answers to Material.Wood); hierarchy matching is ASYMMETRIC, HasAny(A, B) only succeeds when a tag of A is B or a DESCENDANT of B, so putting a family where a leaf is expected quietly fails. The source says where the tag comes from -- native C++, DefaultGameplayTags.ini, a tag DataTable, or transient (registered live this session and NOT on disk) -- with its comment and native / restricted / explicit flags: whether a tag survives an editor restart, which file to edit to change it, and whether it is YOURS or a vendor's or the engine's before you rename or remove it. Exact lookup: use find_gameplay_tags for a branch.
@@ -457,7 +467,7 @@ TSharedPtr<FJsonObject> HandleGetObjectTags(const TSharedPtr<FJsonObject>& Param
     return mcp_common::MakeOkReply(Data);
 }
 
-// MCP:add_tag_to_object - Grant a gameplay tag to an object that implements IGameplayTagAssetInterface -- the way to put an actor into a state (stunned, wet, on fire, alerted) so that tag-driven systems react without any of them knowing about each other. Reports already_present and echoes the resulting tag list, so the reply is its own oracle. Register the tag first (get_gameplay_tag_info / create_gameplay_tag): an unregistered string resolves to an empty tag and is added as nothing.
+// MCP:add_tag_to_object - Grant a gameplay tag to an object that implements IGameplayTagAssetInterface -- the way to put an actor into a state (stunned, wet, on fire, alerted) so that tag-driven systems react without any of them knowing about each other. Reports already_present and echoes the resulting tag list, so the reply is its own oracle; success is false when the object's GetOwnedGameplayTags does not report the tag after the write (the tag went to its first FGameplayTagContainer property, which the interface may not read). Register the tag first (get_gameplay_tag_info / create_gameplay_tag): an unregistered string resolves to an empty tag and is added as nothing.
 //   @param object_path - Path or name of the object to add the tag to
 //   @param tag_name - Name of the tag to add
 //   @returns { object_path: string, tag_name: string, success: bool, already_present: bool, message: string, tags: [string] }
@@ -478,19 +488,25 @@ TSharedPtr<FJsonObject> HandleAddTagToObject(const TSharedPtr<FJsonObject>& Para
             [&Target]() { Target.Storage->AddTag(Target.Tag); });
     }
 
+    // Read back through the interface: the object reports the tag.
+    const bool bReported = Impl::ReportsTagExact(*Target.TagSource, Target.Tag);
+
     TSharedPtr<FJsonObject> Data = MakeShared<FJsonObject>();
     Data->SetStringField(TEXT("object_path"), Target.ObjectPath);
     Data->SetStringField(TEXT("tag_name"), Target.TagName);
-    Data->SetBoolField(TEXT("success"), true);
+    Data->SetBoolField(TEXT("success"), bReported);
     Data->SetBoolField(TEXT("already_present"), bWasPresent);
     Data->SetStringField(TEXT("message"),
         bWasPresent ? TEXT("Tag was already present on the object") : TEXT("Tag added to object"));
     // What the object reports after the edit, so the reply can be checked on its own.
     Data->SetArrayField(TEXT("tags"), Impl::OwnedTagStrings(*Target.TagSource));
-    return mcp_common::MakeOkReply(Data);
+    return mcp_common::MakeOutcomeReply(Data, bReported, bReported ? FString() : FString::Printf(
+        TEXT("add_tag_to_object: %s does not report '%s' through GetOwnedGameplayTags after it was written to its first ")
+        TEXT("FGameplayTagContainer property, so the interface does not read that container; tags lists what it reports."),
+        *Target.ObjectPath, *Target.Tag.ToString()));
 }
 
-// MCP:remove_tag_from_object - Take a gameplay tag off an object implementing IGameplayTagAssetInterface -- clearing a state (no longer stunned, no longer burning) so the systems keyed on it stop reacting. The was_present flag distinguishes "removed it" from "it was never there", and the reply echoes the remaining tags. Exact match only: removing a parent tag does not remove its children.
+// MCP:remove_tag_from_object - Take a gameplay tag off an object implementing IGameplayTagAssetInterface -- clearing a state (no longer stunned, no longer burning) so the systems keyed on it stop reacting. The was_present flag distinguishes "removed it" from "it was never there", and the reply echoes the remaining tags. Exact match only: removing a parent tag does not remove its children. success is false when GetOwnedGameplayTags still reports the tag afterwards (the edit clears only the object's first FGameplayTagContainer property).
 //   @param object_path - Path or name of the object to remove the tag from
 //   @param tag_name - Name of the tag to remove
 //   @returns { object_path: string, tag_name: string, success: bool, was_present: bool, message: string, tags: [string] }
@@ -512,15 +528,21 @@ TSharedPtr<FJsonObject> HandleRemoveTagFromObject(const TSharedPtr<FJsonObject>&
             [&Target]() { Target.Storage->RemoveTag(Target.Tag); });
     }
 
+    // Read back through the interface: the object no longer reports the tag.
+    const bool bGone = !Impl::ReportsTagExact(*Target.TagSource, Target.Tag);
+
     TSharedPtr<FJsonObject> Data = MakeShared<FJsonObject>();
     Data->SetStringField(TEXT("object_path"), Target.ObjectPath);
     Data->SetStringField(TEXT("tag_name"), Target.TagName);
-    Data->SetBoolField(TEXT("success"), true);
+    Data->SetBoolField(TEXT("success"), bGone);
     Data->SetBoolField(TEXT("was_present"), bWasPresent);
     Data->SetStringField(TEXT("message"),
         bWasPresent ? TEXT("Tag removed from object") : TEXT("Tag was not present on the object"));
     Data->SetArrayField(TEXT("tags"), Impl::OwnedTagStrings(*Target.TagSource));
-    return mcp_common::MakeOkReply(Data);
+    return mcp_common::MakeOutcomeReply(Data, bGone, bGone ? FString() : FString::Printf(
+        TEXT("remove_tag_from_object: %s still reports '%s' through GetOwnedGameplayTags; the edit only clears the object's first ")
+        TEXT("FGameplayTagContainer property, so the interface reads the tag from somewhere else; tags lists what it reports."),
+        *Target.ObjectPath, *Target.Tag.ToString()));
 }
 
 // ---------------------------------------------------------------------------
@@ -934,12 +956,17 @@ namespace
         return nullptr;
     }
 
-    // Writes the redirect list to DefaultGameplayTags.ini, its source of truth. FGameplayTagRedirectors::RefreshTagRedirects
-    // is not exported, so the tag manager picks the change up on its next init or settings reimport, or an editor restart.
-    void GameplayTags_SaveRedirects(UGameplayTagsSettings* Settings)
+    // Writes the redirect list to DefaultGameplayTags.ini, its source of truth: true when the file was written.
+    // FGameplayTagRedirectors::RefreshTagRedirects is not exported, so the tag manager picks the change up on its next
+    // init or settings reimport, or an editor restart.
+    bool GameplayTags_SaveRedirects(UGameplayTagsSettings* Settings)
     {
-        Settings->TryUpdateDefaultConfigFile();
+        return Settings->TryUpdateDefaultConfigFile();
     }
+
+    // The save_error of a redirect edit whose ini write failed.
+    const TCHAR* const GameplayTags_RedirectSaveError =
+        TEXT("DefaultGameplayTags.ini could not be written (read-only, or not checked out); the redirect list changed in memory only.");
 }
 
 // ---------------------------------------------------------------------------
@@ -1003,10 +1030,10 @@ TSharedPtr<FJsonObject> HandleHasAnyGameplayTags(const TSharedPtr<FJsonObject>& 
 // ---------------------------------------------------------------------------
 // add_gameplay_tag_redirect  / remove_gameplay_tag_redirect
 // ---------------------------------------------------------------------------
-// MCP:add_gameplay_tag_redirect - Add an entry to UGameplayTagsSettings::GameplayTagRedirects (the persistent redirect config), then call FGameplayTagRedirectors::RefreshTagRedirects() so the runtime map picks it up. Idempotent (same Old->New pair returns already_present=true). Requires a ConfigRestartRequired=true flag — UGameplayTagsSettings flags it as such; callers should note that the running game still resolves Old to itself until next process restart in Shipping, but in the editor the redirect is live immediately.
+// MCP:add_gameplay_tag_redirect - Add an entry to UGameplayTagsSettings::GameplayTagRedirects (the persistent redirect config) and write DefaultGameplayTags.ini; the pair is read back from the list, and a failed ini write fails the call (saved false, save_error) with the entry in memory only. FGameplayTagRedirectors::RefreshTagRedirects() is not exported, so it is not called. Idempotent (same Old->New pair returns already_present=true, nothing written). Requires a ConfigRestartRequired=true flag — UGameplayTagsSettings flags it as such; callers should note that the running game still resolves Old to itself until next process restart in Shipping, but in the editor the redirect is live immediately.
 //   @param old_tag_name - Source tag name (FName).
 //   @param new_tag_name - Destination tag name (FName).
-//   @returns { old_tag_name, new_tag_name, added: bool, already_present: bool, total_redirects: int, needs_restart: bool }
+//   @returns { old_tag_name, new_tag_name, added: bool, already_present: bool, total_redirects: int, needs_restart: bool, saved?: bool, save_error?: string }
 TSharedPtr<FJsonObject> HandleAddGameplayTagRedirect(const TSharedPtr<FJsonObject>& Params)
 {
     FString OldName, NewName;
@@ -1020,39 +1047,53 @@ TSharedPtr<FJsonObject> HandleAddGameplayTagRedirect(const TSharedPtr<FJsonObjec
     }
 
     // Idempotent: skip if the exact pair already exists.
-    bool bAlready = false;
-    for (const FGameplayTagRedirect& R : Settings->GameplayTagRedirects)
+    const FName OldFName(*OldName);
+    const FName NewFName(*NewName);
+    const auto HasPair = [Settings, OldFName, NewFName]()
     {
-        if (R.OldTagName == FName(*OldName) && R.NewTagName == FName(*NewName))
+        return Settings->GameplayTagRedirects.ContainsByPredicate([OldFName, NewFName](const FGameplayTagRedirect& R)
         {
-            bAlready = true;
-            break;
-        }
-    }
+            return R.OldTagName == OldFName && R.NewTagName == NewFName;
+        });
+    };
+    const bool bAlready = HasPair();
+    bool bSaved = false;
     if (!bAlready)
     {
         FGameplayTagRedirect NewEntry;
-        NewEntry.OldTagName = FName(*OldName);
-        NewEntry.NewTagName = FName(*NewName);
+        NewEntry.OldTagName = OldFName;
+        NewEntry.NewTagName = NewFName;
         Settings->GameplayTagRedirects.Add(NewEntry);
-        GameplayTags_SaveRedirects(Settings);
+        bSaved = GameplayTags_SaveRedirects(Settings);
     }
+    // Read back: the settings list holds the pair.
+    const bool bInList = HasPair();
 
     TSharedPtr<FJsonObject> Data = MakeShared<FJsonObject>();
     Data->SetStringField(TEXT("old_tag_name"), OldName);
     Data->SetStringField(TEXT("new_tag_name"), NewName);
-    Data->SetBoolField(TEXT("added"), !bAlready);
+    Data->SetBoolField(TEXT("added"), !bAlready && bInList);
     Data->SetBoolField(TEXT("already_present"), bAlready);
     Data->SetNumberField(TEXT("total_redirects"), Settings->GameplayTagRedirects.Num());
     // The redirect list is a ConfigRestartRequired setting: outside the editor it needs a restart.
     Data->SetBoolField(TEXT("needs_restart"), !GIsEditor);
-    return mcp_common::MakeOkReply(Data);
+    if (bAlready)
+    {
+        return mcp_common::MakeOutcomeReply(Data, bInList, bInList ? FString()
+            : mcp_common::MeasuredOutcomeError(TEXT("add_gameplay_tag_redirect"), TEXT("already_present")));
+    }
+    // An add needs both the pair in the list and the ini written.
+    mcp_common::AddSaveOutcome(Data, bSaved, GameplayTags_RedirectSaveError);
+    const bool bOk = bInList && bSaved;
+    return mcp_common::MakeOutcomeReply(Data, bOk, bOk ? FString()
+        : !bInList ? mcp_common::MeasuredOutcomeError(TEXT("add_gameplay_tag_redirect"), TEXT("added"))
+        : mcp_common::SavedOutcomeError(TEXT("add_gameplay_tag_redirect")));
 }
 
-// MCP:remove_gameplay_tag_redirect - Delete the gameplay tag redirect(s) that rewrite a given old tag name -- cleanup once every asset has been resaved and nothing references the old name any more. Removing it too early silently breaks whatever still points at the old tag, since an unresolved tag becomes empty rather than an error. If the same old name was rewritten more than once over time there will be several entries: remove_all=true clears them all, and removed_count tells you how many went.
+// MCP:remove_gameplay_tag_redirect - Delete the gameplay tag redirect(s) that rewrite a given old tag name -- cleanup once every asset has been resaved and nothing references the old name any more. Removing it too early silently breaks whatever still points at the old tag, since an unresolved tag becomes empty rather than an error. If the same old name was rewritten more than once over time there will be several entries: remove_all=true clears them all, and removed_count tells you how many went. The list is read back (remaining_for_old_tag), and a removal also writes DefaultGameplayTags.ini: a failed write fails the call (saved false, save_error) with the change in memory only.
 //   @param old_tag_name - Source tag name to unmap.
 //   @param remove_all - If true (default false), remove every redirect with that OldTagName.
-//   @returns { old_tag_name, removed_count: int, already_absent: bool, total_redirects: int }
+//   @returns { old_tag_name, removed_count: int, already_absent: bool, remaining_for_old_tag: int, total_redirects: int, saved?: bool, save_error?: string }
 TSharedPtr<FJsonObject> HandleRemoveGameplayTagRedirect(const TSharedPtr<FJsonObject>& Params)
 {
     FString OldName;
@@ -1066,6 +1107,17 @@ TSharedPtr<FJsonObject> HandleRemoveGameplayTagRedirect(const TSharedPtr<FJsonOb
         return mcp_common::MakeErrorReply(TEXT("UGameplayTagsSettings CDO unavailable"));
     }
 
+    const FName OldFName(*OldName);
+    const auto CountMatching = [Settings, OldFName]()
+    {
+        int32 Count = 0;
+        for (const FGameplayTagRedirect& R : Settings->GameplayTagRedirects)
+        {
+            Count += R.OldTagName == OldFName ? 1 : 0;
+        }
+        return Count;
+    };
+    const int32 MatchingBefore = CountMatching();
     const int32 Before = Settings->GameplayTagRedirects.Num();
     if (bRemoveAll)
     {
@@ -1085,17 +1137,35 @@ TSharedPtr<FJsonObject> HandleRemoveGameplayTagRedirect(const TSharedPtr<FJsonOb
     }
     const int32 Removed = Before - Settings->GameplayTagRedirects.Num();
 
+    bool bSaved = false;
     if (Removed > 0)
     {
-        GameplayTags_SaveRedirects(Settings);
+        bSaved = GameplayTags_SaveRedirects(Settings);
     }
+
+    // Read back: remove_all leaves no entry for the old name, a single remove one fewer than before.
+    const int32 MatchingAfter = CountMatching();
+    const bool bRemovedAsAsked = MatchingAfter == (bRemoveAll ? 0 : FMath::Max(MatchingBefore - 1, 0));
 
     TSharedPtr<FJsonObject> Data = MakeShared<FJsonObject>();
     Data->SetStringField(TEXT("old_tag_name"), OldName);
     Data->SetNumberField(TEXT("removed_count"), Removed);
-    Data->SetBoolField(TEXT("already_absent"), Removed == 0);
+    Data->SetBoolField(TEXT("already_absent"), MatchingBefore == 0);
+    Data->SetNumberField(TEXT("remaining_for_old_tag"), MatchingAfter);
     Data->SetNumberField(TEXT("total_redirects"), Settings->GameplayTagRedirects.Num());
-    return mcp_common::MakeOkReply(Data);
+    if (Removed == 0)
+    {
+        // Nothing was removed, so nothing was written: the verdict is the read-back alone.
+        return mcp_common::MakeOutcomeReply(Data, bRemovedAsAsked, bRemovedAsAsked ? FString() : FString::Printf(
+            TEXT("remove_gameplay_tag_redirect: %d redirect(s) for '%s' are still listed and none was removed."), MatchingAfter, *OldName));
+    }
+    mcp_common::AddSaveOutcome(Data, bSaved, GameplayTags_RedirectSaveError);
+    const bool bOk = bRemovedAsAsked && bSaved;
+    return mcp_common::MakeOutcomeReply(Data, bOk, bOk ? FString()
+        : !bRemovedAsAsked ? FString::Printf(
+            TEXT("remove_gameplay_tag_redirect: %d redirect(s) for '%s' remain after removing %d (there were %d)."),
+            MatchingAfter, *OldName, Removed, MatchingBefore)
+        : mcp_common::SavedOutcomeError(TEXT("remove_gameplay_tag_redirect")));
 }
 
 // MCP:get_gameplay_tag_redirects - List every entry configured in UGameplayTagsSettings::GameplayTagRedirects (the persistent Old->New redirect config). Read-only reader counterpart of add_gameplay_tag_redirect / remove_gameplay_tag_redirect; does NOT mutate or save.
