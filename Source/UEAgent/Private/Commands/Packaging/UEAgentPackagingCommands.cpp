@@ -266,57 +266,51 @@ TSharedPtr<FJsonObject> HandleGetPackageBuildStatus(const TSharedPtr<FJsonObject
 //   @returns { canceled: bool, was_running: bool, cancel_confirmed?: bool }
 TSharedPtr<FJsonObject> HandleCancelPackageBuild(const TSharedPtr<FJsonObject>& Params)
 {
-    TSharedPtr<FJsonObject> Data = MakeShared<FJsonObject>();
-    if (!CurrentJob.IsValid())
-    {
-        Data->SetBoolField(TEXT("canceled"), false);
-        Data->SetBoolField(TEXT("was_running"), false);
-        return mcp_common::MakeOkReply(Data);
-    }
-
     bool bWasRunning = false;
+    if (CurrentJob.IsValid())
     {
         FScopeLock Lock(&CurrentJob->StateLock);
         bWasRunning = !CurrentJob->bFinished;
     }
 
+    TSharedPtr<FJsonObject> Data = MakeShared<FJsonObject>();
     Data->SetBoolField(TEXT("was_running"), bWasRunning);
-    if (!bWasRunning)
-    {
-        // The job read above has already finished: nothing to cancel.
-        Data->SetBoolField(TEXT("canceled"), false);
-        return mcp_common::MakeOkReply(Data);
-    }
 
-    // Cancel only asks the process's worker thread to kill the tree; OnCanceled sets the job's flag once it has. The
-    // job is read again: canceled already, still running (the kill is pending), or finished on its own meanwhile.
-    CurrentJob->Process->Cancel(true);
+    // With no build running there is nothing to kill: the state read above is the outcome. Otherwise Cancel only
+    // asks the process's worker thread to kill the tree; OnCanceled sets the job's flag once it has. The job is read
+    // again: canceled already, still running (the kill is pending), or finished on its own meanwhile.
     bool bCancelConfirmed = false;
     bool bEndedOnItsOwn = false;
+    if (bWasRunning)
     {
+        CurrentJob->Process->Cancel(true);
         FScopeLock Lock(&CurrentJob->StateLock);
         bCancelConfirmed = CurrentJob->bCanceled;
         bEndedOnItsOwn = CurrentJob->bFinished && !CurrentJob->bCanceled;
+        Data->SetBoolField(TEXT("cancel_confirmed"), bCancelConfirmed);
     }
-    const bool bCancelStands = !bEndedOnItsOwn;
-    Data->SetBoolField(TEXT("canceled"), bCancelStands);
-    Data->SetBoolField(TEXT("cancel_confirmed"), bCancelConfirmed);
+    Data->SetBoolField(TEXT("canceled"), bWasRunning && !bEndedOnItsOwn);
+
     mcp_common::EMcpVerification Verification = mcp_common::EMcpVerification::NotVerifiable;
-    if (bCancelConfirmed)
+    const TCHAR* Detail = TEXT("The kill was requested on a running build; the processes end asynchronously -- poll get_package_build_status for canceled true, running false.");
+    if (!bWasRunning)
     {
         Verification = mcp_common::EMcpVerification::Verified;
+        Detail = TEXT("No build started this session is running; nothing was canceled.");
+    }
+    else if (bCancelConfirmed)
+    {
+        Verification = mcp_common::EMcpVerification::Verified;
+        Detail = TEXT("The job already reports canceled.");
     }
     else if (bEndedOnItsOwn)
     {
         Verification = mcp_common::EMcpVerification::Failed;
     }
-    return mcp_common::MakeVerifiedReply(Data, bCancelStands, Verification,
-        TEXT("FMonitoredProcess::Cancel(kill tree) + the job's OnCanceled/OnCompleted flags"),
-        bCancelConfirmed
-            ? TEXT("The job already reports canceled.")
-            : TEXT("The kill was requested on a running build; the processes end asynchronously -- poll get_package_build_status for canceled true, running false."),
-        bCancelStands ? FString() : FString(
-            TEXT("cancel_package_build: the build ended on its own before the kill took effect; read its outcome with get_package_build_status")));
+    return mcp_common::MakeVerifiedReply(Data, !bEndedOnItsOwn, Verification,
+        TEXT("FMonitoredProcess::Cancel(kill tree) + the job's OnCanceled/OnCompleted flags"), Detail,
+        bEndedOnItsOwn ? FString(
+            TEXT("cancel_package_build: the build ended on its own before the kill took effect; read its outcome with get_package_build_status")) : FString());
 }
 
 const McpCommandFamilies::FRegistrar Registration =
