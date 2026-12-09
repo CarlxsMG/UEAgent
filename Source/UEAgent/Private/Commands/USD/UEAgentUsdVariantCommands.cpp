@@ -278,7 +278,7 @@ TSharedPtr<FJsonObject> HandleAddUsdVariantSet(const TSharedPtr<FJsonObject>& Pa
 		// An honest no-op: the prim was read and already has the set.
 		Data->SetBoolField(TEXT("created"), false);
 		Data->SetBoolField(TEXT("already_existed"), true);
-		return mcp_common::MakeOkReply(Data);
+		return mcp_common::MakeNoChangeReply(Data, TEXT("FUsdVariantSets::HasVariantSet finds the set on the prim"));
 	}
 
 	// The new variant set lands next to the prim spec.
@@ -350,7 +350,7 @@ TSharedPtr<FJsonObject> HandleAddUsdVariant(const TSharedPtr<FJsonObject>& Param
 		// An honest no-op: the set was read and already has the variant.
 		Data->SetBoolField(TEXT("added"), false);
 		Data->SetBoolField(TEXT("already_existed"), true);
-		return mcp_common::MakeOkReply(Data);
+		return mcp_common::MakeNoChangeReply(Data, TEXT("FUsdVariantSet::HasAuthoredVariant finds the variant"));
 	}
 
 	UsdVariant_TargetStrongestPrimLayer(Stage, Prim);
@@ -517,7 +517,7 @@ TSharedPtr<FJsonObject> HandleRemoveUsdVariantSet(const TSharedPtr<FJsonObject>&
 		Data->SetNumberField(TEXT("specs_edited"), 0);
 		Data->SetNumberField(TEXT("specs_skipped"), 0);
 		Data->SetBoolField(TEXT("still_present"), false);
-		return mcp_common::MakeOkReply(Data);
+		return mcp_common::MakeNoChangeReply(Data, TEXT("FUsdVariantSets::HasVariantSet does not find the set on the prim"));
 	}
 
 	UEAgent::UsdSdk::FVariantEditResult Edit;
@@ -587,7 +587,7 @@ TSharedPtr<FJsonObject> HandleRemoveUsdVariant(const TSharedPtr<FJsonObject>& Pa
 		Data->SetNumberField(TEXT("specs_skipped"), 0);
 		Data->SetBoolField(TEXT("still_present"), false);
 		Data->SetArrayField(TEXT("variant_names"), mcp_common::StringsToJson(VSet.GetVariantNames()));
-		return mcp_common::MakeOkReply(Data);
+		return mcp_common::MakeNoChangeReply(Data, TEXT("FUsdVariantSet::HasAuthoredVariant does not find the variant"));
 	}
 
 	UEAgent::UsdSdk::FVariantEditResult Edit;
