@@ -442,7 +442,7 @@ TSharedPtr<FJsonObject> HandleGetNetworkInfo(const TSharedPtr<FJsonObject>& Para
 // start/get/cancel_package_build, and not on FSerializedUATProcess: this is not a UAT invocation and must not
 // be serialized behind a concurrent package build.
 
-// MCP:launch_dedicated_server - Relaunches the CURRENT editor binary with "-server -log": a real, non-rendering, network-listening game instance (GIsServer=true/GIsClient=false/GIsEditor=false -- confirmed via UE 5.8 source: StaticDedicatedServerCheck/SetIsRunningAsDedicatedServer in LaunchEngineLoop.cpp, FApp::CanEverRender()==false whenever IsRunningDedicatedServer()). This is honestly NOT a Server.Target.cs shipping build (still the full editor binary, WITH_EDITOR=1) -- it closes only the TESTABLE half of the dedicated-server gap; real server packaging is out of scope. Async, like start_package_build: returns immediately once the process is launched, poll get_dedicated_server_status for output/exit; the server never exits on its own, so call stop_dedicated_server to terminate it. Refuses to launch a second server while one is already running (honest, not silently queued/clobbered).
+// MCP:launch_dedicated_server - Relaunches the CURRENT editor binary with "-server -log": a real, non-rendering, network-listening game instance (GIsServer=true/GIsClient=false/GIsEditor=false -- confirmed via UE 5.8 source: StaticDedicatedServerCheck/SetIsRunningAsDedicatedServer in LaunchEngineLoop.cpp, FApp::CanEverRender()==false whenever IsRunningDedicatedServer()). This is honestly NOT a Server.Target.cs shipping build (still the full editor binary, WITH_EDITOR=1) -- it closes only the TESTABLE half of the dedicated-server gap; real server packaging is out of scope. Async, like start_package_build: returns immediately once the process is launched, poll get_dedicated_server_status for output/exit; the server never exits on its own, so call stop_dedicated_server to terminate it. Refuses to launch a second server while one is already running (not silently queued/clobbered): success false, server_started false, already_running true. A process that has already exited when the call returns makes success false; that the server finished booting is not verifiable here.
 //   @param extra_args - Optional raw extra command-line arguments appended verbatim after "-server -log" (e.g. "-port=8888").
 //   @returns { server_started: bool, already_running: bool, command_line: string, note: string }
 //   @hints code-exec
@@ -453,13 +453,15 @@ TSharedPtr<FJsonObject> HandleLaunchDedicatedServer(const TSharedPtr<FJsonObject
         FScopeLock Lock(&CurrentServerJob->StateLock);
         if (!CurrentServerJob->bFinished)
         {
+            // The job's own state reads a server still running: the launch is refused and nothing is started.
             TSharedPtr<FJsonObject> Data = MakeShared<FJsonObject>();
             Data->SetBoolField(TEXT("server_started"), false);
             Data->SetBoolField(TEXT("already_running"), true);
             Data->SetStringField(TEXT("command_line"), CurrentServerJob->CommandLine);
             Data->SetStringField(TEXT("note"),
                 TEXT("A dedicated server is already running; poll get_dedicated_server_status or stop_dedicated_server it first."));
-            return mcp_common::MakeOkReply(Data);
+            return mcp_common::MakeOutcomeReply(Data, false,
+                TEXT("launch_dedicated_server: a dedicated server is already running (command_line holds its arguments); stop it with stop_dedicated_server first."));
         }
     }
 
@@ -528,8 +530,17 @@ TSharedPtr<FJsonObject> HandleLaunchDedicatedServer(const TSharedPtr<FJsonObject
 
     CurrentServerJob = Job;
 
+    // The job read back: a process that already exited (bad arguments, a crash at boot) did not start a server.
+    bool bExited = false;
+    int32 ExitCode = 0;
+    {
+        FScopeLock Lock(&Job->StateLock);
+        bExited = Job->bFinished;
+        ExitCode = Job->ExitCode;
+    }
+
     TSharedPtr<FJsonObject> Data = MakeShared<FJsonObject>();
-    Data->SetBoolField(TEXT("server_started"), true);
+    Data->SetBoolField(TEXT("server_started"), !bExited);
     Data->SetBoolField(TEXT("already_running"), false);
     Data->SetStringField(TEXT("command_line"), CommandLine);
     Data->SetStringField(TEXT("note"),
@@ -538,7 +549,12 @@ TSharedPtr<FJsonObject> HandleLaunchDedicatedServer(const TSharedPtr<FJsonObject
         TEXT("build -- closes the testable half of the dedicated-server gap only. Poll ")
         TEXT("get_dedicated_server_status for output/exit; the server never exits on its own, ")
         TEXT("so call stop_dedicated_server to terminate it."));
-    return mcp_common::MakeOkReply(Data);
+    return mcp_common::MakeVerifiedReply(Data, !bExited,
+        bExited ? mcp_common::EMcpVerification::Failed : mcp_common::EMcpVerification::NotVerifiable,
+        TEXT("FMonitoredProcess::Launch + the job's finished flag re-read"),
+        TEXT("The process was created and had not exited at reply time; whether the server finished booting and listens is not measured: poll get_dedicated_server_status."),
+        bExited ? FString::Printf(TEXT("launch_dedicated_server: the server process exited at once (exit code %d); read output_tail with get_dedicated_server_status."), ExitCode)
+            : FString());
 }
 
 // MCP:get_dedicated_server_status - Polls the state of the most recent launch_dedicated_server job: running / finished / canceled, with elapsed time and a tail of captured process output. Honest has_server:false if no server was ever launched this editor session.
@@ -571,32 +587,38 @@ TSharedPtr<FJsonObject> HandleGetDedicatedServerStatus(const TSharedPtr<FJsonObj
     return mcp_common::MakeOkReply(Data);
 }
 
-// MCP:stop_dedicated_server - Terminates the in-progress dedicated server, if one is running (honest no-op otherwise). FMonitoredProcess::Cancel(true) kills the whole process tree.
-//   @returns { stopped: bool, was_running: bool }
+// MCP:stop_dedicated_server - Terminates the in-progress dedicated server, if one is running (honest no-op otherwise: stopped and was_running false). FMonitoredProcess::Cancel(true) kills the whole process tree from its monitor thread, so the end usually comes after the reply: stopped is the job read back as finished, cancel_requested says the kill was asked, and a server not yet ended is reported not verifiable -- confirm with get_dedicated_server_status (canceled true, running false).
+//   @returns { stopped: bool, was_running: bool, cancel_requested: bool }
 TSharedPtr<FJsonObject> HandleStopDedicatedServer(const TSharedPtr<FJsonObject>& Params)
 {
-    TSharedPtr<FJsonObject> Data = MakeShared<FJsonObject>();
-    if (!CurrentServerJob.IsValid())
-    {
-        Data->SetBoolField(TEXT("stopped"), false);
-        Data->SetBoolField(TEXT("was_running"), false);
-        return mcp_common::MakeOkReply(Data);
-    }
-
     bool bWasRunning = false;
+    if (CurrentServerJob.IsValid())
     {
         FScopeLock Lock(&CurrentServerJob->StateLock);
         bWasRunning = !CurrentServerJob->bFinished;
     }
 
-    if (bWasRunning)
+    TSharedPtr<FJsonObject> Data = MakeShared<FJsonObject>();
+    Data->SetBoolField(TEXT("was_running"), bWasRunning);
+    Data->SetBoolField(TEXT("cancel_requested"), bWasRunning);
+    if (!bWasRunning)
     {
-        CurrentServerJob->Process->Cancel(true);
+        // No job, or the job reads finished: there is nothing to stop.
+        Data->SetBoolField(TEXT("stopped"), false);
+        return mcp_common::MakeOkReply(Data);
     }
 
-    Data->SetBoolField(TEXT("stopped"), bWasRunning);
-    Data->SetBoolField(TEXT("was_running"), bWasRunning);
-    return mcp_common::MakeOkReply(Data);
+    CurrentServerJob->Process->Cancel(true);
+    bool bEnded = false;
+    {
+        FScopeLock Lock(&CurrentServerJob->StateLock);
+        bEnded = CurrentServerJob->bFinished;
+    }
+    Data->SetBoolField(TEXT("stopped"), bEnded);
+    return mcp_common::MakeVerifiedReply(Data, true,
+        bEnded ? mcp_common::EMcpVerification::Verified : mcp_common::EMcpVerification::NotVerifiable,
+        TEXT("FMonitoredProcess::Cancel(bKillTree=true) + the job's finished flag re-read"),
+        bEnded ? FString() : TEXT("The kill runs on the process monitor thread after this reply; poll get_dedicated_server_status until it reads canceled."));
 }
 
 const McpCommandFamilies::FRegistrar Registration =

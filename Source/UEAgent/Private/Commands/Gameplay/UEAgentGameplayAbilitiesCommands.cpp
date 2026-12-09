@@ -497,10 +497,10 @@ TSharedPtr<FJsonObject> HandleGetActiveEffects(const TSharedPtr<FJsonObject>& Pa
 
 // --- Abilities: grant, activate, cancel, inspect, remove -------------------------
 
-// MCP:activate_ability - Try to activate one granted ability on an editor-world actor ability system component with TryActivateAbility; activated is the engine verdict, false when the activation checks of the ability refuse it. Use grant_ability first, and cancel_ability to stop it.
+// MCP:activate_ability - Try to activate one granted ability on an editor-world actor ability system component with TryActivateAbility; activated is the engine verdict, and a refusal by the activation checks of the ability makes success false with an error. was_active and is_active read the spec before and after: an ability that ends inside its own activation (instant) reads is_active=false although it ran. Use grant_ability first, and cancel_ability to stop it.
 //   @param actor_name - Object name (not the label) of the editor-world actor, e.g. "BP_Hero_C_1", matched case-insensitively; find_actors_by_name maps labels to names
 //   @param ability_name - Ability to match among the granted specs: the ability_name from get_active_abilities, the class name with or without _C ("GA_Jump"), the asset path ("/Game/Abilities/GA_Jump") or the class path; case-insensitive, first match wins
-//   @returns { actor_name, ability_name, activated }
+//   @returns { actor_name, ability_name, was_active, activated, is_active }
 TSharedPtr<FJsonObject> HandleActivateAbility(const TSharedPtr<FJsonObject>& Params)
 {
     namespace Impl = UEAgentGameplayAbilitiesImpl;
@@ -513,11 +513,28 @@ TSharedPtr<FJsonObject> HandleActivateAbility(const TSharedPtr<FJsonObject>& Par
         return Owner.Error;
     }
 
+    auto IsActiveNow = [&Owner, &SpecHandle]()
+    {
+        const FGameplayAbilitySpec* Spec = Owner.Asc->FindAbilitySpecFromHandle(SpecHandle);
+        return Spec != nullptr && Spec->IsActive();
+    };
+    const bool bWasActive = IsActiveNow();
     // The engine's own verdict: false when the ability's activation checks refuse it.
     const bool bActivated = Owner.Asc->TryActivateAbility(SpecHandle);
+    // The spec read back: an ability that ends inside its own ActivateAbility is already inactive here.
+    const bool bIsActive = IsActiveNow();
 
     TSharedPtr<FJsonObject> Reply = Impl::NewActorReply(ActorName, TEXT("ability_name"), AbilityName);
+    Reply->SetBoolField(TEXT("was_active"), bWasActive);
     Reply->SetBoolField(TEXT("activated"), bActivated);
+    Reply->SetBoolField(TEXT("is_active"), bIsActive);
+    Reply->SetBoolField(TEXT("success"), bActivated);
+    if (!bActivated)
+    {
+        Reply->SetStringField(TEXT("error"), FString::Printf(
+            TEXT("activate_ability: TryActivateAbility refused '%s'%s (cost, cooldown, blocking tags or net policy); read it with get_ability_info."),
+            *AbilityName, bWasActive ? TEXT(", which was already active") : TEXT("")));
+    }
     return Reply;
 }
 

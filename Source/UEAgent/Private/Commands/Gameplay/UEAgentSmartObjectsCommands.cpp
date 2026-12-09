@@ -439,7 +439,7 @@ namespace UEAgentSmartObjectsImpl
 // ---------------------------------------------------------------------------
 // create_smart_object_definition
 // ---------------------------------------------------------------------------
-// MCP:create_smart_object_definition - Create a USmartObjectDefinition asset at package_path/definition_name, or load the one already there, add default slots (enabled, no tags) until it has num_activity_slots, then save it. Slots already there are kept and never taken away; created says whether the asset is new. A definition that already has at least that many slots changes and saves nothing (changed false, saved false), so a repeat call is idempotent. A name taken by another asset class, or a path that is not an asset path, is an error; a failed save, as during PIE, makes success false with saved=false and save_error. Slots added to an existing definition are one undo step; a new asset is not undoable. Named slots: add_smart_object_slot; slot fields: set_smart_object_slot_activity_tags or set_smart_object_slot_enabled; a behavior, which register_smart_object_actor needs: add_smart_object_definition_default_behavior or add_smart_object_slot_behavior_definition; read back: get_smart_object_definition_summary.
+// MCP:create_smart_object_definition - Create a USmartObjectDefinition asset at package_path/definition_name, or load the one already there, add default slots (enabled, no tags) until it has num_activity_slots, then save it. Slots already there are kept and never taken away; created says whether the asset is new. A definition that already has at least that many slots changes and saves nothing (changed false, saved false), so a repeat call is idempotent. A name taken by another asset class, or a path that is not an asset path, is an error; num_slots is read back, and a definition left with fewer slots than asked, or a failed save (as during PIE: saved=false and save_error), makes success false. Slots added to an existing definition are one undo step; a new asset is not undoable. Named slots: add_smart_object_slot; slot fields: set_smart_object_slot_activity_tags or set_smart_object_slot_enabled; a behavior, which register_smart_object_actor needs: add_smart_object_definition_default_behavior or add_smart_object_slot_behavior_definition; read back: get_smart_object_definition_summary.
 //   @param definition_name - Name for the new Smart Object definition, also its asset name
 //   @param package_path - Content folder; defaults to /Game/MCP
 //   @param num_activity_slots - Slot count to reach, default 1: slots are added until the definition has this many, none are taken away
@@ -497,15 +497,20 @@ TSharedPtr<FJsonObject> HandleCreateSmartObjectDefinition(
 	FString SaveError;
 	const bool bSaved = mcp_common::SaveAssetPackage(Def->GetPackage(), Def, SaveError);
 
-	Data->SetNumberField(TEXT("num_slots"), Def->GetSlots().Num());
-	Data->SetBoolField(TEXT("changed"), true);
-	return mcp_common::MakeSavedReply(Data, bSaved, TEXT("create_smart_object_definition"), SaveError);
+	// The definition read back: it holds the slot count asked for, and is new or has more slots than before.
+	const int32 NumSlots = Def->GetSlots().Num();
+	const bool bReached = NumSlots >= NumActivitySlots;
+	Data->SetNumberField(TEXT("num_slots"), NumSlots);
+	Data->SetBoolField(TEXT("changed"), bCreated || NumSlots != Existing);
+	mcp_common::AddSaveOutcome(Data, bSaved, SaveError);
+	const bool bOk = bReached && bSaved;
+	return mcp_common::MakeOutcomeReply(Data, bOk, bOk ? FString() : mcp_common::SavedOutcomeError(TEXT("create_smart_object_definition")));
 }
 
 // ---------------------------------------------------------------------------
 // add_smart_object_slot
 // ---------------------------------------------------------------------------
-// MCP:add_smart_object_slot - Append a named activity slot, enabled, to a USmartObjectDefinition asset, in one undo step, then save it. Idempotent on name: when a slot named slot_name is already there, nothing is added, written or saved (already_existed true, changed false, saved false), and activity_tag is not applied to it. activity_tag (default Default) is added to the new slot only when it is a registered gameplay tag, though the reply echoes it either way, so read the slot back with get_smart_object_slots_detail. A missing definition is an error; a failed save makes success false with saved=false and save_error. Inverse: remove_smart_object_slot; its tags: set_smart_object_slot_activity_tags.
+// MCP:add_smart_object_slot - Append a named activity slot, enabled, to a USmartObjectDefinition asset, in one undo step, then save it. Idempotent on name: when a slot named slot_name is already there, nothing is added, written or saved (already_existed true, changed false, saved false), and activity_tag is not applied to it. activity_tag (default Default) is added to the new slot only when it is a registered gameplay tag, though the reply echoes it either way, so read the slot back with get_smart_object_slots_detail. A missing definition is an error. added is read back (one more slot, the last one named slot_name); false, or a failed save (saved=false and save_error), makes success false. Inverse: remove_smart_object_slot; its tags: set_smart_object_slot_activity_tags.
 //   @param definition_path - Path to the USmartObjectDefinition asset
 //   @param slot_name - Unique name for the new slot
 //   @param activity_tag - Optional FGameplayTag to attach to the slot; defaults to "Default"
@@ -540,6 +545,7 @@ TSharedPtr<FJsonObject> HandleAddSmartObjectSlot(
 	// SlotName is WITH_EDITORONLY_DATA so it is set but ignored in cooked
 	// builds -- this is the engine's documented behaviour). The definition is
 	// recorded first, so the addition is one undo step.
+	const int32 SlotCountBefore = Def->GetSlots().Num();
 	const FScopedTransaction Transaction(NSLOCTEXT("UEAgent", "AddSmartObjectSlot", "Add Smart Object Slot (MCP)"));
 	Def->Modify();
 	FSmartObjectSlotDefinition& NewSlot = Def->DebugAddSlot();
@@ -554,6 +560,8 @@ TSharedPtr<FJsonObject> HandleAddSmartObjectSlot(
 			NewSlot.ActivityTags.AddTag(Tag);
 		}
 	}
+	// The slots read back: one more, and the last one carries the name asked for.
+	const bool bAdded = Def->GetSlots().Num() == SlotCountBefore + 1 && Def->GetSlots()[SlotCountBefore].Name == FName(*SlotName);
 	FString SaveError;
 	const bool bSaved = SmartObjects_SaveDefinition(Def, SaveError);
 
@@ -561,9 +569,11 @@ TSharedPtr<FJsonObject> HandleAddSmartObjectSlot(
 	Data->SetStringField(TEXT("slot_name"), SlotName);
 	Data->SetStringField(TEXT("activity_tag"), ActivityTag);
 	Data->SetNumberField(TEXT("slot_count"), Def->GetSlots().Num());
-	Data->SetBoolField(TEXT("added"), true);
-	Data->SetBoolField(TEXT("changed"), true);
-	return mcp_common::MakeSavedReply(Data, bSaved, TEXT("add_smart_object_slot"), SaveError);
+	Data->SetBoolField(TEXT("added"), bAdded);
+	Data->SetBoolField(TEXT("changed"), bAdded);
+	mcp_common::AddSaveOutcome(Data, bSaved, SaveError);
+	const bool bOk = bAdded && bSaved;
+	return mcp_common::MakeOutcomeReply(Data, bOk, bOk ? FString() : mcp_common::SavedOutcomeError(TEXT("add_smart_object_slot")));
 }
 
 // ---------------------------------------------------------------------------
@@ -798,7 +808,7 @@ TSharedPtr<FJsonObject> HandleReleaseSmartObject(
 //   through GetMutableSlot()/the public Set* methods, then save the package.
 // ===========================================================================
 
-// MCP:set_smart_object_slot_activity_tags - Set the activity tags of the slot at slot_index in a USmartObjectDefinition asset (which activities the slot supports), in one undo step, then save it. The list is written whole: an omitted or empty list empties the tags, and names that are not registered gameplay tags are skipped silently, so compare activity_tags in the reply. A slot that already has exactly those tags changes and saves nothing (changed false, saved false). A missing definition or an invalid slot_index is an error; a failed save makes success false with saved=false and save_error. Object-level tags: set_smart_object_definition_activity_tags; runtime tags: set_smart_object_slot_runtime_tags; read back: get_smart_object_slots_detail.
+// MCP:set_smart_object_slot_activity_tags - Set the activity tags of the slot at slot_index in a USmartObjectDefinition asset (which activities the slot supports), in one undo step, then save it. The list is written whole: an omitted or empty list empties the tags, and names that are not registered gameplay tags are skipped silently, so compare activity_tags in the reply. A slot that already has exactly those tags changes and saves nothing (changed false, saved false). A missing definition or an invalid slot_index is an error. changed is read back from the slot; false, or a failed save (saved=false and save_error), makes success false. Object-level tags: set_smart_object_definition_activity_tags; runtime tags: set_smart_object_slot_runtime_tags; read back: get_smart_object_slots_detail.
 //   @param definition_path - Path to the USmartObjectDefinition asset
 //   @param slot_index - Index of the slot to edit (from get_smart_object_slots_detail)
 //   @param activity_tags - Gameplay tag names to set as the slot's activity tags; tags not registered are skipped
@@ -824,16 +834,19 @@ TSharedPtr<FJsonObject> HandleSetSmartObjectSlotActivityTags(
 	Def->Modify();
 	FSmartObjectSlotDefinition& Slot = Def->GetMutableSlot(SlotIndex);
 	Slot.ActivityTags = NewTags;
+	const bool bChanged = Def->GetSlots()[SlotIndex].ActivityTags == NewTags;
 	FString SaveError;
 	const bool bSaved = SmartObjects_SaveDefinition(Def, SaveError);
 
 	TSharedPtr<FJsonObject> Data = SmartObjects_NewSlotData(Def, SlotIndex);
-	Data->SetArrayField(TEXT("activity_tags"), mcp_common::GameplayTagsToJson(Slot.ActivityTags));
-	Data->SetBoolField(TEXT("changed"), true);
-	return mcp_common::MakeSavedReply(Data, bSaved, TEXT("set_smart_object_slot_activity_tags"), SaveError);
+	Data->SetArrayField(TEXT("activity_tags"), mcp_common::GameplayTagsToJson(Def->GetSlots()[SlotIndex].ActivityTags));
+	Data->SetBoolField(TEXT("changed"), bChanged);
+	mcp_common::AddSaveOutcome(Data, bSaved, SaveError);
+	const bool bOk = bChanged && bSaved;
+	return mcp_common::MakeOutcomeReply(Data, bOk, bOk ? FString() : mcp_common::SavedOutcomeError(TEXT("set_smart_object_slot_activity_tags")));
 }
 
-// MCP:set_smart_object_slot_user_tag_filter - Replace the user tag filter of the slot at slot_index in a USmartObjectDefinition asset (the gameplay tag query a user must pass to use the slot) with one built from user_tags and match (any, all or none of the tags), in one undo step, then save it. Unregistered tag names are skipped (the reply lists the tags kept); a list of only such names, or any other match, is an error before anything changes. An empty or omitted user_tags clears the filter (cleared true): an empty filter refuses no user, though under the Override policy the object-level filter then applies. A call that leaves the filter as it was saves nothing (changed false). A missing definition or an invalid slot_index is an error; a failed save, as during PIE, makes success false. Object-level filter: set_smart_object_definition_user_tag_filter; read slots back: get_smart_object_slots_detail.
+// MCP:set_smart_object_slot_user_tag_filter - Replace the user tag filter of the slot at slot_index in a USmartObjectDefinition asset (the gameplay tag query a user must pass to use the slot) with one built from user_tags and match (any, all or none of the tags), in one undo step, then save it. Unregistered tag names are skipped (the reply lists the tags kept); a list of only such names, or any other match, is an error before anything changes. An empty or omitted user_tags clears the filter (cleared true): an empty filter refuses no user, though under the Override policy the object-level filter then applies. A call that leaves the filter as it was saves nothing (changed false). A missing definition or an invalid slot_index is an error; a filter that does not read back from the slot, or a failed save (as during PIE), makes success false. Object-level filter: set_smart_object_definition_user_tag_filter; read slots back: get_smart_object_slots_detail.
 //   @param definition_path - Path to the USmartObjectDefinition asset
 //   @param slot_index - Zero-based index of the slot to edit (see get_smart_object_slots_detail); out of range is an error
 //   @param user_tags - Gameplay tag names the filter query matches against; unregistered names are skipped, and an empty list clears the filter
@@ -861,13 +874,15 @@ TSharedPtr<FJsonObject> HandleSetSmartObjectSlotUserTagFilter(
 		Def->GetMutableSlot(SlotIndex).UserTagFilter = Query;
 		bSaved = SmartObjects_SaveDefinition(Def, SaveError);
 	}
+	// The slot read back: it holds the filter asked for (on the no-change path the check above already read that).
+	const bool bApplied = Def->GetSlots()[SlotIndex].UserTagFilter == Query;
 
 	TSharedPtr<FJsonObject> Data = SmartObjects_NewSlotData(Def, SlotIndex);
 	Data->SetArrayField(TEXT("user_tags"), mcp_common::GameplayTagsToJson(Tags));
 	Data->SetStringField(TEXT("match"), Match);
 	Data->SetBoolField(TEXT("filter_is_empty"), Def->GetSlots()[SlotIndex].UserTagFilter.IsEmpty());
-	Data->SetBoolField(TEXT("changed"), bChanged);
-	Data->SetBoolField(TEXT("cleared"), bChanged && Query.IsEmpty());
+	Data->SetBoolField(TEXT("changed"), bChanged && bApplied);
+	Data->SetBoolField(TEXT("cleared"), bChanged && bApplied && Query.IsEmpty());
 	if (!bChanged)
 	{
 		Data->SetBoolField(TEXT("saved"), false);
@@ -876,10 +891,12 @@ TSharedPtr<FJsonObject> HandleSetSmartObjectSlotUserTagFilter(
 			: TEXT("The slot already has that filter; nothing changed and nothing was saved."));
 		return mcp_common::MakeOkReply(Data);
 	}
-	return mcp_common::MakeSavedReply(Data, bSaved, TEXT("set_smart_object_slot_user_tag_filter"), SaveError);
+	mcp_common::AddSaveOutcome(Data, bSaved, SaveError);
+	const bool bOk = bApplied && bSaved;
+	return mcp_common::MakeOutcomeReply(Data, bOk, bOk ? FString() : mcp_common::SavedOutcomeError(TEXT("set_smart_object_slot_user_tag_filter")));
 }
 
-// MCP:set_smart_object_slot_enabled - Set the authored enabled flag (bEnabled) of the slot at slot_index in a USmartObjectDefinition asset, then save it: the initial state that smart objects built from this definition start with. enabled defaults to true when omitted. An invalid slot_index is an error, and a failed save returns an error with the change kept in memory. Undoable (one editor transaction); a slot that already has that flag changes and saves nothing (changed false, saved false). Use remove_smart_object_slot to delete the slot instead, and get_smart_object_slots_detail to read slots back.
+// MCP:set_smart_object_slot_enabled - Set the authored enabled flag (bEnabled) of the slot at slot_index in a USmartObjectDefinition asset, then save it: the initial state that smart objects built from this definition start with. enabled defaults to true when omitted. An invalid slot_index is an error; enabled is read back, and a flag that did not take, or a failed save (the change kept in memory), makes success false. Undoable (one editor transaction); a slot that already has that flag changes and saves nothing (changed false, saved false). Use remove_smart_object_slot to delete the slot instead, and get_smart_object_slots_detail to read slots back.
 //   @param definition_path - Path to the USmartObjectDefinition asset
 //   @param slot_index - Index of the slot to edit
 //   @param enabled - Whether the slot is enabled
@@ -904,16 +921,20 @@ TSharedPtr<FJsonObject> HandleSetSmartObjectSlotEnabled(
 	Def->Modify();
 	FSmartObjectSlotDefinition& Slot = Def->GetMutableSlot(SlotIndex);
 	Slot.bEnabled = bEnabled;
+	const bool bEnabledNow = Def->GetSlots()[SlotIndex].bEnabled;
+	const bool bChanged = bEnabledNow == bEnabled;
 	FString SaveError;
 	const bool bSaved = SmartObjects_SaveDefinition(Def, SaveError);
 
 	TSharedPtr<FJsonObject> Data = SmartObjects_NewSlotData(Def, SlotIndex);
-	Data->SetBoolField(TEXT("enabled"), Slot.bEnabled);
-	Data->SetBoolField(TEXT("changed"), true);
-	return mcp_common::MakeSavedReply(Data, bSaved, TEXT("set_smart_object_slot_enabled"), SaveError);
+	Data->SetBoolField(TEXT("enabled"), bEnabledNow);
+	Data->SetBoolField(TEXT("changed"), bChanged);
+	mcp_common::AddSaveOutcome(Data, bSaved, SaveError);
+	const bool bOk = bChanged && bSaved;
+	return mcp_common::MakeOutcomeReply(Data, bOk, bOk ? FString() : mcp_common::SavedOutcomeError(TEXT("set_smart_object_slot_enabled")));
 }
 
-// MCP:set_smart_object_slot_transform - Set the local offset and/or rotation (degrees) of the slot at slot_index in a USmartObjectDefinition asset, relative to the smart object's owner, then save it. Each of offset and rotation is written only when given with 3 numbers; otherwise it keeps its value. An invalid slot_index is an error, and a failed save returns an error with the change kept in memory. Undoable (one editor transaction); a request that leaves both as they were changes and saves nothing (changed false, saved false). Read slots back with get_smart_object_slots_detail; set_smart_object_slot_enabled and set_smart_object_slot_activity_tags edit other slot fields.
+// MCP:set_smart_object_slot_transform - Set the local offset and/or rotation (degrees) of the slot at slot_index in a USmartObjectDefinition asset, relative to the smart object's owner, then save it. Each of offset and rotation is written only when given with 3 numbers; otherwise it keeps its value. An invalid slot_index is an error; offset and rotation are read back, and values that did not take, or a failed save (the change kept in memory), make success false. Undoable (one editor transaction); a request that leaves both as they were changes and saves nothing (changed false, saved false). Read slots back with get_smart_object_slots_detail; set_smart_object_slot_enabled and set_smart_object_slot_activity_tags edit other slot fields.
 //   @param definition_path - Path to the USmartObjectDefinition asset
 //   @param slot_index - Index of the slot to edit
 //   @param offset - Optional [x, y, z] local offset
@@ -945,17 +966,21 @@ TSharedPtr<FJsonObject> HandleSetSmartObjectSlotTransform(
 	FSmartObjectSlotDefinition& Slot = Def->GetMutableSlot(SlotIndex);
 	Slot.Offset = NewOffset;
 	Slot.Rotation = NewRotation;
+	const FSmartObjectSlotDefinition& ReadBack = Def->GetSlots()[SlotIndex];
+	const bool bChanged = ReadBack.Offset.Equals(NewOffset, KINDA_SMALL_NUMBER) && ReadBack.Rotation.Equals(NewRotation, KINDA_SMALL_NUMBER);
 	FString SaveError;
 	const bool bSaved = SmartObjects_SaveDefinition(Def, SaveError);
 
 	TSharedPtr<FJsonObject> Data = SmartObjects_NewSlotData(Def, SlotIndex);
-	Data->SetArrayField(TEXT("offset"), mcp_common::VectorToJsonArray(Slot.Offset));
-	Data->SetArrayField(TEXT("rotation"), mcp_common::RotatorToJsonArray(Slot.Rotation));
-	Data->SetBoolField(TEXT("changed"), true);
-	return mcp_common::MakeSavedReply(Data, bSaved, TEXT("set_smart_object_slot_transform"), SaveError);
+	Data->SetArrayField(TEXT("offset"), mcp_common::VectorToJsonArray(ReadBack.Offset));
+	Data->SetArrayField(TEXT("rotation"), mcp_common::RotatorToJsonArray(ReadBack.Rotation));
+	Data->SetBoolField(TEXT("changed"), bChanged);
+	mcp_common::AddSaveOutcome(Data, bSaved, SaveError);
+	const bool bOk = bChanged && bSaved;
+	return mcp_common::MakeOutcomeReply(Data, bOk, bOk ? FString() : mcp_common::SavedOutcomeError(TEXT("set_smart_object_slot_transform")));
 }
 
-// MCP:set_smart_object_definition_activity_tags - Replace the object-level activity tags of a USmartObjectDefinition asset with activity_tags, optionally set its activity-tag merging policy and user-tag filtering policy, in one undo step, then save it. The whole tag container is written: an omitted or empty list empties it, and names that are not registered gameplay tags are skipped silently (compare activity_tags in the reply); an omitted policy keeps its value. A missing definition or an unknown policy name is an error checked before anything is written, so the definition stays as it was. A call that leaves tags and policies as they were changes and saves nothing (changed false), and a failed save, as during PIE, makes success false. Per-slot tags: set_smart_object_slot_activity_tags; object-level user filter: set_smart_object_definition_user_tag_filter; read back: get_smart_object_definition_summary.
+// MCP:set_smart_object_definition_activity_tags - Replace the object-level activity tags of a USmartObjectDefinition asset with activity_tags, optionally set its activity-tag merging policy and user-tag filtering policy, in one undo step, then save it. The whole tag container is written: an omitted or empty list empties it, and names that are not registered gameplay tags are skipped silently (compare activity_tags in the reply); an omitted policy keeps its value. A missing definition or an unknown policy name is an error checked before anything is written, so the definition stays as it was. A call that leaves tags and policies as they were changes and saves nothing (changed false); tags or policies that do not read back as asked, or a failed save (as during PIE), make success false. Per-slot tags: set_smart_object_slot_activity_tags; object-level user filter: set_smart_object_definition_user_tag_filter; read back: get_smart_object_definition_summary.
 //   @param definition_path - Path to the USmartObjectDefinition asset
 //   @param activity_tags - Gameplay tag names for the definition's object-level activity tags; the list replaces the current tags whole
 //   @param merging_policy - Optional activity-tag merging policy: "Combine" (default) or "Override"; Combine merges slot and object tags, Override lets non-empty slot tags take their place; omitted keeps the current policy
@@ -1003,22 +1028,28 @@ TSharedPtr<FJsonObject> HandleSetSmartObjectDefinitionActivityTags(
 		Def->SetUserTagsFilteringPolicy(FilteringPolicy);
 		bSaved = SmartObjects_SaveDefinition(Def, SaveError);
 	}
+	// The definition read back: tags and both policies as asked (on the no-change path the check above read that).
+	const bool bApplied = Def->GetActivityTags() == Tags
+		&& Def->GetActivityTagsMergingPolicy() == MergingPolicy
+		&& Def->GetUserTagsFilteringPolicy() == FilteringPolicy;
 
 	TSharedPtr<FJsonObject> Data = SmartObjects_NewDefinitionData(Def);
 	Data->SetArrayField(TEXT("activity_tags"), mcp_common::GameplayTagsToJson(Def->GetActivityTags()));
 	Data->SetStringField(TEXT("merging_policy"), MergingPolicyToString(Def->GetActivityTagsMergingPolicy()));
 	Data->SetStringField(TEXT("filtering_policy"), FilteringPolicyToString(Def->GetUserTagsFilteringPolicy()));
-	Data->SetBoolField(TEXT("changed"), bChanged);
+	Data->SetBoolField(TEXT("changed"), bChanged && bApplied);
 	if (!bChanged)
 	{
 		Data->SetBoolField(TEXT("saved"), false);
 		Data->SetStringField(TEXT("note"), TEXT("The definition already has those activity tags and policies; nothing changed and nothing was saved."));
 		return mcp_common::MakeOkReply(Data);
 	}
-	return mcp_common::MakeSavedReply(Data, bSaved, TEXT("set_smart_object_definition_activity_tags"), SaveError);
+	mcp_common::AddSaveOutcome(Data, bSaved, SaveError);
+	const bool bOk = bApplied && bSaved;
+	return mcp_common::MakeOutcomeReply(Data, bOk, bOk ? FString() : mcp_common::SavedOutcomeError(TEXT("set_smart_object_definition_activity_tags")));
 }
 
-// MCP:set_smart_object_definition_user_tag_filter - Replace the object-level user tag filter of a USmartObjectDefinition asset (the gameplay tag query a user must pass to use the object) with one built from user_tags and match (any, all or none of the tags), in one undo step, then save it. Unregistered tag names are skipped (the reply lists the tags kept); a list of only such names, or any other match, is an error before anything changes. An empty or omitted user_tags clears the filter (cleared true): an empty filter refuses no user. A call that leaves the filter as it was saves nothing (changed false). A missing definition is an error; a failed save, as during PIE, makes success false. How it combines with slot filters: filtering_policy of set_smart_object_definition_activity_tags; per-slot filter: set_smart_object_slot_user_tag_filter; read back: get_smart_object_definition_summary.
+// MCP:set_smart_object_definition_user_tag_filter - Replace the object-level user tag filter of a USmartObjectDefinition asset (the gameplay tag query a user must pass to use the object) with one built from user_tags and match (any, all or none of the tags), in one undo step, then save it. Unregistered tag names are skipped (the reply lists the tags kept); a list of only such names, or any other match, is an error before anything changes. An empty or omitted user_tags clears the filter (cleared true): an empty filter refuses no user. A call that leaves the filter as it was saves nothing (changed false). A missing definition is an error; a filter that does not read back, or a failed save (as during PIE), makes success false. How it combines with slot filters: filtering_policy of set_smart_object_definition_activity_tags; per-slot filter: set_smart_object_slot_user_tag_filter; read back: get_smart_object_definition_summary.
 //   @param definition_path - Path to the USmartObjectDefinition asset
 //   @param user_tags - Gameplay tag names the filter query matches against; unregistered names are skipped, and an empty list clears the filter
 //   @param match - Match mode: "any" (default), "all", or "none"; any other value is an error
@@ -1044,13 +1075,15 @@ TSharedPtr<FJsonObject> HandleSetSmartObjectDefinitionUserTagFilter(
 		Def->SetUserTagFilter(Query);
 		bSaved = SmartObjects_SaveDefinition(Def, SaveError);
 	}
+	// The definition read back: it holds the filter asked for (on the no-change path the check above read that).
+	const bool bApplied = Def->GetUserTagFilter() == Query;
 
 	TSharedPtr<FJsonObject> Data = SmartObjects_NewDefinitionData(Def);
 	Data->SetArrayField(TEXT("user_tags"), mcp_common::GameplayTagsToJson(Tags));
 	Data->SetStringField(TEXT("match"), Match);
 	Data->SetBoolField(TEXT("filter_is_empty"), Def->GetUserTagFilter().IsEmpty());
-	Data->SetBoolField(TEXT("changed"), bChanged);
-	Data->SetBoolField(TEXT("cleared"), bChanged && Query.IsEmpty());
+	Data->SetBoolField(TEXT("changed"), bChanged && bApplied);
+	Data->SetBoolField(TEXT("cleared"), bChanged && bApplied && Query.IsEmpty());
 	if (!bChanged)
 	{
 		Data->SetBoolField(TEXT("saved"), false);
@@ -1059,7 +1092,9 @@ TSharedPtr<FJsonObject> HandleSetSmartObjectDefinitionUserTagFilter(
 			: TEXT("The definition already has that filter; nothing changed and nothing was saved."));
 		return mcp_common::MakeOkReply(Data);
 	}
-	return mcp_common::MakeSavedReply(Data, bSaved, TEXT("set_smart_object_definition_user_tag_filter"), SaveError);
+	mcp_common::AddSaveOutcome(Data, bSaved, SaveError);
+	const bool bOk = bApplied && bSaved;
+	return mcp_common::MakeOutcomeReply(Data, bOk, bOk ? FString() : mcp_common::SavedOutcomeError(TEXT("set_smart_object_definition_user_tag_filter")));
 }
 
 // MCP:get_smart_object_slots_detail - List every slot of a USmartObjectDefinition asset with its index, name, enabled flag, offset [x, y, z] in cm and rotation [pitch, yaw, roll] in degrees relative to the owner, activity_tags, whether its user tag filter is empty, its behavior classes and counts, data_count and entrance_count. Use it to find the slot_index the set_smart_object_slot_* and remove_smart_object_slot tools take, and to read back their edits; for object-level state (tags, policies, bounds, validation) use get_smart_object_definition_summary, and for entrance fields get_smart_object_slot_entrance_annotations. Read-only and idempotent; reads the asset, not a placed actor. A definition with no slots gives slot_count 0. A missing or unloadable definition_path is an error.
@@ -1406,7 +1441,7 @@ TSharedPtr<FJsonObject> HandleGetSmartObjectComponentDefinition(
 // Definition-level default behavior + slot removal (private members)
 // ---------------------------------------------------------------------------
 
-// MCP:add_smart_object_definition_default_behavior - Add a definition-level default behavior, a new instance of the class named by behavior_class, to a USmartObjectDefinition asset, in one undo step, then save it: slots without a behavior of their own use the defaults. The private DefaultBehaviorDefinitions array is reached through reflection. The class is a short native name or a /Script path and must derive from USmartObjectBehaviorDefinition; an unknown, abstract or unrelated class is an error before anything changes. Every call adds another default. A failed save makes success false with saved=false and save_error. Inverse: remove_smart_object_definition_default_behavior; per slot: add_smart_object_slot_behavior_definition.
+// MCP:add_smart_object_definition_default_behavior - Add a definition-level default behavior, a new instance of the class named by behavior_class, to a USmartObjectDefinition asset, in one undo step, then save it: slots without a behavior of their own use the defaults. The private DefaultBehaviorDefinitions array is reached through reflection. The class is a short native name or a /Script path and must derive from USmartObjectBehaviorDefinition; an unknown, abstract or unrelated class is an error before anything changes. Every call adds another default. added is read back from the array (one more entry, the new behavior in it); false, or a failed save (saved=false and save_error), makes success false. Inverse: remove_smart_object_definition_default_behavior; per slot: add_smart_object_slot_behavior_definition.
 //   @param definition_path - Path to the USmartObjectDefinition asset
 //   @param behavior_class - Behavior class: short native name or /Script path; must derive from USmartObjectBehaviorDefinition
 //   @returns { definition_path: string, behavior_class: string, default_behavior_count: int, added: bool, saved: bool, save_error?: string }
@@ -1437,19 +1472,25 @@ TSharedPtr<FJsonObject> HandleAddSmartObjectDefinitionDefaultBehavior(
 	if (!Arr) { return mcp_common::MakeErrorReply(TEXT("Failed to access DefaultBehaviorDefinitions")); }
 	// The definition is recorded before the behavior is added, so the addition is one undo step.
 	const FScopedTransaction Transaction(NSLOCTEXT("UEAgent", "AddSmartObjectDefaultBehavior", "Add Smart Object Default Behavior (MCP)"));
+	const int32 CountBefore = GetDefaultBehaviorCount(Def);
 	Def->Modify();
 	Arr->Add(Behavior);
+	// The array re-read through its property: one more default, and the new behavior among them.
+	const int32 CountAfter = GetDefaultBehaviorCount(Def);
+	const bool bAdded = CountAfter == CountBefore + 1 && Arr->Contains(Behavior);
 	FString SaveError;
 	const bool bSaved = SmartObjects_SaveDefinition(Def, SaveError);
 
 	TSharedPtr<FJsonObject> Data = SmartObjects_NewDefinitionData(Def);
 	Data->SetStringField(TEXT("behavior_class"), Behavior->GetClass()->GetName());
-	Data->SetNumberField(TEXT("default_behavior_count"), Arr->Num());
-	Data->SetBoolField(TEXT("added"), true);
-	return mcp_common::MakeSavedReply(Data, bSaved, TEXT("add_smart_object_definition_default_behavior"), SaveError);
+	Data->SetNumberField(TEXT("default_behavior_count"), CountAfter);
+	Data->SetBoolField(TEXT("added"), bAdded);
+	mcp_common::AddSaveOutcome(Data, bSaved, SaveError);
+	const bool bOk = bAdded && bSaved;
+	return mcp_common::MakeOutcomeReply(Data, bOk, bOk ? FString() : mcp_common::SavedOutcomeError(TEXT("add_smart_object_definition_default_behavior")));
 }
 
-// MCP:remove_smart_object_slot - Remove the slot at slot_index from a USmartObjectDefinition asset, together with its behaviors, tags and annotations; later slots shift down one index, so re-read indices with get_smart_object_slots_detail. Saves the asset; a failed save returns an error with the removal kept in memory. An invalid slot_index is an error. Undoable (one editor transaction). To turn a slot off while keeping indices stable use set_smart_object_slot_enabled; add_smart_object_slot appends one.
+// MCP:remove_smart_object_slot - Remove the slot at slot_index from a USmartObjectDefinition asset, together with its behaviors, tags and annotations; later slots shift down one index, so re-read indices with get_smart_object_slots_detail. Saves the asset; removed is read back (one slot fewer), and false, or a failed save (the removal kept in memory), makes success false. An invalid slot_index is an error. Undoable (one editor transaction). To turn a slot off while keeping indices stable use set_smart_object_slot_enabled; add_smart_object_slot appends one.
 //   @param definition_path - Path to the USmartObjectDefinition asset
 //   @param slot_index - Index of the slot to remove
 //   @returns { definition_path: string, slot_index: int, slot_count: int, removed: bool, saved: bool, save_error?: string }
@@ -1470,24 +1511,30 @@ TSharedPtr<FJsonObject> HandleRemoveSmartObjectSlot(
 	{
 		return mcp_common::MakeErrorReply(TEXT("Slots property not found (engine layout changed)"));
 	}
+	const int32 SlotCountBefore = Def->GetSlots().Num();
 	const FScopedTransaction Transaction(NSLOCTEXT("UEAgent", "RemoveSmartObjectSlot", "Remove Smart Object Slot (MCP)"));
 	Def->Modify();
 	FScriptArrayHelper Helper(P, P->ContainerPtrToValuePtr<void>(Def));
 	Helper.RemoveValues(SlotIndex, 1);
+	// The slots read back through the public getter: one fewer.
+	const int32 SlotCount = Def->GetSlots().Num();
+	const bool bRemoved = SlotCount == SlotCountBefore - 1;
 	FString SaveError;
 	const bool bSaved = SmartObjects_SaveDefinition(Def, SaveError);
 
 	TSharedPtr<FJsonObject> Data = SmartObjects_NewSlotData(Def, SlotIndex);
-	Data->SetNumberField(TEXT("slot_count"), Def->GetSlots().Num());
-	Data->SetBoolField(TEXT("removed"), true);
-	return mcp_common::MakeSavedReply(Data, bSaved, TEXT("remove_smart_object_slot"), SaveError);
+	Data->SetNumberField(TEXT("slot_count"), SlotCount);
+	Data->SetBoolField(TEXT("removed"), bRemoved);
+	mcp_common::AddSaveOutcome(Data, bSaved, SaveError);
+	const bool bOk = bRemoved && bSaved;
+	return mcp_common::MakeOutcomeReply(Data, bOk, bOk ? FString() : mcp_common::SavedOutcomeError(TEXT("remove_smart_object_slot")));
 }
 
 // ---------------------------------------------------------------------------
 // Slot behavior removal (idempotent) + slot runtime tags.
 // ---------------------------------------------------------------------------
 
-// MCP:remove_smart_object_slot_behavior_definition - Remove one behavior definition, found by its position in the slot's BehaviorDefinitions, from the slot at slot_index of a USmartObjectDefinition asset loaded by path, in one undo step, then save it; later behaviors shift down one index. slot_index must name a slot: an omitted or invalid one is an error. A behavior_index outside the array is a success with removed=false, already_absent=true and saved=false, nothing touched; an omitted one is an error. Because indices shift, repeating a call with an index still in range removes the next behavior: re-read the counts with get_smart_object_slots_detail between calls. A missing definition is an error; a failed save gives success false, saved=false and save_error, with the removal kept in memory. Add one: add_smart_object_slot_behavior_definition; definition-wide defaults: remove_smart_object_definition_default_behavior; the whole slot: remove_smart_object_slot.
+// MCP:remove_smart_object_slot_behavior_definition - Remove one behavior definition, found by its position in the slot's BehaviorDefinitions, from the slot at slot_index of a USmartObjectDefinition asset loaded by path, in one undo step, then save it; later behaviors shift down one index. slot_index must name a slot: an omitted or invalid one is an error. A behavior_index outside the array is a success with removed=false, already_absent=true and saved=false, nothing touched; an omitted one is an error. Because indices shift, repeating a call with an index still in range removes the next behavior: re-read the counts with get_smart_object_slots_detail between calls. A missing definition is an error; removed is read back from the slot, and false, or a failed save (saved=false and save_error, the removal kept in memory), gives success false. Add one: add_smart_object_slot_behavior_definition; definition-wide defaults: remove_smart_object_definition_default_behavior; the whole slot: remove_smart_object_slot.
 //   @param definition_path - Path to the USmartObjectDefinition asset.
 //   @param slot_index - Index of the slot to edit.
 //   @param behavior_index - Index into the slot's BehaviorDefinitions to remove.
@@ -1517,21 +1564,28 @@ TSharedPtr<FJsonObject> HandleRemoveSmartObjectSlotBehaviorDefinition(
 		return mcp_common::MakeOkReply(Data);
 	}
 
+	const int32 CountBefore = Slot.BehaviorDefinitions.Num();
+	const USmartObjectBehaviorDefinition* RemovedBehavior = Slot.BehaviorDefinitions[BehaviorIndex];
 	const FScopedTransaction Transaction(NSLOCTEXT("UEAgent", "RemoveSmartObjectSlotBehavior", "Remove Smart Object Slot Behavior Definition (MCP)"));
 	Def->Modify();
 	Slot.BehaviorDefinitions.RemoveAt(BehaviorIndex);
+	// The slot read back: one behavior fewer, and the removed one no longer among them.
+	const TArray<TObjectPtr<USmartObjectBehaviorDefinition>>& BehaviorsAfter = Def->GetSlots()[SlotIndex].BehaviorDefinitions;
+	const bool bRemoved = BehaviorsAfter.Num() == CountBefore - 1 && (!RemovedBehavior || !BehaviorsAfter.Contains(RemovedBehavior));
 	FString SaveError;
 	const bool bSaved = SmartObjects_SaveDefinition(Def, SaveError);
 
 	TSharedPtr<FJsonObject> Data = SmartObjects_NewSlotData(Def, SlotIndex);
 	Data->SetNumberField(TEXT("behavior_index"), BehaviorIndex);
-	Data->SetNumberField(TEXT("behavior_count"), Slot.BehaviorDefinitions.Num());
-	Data->SetBoolField(TEXT("removed"), true);
+	Data->SetNumberField(TEXT("behavior_count"), BehaviorsAfter.Num());
+	Data->SetBoolField(TEXT("removed"), bRemoved);
 	Data->SetBoolField(TEXT("already_absent"), false);
-	return mcp_common::MakeSavedReply(Data, bSaved, TEXT("remove_smart_object_slot_behavior_definition"), SaveError);
+	mcp_common::AddSaveOutcome(Data, bSaved, SaveError);
+	const bool bOk = bRemoved && bSaved;
+	return mcp_common::MakeOutcomeReply(Data, bOk, bOk ? FString() : mcp_common::SavedOutcomeError(TEXT("remove_smart_object_slot_behavior_definition")));
 }
 
-// MCP:set_smart_object_slot_runtime_tags - Set the initial runtime tags of the slot at slot_index in a USmartObjectDefinition asset (the tags each smart object built from it starts the slot with), in one undo step, then save it. The list is written whole: an omitted or empty list empties the tags, and names that are not registered gameplay tags are skipped silently, so compare runtime_tags in the reply. A slot that already has exactly those tags changes and saves nothing (changed false, saved false). A missing definition or an invalid slot_index is an error; a failed save makes success false with saved=false and save_error. Activity tags: set_smart_object_slot_activity_tags; read back: get_smart_object_slots_detail.
+// MCP:set_smart_object_slot_runtime_tags - Set the initial runtime tags of the slot at slot_index in a USmartObjectDefinition asset (the tags each smart object built from it starts the slot with), in one undo step, then save it. The list is written whole: an omitted or empty list empties the tags, and names that are not registered gameplay tags are skipped silently, so compare runtime_tags in the reply. A slot that already has exactly those tags changes and saves nothing (changed false, saved false). A missing definition or an invalid slot_index is an error. changed is read back from the slot; false, or a failed save (saved=false and save_error), makes success false. Activity tags: set_smart_object_slot_activity_tags; read back: get_smart_object_slots_detail.
 //   @param definition_path - Path to the USmartObjectDefinition asset.
 //   @param slot_index - Index of the slot to edit.
 //   @param runtime_tags - Gameplay tag names to set as the slot's runtime tags.
@@ -1557,13 +1611,16 @@ TSharedPtr<FJsonObject> HandleSetSmartObjectSlotRuntimeTags(
 	Def->Modify();
 	FSmartObjectSlotDefinition& Slot = Def->GetMutableSlot(SlotIndex);
 	Slot.RuntimeTags = NewTags;
+	const bool bChanged = Def->GetSlots()[SlotIndex].RuntimeTags == NewTags;
 	FString SaveError;
 	const bool bSaved = SmartObjects_SaveDefinition(Def, SaveError);
 
 	TSharedPtr<FJsonObject> Data = SmartObjects_NewSlotData(Def, SlotIndex);
-	Data->SetArrayField(TEXT("runtime_tags"), mcp_common::GameplayTagsToJson(Slot.RuntimeTags));
-	Data->SetBoolField(TEXT("changed"), true);
-	return mcp_common::MakeSavedReply(Data, bSaved, TEXT("set_smart_object_slot_runtime_tags"), SaveError);
+	Data->SetArrayField(TEXT("runtime_tags"), mcp_common::GameplayTagsToJson(Def->GetSlots()[SlotIndex].RuntimeTags));
+	Data->SetBoolField(TEXT("changed"), bChanged);
+	mcp_common::AddSaveOutcome(Data, bSaved, SaveError);
+	const bool bOk = bChanged && bSaved;
+	return mcp_common::MakeOutcomeReply(Data, bOk, bOk ? FString() : mcp_common::SavedOutcomeError(TEXT("set_smart_object_slot_runtime_tags")));
 }
 
 // ---------------------------------------------------------------------------
@@ -1730,7 +1787,8 @@ TSharedPtr<FJsonObject> HandleUseSmartObject(
 	// Claim+occupy in one call. MarkSlotAsOccupied returns the behavior
 	// definition instance it activated (nullptr on failure).
 	const USmartObjectBehaviorDefinition* Def = Sub->MarkSlotAsOccupied(Claim, BehaviorClass);
-	const bool bOccupied = (Def != nullptr);
+	// The engine's verdict and the slot state read back from the subsystem.
+	const bool bOccupied = Def != nullptr && Sub->GetSlotState(FreeSlot) == ESmartObjectSlotState::Occupied;
 
 	TSharedPtr<FJsonObject> Data = MakeShared<FJsonObject>();
 	Data->SetStringField(TEXT("actor_label"), ActorLabel);
@@ -1750,7 +1808,7 @@ TSharedPtr<FJsonObject> HandleUseSmartObject(
 //   remove_smart_object_slot_entrance_annotation    <-> add_smart_object_slot_entrance_annotation
 // ---------------------------------------------------------------------------
 
-// MCP:remove_smart_object_definition_default_behavior - Remove one definition-level default behavior (the ones slots without a behavior of their own use), found by its index in the private DefaultBehaviorDefinitions array, from a USmartObjectDefinition asset loaded by path, then save it. The array is reached through reflection, later entries shift down one index, and the removal is one undo step. A behavior_index outside the array is a success with removed=false, already_absent=true and saved=false, nothing touched, and an omitted one is an error; a repeat call with an index still in range removes the next default. default_behavior_count is what is left. A missing definition is an error; a failed save gives success false, saved=false and save_error, with the removal kept in memory. Add one: add_smart_object_definition_default_behavior; count them: get_smart_object_definition_summary; per-slot behaviors: remove_smart_object_slot_behavior_definition.
+// MCP:remove_smart_object_definition_default_behavior - Remove one definition-level default behavior (the ones slots without a behavior of their own use), found by its index in the private DefaultBehaviorDefinitions array, from a USmartObjectDefinition asset loaded by path, then save it. The array is reached through reflection, later entries shift down one index, and the removal is one undo step. A behavior_index outside the array is a success with removed=false, already_absent=true and saved=false, nothing touched, and an omitted one is an error; a repeat call with an index still in range removes the next default. default_behavior_count is what is left, read back, and removed is that count being one lower. A missing definition is an error; removed false, or a failed save (saved=false and save_error, the removal kept in memory), gives success false. Add one: add_smart_object_definition_default_behavior; count them: get_smart_object_definition_summary; per-slot behaviors: remove_smart_object_slot_behavior_definition.
 //   @param definition_path - Path to the USmartObjectDefinition asset
 //   @param behavior_index - Index into DefaultBehaviorDefinitions to remove
 //   @returns { definition_path: string, behavior_index: int, default_behavior_count: int, removed: bool, already_absent: bool, saved: bool, save_error?: string }
@@ -1790,21 +1848,27 @@ TSharedPtr<FJsonObject> HandleRemoveSmartObjectDefinitionDefaultBehavior(
 	}
 
 	// The definition is recorded before the removal, as its add twin does, so the removal is one undo step.
+	const int32 CountBefore = Helper.Num();
 	const FScopedTransaction Transaction(NSLOCTEXT("UEAgent", "RemoveSmartObjectDefaultBehavior", "Remove Smart Object Default Behavior (MCP)"));
 	Def->Modify();
 	Helper.RemoveValues(BehaviorIndex, 1);
+	// The array re-read through its property: one default fewer.
+	const int32 CountAfter = GetDefaultBehaviorCount(Def);
+	const bool bRemoved = CountAfter == CountBefore - 1;
 	FString SaveError;
 	const bool bSaved = SmartObjects_SaveDefinition(Def, SaveError);
 
 	TSharedPtr<FJsonObject> Data = SmartObjects_NewDefinitionData(Def);
 	Data->SetNumberField(TEXT("behavior_index"), BehaviorIndex);
-	Data->SetNumberField(TEXT("default_behavior_count"), Helper.Num());
-	Data->SetBoolField(TEXT("removed"), true);
+	Data->SetNumberField(TEXT("default_behavior_count"), CountAfter);
+	Data->SetBoolField(TEXT("removed"), bRemoved);
 	Data->SetBoolField(TEXT("already_absent"), false);
-	return mcp_common::MakeSavedReply(Data, bSaved, TEXT("remove_smart_object_definition_default_behavior"), SaveError);
+	mcp_common::AddSaveOutcome(Data, bSaved, SaveError);
+	const bool bOk = bRemoved && bSaved;
+	return mcp_common::MakeOutcomeReply(Data, bOk, bOk ? FString() : mcp_common::SavedOutcomeError(TEXT("remove_smart_object_definition_default_behavior")));
 }
 
-// MCP:remove_smart_object_slot_entrance_annotation - Remove one entrance annotation (an entry or exit point) from the slot at slot_index of a USmartObjectDefinition asset loaded by path, in one undo step, then save it. entrance_index counts only the entrance annotations in the slot's DefinitionData, numbered as add_smart_object_slot_entrance_annotation and get_smart_object_slot_entrance_annotations number them; other annotations are skipped and kept. slot_index must name a slot: an omitted or invalid one is an error. An entrance_index matching no entrance is a success with removed=false, already_absent=true and saved=false, nothing touched, and an omitted one is an error; a repeat call with an index still in range removes the next entrance. entrance_count and data_count are what is left. A failed save gives success false, saved=false and save_error, with the removal kept in memory. The whole slot: remove_smart_object_slot.
+// MCP:remove_smart_object_slot_entrance_annotation - Remove one entrance annotation (an entry or exit point) from the slot at slot_index of a USmartObjectDefinition asset loaded by path, in one undo step, then save it. entrance_index counts only the entrance annotations in the slot's DefinitionData, numbered as add_smart_object_slot_entrance_annotation and get_smart_object_slot_entrance_annotations number them; other annotations are skipped and kept. slot_index must name a slot: an omitted or invalid one is an error. An entrance_index matching no entrance is a success with removed=false, already_absent=true and saved=false, nothing touched, and an omitted one is an error; a repeat call with an index still in range removes the next entrance. entrance_count and data_count are what is left, read back; removed is both being one lower, and false, or a failed save (saved=false and save_error, the removal kept in memory), gives success false. The whole slot: remove_smart_object_slot.
 //   @param definition_path - Path to the USmartObjectDefinition asset
 //   @param slot_index - Index of the slot to edit
 //   @param entrance_index - Index among the slot's entrance annotations to remove (0-based; entrances only, not all definition data)
@@ -1850,19 +1914,27 @@ TSharedPtr<FJsonObject> HandleRemoveSmartObjectSlotEntranceAnnotation(
 
 	// DefinitionData is a public member of the (private-Slots) slot struct, reached
 	// through GetMutableSlot — the adder mutates it the same way (Slot.DefinitionData.Add).
+	const int32 EntrancesBefore = SmartObjects_CountEntrances(Slot);
+	const int32 DataCountBefore = Slot.DefinitionData.Num();
 	const FScopedTransaction Transaction(NSLOCTEXT("UEAgent", "RemoveSmartObjectSlotEntrance", "Remove Smart Object Slot Entrance Annotation (MCP)"));
 	Def->Modify();
 	Slot.DefinitionData.RemoveAt(TargetDataIndex);
+	// The slot read back: one entrance and one data entry fewer, the other annotations kept.
+	const FSmartObjectSlotDefinition& SlotAfter = Def->GetSlots()[SlotIndex];
+	const int32 EntrancesAfter = SmartObjects_CountEntrances(SlotAfter);
+	const bool bRemoved = EntrancesAfter == EntrancesBefore - 1 && SlotAfter.DefinitionData.Num() == DataCountBefore - 1;
 	FString SaveError;
 	const bool bSaved = SmartObjects_SaveDefinition(Def, SaveError);
 
 	TSharedPtr<FJsonObject> Data = SmartObjects_NewSlotData(Def, SlotIndex);
 	Data->SetNumberField(TEXT("entrance_index"), EntranceIndex);
-	Data->SetNumberField(TEXT("entrance_count"), SmartObjects_CountEntrances(Slot));
-	Data->SetNumberField(TEXT("data_count"), Slot.DefinitionData.Num());
-	Data->SetBoolField(TEXT("removed"), true);
+	Data->SetNumberField(TEXT("entrance_count"), EntrancesAfter);
+	Data->SetNumberField(TEXT("data_count"), SlotAfter.DefinitionData.Num());
+	Data->SetBoolField(TEXT("removed"), bRemoved);
 	Data->SetBoolField(TEXT("already_absent"), false);
-	return mcp_common::MakeSavedReply(Data, bSaved, TEXT("remove_smart_object_slot_entrance_annotation"), SaveError);
+	mcp_common::AddSaveOutcome(Data, bSaved, SaveError);
+	const bool bOk = bRemoved && bSaved;
+	return mcp_common::MakeOutcomeReply(Data, bOk, bOk ? FString() : mcp_common::SavedOutcomeError(TEXT("remove_smart_object_slot_entrance_annotation")));
 }
 
 const McpCommandFamilies::FRegistrar Registration =

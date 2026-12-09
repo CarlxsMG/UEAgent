@@ -549,7 +549,7 @@ TSharedPtr<FJsonObject> HandleRemoveTagFromObject(const TSharedPtr<FJsonObject>&
 // GameplayTag table/source authoring
 // ---------------------------------------------------------------------------
 
-// MCP:create_gameplay_tag_table - Create a DataTable of gameplay tags (row struct FGameplayTagTableRow) -- the alternative to declaring tags in DefaultGameplayTags.ini, and the better choice for a large or team-owned tag set: rows merge and diff like data instead of fighting over one ini that the create_gameplay_tag path rewrites end to end. The table must be registered in the project's gameplay tag settings to be loaded. Fill it with add_gameplay_tag_to_table and check it with get_gameplay_tag_table_rows (valid, missing_tags).
+// MCP:create_gameplay_tag_table - Create a DataTable of gameplay tags (row struct FGameplayTagTableRow) -- the alternative to declaring tags in DefaultGameplayTags.ini, and the better choice for a large or team-owned tag set: rows merge and diff like data instead of fighting over one ini that the create_gameplay_tag path rewrites end to end. Idempotent: an existing gameplay tag table at that path is returned with already_exists=true; any other asset there is an error and nothing is created. The table must be registered in the project's gameplay tag settings to be loaded. Fill it with add_gameplay_tag_to_table and check it with get_gameplay_tag_table_rows (valid, missing_tags).
 //   @param name - Asset name for the new data table, e.g. GT_MyTags
 //   @param package_path - Target content path, defaults to /Game/GameplayTags
 //   @returns { name: string, package_path: string, table_path: string, row_struct: string, success: bool, already_exists: bool, saved: bool, message: string }
@@ -583,15 +583,25 @@ TSharedPtr<FJsonObject> HandleCreateGameplayTagTable(const TSharedPtr<FJsonObjec
         return mcp_common::MakeErrorReply(TEXT("FGameplayTagTableRow::StaticStruct() returned null"));
     }
 
-    // Idempotent: if a table already exists at the path, load and return it.
+    // Idempotent: if a table already exists at the path, load and return it -- once the load shows it is a
+    // DataTable of FGameplayTagTableRow; any other asset there is refused, not reported as the table.
     if (UEditorAssetLibrary::DoesAssetExist(FullPath))
     {
-        UDataTable* Existing = Cast<UDataTable>(StaticLoadObject(UDataTable::StaticClass(), nullptr, *FullPath));
+        const UDataTable* Existing = LoadObject<UDataTable>(nullptr, *FString::Printf(TEXT("%s.%s"), *FullPath, *AssetName));
+        if (!Existing || Existing->GetRowStruct() != RowStruct)
+        {
+            const UScriptStruct* FoundStruct = Existing ? Existing->GetRowStruct() : nullptr;
+            const FString Found = !Existing ? FString(TEXT("an asset that is not a DataTable"))
+                : FString::Printf(TEXT("a DataTable of %s"), FoundStruct ? *FoundStruct->GetName() : TEXT("no row struct"));
+            return mcp_common::MakeErrorReply(FString::Printf(
+                TEXT("create_gameplay_tag_table: %s already holds %s, not a gameplay tag table; nothing was created"),
+                *FullPath, *Found));
+        }
         TSharedPtr<FJsonObject> ExObj = MakeShared<FJsonObject>();
         ExObj->SetStringField(TEXT("name"), AssetName);
         ExObj->SetStringField(TEXT("package_path"), PackagePath);
-        ExObj->SetStringField(TEXT("table_path"), Existing ? Existing->GetPathName() : FullPath);
-        ExObj->SetStringField(TEXT("row_struct"), RowStruct->GetName());
+        ExObj->SetStringField(TEXT("table_path"), Existing->GetPathName());
+        ExObj->SetStringField(TEXT("row_struct"), Existing->GetRowStruct()->GetName());
         ExObj->SetBoolField(TEXT("success"), true);
         ExObj->SetBoolField(TEXT("already_exists"), true);
         ExObj->SetStringField(TEXT("message"), TEXT("GameplayTag table already exists"));
