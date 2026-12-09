@@ -82,13 +82,13 @@ namespace
 //   Idempotent: if a decal actor with this label already exists, returns it
 //   (after optionally re-applying decal_size/material).
 // ---------------------------------------------------------------------------
-// MCP:spawn_decal_actor - Spawn a DecalActor labelled actor_label in the editor world with its DecalSize half-extent and optional material in one call; spawn_actor has no decal type. Idempotent by label: an existing one is REUSED, moved to location/rotation (origin/zero when omitted) and DecalSize reset (default 128,256,256). decal_size must be [x, y, z]; a material_path that does not load is an error and nothing is spawned or moved. No undo; not saved (save_level).
+// MCP:spawn_decal_actor - Spawn a DecalActor labelled actor_label in the editor world with its DecalSize half-extent and optional material in one call; spawn_actor has no decal type. Idempotent by label: an existing one is REUSED, moved to location/rotation (origin/zero when omitted) and DecalSize reset (default 128,256,256). decal_size must be [x, y, z]; a material_path that does not load is an error and nothing is spawned or moved. No undo; not saved (save_level). The actor is read back: the call fails when it is not in the editor world under actor_label, or its location, rotation, DecalSize or material differ from the request.
 //   @param actor_label - Label for the spawned (or re-used) ADecalActor.
 //   @param location - Optional [x, y, z] world location (default 0,0,0).
 //   @param rotation - Optional [pitch, yaw, roll] world rotation.
 //   @param decal_size - Optional [x, y, z] half-extent for DecalSize (default 128,256,256).
 //   @param material_path - Optional content path of a UMaterialInterface to assign to the decal; a path that does not load is an error and nothing is spawned or changed.
-//   @returns { actor_label: string, actor_name: string, reused: bool, decal_size_x: float, decal_size_y: float, decal_size_z: float, decal_material: string }
+//   @returns { actor_label: string, actor_name: string, reused: bool, decal_size_x: float, decal_size_y: float, decal_size_z: float, decal_material: string } -- all read back off the actor
 TSharedPtr<FJsonObject> HandleSpawnDecalActor(
     const TSharedPtr<FJsonObject>& Params)
 {
@@ -172,25 +172,39 @@ TSharedPtr<FJsonObject> HandleSpawnDecalActor(
 	Data->SetStringField(TEXT("actor_label"), Decal->GetActorLabel());
 	Data->SetStringField(TEXT("actor_name"), Decal->GetName());
 	Data->SetBoolField(TEXT("reused"), bReused);
-	if (UDecalComponent* Comp = Decal->GetDecal())
+	const UDecalComponent* ReadComp = Decal->GetDecal();
+	if (ReadComp)
 	{
-		Data->SetNumberField(TEXT("decal_size_x"), Comp->DecalSize.X);
-		Data->SetNumberField(TEXT("decal_size_y"), Comp->DecalSize.Y);
-		Data->SetNumberField(TEXT("decal_size_z"), Comp->DecalSize.Z);
+		Data->SetNumberField(TEXT("decal_size_x"), ReadComp->DecalSize.X);
+		Data->SetNumberField(TEXT("decal_size_y"), ReadComp->DecalSize.Y);
+		Data->SetNumberField(TEXT("decal_size_z"), ReadComp->DecalSize.Z);
 		Data->SetStringField(TEXT("decal_material"),
-			Comp->GetDecalMaterial() ? Comp->GetDecalMaterial()->GetPathName() : TEXT(""));
+			ReadComp->GetDecalMaterial() ? ReadComp->GetDecalMaterial()->GetPathName() : TEXT(""));
 	}
-	return mcp_common::MakeOkReply(Data);
+
+	// Read back: the actor is in the editor world under the label, and holds the transform, size and material asked for.
+	const bool bPlaced = IsValid(Decal) && Decal->GetWorld() == World && Decal->GetActorLabel().Equals(ActorLabel)
+		&& Decal->GetActorLocation().Equals(Location, 0.01)
+		&& Decal->GetActorQuat().Equals(Rotation.Quaternion(), 1.e-4);
+	const bool bComponentHolds = ReadComp != nullptr && ReadComp->DecalSize.Equals(DecalSize, 1.e-3)
+		&& (Material == nullptr || ReadComp->GetDecalMaterial() == Material);
+	const bool bOk = bPlaced && bComponentHolds;
+	return mcp_common::MakeOutcomeReply(Data, bOk, bOk ? FString() : FString::Printf(
+		TEXT("spawn_decal_actor: '%s' reads back %s after asking for location %s, rotation %s, decal_size %s%s; the payload holds what was read."),
+		*ActorLabel,
+		!bPlaced ? TEXT("another label, world or transform") : TEXT("a missing component, another DecalSize or another material"),
+		*Location.ToString(), *Rotation.ToString(), *DecalSize.ToString(),
+		Material ? *FString::Printf(TEXT(", material %s"), *Material->GetPathName()) : TEXT("")));
 }
 
 // ---------------------------------------------------------------------------
 // set_decal_material {actor_label, material_path}
 // ---------------------------------------------------------------------------
-// MCP:set_decal_material - Assign a material to the UDecalComponent of an ADecalActor in the editor world, found by actor label (not object name), in place of its current one. material_path is loaded as a UMaterialInterface (it renders only with the Deferred Decal material domain) and echoed back as given, not read back. The change is one undo step and dirties the level; nothing is saved. Assigning the material it already has changes nothing and adds no undo step. An unknown label, an actor without a decal component, or a path that does not load as a material is an error. Read back with get_decal_info; spawn_decal_actor can set one at creation; tint: set_decal_color; projection box: set_decal_size.
+// MCP:set_decal_material - Assign a material to the UDecalComponent of an ADecalActor in the editor world, found by actor label (not object name), in place of its current one. material_path is loaded as a UMaterialInterface (it renders only with the Deferred Decal material domain); the reply's material_path is the component's material read back (object path form), and the call fails when it is not the loaded one. The change is one undo step and dirties the level; nothing is saved. Assigning the material it already has changes nothing and adds no undo step. An unknown label, an actor without a decal component, or a path that does not load as a material is an error. Read back with get_decal_info; spawn_decal_actor can set one at creation; tint: set_decal_color; projection box: set_decal_size.
 //   @retired set_properties - object_path="<decal>.DecalComponent", properties={"DecalMaterial":"/Game/M_..."}
 //   @param actor_label - Actor label of the ADecalActor in the editor world (case-insensitive; the object name does not match).
-//   @param material_path - Asset path of the UMaterialInterface, e.g. "/Game/Decals/M_Decal_Crack" (the object path form also works); echoed back as given.
-//   @returns { actor_label: string, material_path: string }
+//   @param material_path - Asset path of the UMaterialInterface, e.g. "/Game/Decals/M_Decal_Crack" (the object path form also works).
+//   @returns { actor_label: string, material_path: string (read back), requested_material_path: string }
 TSharedPtr<FJsonObject> HandleSetDecalMaterial(
 	const TSharedPtr<FJsonObject>& Params)
 {
@@ -213,24 +227,30 @@ TSharedPtr<FJsonObject> HandleSetDecalMaterial(
 		Comp->Modify();
 		Comp->SetDecalMaterial(Mat);
 	}
+	const UMaterialInterface* ReadMat = Comp->GetDecalMaterial();
+	const FString ReadPath = ReadMat ? ReadMat->GetPathName() : FString();
+	const bool bOk = ReadMat == Mat;
 	TSharedPtr<FJsonObject> Data = MakeShared<FJsonObject>();
 	Data->SetStringField(TEXT("actor_label"), ActorLabel);
-	Data->SetStringField(TEXT("material_path"), MaterialPath);
-	return mcp_common::MakeOkReply(Data);
+	Data->SetStringField(TEXT("material_path"), ReadPath);
+	Data->SetStringField(TEXT("requested_material_path"), MaterialPath);
+	return mcp_common::MakeOutcomeReply(Data, bOk, bOk ? FString() : FString::Printf(
+		TEXT("set_decal_material: the decal component of '%s' reads back material '%s' after asking for '%s'."),
+		*ActorLabel, *ReadPath, *Mat->GetPathName()));
 }
 
 // ---------------------------------------------------------------------------
 // set_decal_size {actor_label, decal_size?=[x,y,z], size_x?, size_y?, size_z?}
 //   Either a single decal_size array OR three named numbers are accepted.
 // ---------------------------------------------------------------------------
-// MCP:set_decal_size - Set the DecalSize half-extents (cm, in the decal's local space, before actor scale) of an ADecalActor's UDecalComponent in the editor world, found by actor label, and refresh its render state. A valid decal_size [x, y, z] wins over size_x, size_y and size_z; without it each given axis changes and the rest keep their value, and a call with none changes nothing. X is the projection depth, Y and Z the footprint. Values are not validated; a change is one undo step that dirties the level, and nothing is saved. An unknown label or an actor without a decal component is an error. Read back with get_decal_info; set it at spawn with spawn_decal_actor; draw order: set_decal_sort_order.
+// MCP:set_decal_size - Set the DecalSize half-extents (cm, in the decal's local space, before actor scale) of an ADecalActor's UDecalComponent in the editor world, found by actor label, and refresh its render state. A valid decal_size [x, y, z] wins over size_x, size_y and size_z; without it each given axis changes and the rest keep their value, and a call with none changes nothing. X is the projection depth, Y and Z the footprint. Values are not validated, but the size is read back and the call fails when it differs; a change is one undo step that dirties the level, and nothing is saved. An unknown label or an actor without a decal component is an error. Read back with get_decal_info; set it at spawn with spawn_decal_actor; draw order: set_decal_sort_order.
 //   @retired set_properties - object_path="<decal>.DecalComponent", properties={"DecalSize":{"X":..,"Y":..,"Z":..}}
 //   @param actor_label - Actor label of the ADecalActor in the editor world (case-insensitive; the object name does not match).
 //   @param decal_size - Optional array of exactly 3 numbers [x, y, z], the half-extents in cm; when valid it overrides size_x, size_y and size_z, and any other length is ignored.
 //   @param size_x - Optional X half-extent in cm (the projection depth); used only without a valid decal_size.
 //   @param size_y - Optional Y half-extent in cm; used only without a valid decal_size.
 //   @param size_z - Optional Z half-extent in cm; used only without a valid decal_size.
-//   @returns { actor_label: string, size_x: float, size_y: float, size_z: float }
+//   @returns { actor_label: string, size_x: float, size_y: float, size_z: float } -- read back off the component
 TSharedPtr<FJsonObject> HandleSetDecalSize(
 	const TSharedPtr<FJsonObject>& Params)
 {
@@ -255,18 +275,22 @@ TSharedPtr<FJsonObject> HandleSetDecalSize(
 		Comp->DecalSize = Size;
 		Comp->MarkRenderStateDirty();
 	}
+	const FVector ReadSize = Comp->DecalSize;
+	const bool bOk = ReadSize.Equals(Size, 1.e-3);
 	TSharedPtr<FJsonObject> Data = MakeShared<FJsonObject>();
 	Data->SetStringField(TEXT("actor_label"), ActorLabel);
-	Data->SetNumberField(TEXT("size_x"), Size.X);
-	Data->SetNumberField(TEXT("size_y"), Size.Y);
-	Data->SetNumberField(TEXT("size_z"), Size.Z);
-	return mcp_common::MakeOkReply(Data);
+	Data->SetNumberField(TEXT("size_x"), ReadSize.X);
+	Data->SetNumberField(TEXT("size_y"), ReadSize.Y);
+	Data->SetNumberField(TEXT("size_z"), ReadSize.Z);
+	return mcp_common::MakeOutcomeReply(Data, bOk, bOk ? FString() : FString::Printf(
+		TEXT("set_decal_size: the decal component of '%s' reads back DecalSize %s after asking for %s."),
+		*ActorLabel, *ReadSize.ToString(), *Size.ToString()));
 }
 
 // ---------------------------------------------------------------------------
 // set_decal_color {actor_label, color?=[r,g,b,a]}
 // ---------------------------------------------------------------------------
-// MCP:set_decal_color - Set DecalColor on an editor-world ADecalActor found by label; it only shows if the decal material uses a Decal Color node. A color that is not a 4-number array is ignored (current color kept). A change is one undo step that dirties the level; nothing is saved. Returns the resulting r, g, b, a. An unknown label is an error; read it back with get_decal_info.
+// MCP:set_decal_color - Set DecalColor on an editor-world ADecalActor found by label; it only shows if the decal material uses a Decal Color node. A color that is not a 4-number array is ignored (current color kept). A change is one undo step that dirties the level; nothing is saved. Returns r, g, b, a read back off the component; the call fails when they differ from the color asked for. An unknown label is an error; read it back with get_decal_info.
 //   @retired set_properties - object_path="<decal>.DecalComponent", properties={"DecalColor":{"R":..,"G":..,"B":..,"A":..}}
 //   @param actor_label - Label of the ADecalActor in the editor world.
 //   @param color [array] - Array of exactly 4 numbers [r, g, b, a], a linear color such as [1, 0.5, 0, 1]; missing or another length keeps the current DecalColor.
@@ -288,13 +312,17 @@ TSharedPtr<FJsonObject> HandleSetDecalColor(
 		Comp->Modify();
 		Comp->SetDecalColor(Color);
 	}
+	const FLinearColor ReadColor = Comp->DecalColor;
+	const bool bOk = ReadColor.Equals(Color, 1.e-4f);
 	TSharedPtr<FJsonObject> Data = MakeShared<FJsonObject>();
 	Data->SetStringField(TEXT("actor_label"), ActorLabel);
-	Data->SetNumberField(TEXT("r"), Color.R);
-	Data->SetNumberField(TEXT("g"), Color.G);
-	Data->SetNumberField(TEXT("b"), Color.B);
-	Data->SetNumberField(TEXT("a"), Color.A);
-	return mcp_common::MakeOkReply(Data);
+	Data->SetNumberField(TEXT("r"), ReadColor.R);
+	Data->SetNumberField(TEXT("g"), ReadColor.G);
+	Data->SetNumberField(TEXT("b"), ReadColor.B);
+	Data->SetNumberField(TEXT("a"), ReadColor.A);
+	return mcp_common::MakeOutcomeReply(Data, bOk, bOk ? FString() : FString::Printf(
+		TEXT("set_decal_color: the decal component of '%s' reads back DecalColor %s after asking for %s."),
+		*ActorLabel, *ReadColor.ToString(), *Color.ToString()));
 }
 
 // ---------------------------------------------------------------------------
@@ -304,7 +332,7 @@ TSharedPtr<FJsonObject> HandleSetDecalColor(
 //   @retired set_properties - object_path="<decal>.DecalComponent", properties={"SortOrder":..}
 //   @param actor_label - Label of the ADecalActor in the editor world.
 //   @param sort_order - New sort order value, a whole number (a fraction is rounded); required.
-//   @returns { actor_label: string, sort_order: int }
+//   @returns { actor_label: string, sort_order: int } -- sort_order is read back; the call fails when it differs from the request
 TSharedPtr<FJsonObject> HandleSetDecalSortOrder(
 	const TSharedPtr<FJsonObject>& Params)
 {
@@ -327,10 +355,14 @@ TSharedPtr<FJsonObject> HandleSetDecalSortOrder(
 		Comp->Modify();
 		Comp->SetSortOrder(SortOrder);
 	}
+	const int32 ReadSortOrder = Comp->SortOrder;
+	const bool bOk = ReadSortOrder == SortOrder;
 	TSharedPtr<FJsonObject> Data = MakeShared<FJsonObject>();
 	Data->SetStringField(TEXT("actor_label"), ActorLabel);
-	Data->SetNumberField(TEXT("sort_order"), SortOrder);
-	return mcp_common::MakeOkReply(Data);
+	Data->SetNumberField(TEXT("sort_order"), ReadSortOrder);
+	return mcp_common::MakeOutcomeReply(Data, bOk, bOk ? FString() : FString::Printf(
+		TEXT("set_decal_sort_order: the decal component of '%s' reads back SortOrder %d after asking for %d."),
+		*ActorLabel, ReadSortOrder, SortOrder));
 }
 
 // ---------------------------------------------------------------------------
@@ -377,7 +409,7 @@ TSharedPtr<FJsonObject> HandleGetDecalInfo(
 //   global CVarDecalFadeDurationScale and calls SetLifeSpan (a runtime side effect); the
 //   details panel writes these EditAnywhere fields directly, which is what we do here.
 // ---------------------------------------------------------------------------
-// MCP:set_decal_fade - Set a UDecalComponent's fade fields on a named DecalActor: fade-out timing, fade-in timing, the destroy-owner-after-fade bit and the fade screen size (the screen-size fraction below which the decal fades out).  Writes the EditAnywhere fields directly (mirrors the details panel) so values round-trip exactly, avoiding SetFadeOut's global fade-scale CVar and SetLifeSpan side effect, so no lifespan timer starts in the editor.  Only provided fields change (partial, idempotent); a change is one undo step that dirties the level, nothing is saved. An unknown label, or a fade_screen_size that is not a number of at least 0, is an error before anything is written. Read the values back with get_decal_info.
+// MCP:set_decal_fade - Set a UDecalComponent's fade fields on a named DecalActor: fade-out timing, fade-in timing, the destroy-owner-after-fade bit and the fade screen size (the screen-size fraction below which the decal fades out).  Writes the EditAnywhere fields directly (mirrors the details panel) so values round-trip exactly, avoiding SetFadeOut's global fade-scale CVar and SetLifeSpan side effect, so no lifespan timer starts in the editor.  Only provided fields change (partial, idempotent); a change is one undo step that dirties the level, nothing is saved. The returned values are read back, and the call fails (listing mismatched_fields) when a given field reads back another value. An unknown label, or a fade_screen_size that is not a number of at least 0, is an error before anything is written. Read the values back with get_decal_info.
 //   @retired set_properties - object_path="<decal>.DecalComponent", properties={"FadeStartDelay":..,"FadeDuration":..,"FadeInStartDelay":..,"FadeInDuration":..,"bDestroyOwnerAfterFade":..,"FadeScreenSize":..}
 //   @param actor_label - Label of the ADecalActor in the editor world.
 //   @param fade_start_delay - Optional seconds before fade-out begins (FadeStartDelay; 0 + fade_duration 0 = persistent).
@@ -386,7 +418,7 @@ TSharedPtr<FJsonObject> HandleGetDecalInfo(
 //   @param fade_in_duration - Optional fade-in duration in seconds (FadeInDuration).
 //   @param destroy_owner_after_fade - Optional: destroy the owning actor after fully fading out (bDestroyOwnerAfterFade).
 //   @param fade_screen_size - Optional FadeScreenSize, a number >= 0 (typically 0..1; smaller fades the decal only when it gets very small on screen).
-//   @returns { actor_label: string, fade_start_delay: float, fade_duration: float, fade_in_start_delay: float, fade_in_duration: float, destroy_owner_after_fade: bool, fade_screen_size: float, applied_count: int }
+//   @returns { actor_label: string, fade_start_delay: float, fade_duration: float, fade_in_start_delay: float, fade_in_duration: float, destroy_owner_after_fade: bool, fade_screen_size: float, applied_count: int, mismatched_fields?: [string] }
 TSharedPtr<FJsonObject> HandleSetDecalFade(
 	const TSharedPtr<FJsonObject>& Params)
 {
@@ -423,14 +455,39 @@ TSharedPtr<FJsonObject> HandleSetDecalFade(
 		}
 	};
 
+	// Each field written is paired with the value asked for, so all of them are re-read after the writes.
+	struct FFadeRequest
+	{
+		const TCHAR* Field;
+		const float* Member;
+		float Wanted;
+	};
+	TArray<FFadeRequest> Requested;
 	int32 Applied = 0;
 	double Number = 0.0;
-	if (Params->TryGetNumberField(TEXT("fade_start_delay"), Number))    { WriteField(Comp->FadeStartDelay, Number); ++Applied; }
-	if (Params->TryGetNumberField(TEXT("fade_duration"), Number))       { WriteField(Comp->FadeDuration, Number); ++Applied; }
-	if (Params->TryGetNumberField(TEXT("fade_in_start_delay"), Number)) { WriteField(Comp->FadeInStartDelay, Number); ++Applied; }
-	if (Params->TryGetNumberField(TEXT("fade_in_duration"), Number))    { WriteField(Comp->FadeInDuration, Number); ++Applied; }
+	if (Params->TryGetNumberField(TEXT("fade_start_delay"), Number))
+	{
+		WriteField(Comp->FadeStartDelay, Number); ++Applied;
+		Requested.Add({ TEXT("fade_start_delay"), &Comp->FadeStartDelay, static_cast<float>(Number) });
+	}
+	if (Params->TryGetNumberField(TEXT("fade_duration"), Number))
+	{
+		WriteField(Comp->FadeDuration, Number); ++Applied;
+		Requested.Add({ TEXT("fade_duration"), &Comp->FadeDuration, static_cast<float>(Number) });
+	}
+	if (Params->TryGetNumberField(TEXT("fade_in_start_delay"), Number))
+	{
+		WriteField(Comp->FadeInStartDelay, Number); ++Applied;
+		Requested.Add({ TEXT("fade_in_start_delay"), &Comp->FadeInStartDelay, static_cast<float>(Number) });
+	}
+	if (Params->TryGetNumberField(TEXT("fade_in_duration"), Number))
+	{
+		WriteField(Comp->FadeInDuration, Number); ++Applied;
+		Requested.Add({ TEXT("fade_in_duration"), &Comp->FadeInDuration, static_cast<float>(Number) });
+	}
 	bool bDestroy = false;
-	if (Params->TryGetBoolField(TEXT("destroy_owner_after_fade"), bDestroy))
+	const bool bHasDestroy = Params->TryGetBoolField(TEXT("destroy_owner_after_fade"), bDestroy);
+	if (bHasDestroy)
 	{
 		if ((Comp->bDestroyOwnerAfterFade != 0) != bDestroy)
 		{
@@ -443,11 +500,29 @@ TSharedPtr<FJsonObject> HandleSetDecalFade(
 		}
 		++Applied;
 	}
-	if (bHasFadeScreenSize) { WriteField(Comp->FadeScreenSize, FadeScreenSize); ++Applied; }
+	if (bHasFadeScreenSize)
+	{
+		WriteField(Comp->FadeScreenSize, FadeScreenSize); ++Applied;
+		Requested.Add({ TEXT("fade_screen_size"), &Comp->FadeScreenSize, static_cast<float>(FadeScreenSize) });
+	}
 
 	if (bRecorded)
 	{
 		Comp->MarkRenderStateDirty();
+	}
+
+	// Read back every given field off the component.
+	TArray<FString> Mismatched;
+	for (const FFadeRequest& Each : Requested)
+	{
+		if (!FMath::IsNearlyEqual(*Each.Member, Each.Wanted, 1.e-6f))
+		{
+			Mismatched.Add(Each.Field);
+		}
+	}
+	if (bHasDestroy && (Comp->bDestroyOwnerAfterFade != 0) != bDestroy)
+	{
+		Mismatched.Add(TEXT("destroy_owner_after_fade"));
 	}
 
 	TSharedPtr<FJsonObject> Data = MakeShared<FJsonObject>();
@@ -459,7 +534,14 @@ TSharedPtr<FJsonObject> HandleSetDecalFade(
 	Data->SetBoolField(TEXT("destroy_owner_after_fade"), Comp->bDestroyOwnerAfterFade != 0);
 	Data->SetNumberField(TEXT("fade_screen_size"), Comp->FadeScreenSize);
 	Data->SetNumberField(TEXT("applied_count"), Applied);
-	return mcp_common::MakeOkReply(Data);
+	const bool bOk = Mismatched.Num() == 0;
+	if (!bOk)
+	{
+		Data->SetArrayField(TEXT("mismatched_fields"), mcp_common::StringsToJson(Mismatched));
+	}
+	return mcp_common::MakeOutcomeReply(Data, bOk, bOk ? FString() : FString::Printf(
+		TEXT("set_decal_fade: the decal component of '%s' reads back other values than the ones asked for in: %s."),
+		*ActorLabel, *FString::Join(Mismatched, TEXT(", "))));
 }
 
 const McpCommandFamilies::FRegistrar Registration =
