@@ -19,6 +19,7 @@
 #include "UObject/ObjectRedirector.h"
 #include "Interfaces/IProjectManager.h"
 #include "Interfaces/IPluginManager.h"
+#include "ProjectDescriptor.h"                // FProjectDescriptor::Plugins -- set_plugin_enabled reads the .uproject back
 #include "Subsystems/EditorAssetSubsystem.h"
 #include "Modules/ModuleManager.h"
 #include "Factories/Factory.h"
@@ -49,9 +50,9 @@ namespace UEAgentSystemCommands
 
 // MCP-DOMAIN: Editor
 
-// MCP:execute_console_command - Run a console command through the EDITOR (GEditor->Exec against the editor world): cvars, `stat` overlays, `r.*` toggles, engine commands. WARNING: it does NOT reach a running PIE session's PlayerController, so player cheats like `BugItGo` come back handled:false -- to move or cheat a PIE pawn use execute_python against the anchored PIE world. `handled` is the engine's own "some Exec claimed this string", not proof of an effect: verify with the state (get_cvar, a property read), never with this bool.
+// MCP:execute_console_command - Run a console command through the EDITOR (GEditor->Exec against the editor world): cvars, `stat` overlays, `r.*` toggles, engine commands. WARNING: it does NOT reach a running PIE session's PlayerController, so player cheats like `BugItGo` come back handled:false -- to move or cheat a PIE pawn use execute_python against the anchored PIE world. `handled` is the engine's own "some Exec claimed this string", not proof of an effect: verify with the state (get_cvar, a property read), never with this bool. An unclaimed command (handled false) fails the call; a claimed one succeeds with its effect declared not verifiable.
 //   @param command - Console command line, e.g. 'stat fps', 'r.ScreenPercentage 50', 'ShowFlag.Grid 0'. Editor-side only.
-//   @returns { command: string, handled: bool (an Exec handler claimed the string -- not evidence the effect happened) }
+//   @returns { command: string, handled: bool (an Exec handler claimed the string -- not evidence the effect happened), success: bool (= handled), error: string?, verification: object, verification_checks: [object] }
 //   @hints code-exec
 TSharedPtr<FJsonObject> HandleExecuteConsoleCommand(const TSharedPtr<FJsonObject>& Params)
 {
@@ -66,6 +67,20 @@ TSharedPtr<FJsonObject> HandleExecuteConsoleCommand(const TSharedPtr<FJsonObject
     TSharedPtr<FJsonObject> Result = MakeShared<FJsonObject>();
     Result->SetStringField(TEXT("command"), Command);
     Result->SetBoolField(TEXT("handled"), bHandled);
+    // What is measurable is whether any Exec handler claimed the string: unclaimed, the command did nothing. What a
+    // claimed command changed is arbitrary, so it is declared, not read back.
+    mcp_common::AddVerificationEvidence(Result,
+        bHandled ? mcp_common::EMcpVerification::NotVerifiable : mcp_common::EMcpVerification::Failed,
+        TEXT("GEditor->Exec return value (an Exec handler claimed the string)"),
+        bHandled ? TEXT("claimed; the command's effect is arbitrary and not read back -- verify it with the state (get_cvar, a property read)")
+                 : TEXT("no Exec handler claimed the command in the editor world"));
+    Result->SetBoolField(TEXT("success"), bHandled);
+    if (!bHandled)
+    {
+        Result->SetStringField(TEXT("error"), FString::Printf(
+            TEXT("execute_console_command: no editor Exec handler claimed '%s', so it did nothing (PIE player cheats need execute_python against the PIE world)."),
+            *Command));
+    }
     return Result;
 }
 
@@ -575,10 +590,10 @@ TSharedPtr<FJsonObject> HandleFixupRedirectors(const TSharedPtr<FJsonObject>& Pa
     return Result;
 }
 
-// MCP:set_plugin_enabled - Turn a plugin on (or off, with enabled=false) in the .uproject and save the project file to disk. WARNING: `enabled` echoes the requested state once the .uproject write succeeded, and the plugin's MODULES are not loaded or unloaded by this call -- the editor has to be restarted before an enabled plugin's classes, assets or MCP tools actually exist, and a disabled plugin's classes keep working until then. So do not treat a following "class not found", or a still-working feature, as a failure of this command; check project_saved and then restart. A plugin the .uproject already has in that state is a no-op: project_saved=false and nothing saved; a .uproject that cannot be saved makes success false. A name this editor has not discovered as a plugin is an error, and nothing is written to the .uproject. WARNING: disabling a plugin whose assets are referenced leaves those references broken on the next start; check get_plugin_status and the referencers first. Use get_plugin_status to read the current state.
+// MCP:set_plugin_enabled - Turn a plugin on (or off, with enabled=false) in the .uproject and save the project file to disk. WARNING: `enabled` echoes the requested state once the .uproject write succeeded, and the plugin's MODULES are not loaded or unloaded by this call -- the editor has to be restarted before an enabled plugin's classes, assets or MCP tools actually exist, and a disabled plugin's classes keep working until then. So do not treat a following "class not found", or a still-working feature, as a failure of this command; check project_saved and then restart. A plugin the .uproject already has in that state is a no-op: project_saved=false and nothing saved; a .uproject that cannot be saved makes success false, and so does a project descriptor that does not read the plugin back in the requested state (project_state_matches). A name this editor has not discovered as a plugin is an error, and nothing is written to the .uproject. WARNING: disabling a plugin whose assets are referenced leaves those references broken on the next start; check get_plugin_status and the referencers first. Use get_plugin_status to read the current state.
 //   @param plugin_name - Plugin name exactly as in its .uplugin file (e.g. 'PythonScriptPlugin'), not a path.
 //   @param enabled - Optional bool (default true): true enables the plugin, false disables it.
-//   @returns { plugin_name: string (the plugin's own spelling), enabled: bool (the requested state, set when the .uproject write succeeded), project_saved: bool, note: string about the required restart, or that nothing changed }
+//   @returns { plugin_name: string (the plugin's own spelling), enabled: bool (the requested state, set when the .uproject write succeeded), project_state_matches: bool (the project descriptor reads that state back), project_saved: bool, success: bool, error: string?, note: string about the required restart, or that nothing changed }
 TSharedPtr<FJsonObject> HandleSetPluginEnabled(const TSharedPtr<FJsonObject>& Params)
 {
     FString PluginName;
@@ -612,18 +627,36 @@ TSharedPtr<FJsonObject> HandleSetPluginEnabled(const TSharedPtr<FJsonObject>& Pa
         bSaved = IProjectManager::Get().SaveCurrentProjectToDisk(FailReason);
     }
 
+    // Read the project descriptor back: an entry for the plugin carries its state. With none, SetPluginEnabled
+    // dropped the reference because the state matches the plugin's default, which is read from the plugin itself.
+    const FProjectDescriptor* Project = IProjectManager::Get().GetCurrentProject();
+    const FPluginReferenceDescriptor* Reference = Project ? Project->Plugins.FindByPredicate(
+        [&PluginName](const FPluginReferenceDescriptor& Ref) { return Ref.Name.Equals(PluginName, ESearchCase::IgnoreCase); }) : nullptr;
+    const bool bStateInProject = Project != nullptr && (Reference
+        ? Reference->bEnabled == bEnable
+        : Plugin->IsEnabledByDefault(!Project->bDisableEnginePluginsByDefault) == bEnable);
+
     TSharedPtr<FJsonObject> Result = MakeShared<FJsonObject>();
     Result->SetStringField(TEXT("plugin_name"), PluginName);
     Result->SetBoolField(TEXT("enabled"), bEnable);
+    Result->SetBoolField(TEXT("project_state_matches"), bStateInProject);
     Result->SetBoolField(TEXT("project_saved"), bSaved);
     Result->SetStringField(TEXT("note"), bNeedsSave
         ? (bEnable ? TEXT("An editor restart is usually required to load a newly-enabled plugin's modules.")
                    : TEXT("An editor restart is usually required to fully unload a newly-disabled plugin's modules."))
         : (bEnable ? TEXT("The .uproject already has the plugin enabled; nothing changed, nothing saved.")
                    : TEXT("The .uproject already has the plugin disabled; nothing changed, nothing saved.")));
-    if (bNeedsSave && !bSaved)
+    // Flat verdict: the project descriptor reads back the requested state, and a change reached disk.
+    const bool bOk = bStateInProject && (!bNeedsSave || bSaved);
+    Result->SetBoolField(TEXT("success"), bOk);
+    if (!bStateInProject)
     {
-        Result->SetBoolField(TEXT("success"), false);
+        Result->SetStringField(TEXT("error"), FString::Printf(
+            TEXT("set_plugin_enabled: the project descriptor does not read back '%s' as %s after SetPluginEnabled."),
+            *PluginName, bEnable ? TEXT("enabled") : TEXT("disabled")));
+    }
+    else if (!bOk)
+    {
         Result->SetStringField(TEXT("error"), FString::Printf(
             TEXT("set_plugin_enabled: the .uproject was changed in memory but not saved to disk: %s"), *FailReason.ToString()));
     }
