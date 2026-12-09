@@ -181,7 +181,7 @@ Attach one editor-world actor to another, both found by internal name or outline
 
 *Destructive.*
 
-Breaks an ALevelInstance actor, un-nesting its sub-level content into the current editor level as plain actors and destroying the original level-instance actor.  Canonical headless path: resolve the ALevelInstance by label/name, then ULevelInstanceSubsystem::CanBreakLevelInstance (gate) -> BlockLoadLevelInstance (synchronous load) -> BreakLevelInstance. CanBreakLevelInstance is checked BEFORE BlockLoadLevelInstance on purpose: BlockLoadLevelInstance asserts check(!IsEditing()) and CanBreakLevelInstance rejects the editing/level-script states, so this ordering prevents the assert. BreakLevelInstance returns false when nothing was moved (an empty sub-level is the honest broke=false case, NOT an error). The original actor is read back (original_destroyed) and the call fails when it is still alive or a moved actor is not valid. The original actor is destroyed by the engine, so this is a one-shot destructive op: re-running with the same name reports "level instance not found". Requires the editor (GEditor); BreakLevelInstance touches GEditor->GetSelectedActors()/Trans unguarded.
+Breaks an ALevelInstance actor, un-nesting its sub-level content into the current editor level as plain actors and destroying the original level-instance actor.  Canonical headless path: resolve the ALevelInstance by label/name, then ULevelInstanceSubsystem::CanBreakLevelInstance (gate) -> BlockLoadLevelInstance (synchronous load) -> BreakLevelInstance. CanBreakLevelInstance is checked BEFORE BlockLoadLevelInstance on purpose: BlockLoadLevelInstance asserts check(!IsEditing()) and CanBreakLevelInstance rejects the editing/level-script states, so this ordering prevents the assert. BreakLevelInstance returns false when nothing was moved (an empty sub-level is the honest broke=false case, NOT an error). The original actor is read back (original_destroyed) and the call fails when it is still alive or, with levels 1, a moved actor is not valid (with levels > 1 the nested level instances it breaks are destroyed too, and destroyed_moved_count counts them). The original actor is destroyed by the engine, so this is a one-shot destructive op: re-running with the same name reports "level instance not found". Requires the editor (GEditor); BreakLevelInstance touches GEditor->GetSelectedActors()/Trans unguarded.
 
 | Parameter | Type | Required | Description |
 |---|---|---|---|
@@ -189,7 +189,7 @@ Breaks an ALevelInstance actor, un-nesting its sub-level content into the curren
 | `levels` | number | no | Optional, default 1. How many nested levels deep to break (passed to BreakLevelInstance Levels). |
 | `keep_folders` | boolean | no | Optional, default false. When true, preserve the source actor folders (ELevelInstanceBreakFlags::KeepFolders) instead of flattening them. |
 
-**Returns:** `{ actor_name: string, broke: bool, original_destroyed: bool, moved_actor_count: number, moved_actors: [string], levels: number, keep_folders: bool, was_loaded_forced: bool, note: string }`
+**Returns:** `{ actor_name: string, broke: bool, original_destroyed: bool, moved_actor_count: number, destroyed_moved_count: number, moved_actors: [string], levels: number, keep_folders: bool, was_loaded_forced: bool, note: string }`
 
 ## `build_lighting`
 
