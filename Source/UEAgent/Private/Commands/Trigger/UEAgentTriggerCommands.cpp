@@ -646,7 +646,7 @@ static TSharedPtr<FJsonObject> HandleRemoveTypedTrigger(const TSharedPtr<FJsonOb
         Outcome->SetBoolField(TEXT("already_existed"), false);
         Outcome->SetBoolField(TEXT("deleted"), false);
         Outcome->SetStringField(TEXT("note"), TEXT("actor_name did not resolve to a loadable AActor"));
-        return mcp_common::MakeOkReply(Outcome);
+        return mcp_common::MakeNoChangeReply(Outcome, TEXT("mcp_common::FindActorByObjectName found no actor of that name in the editor world"));
     }
 
     // Captured before any destruction, so it is reported in every remaining branch.
