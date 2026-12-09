@@ -1857,7 +1857,7 @@ TSharedPtr<FJsonObject> WidgetToTreeJson(UWidget* Widget, const FTreeDumpOptions
 // ---------------------------------------------------------------------------
 // create_widget_blueprint
 // ---------------------------------------------------------------------------
-// MCP:create_widget_blueprint - Create a UWidgetBlueprint at package_path/name with the editor Widget Blueprint factory, parented to parent_class (a class path such as /Game/UI/WBP_Base.WBP_Base_C, or a short class name), give it a CanvasPanel root named RootCanvas when the factory made no root, then compile and save it. Idempotent by path: a Widget Blueprint already there is returned untouched (created=false, already_existed=true, saved=false), nothing compiled or saved; that reply gives the parent_class it really has, with a note when it is not the requested one. A parent that is not a UUserWidget subclass, an invalid path, or another kind of asset at that path is an error. The new asset is read back: a parent class other than the requested one or a missing root widget makes success false with an error. A failed save makes success false with save_error and keeps the new asset in memory. Refused during PIE unless force=true. Then add widgets with add_widget_to_blueprint and read the tree with get_widget_blueprint_tree; an Editor Utility Widget is create_editor_utility_widget_blueprint.
+// MCP:create_widget_blueprint - Create a UWidgetBlueprint at package_path/name with the editor Widget Blueprint factory, parented to parent_class (a class path such as /Game/UI/WBP_Base.WBP_Base_C, or a short class name), give it a CanvasPanel root named RootCanvas when the factory made no root, then compile and save it. Idempotent by path: a Widget Blueprint already there is returned untouched (created=false, already_existed=true, saved=false), nothing compiled or saved; that reply gives the parent_class it really has, with a note when it is not the requested one. A parent that is not a UUserWidget subclass, an invalid path, or another kind of asset at that path is an error. The new asset is read back: created is whether the asset registry finds it at the path; created false, a parent class other than the requested one or a missing root widget makes success false with an error. A failed save makes success false with save_error and keeps the new asset in memory. Refused during PIE unless force=true. Then add widgets with add_widget_to_blueprint and read the tree with get_widget_blueprint_tree; an Editor Utility Widget is create_editor_utility_widget_blueprint.
 //   @param package_path - /Game folder to create the asset in (e.g. /Game/UI)
 //   @param name - Asset name (no extension), e.g. "WBP_MainMenu"; with package_path it gives the asset path.
 //   @param parent_class - Parent UUserWidget subclass (default "UUserWidget").
@@ -1928,7 +1928,7 @@ TSharedPtr<FJsonObject> HandleCreateWidgetBlueprint(const TSharedPtr<FJsonObject
                 TEXT("the existing Widget Blueprint has parent %s, not the requested %s; it was left unchanged"),
                 *ExistingParent, *ParentClass->GetName()));
         }
-        return mcp_common::MakeOkReply(Resp);
+        return mcp_common::MakeNoChangeReply(Resp, TEXT("UEditorAssetLibrary::DoesAssetExist and LoadWidgetBlueprint found a Widget Blueprint at the path"));
     }
 
     // Create via the real editor factory so the generated class + widget tree are
@@ -1975,23 +1975,24 @@ TSharedPtr<FJsonObject> HandleCreateWidgetBlueprint(const TSharedPtr<FJsonObject
     const bool bSaved = SaveWidgetBlueprint(WidgetBP, SaveErr);
 
     const UWidget* RootWidget = WidgetBP->WidgetTree->RootWidget;
-    // Measured on the new asset: the parent the factory gave it, and a root widget in its tree.
+    // Measured on the new asset: the asset registry knows it at the path, the factory gave it the requested parent,
+    // and its tree has a root widget.
+    const bool bCreated = UEditorAssetLibrary::DoesAssetExist(FullPath);
     const UClass* ReadParent = WidgetBP->ParentClass.Get();
-    const bool bShaped = ReadParent == ParentClass && RootWidget != nullptr;
+    const bool bShaped = bCreated && ReadParent == ParentClass && RootWidget != nullptr;
 
     TSharedPtr<FJsonObject> Resp = MakeShared<FJsonObject>();
     Resp->SetStringField(TEXT("name"), Name);
     Resp->SetStringField(TEXT("package_path"), PackagePath);
     Resp->SetStringField(TEXT("asset_path"), WidgetBP->GetPathName());
     Resp->SetStringField(TEXT("parent_class"), ReadParent ? ReadParent->GetName() : FString());
-    // CreateAsset returned this new Widget Blueprint (a null one returned above): created is that observation.
-    Resp->SetBoolField(TEXT("created"), true);
+    Resp->SetBoolField(TEXT("created"), bCreated);
     Resp->SetBoolField(TEXT("already_existed"), false);
     Resp->SetBoolField(TEXT("root_created"), bCreatedRoot);
     Resp->SetStringField(TEXT("root_widget"), RootWidget ? RootWidget->GetName() : TEXT(""));
     Resp->SetStringField(TEXT("root_widget_class"),
         RootWidget ? RootWidget->GetClass()->GetName() : TEXT(""));
-    return CheckedWriteReply_Widget(Resp, bShaped, TEXT("parent_class, root_widget"), /*bSave=*/ true, bSaved, SaveErr,
+    return CheckedWriteReply_Widget(Resp, bShaped, TEXT("created, parent_class, root_widget"), /*bSave=*/ true, bSaved, SaveErr,
         TEXT("create_widget_blueprint"));
 }
 
@@ -2056,7 +2057,7 @@ TSharedPtr<FJsonObject> HandleAddWidgetToBlueprint(const TSharedPtr<FJsonObject>
             // An honest no-op: the tree holds the widget with that class and the package has nothing unsaved.
             Resp->SetBoolField(TEXT("saved"), false);
             Resp->SetStringField(TEXT("note"), TEXT("the widget already exists and the Widget Blueprint has no unsaved changes; nothing saved"));
-            return mcp_common::MakeOkReply(Resp);
+            return mcp_common::MakeNoChangeReply(Resp, TEXT("the WidgetTree has a widget of that name and class, and UPackage::IsDirty read false"));
         }
         FString SaveErr;
         const bool bSaved = SaveWidgetBlueprint(WidgetBP, SaveErr);
@@ -2966,13 +2967,11 @@ TSharedPtr<FJsonObject> HandleStopWidgetAnimation(const TSharedPtr<FJsonObject>&
             ? TEXT("Stopped on a live PIE instance via UUserWidget::StopAnimation.")
             : TEXT("The animation was not playing on the live PIE instance; StopAnimation was still called, which resets a paused one."));
         Resp->SetBoolField(TEXT("saved"), false);
-        if (bStillPlaying)
-        {
-            return mcp_common::MakeOutcomeReply(Resp, false,
-                TEXT("stop_widget_animation: the animation is still playing after UUserWidget::StopAnimation."));
-        }
-        // Read on both sides: it stopped, or it was not playing to begin with (nothing to stop).
-        return mcp_common::MakeOkReply(Resp);
+        // The verdict is the state read after the call: not playing, whether it stopped now or was not playing to
+        // begin with (a paused one is still reset by StopAnimation, so that path is a write too).
+        const bool bNotPlaying = !bStillPlaying;
+        return mcp_common::MakeOutcomeReply(Resp, bNotPlaying, bNotPlaying ? FString()
+            : TEXT("stop_widget_animation: the animation is still playing after UUserWidget::StopAnimation."));
     }
 
     // An honest no-op: the search found no live instance of this Widget Blueprint, so nothing of it is playing.
@@ -2986,7 +2985,7 @@ TSharedPtr<FJsonObject> HandleStopWidgetAnimation(const TSharedPtr<FJsonObject>&
             : TEXT("StopAnimation requires a live UUserWidget with an active animation player (runtime/PIE); "
                    "no PIE session is running."));
     Resp->SetBoolField(TEXT("saved"), false);
-    return mcp_common::MakeOkReply(Resp);
+    return mcp_common::MakeNoChangeReply(Resp, TEXT("FindLiveWidgetAnimation_Widget found no live viewport UUserWidget of this Widget Blueprint"));
 }
 
 // ---------------------------------------------------------------------------
@@ -4352,7 +4351,7 @@ TSharedPtr<FJsonObject> HandleRenameWidget(const TSharedPtr<FJsonObject>& Params
         Resp->SetBoolField(TEXT("renamed"), false);
         Resp->SetBoolField(TEXT("saved"), false);
         Resp->SetStringField(TEXT("note"), TEXT("new_name is the current name: nothing was renamed or saved"));
-        return mcp_common::MakeOkReply(Resp);
+        return mcp_common::MakeNoChangeReply(Resp, TEXT("UWidget::GetName equals new_name, case included"));
     }
 
     // The engine's rename dereferences the parent class, which a Blueprint whose parent failed to load lacks.
@@ -4395,7 +4394,7 @@ TSharedPtr<FJsonObject> HandleRenameWidget(const TSharedPtr<FJsonObject>& Params
     Resp->SetStringField(TEXT("new_name"), NewName);
     Resp->SetStringField(TEXT("resolved_name"), ResolvedName);
     // Backed by RenameWidget's return above; resolved_name is the name read back from the widget.
-    Resp->SetBoolField(TEXT("renamed"), true);
+    Resp->SetBoolField(TEXT("renamed"), bRenamed);
     if (!ResolvedName.Equals(NewName, ESearchCase::CaseSensitive))
     {
         Resp->SetStringField(TEXT("note"), FString::Printf(
@@ -5502,7 +5501,9 @@ TSharedPtr<FJsonObject> HandleRemoveWidgetAnimationTrack(const TSharedPtr<FJsonO
         Resp->SetStringField(TEXT("note"), BindingGuid.IsValid()
             ? TEXT("the widget's binding has no track for this property; nothing changed (get_widget_animation_tracks lists the tracks)")
             : TEXT("the animation binds no widget of that name; nothing changed (get_widget_animation_tracks lists the bindings)"));
-        return mcp_common::MakeOkReply(Resp);
+        return mcp_common::MakeNoChangeReply(Resp, BindingGuid.IsValid()
+            ? TEXT("the widget's FMovieSceneBinding has no property track for property_path")
+            : TEXT("UWidgetAnimation::AnimationBindings has no binding for widget_name"));
     }
 
     UMovieScene* MovieScene = Animation->MovieScene;
@@ -5538,7 +5539,7 @@ TSharedPtr<FJsonObject> HandleRemoveWidgetAnimationTrack(const TSharedPtr<FJsonO
     const bool bSaved = SaveWidgetBlueprint(WidgetBP, SaveErr);
 
     // Only reached once the re-read above found no track for the property on the binding.
-    Resp->SetBoolField(TEXT("removed"), true);
+    Resp->SetBoolField(TEXT("removed"), bGone);
     Resp->SetStringField(TEXT("track_class"), TrackClass);
     Resp->SetBoolField(TEXT("binding_removed"), bBindingRemoved);
     Resp->SetNumberField(TEXT("tracks_left_on_binding"), TracksLeft);
@@ -7036,7 +7037,7 @@ TSharedPtr<FJsonObject> HandleSetNamedSlotContent(const TSharedPtr<FJsonObject>&
         Resp->SetBoolField(TEXT("filled"), false);
         Resp->SetStringField(TEXT("note"),
             TEXT("no slot_name given: nothing was written, this is the list of slots the host offers."));
-        return mcp_common::MakeOkReply(Resp);
+        return mcp_common::MakeVerifiedReply(Resp, true, mcp_common::EMcpVerification::NotAttempted, TEXT("dry_run"), TEXT("nothing was written"));
     }
 
     const FName SlotFName(*SlotName);
