@@ -613,9 +613,10 @@ TSharedPtr<FJsonObject> HandleCreateChooserTable(const TSharedPtr<FJsonObject>& 
 		const bool bChangeOutputClass = RequestedClass != nullptr && Chooser->OutputObjectType != RequestedClass;
 		if (!bChangeResultType && !bChangeOutputClass)
 		{
-			TSharedPtr<FJsonObject> Data = MakeReplyData();
-			Data->SetBoolField(TEXT("saved"), false);
-			return mcp_common::MakeOkReply(Data);
+			TSharedPtr<FJsonObject> Unchanged = MakeReplyData();
+			Unchanged->SetBoolField(TEXT("saved"), false);
+			return mcp_common::MakeNoChangeReply(Unchanged,
+				TEXT("the existing UChooserTable's ResultType and OutputObjectType already hold the requested settings"));
 		}
 
 		FString SaveError;
@@ -714,7 +715,7 @@ TSharedPtr<FJsonObject> HandleAddChooserColumnToTable(const TSharedPtr<FJsonObje
 				Data->SetStringField(TEXT("column_name"), ColumnName);
 				Data->SetStringField(TEXT("column_type"), ColumnType);
 				Data->SetBoolField(TEXT("already_existed"), true);
-				return mcp_common::MakeOkReply(Data);
+				return mcp_common::MakeNoChangeReply(Data, TEXT("UChooserTable::ColumnsStructs already holds a FRandomizeColumn"));
 			}
 		}
 	}
@@ -969,7 +970,8 @@ TSharedPtr<FJsonObject> HandleSetChooserRowOutcome(const TSharedPtr<FJsonObject>
 	{
 		// Nothing was written, so nothing was saved.
 		Data->SetBoolField(TEXT("saved"), false);
-		return mcp_common::MakeOkReply(Data);
+		return mcp_common::MakeNoChangeReply(Data,
+			TEXT("UChooserTable::ResultsStructs at row_index already returns that asset or class"));
 	}
 	if (Returned != Wanted)
 	{
@@ -1040,7 +1042,7 @@ TSharedPtr<FJsonObject> HandleDeleteChooserTable(const TSharedPtr<FJsonObject>& 
 		Resp->SetBoolField(TEXT("deleted"), false);
 		Resp->SetBoolField(TEXT("already_existed"), false);
 		Resp->SetStringField(TEXT("note"), TEXT("table_path does not exist; nothing to remove"));
-		return mcp_common::MakeOkReply(Resp);
+		return mcp_common::MakeNoChangeReply(Resp, TEXT("UEditorAssetLibrary::DoesAssetExist found no asset at table_path"));
 	}
 
 	UObject* Asset = LoadObject<UObject>(nullptr, *TablePath);
@@ -1103,7 +1105,8 @@ TSharedPtr<FJsonObject> HandleRemoveChooserRow(const TSharedPtr<FJsonObject>& Pa
 		Resp->SetNumberField(TEXT("new_row_count"), 0);
 		Resp->SetBoolField(TEXT("saved"), false);
 		Resp->SetStringField(TEXT("note"), TEXT("table has zero rows; nothing to remove"));
-		return mcp_common::MakeOkReply(Resp);
+		return mcp_common::MakeNoChangeReply(Resp,
+			TEXT("the row count, the largest of ResultsStructs and every column's row array, is 0"));
 	}
 
 	int32 RowIndex = -1;
@@ -1233,7 +1236,7 @@ TSharedPtr<FJsonObject> HandleRemoveChooserColumn(const TSharedPtr<FJsonObject>&
 		Resp->SetNumberField(TEXT("new_column_count"), 0);
 		Resp->SetBoolField(TEXT("saved"), false);
 		Resp->SetStringField(TEXT("note"), TEXT("table has zero columns; nothing to remove"));
-		return mcp_common::MakeOkReply(Resp);
+		return mcp_common::MakeNoChangeReply(Resp, TEXT("UChooserTable::ColumnsStructs is empty"));
 	}
 
 	int32 ColumnIndex = -1;
@@ -1721,7 +1724,7 @@ TSharedPtr<FJsonObject> HandleSetChooserColumnDefault(const TSharedPtr<FJsonObje
 	{
 		// Chooser_ApplyCellParams read the column's default already holding the value: nothing was written or saved.
 		Resp->SetBoolField(TEXT("saved"), false);
-		return mcp_common::MakeOkReply(Resp);
+		return mcp_common::MakeNoChangeReply(Resp, TEXT("the column's DefaultRowValue already holds the requested value"));
 	}
 	return mcp_common::MakeSavedReply(Resp, bSaved, TEXT("set_chooser_column_default"), SaveError);
 }
@@ -1803,7 +1806,7 @@ TSharedPtr<FJsonObject> HandleSetChooserCell(const TSharedPtr<FJsonObject>& Para
 	{
 		// Chooser_ApplyCellParams read the cell already holding the value: nothing was written or saved.
 		Resp->SetBoolField(TEXT("saved"), false);
-		return mcp_common::MakeOkReply(Resp);
+		return mcp_common::MakeNoChangeReply(Resp, TEXT("the column's cell at row_index already holds the requested value"));
 	}
 	return mcp_common::MakeSavedReply(Resp, bSaved, TEXT("set_chooser_cell"), SaveError);
 }
