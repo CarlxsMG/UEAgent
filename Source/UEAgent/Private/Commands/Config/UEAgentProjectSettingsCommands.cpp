@@ -1102,14 +1102,14 @@ TSharedPtr<FJsonObject> HandleListCollisionChannels(
 //   private Profiles array instead, since AddProfileTemplate no-ops on a
 //   name collision by design.
 // ---------------------------------------------------------------------------
-// MCP:add_collision_profile - Create a project collision profile, or replace an existing one of that name in full (omitted fields reset, custom responses cleared, can_modify not checked), then write Config/DefaultEngine.ini via TryUpdateDefaultConfigFile, unverified. Returns custom_response_count and already_existed; read it back with get_collision_profile; inverse: remove_collision_profile.
+// MCP:add_collision_profile - Create a project collision profile, or replace an existing one of that name in full (omitted fields reset, custom responses cleared, can_modify not checked), then write Config/DefaultEngine.ini via TryUpdateDefaultConfigFile. The profile is read back by name (applied: object type, collision_enabled and response count match) and config_written is the write's own return; the call fails when either is false. Returns custom_response_count (read back) and already_existed; read it back with get_collision_profile; inverse: remove_collision_profile.
 //   @param profile_name [string!] - Name of the collision profile to create or replace, e.g. "MyPawnProfile"
 //   @param object_type_name [string!] - Channel this profile's object type resolves to, e.g. "WorldDynamic" or a custom channel's friendly name
 //   @param collision_enabled [string] - "NoCollision" | "QueryOnly" | "PhysicsOnly" | "QueryAndPhysics" | "ProbeOnly" | "QueryAndProbe". Defaults to "QueryAndPhysics".
 //   @param custom_responses [array] - [{channel: string, response: "Block"|"Ignore"|"Overlap"}, ...] per-channel overrides
 //   @param can_modify [bool] - Whether this profile is user-editable in the editor UI. Defaults to true.
 //   @param help_message [string] - Editor tooltip text.
-//   @returns { profile_name: string, object_type_name: string, collision_enabled: string, custom_response_count: int, already_existed: bool }
+//   @returns { profile_name: string, object_type_name: string, collision_enabled: string, custom_response_count: int, already_existed: bool, applied: bool, config_written: bool }
 TSharedPtr<FJsonObject> HandleAddCollisionProfile(
 	const TSharedPtr<FJsonObject>& Params)
 {
@@ -1203,15 +1203,30 @@ TSharedPtr<FJsonObject> HandleAddCollisionProfile(
 		}
 	}
 
-	Profile->TryUpdateDefaultConfigFile();
+	const bool bConfigWritten = Profile->TryUpdateDefaultConfigFile();
+
+	// Read the profile back by name: it holds the object type, collision mode and responses written.
+	FCollisionResponseTemplate ReadBack;
+	const bool bFound = Profile->GetProfileTemplate(Template.Name, ReadBack);
+	const bool bApplied = bFound
+		&& ReadBack.ObjectTypeName == Template.ObjectTypeName
+		&& ReadBack.CollisionEnabled == Template.CollisionEnabled
+		&& ReadBack.CustomResponses.Num() == Template.CustomResponses.Num();
+	const bool bOk = bApplied && bConfigWritten;
 
 	TSharedPtr<FJsonObject> Result = MakeShared<FJsonObject>();
 	Result->SetStringField(TEXT("profile_name"), ProfileName);
-	Result->SetStringField(TEXT("object_type_name"), ObjectTypeName);
+	Result->SetStringField(TEXT("object_type_name"), bFound ? ReadBack.ObjectTypeName.ToString() : FString());
 	Result->SetStringField(TEXT("collision_enabled"), CollisionEnabledStr);
-	Result->SetNumberField(TEXT("custom_response_count"), Template.CustomResponses.Num());
+	Result->SetNumberField(TEXT("custom_response_count"), bFound ? ReadBack.CustomResponses.Num() : 0);
 	Result->SetBoolField(TEXT("already_existed"), bAlreadyExists);
-	return mcp_common::MakeOkReply(Result);
+	Result->SetBoolField(TEXT("applied"), bApplied);
+	Result->SetBoolField(TEXT("config_written"), bConfigWritten);
+	return mcp_common::MakeOutcomeReply(Result, bOk, bOk ? FString() : !bApplied
+		? FString::Printf(TEXT("add_collision_profile: profile '%s' %s after writing it (object type '%s', %d custom responses asked)."),
+			*ProfileName, bFound ? TEXT("reads back different") : TEXT("is not found"), *ObjectTypeName, Template.CustomResponses.Num())
+		: FString::Printf(TEXT("add_collision_profile: profile '%s' is in memory but TryUpdateDefaultConfigFile did not write Config/DefaultEngine.ini (read-only?)."),
+			*ProfileName));
 }
 
 // ---------------------------------------------------------------------------

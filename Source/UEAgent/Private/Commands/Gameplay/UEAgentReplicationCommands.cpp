@@ -107,11 +107,11 @@ namespace
 // ---------------------------------------------------------------------------
 // set_actor_net_dormancy
 // ---------------------------------------------------------------------------
-// MCP:set_actor_net_dormancy - Set NetDormancy on an editor-world actor found by label (AActor::SetNetDormancy). Only that placed instance changes; it is not marked dirty and nothing is saved. dormancy in the reply is the parsed enum name (e.g. DORM_DormantAll), not a read-back: use get_actor_replication_info.
+// MCP:set_actor_net_dormancy - Set NetDormancy on an editor-world actor found by label (AActor::SetNetDormancy). Only that placed instance changes; it is not marked dirty and nothing is saved. dormancy in the reply is the enum name read back off the actor (e.g. DORM_DormantAll) and requested_dormancy the parsed request; the call fails when they differ (SetNetDormancy ignores a client world or an actor being destroyed).
 //   @retired set_properties - object_path=<actor>, properties={"NetDormancy":"DORM_DormantAll"}
 //   @param actor_label - Label of the actor in the editor world.
 //   @param dormancy - ENetDormancy value, case-insensitive, with or without a DORM_ or DORMANT_ prefix: Never, Awake, DormantAll (or All), DormantPartial (or Partial), Initial; e.g. "DORM_DormantAll".
-//   @returns { actor_label: string, dormancy: string }
+//   @returns { actor_label: string, dormancy: string, requested_dormancy: string }
 TSharedPtr<FJsonObject> HandleSetActorNetDormancy(
     const TSharedPtr<FJsonObject>& Params)
 {
@@ -131,18 +131,24 @@ TSharedPtr<FJsonObject> HandleSetActorNetDormancy(
 			FString::Printf(TEXT("Invalid dormancy: %s"), *DormancyName));
 	}
 	Actor->SetNetDormancy(Dormancy);
+	const ENetDormancy DormancyNow = Actor->NetDormancy.GetValue();
+	const bool bApplied = DormancyNow == Dormancy;
 
+	const UEnum* DormancyEnum = StaticEnum<ENetDormancy>();
 	TSharedPtr<FJsonObject> Data = MakeShared<FJsonObject>();
 	Data->SetStringField(TEXT("actor_label"), Actor->GetActorLabel());
-	Data->SetStringField(TEXT("dormancy"), StaticEnum<ENetDormancy>()
-		->GetNameStringByValue(static_cast<int64>(Dormancy)));
-	return mcp_common::MakeOkReply(Data);
+	Data->SetStringField(TEXT("dormancy"), DormancyEnum->GetNameStringByValue(static_cast<int64>(DormancyNow)));
+	Data->SetStringField(TEXT("requested_dormancy"), DormancyEnum->GetNameStringByValue(static_cast<int64>(Dormancy)));
+	return mcp_common::MakeOutcomeReply(Data, bApplied, bApplied ? FString() : FString::Printf(
+		TEXT("set_actor_net_dormancy: '%s' reads NetDormancy %s after asking for %s."),
+		*Actor->GetActorLabel(), *DormancyEnum->GetNameStringByValue(static_cast<int64>(DormancyNow)),
+		*DormancyEnum->GetNameStringByValue(static_cast<int64>(Dormancy))));
 }
 
 // ---------------------------------------------------------------------------
 // set_actor_net_update_frequency
 // ---------------------------------------------------------------------------
-// MCP:set_actor_net_update_frequency - Set how often an actor placed in the editor world is considered for replication: frequency goes to NetUpdateFrequency and, when given, min_frequency to MinNetUpdateFrequency, both in updates per second, through the AActor setters. The actor is found by label (first match); only that placed instance changes, not its class defaults, with no undo step, no dirty mark and no save, and a PIE copy is never touched. Leaving out min_frequency keeps the current minimum. The reply echoes the requested numbers (min_frequency only when given), not a read-back: read them with get_actor_replication_info. A missing label or frequency is an error; neither value is range-checked. Culling by distance: set_actor_net_cull_distance; priority when bandwidth is short: set_actor_net_priority; dormancy: set_actor_net_dormancy.
+// MCP:set_actor_net_update_frequency - Set how often an actor placed in the editor world is considered for replication: frequency goes to NetUpdateFrequency and, when given, min_frequency to MinNetUpdateFrequency, both in updates per second, through the AActor setters. The actor is found by label (first match); only that placed instance changes, not its class defaults, with no undo step, no dirty mark and no save, and a PIE copy is never touched. Leaving out min_frequency keeps the current minimum. frequency and min_frequency (only when given) are read back off the actor after the write, and the call fails when one differs from the request. A missing label or frequency is an error; neither value is range-checked. Culling by distance: set_actor_net_cull_distance; priority when bandwidth is short: set_actor_net_priority; dormancy: set_actor_net_dormancy.
 //   @retired set_properties - object_path=<actor>, properties={"NetUpdateFrequency":..,"MinNetUpdateFrequency":..}
 //   @param actor_label - Label of the actor in the editor world (first match).
 //   @param frequency - Net update frequency in Hz (updates per second), written as given; required.
@@ -167,18 +173,25 @@ TSharedPtr<FJsonObject> HandleSetActorNetUpdateFrequency(
 	{
 		Actor->SetMinNetUpdateFrequency(static_cast<float>(MinFrequency));
 	}
+	const float FrequencyNow = Actor->GetNetUpdateFrequency();
+	const float MinFrequencyNow = Actor->GetMinNetUpdateFrequency();
+	const bool bApplied = FMath::IsNearlyEqual(FrequencyNow, static_cast<float>(Frequency), 1e-4f)
+		&& (!bHasMin || FMath::IsNearlyEqual(MinFrequencyNow, static_cast<float>(MinFrequency), 1e-4f));
 
 	TSharedPtr<FJsonObject> Data = MakeShared<FJsonObject>();
 	Data->SetStringField(TEXT("actor_label"), Actor->GetActorLabel());
-	Data->SetNumberField(TEXT("frequency"), Frequency);
-	if (bHasMin) { Data->SetNumberField(TEXT("min_frequency"), MinFrequency); }
-	return mcp_common::MakeOkReply(Data);
+	Data->SetNumberField(TEXT("frequency"), FrequencyNow);
+	if (bHasMin) { Data->SetNumberField(TEXT("min_frequency"), MinFrequencyNow); }
+	const FString MinRequest = bHasMin ? FString::Printf(TEXT(" / min %g"), MinFrequency) : FString();
+	return mcp_common::MakeOutcomeReply(Data, bApplied, bApplied ? FString() : FString::Printf(
+		TEXT("set_actor_net_update_frequency: '%s' reads NetUpdateFrequency=%g, MinNetUpdateFrequency=%g after asking for %g%s."),
+		*Actor->GetActorLabel(), FrequencyNow, MinFrequencyNow, Frequency, *MinRequest));
 }
 
 // ---------------------------------------------------------------------------
 // set_actor_net_cull_distance
 // ---------------------------------------------------------------------------
-// MCP:set_actor_net_cull_distance - Set the net cull distance of an actor placed in the editor world, found by label (first match): distance is the linear radius in cm, squared before AActor::SetNetCullDistanceSquared stores it (15000, the engine default, stores 225000000). Past that distance from a client's viewer the actor is no longer relevant for replication to that client, unless it is always relevant. Only that placed instance changes, not its class defaults, with no undo step, no dirty mark and no save, and a PIE copy is never touched. distance echoes the request, not a read-back: get_actor_replication_info returns both stored forms (net_cull_distance_squared, net_cull_distance_cm). A missing label or distance is an error; no range check is made. Update rate: set_actor_net_update_frequency; every replication setting at once: get_actor_replication_info.
+// MCP:set_actor_net_cull_distance - Set the net cull distance of an actor placed in the editor world, found by label (first match): distance is the linear radius in cm, squared before AActor::SetNetCullDistanceSquared stores it (15000, the engine default, stores 225000000). Past that distance from a client's viewer the actor is no longer relevant for replication to that client, unless it is always relevant. Only that placed instance changes, not its class defaults, with no undo step, no dirty mark and no save, and a PIE copy is never touched. distance is the square root of the stored value read back, and the call fails when the stored square differs from the request's; get_actor_replication_info returns both stored forms (net_cull_distance_squared, net_cull_distance_cm). A missing label or distance is an error; no range check is made. Update rate: set_actor_net_update_frequency; every replication setting at once: get_actor_replication_info.
 //   @retired set_properties - object_path=<actor>, properties={"NetCullDistanceSquared": distance*distance}
 //   @param actor_label - Label of the actor in the editor world (first match).
 //   @param distance - Net cull distance in cm (will be squared before being set); a negative value squares to the same distance.
@@ -198,12 +211,17 @@ TSharedPtr<FJsonObject> HandleSetActorNetCullDistance(
 	// The setter takes the squared distance. We accept the linear distance
 	// from the LLM and square it for them — that matches the legacy
 	// NetCullDistance UPROPERTY semantics that designers are used to.
-	Actor->SetNetCullDistanceSquared(static_cast<float>(Distance * Distance));
+	const float WantedSquared = static_cast<float>(Distance * Distance);
+	Actor->SetNetCullDistanceSquared(WantedSquared);
+	const float SquaredNow = Actor->GetNetCullDistanceSquared();
+	const bool bApplied = FMath::IsNearlyEqual(SquaredNow, WantedSquared, FMath::Max(1e-3f, WantedSquared * 1e-6f));
 
 	TSharedPtr<FJsonObject> Data = MakeShared<FJsonObject>();
 	Data->SetStringField(TEXT("actor_label"), Actor->GetActorLabel());
-	Data->SetNumberField(TEXT("distance"), Distance);
-	return mcp_common::MakeOkReply(Data);
+	Data->SetNumberField(TEXT("distance"), FMath::Sqrt(SquaredNow));
+	return mcp_common::MakeOutcomeReply(Data, bApplied, bApplied ? FString() : FString::Printf(
+		TEXT("set_actor_net_cull_distance: '%s' reads NetCullDistanceSquared=%g after asking for %g (distance %g)."),
+		*Actor->GetActorLabel(), SquaredNow, WantedSquared, Distance));
 }
 
 // ---------------------------------------------------------------------------
@@ -286,7 +304,7 @@ TSharedPtr<FJsonObject> HandleGetActorReplicationInfo(
 // Priority.
 // ============================================================================
 
-// MCP:set_actor_net_priority - Write NetPriority, the relative replication priority when bandwidth is short, on an editor-world actor found by label. Only that placed instance changes; it is not marked dirty or saved. priority is read back after the write; get_actor_replication_info reads it as net_priority. Engine defaults: 1.0 for actors, 3.0 for pawns.
+// MCP:set_actor_net_priority - Write NetPriority, the relative replication priority when bandwidth is short, on an editor-world actor found by label. Only that placed instance changes; it is not marked dirty or saved. priority is read back after the write, and the call fails when it differs from the request; get_actor_replication_info reads it as net_priority. Engine defaults: 1.0 for actors, 3.0 for pawns.
 //   @retired set_properties - object_path=<actor>, properties={"NetPriority":..}
 //   @param actor_name - Label of the actor in the editor world (matched against labels, not object names); first match.
 //   @param priority - New NetPriority as a float, written as given with no clamping; higher makes the actor more likely to replicate when bandwidth is saturated.
@@ -304,10 +322,13 @@ TSharedPtr<FJsonObject> HandleSetNetPriority(const TSharedPtr<FJsonObject>& Para
     AActor* Actor = nullptr;
     if (TSharedPtr<FJsonObject> NotFound = Replication_FindActor(ActorName, Actor)) { return NotFound; }
     Actor->NetPriority = static_cast<float>(Prio);
+    const float PriorityNow = Actor->NetPriority;
+    const bool bApplied = FMath::IsNearlyEqual(PriorityNow, static_cast<float>(Prio), 1e-4f);
     TSharedPtr<FJsonObject> R = MakeShared<FJsonObject>();
     R->SetStringField(TEXT("actor_name"), ActorName);
-    R->SetNumberField(TEXT("priority"), Actor->NetPriority);
-    return mcp_common::MakeOkReply(R);
+    R->SetNumberField(TEXT("priority"), PriorityNow);
+    return mcp_common::MakeOutcomeReply(R, bApplied, bApplied ? FString() : FString::Printf(
+        TEXT("set_actor_net_priority: '%s' reads NetPriority=%g after asking for %g."), *ActorName, PriorityNow, Prio));
 }
 
 const McpCommandFamilies::FRegistrar Registration =

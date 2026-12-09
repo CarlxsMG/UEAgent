@@ -184,6 +184,15 @@ namespace UEAgentNavigationCommandsImpl
         return Reply;
     }
 
+    // Whether Spawned reads back as both spawn handlers leave it: live in the editor world, a Class, labelled with its
+    // internal name.
+    bool SpawnedActorHolds(const AActor* Spawned, const UClass* Class)
+    {
+        return IsValid(Spawned) && !Spawned->IsActorBeingDestroyed()
+            && Spawned->GetWorld() == mcp_common::GetEditorWorld()
+            && Spawned->IsA(Class) && Spawned->GetActorLabel() == Spawned->GetName();
+    }
+
     // Records the clamped setting Value under Field in Applied and returns it, so the reply reports the value written.
     float RecordApplied(const TSharedPtr<FJsonObject>& Applied, const TCHAR* Field, float Value)
     {
@@ -199,7 +208,7 @@ namespace UEAgentNavigationCommandsImpl
 // Optional area_class resolves a UNavArea subclass; we apply it via SetAreaClass (public,
 // NAVIGATIONSYSTEM_API).
 // ----------------------------------------------------------------------------
-// MCP:spawn_nav_modifier_volume - Spawn an ANavModifierVolume in the editor world at location, give it a real box brush of half-extent extent (a spawned volume has none) and optionally set its nav area class, in one undo step, then label it with its internal name so label lookups find it. Over spawn_box_volume(volume_class='NavModifierVolume') it sets the area class in the same call; spawn_box_volume instead re-reads the bounds against the request. area_class names a UNavArea subclass already loaded (e.g. NavArea_Null or NavArea_Obstacle; a Blueprint area by its _C name); a name that does not resolve is not an error: area_class_applied comes back false and the default area stays. An extent axis of 0 or less becomes 100. Each call adds a new actor. Not saved (save_level); this call does not rebuild navigation (rebuild_navigation). Refused during PIE. Navmesh bounds: spawn_navmesh_bounds_volume; links: spawn_nav_link_proxy.
+// MCP:spawn_nav_modifier_volume - Spawn an ANavModifierVolume in the editor world at location, give it a real box brush of half-extent extent (a spawned volume has none) and optionally set its nav area class, in one undo step, then label it with its internal name so label lookups find it. Over spawn_box_volume(volume_class='NavModifierVolume') it sets the area class in the same call; spawn_box_volume instead re-reads the bounds against the request. area_class names a UNavArea subclass already loaded (e.g. NavArea_Null or NavArea_Obstacle; a Blueprint area by its _C name); a name that does not resolve is not an error: area_class_applied comes back false and the default area stays. An extent axis of 0 or less becomes 100. success is read back: the call fails when the actor is not in the editor world with its label, its brush has no polys, or a resolved area class does not hold. Each call adds a new actor. Not saved (save_level); this call does not rebuild navigation (rebuild_navigation). Refused during PIE. Navmesh bounds: spawn_navmesh_bounds_volume; links: spawn_nav_link_proxy.
 //   @retired spawn_box_volume - volume_class="NavModifierVolume", location, extent; then set_properties(object_path=<label>, properties={"AreaClass":"/Script/NavigationSystem.NavArea_Null"})
 //   @param location - [x, y, z] world location for the volume in cm; missing spawns at the origin, and any other value is an error and nothing is spawned
 //   @param area_class - Optional UNavArea subclass name to apply via SetAreaClass, e.g. NavArea_Null; unresolved names are ignored with area_class_applied false
@@ -243,8 +252,7 @@ TSharedPtr<FJsonObject> HandleSpawnNavModifierVolume(const TSharedPtr<FJsonObjec
 
     // Optional nav area class to apply.
     FString AreaClassName;
-    FString AppliedAreaClass;
-    bool bAreaClassApplied = false;
+    UClass* RequestedArea = nullptr;
     if (Params->TryGetStringField(TEXT("area_class"), AreaClassName) && !AreaClassName.IsEmpty() && NavVolume)
     {
         UClass* AreaClass = UClass::TryFindTypeSlow<UClass>(AreaClassName);
@@ -255,22 +263,34 @@ TSharedPtr<FJsonObject> HandleSpawnNavModifierVolume(const TSharedPtr<FJsonObjec
         if (AreaClass && AreaClass->IsChildOf(UNavArea::StaticClass()))
         {
             NavVolume->SetAreaClass(TSubclassOf<UNavArea>(AreaClass));
-            AppliedAreaClass = AreaClass->GetName();
-            bAreaClassApplied = true;
+            RequestedArea = AreaClass;
         }
     }
 
     NewActor->SetActorLabel(NewActor->GetName());
 
+    // Read back: the actor is live in the editor world and labelled, the brush holds polys (a volume without them
+    // encloses nothing), and a resolved area class is the one the volume holds.
+    const bool bActorHolds = UEAgentNavigationCommandsImpl::SpawnedActorHolds(NewActor, ANavModifierVolume::StaticClass());
+    const bool bHasBrushGeometry = bBrushBuilt && NavVolume != nullptr && NavVolume->Brush != nullptr
+        && NavVolume->Brush->Polys != nullptr && NavVolume->Brush->Polys->Element.Num() > 0;
+    const UClass* AreaNow = NavVolume != nullptr ? NavVolume->GetAreaClass().Get() : nullptr;
+    const bool bAreaClassApplied = RequestedArea != nullptr && AreaNow == RequestedArea;
+    const bool bSpawned = bActorHolds && bHasBrushGeometry && (RequestedArea == nullptr || bAreaClassApplied);
+
     TSharedPtr<FJsonObject> Reply = UEAgentNavigationCommandsImpl::SpawnedActorReply(NewActor);
-    Reply->SetBoolField(TEXT("brush_built"), bBrushBuilt);
+    Reply->SetBoolField(TEXT("brush_built"), bHasBrushGeometry);
     Reply->SetBoolField(TEXT("area_class_applied"), bAreaClassApplied);
     if (bAreaClassApplied)
     {
-        Reply->SetStringField(TEXT("area_class"), AppliedAreaClass);
+        Reply->SetStringField(TEXT("area_class"), AreaNow->GetName());
     }
-    Reply->SetBoolField(TEXT("success"), true);
-    return mcp_common::MakeOkReply(Reply);
+    Reply->SetBoolField(TEXT("success"), bSpawned);
+    return mcp_common::MakeOutcomeReply(Reply, bSpawned, bSpawned ? FString() : FString::Printf(
+        TEXT("spawn_nav_modifier_volume: '%s' reads back in the editor world as a labelled NavModifierVolume=%s, brush with polys=%s, area class %s after asking for %s."),
+        *NewActor->GetName(), bActorHolds ? TEXT("true") : TEXT("false"), bHasBrushGeometry ? TEXT("true") : TEXT("false"),
+        AreaNow != nullptr ? *AreaNow->GetName() : TEXT("None"),
+        RequestedArea != nullptr ? *RequestedArea->GetName() : TEXT("the default area")));
 }
 
 // ----------------------------------------------------------------------------
@@ -278,7 +298,7 @@ TSharedPtr<FJsonObject> HandleSpawnNavModifierVolume(const TSharedPtr<FJsonObjec
 // ANavLinkProxy is a plain AActor (Runtime/AIModule/Classes/Navigation/NavLinkProxy.h),
 // so a straight editor-actor spawn is all that's needed.
 // ----------------------------------------------------------------------------
-// MCP:spawn_nav_link_proxy - Spawn an ANavLinkProxy actor (with its class-default point link) in the editor world at location through the editor actor subsystem, in one undo step, and label it with its internal name so label lookups find it. spawn_actor has no nav-link type. Each call adds a new actor (not idempotent); the link endpoints are not set here -- write its PointLinks with set_properties. The level is not saved (save_level) and this call does not rebuild navigation (rebuild_navigation). During PIE the editor refuses the spawn and the call is an error, as it is without an editor world. Move it with set_actor_transform; inverse: delete_actor. An area that changes path cost or blocks: spawn_nav_modifier_volume; the navmesh bounds: spawn_navmesh_bounds_volume.
+// MCP:spawn_nav_link_proxy - Spawn an ANavLinkProxy actor (with its class-default point link) in the editor world at location through the editor actor subsystem, in one undo step, and label it with its internal name so label lookups find it. spawn_actor has no nav-link type. Each call adds a new actor (not idempotent); the link endpoints are not set here -- write its PointLinks with set_properties. The level is not saved (save_level) and this call does not rebuild navigation (rebuild_navigation). During PIE the editor refuses the spawn and the call is an error, as it is without an editor world; success is read back (the actor is in the editor world with its label). Move it with set_actor_transform; inverse: delete_actor. An area that changes path cost or blocks: spawn_nav_modifier_volume; the navmesh bounds: spawn_navmesh_bounds_volume.
 //   @retired spawn_actor - type="NavLinkProxy", name, location
 //   @param location - [x, y, z] world location for the nav link proxy in cm; missing spawns at the origin, and any other value is an error and nothing is spawned
 //   @returns { actor_name, actor_label, actor_path, actor_class, success }
@@ -305,9 +325,13 @@ TSharedPtr<FJsonObject> HandleSpawnNavLinkProxy(const TSharedPtr<FJsonObject>& P
     // Label = internal name, so label-based lookups find it.
     NewActor->SetActorLabel(NewActor->GetName());
 
+    // Read back: the actor is live in the editor world, a NavLinkProxy, and carries the label.
+    const bool bSpawned = UEAgentNavigationCommandsImpl::SpawnedActorHolds(NewActor, ANavLinkProxy::StaticClass());
     TSharedPtr<FJsonObject> Reply = UEAgentNavigationCommandsImpl::SpawnedActorReply(NewActor);
-    Reply->SetBoolField(TEXT("success"), true);
-    return mcp_common::MakeOkReply(Reply);
+    Reply->SetBoolField(TEXT("success"), bSpawned);
+    return mcp_common::MakeOutcomeReply(Reply, bSpawned, bSpawned ? FString() : FString::Printf(
+        TEXT("spawn_nav_link_proxy: '%s' does not read back as a NavLinkProxy in the editor world labelled with its name (class %s, label '%s')."),
+        *NewActor->GetName(), *NewActor->GetClass()->GetName(), *NewActor->GetActorLabel()));
 }
 
 // ----------------------------------------------------------------------------
@@ -315,8 +339,8 @@ TSharedPtr<FJsonObject> HandleSpawnNavLinkProxy(const TSharedPtr<FJsonObject>& P
 // UNavigationSystemV1::Build() (public, NAVIGATIONSYSTEM_API) triggers navigation
 // building on all eligible navigation data for the editor world.
 // ----------------------------------------------------------------------------
-// MCP:rebuild_navigation - Rebuild all navigation data of the editor world (UNavigationSystemV1::Build): regenerate every navmesh tile inside the NavMeshBoundsVolumes, spawning a missing RecastNavMesh, and block until the build finishes (seconds on a large map). Call it after moving geometry or nav volumes, or after changing its settings with set_properties. Diagnose first, and check the result after, with diagnose_navmesh (active_tile_count) or get_navigation_data; place bounds with spawn_box_volume (volume_class=NavMeshBoundsVolume). rebuilt=true only means the build ran: with no bounds volume, or a locked build, the engine builds nothing. A world with no navigation system is not an error: rebuilt=false, nav_system_present=false. A repeat call rebuilds again. No undo step; the level is not saved (save_level). Editor world only, never a PIE session.
-//   @returns { rebuilt, nav_system_present, message, success, nav_data_count }
+// MCP:rebuild_navigation - Rebuild all navigation data of the editor world (UNavigationSystemV1::Build): regenerate every navmesh tile inside the NavMeshBoundsVolumes, spawning a missing RecastNavMesh, and block until the build finishes (seconds on a large map). Call it after moving geometry or nav volumes, or after changing its settings with set_properties. Diagnose first, and check the result after, with diagnose_navmesh (active_tile_count) or get_navigation_data; place bounds with spawn_box_volume (volume_class=NavMeshBoundsVolume). rebuilt=true only means the build ran and is no longer in progress (read back; otherwise the call fails): with no bounds volume, or a locked build, the engine builds nothing. A world with no navigation system is not an error: rebuilt=false, nav_system_present=false. A repeat call rebuilds again. No undo step; the level is not saved (save_level). Editor world only, never a PIE session.
+//   @returns { rebuilt, nav_system_present, message, success, nav_data_count, build_in_progress, is_navigation_dirty }
 TSharedPtr<FJsonObject> HandleRebuildNavigation(const TSharedPtr<FJsonObject>& Params)
 {
     UWorld* World = nullptr;
@@ -337,14 +361,24 @@ TSharedPtr<FJsonObject> HandleRebuildNavigation(const TSharedPtr<FJsonObject>& P
 
     NavSys->Build();
 
-    TSharedPtr<FJsonObject> ResultObj = MakeShared<FJsonObject>();
-    ResultObj->SetBoolField(TEXT("rebuilt"), true);
-    ResultObj->SetBoolField(TEXT("nav_system_present"), true);
-    ResultObj->SetNumberField(TEXT("nav_data_count"), NavSys->NavDataSet.Num());
-    ResultObj->SetBoolField(TEXT("success"), true);
-    ResultObj->SetStringField(TEXT("message"), TEXT("Navigation build triggered on the editor world."));
+    // Build() blocks until the build completes, so a build still running afterwards did not finish. Whether it
+    // produced tiles depends on the bounds volumes: diagnose_navmesh reads that.
+    const bool bBuildInProgress = NavSys->IsNavigationBuildInProgress();
+    const bool bFinished = !bBuildInProgress;
 
-    return mcp_common::MakeOkReply(ResultObj);
+    TSharedPtr<FJsonObject> ResultObj = MakeShared<FJsonObject>();
+    ResultObj->SetBoolField(TEXT("rebuilt"), bFinished);
+    ResultObj->SetBoolField(TEXT("nav_system_present"), true);
+    ResultObj->SetBoolField(TEXT("build_in_progress"), bBuildInProgress);
+    ResultObj->SetBoolField(TEXT("is_navigation_dirty"), NavSys->IsNavigationDirty());
+    ResultObj->SetNumberField(TEXT("nav_data_count"), NavSys->NavDataSet.Num());
+    ResultObj->SetBoolField(TEXT("success"), bFinished);
+    ResultObj->SetStringField(TEXT("message"), bFinished
+        ? TEXT("Navigation build ran to completion on the editor world; check its tiles with diagnose_navmesh.")
+        : TEXT("Navigation build is still in progress after the blocking build call."));
+
+    return mcp_common::MakeOutcomeReply(ResultObj, bFinished, bFinished ? FString() : FString(
+        TEXT("rebuild_navigation: the navigation system still reports a build in progress after UNavigationSystemV1::Build returned.")));
 }
 
 // ----------------------------------------------------------------------------
@@ -671,6 +705,36 @@ namespace
         return nullptr;
     }
 
+    /** The option Query holds at OptionIndex when read back, or null when it has none there. */
+    const UEnvQueryOption* NavEqs_OptionAt(const UEnvQuery* Query, int32 OptionIndex)
+    {
+        if (!Query->GetOptions().IsValidIndex(OptionIndex))
+        {
+            return nullptr;
+        }
+        return Query->GetOptions()[OptionIndex];
+    }
+
+    /**
+     * Whether Owner holds, in Prop, the value Value converts to: Value is converted into a scratch copy of the live
+     * value the way SetObjectProperty writes it, and the two are compared with FProperty::Identical in every element.
+     */
+    bool NavEqs_HoldsJsonValue(UObject* Owner, FProperty* Prop, const FString& Name, const TSharedPtr<FJsonValue>& Value)
+    {
+        void* Live = Prop->ContainerPtrToValuePtr<void>(Owner);
+        void* Expected = Prop->AllocateAndInitializeValue();
+        Prop->CopyCompleteValue(Expected, Live);
+        FString ConvertError;
+        bool bHolds = mcp_common::SetPropertyValueFromJson(Prop, Expected, Name, Value, ConvertError);
+        for (int32 Element = 0; bHolds && Element < Prop->ArrayDim; ++Element)
+        {
+            bHolds = Prop->Identical(Prop->ContainerPtrToValuePtr<void>(Owner, Element),
+                static_cast<const uint8*>(Expected) + Element * Prop->GetElementSize(), PPF_None);
+        }
+        Prop->DestroyAndFreeValue(Expected);
+        return bHolds;
+    }
+
     TSharedPtr<FJsonObject> NavEqs_OptionReply(const FString& QueryPath, int32 OptionIndex)
     {
         TSharedPtr<FJsonObject> Reply = MakeShared<FJsonObject>();
@@ -764,11 +828,11 @@ namespace
     }
 }
 
-// MCP:add_eqs_generator - Adds a UEnvQueryGenerator subclass to a UEnvQuery option. If the option has no generator yet, this becomes it; otherwise replaces. option_index names an existing option, or equals the option count to append one new empty option; a negative option_index, or one past the option count, is an error checked before anything changes.
+// MCP:add_eqs_generator - Adds a UEnvQueryGenerator subclass to a UEnvQuery option. If the option has no generator yet, this becomes it; otherwise replaces. option_index names an existing option, or equals the option count to append one new empty option; a negative option_index, or one past the option count, is an error checked before anything changes. The generator is read back off the option; the call fails when the option does not hold it.
 //   @param query_path - /Game/... path to the UEnvQuery asset (required)
 //   @param generator_class - Generator class name (e.g. "ActorsOfClass", "SimpleGrid", "PathingGrid") or full path (e.g. "/Script/AIModule.EnvQueryGenerator_ActorsOfClass")
 //   @param option_index - Optional option index to target (default 0); the current option count appends a new option, a larger index is refused
-//   @returns { query_path, option_index, generator_class, generator_name, replaced, saved }
+//   @returns { query_path, option_index, generator_class, generator_path, generator_name (re-read), requested_generator_class, replaced, saved }
 TSharedPtr<FJsonObject> HandleAddEQSGenerator(const TSharedPtr<FJsonObject>& Params)
 {
     FString QueryPath;
@@ -820,16 +884,28 @@ TSharedPtr<FJsonObject> HandleAddEQSGenerator(const TSharedPtr<FJsonObject>& Par
     Option->Generator = Gen;
     Query->MarkPackageDirty();
 
+    // Read back: the query holds this option at OptionIndex, and the option holds the new generator.
+    const UEnvQueryOption* ReadOption = NavEqs_OptionAt(Query, OptionIndex);
+    const UEnvQueryGenerator* GenNow = nullptr;
+    if (ReadOption != nullptr)
+    {
+        GenNow = ReadOption->Generator;
+    }
+    const bool bAdded = ReadOption == Option && GenNow == Gen;
+
     TSharedPtr<FJsonObject> Result = NavEqs_OptionReply(QueryPath, OptionIndex);
-    Result->SetStringField(TEXT("generator_class"), GenClass->GetName());
-    Result->SetStringField(TEXT("generator_path"), GenClass->GetPathName());
-    Result->SetStringField(TEXT("generator_name"), Gen->GetName());
+    Result->SetStringField(TEXT("generator_class"), GenNow != nullptr ? GenNow->GetClass()->GetName() : FString());
+    Result->SetStringField(TEXT("generator_path"), GenNow != nullptr ? GenNow->GetClass()->GetPathName() : FString());
+    Result->SetStringField(TEXT("generator_name"), GenNow != nullptr ? GenNow->GetName() : FString());
+    Result->SetStringField(TEXT("requested_generator_class"), GenClass->GetName());
     Result->SetBoolField(TEXT("replaced"), bReplaced);
     Result->SetBoolField(TEXT("saved"), false);
-    return mcp_common::MakeOkReply(Result);
+    return mcp_common::MakeOutcomeReply(Result, bAdded, bAdded ? FString() : FString::Printf(
+        TEXT("add_eqs_generator: option %d of '%s' reads back generator '%s' after asking for a new %s."),
+        OptionIndex, *QueryPath, GenNow != nullptr ? *GenNow->GetName() : TEXT("None"), *GenClass->GetName()));
 }
 
-// MCP:add_eqs_test - Add a test of test_class to an option of a UEnvQuery asset, after the option's existing tests. Idempotent per class: if the option already has a test of that class, that one is returned (already_existed=true) and nothing is added, so an option holds at most one test per class. option_index names an existing option, or equals the option count to append one new empty option; a negative option_index, or one past the option count, is an error checked before anything changes. Undoable as one editor transaction; marks the asset dirty without saving (save_asset). Valid classes: list_eqs_test_types; configure the test with set_eqs_test_scoring; remove_eqs_test is the inverse.
+// MCP:add_eqs_test - Add a test of test_class to an option of a UEnvQuery asset, after the option's existing tests. Idempotent per class: if the option already has a test of that class, that one is returned (already_existed=true) and nothing is added, so an option holds at most one test per class. option_index names an existing option, or equals the option count to append one new empty option; a negative option_index, or one past the option count, is an error checked before anything changes. Undoable as one editor transaction; marks the asset dirty without saving (save_asset). test_index is read back from the option's list; the call fails when the new test is not in it. Valid classes: list_eqs_test_types; configure the test with set_eqs_test_scoring; remove_eqs_test is the inverse.
 //   @param query_path - /Game/... path to the UEnvQuery asset (required)
 //   @param test_class - Test class name (e.g. "Distance", "Trace", "Pathfinding", "Dot") or full path
 //   @param option_index - Optional option index to target (default 0); the current option count appends a new option, a larger index is refused
@@ -908,14 +984,21 @@ TSharedPtr<FJsonObject> HandleAddEQSTest(const TSharedPtr<FJsonObject>& Params)
     Option->Tests.Add(Test);
     Query->MarkPackageDirty();
 
+    // Read back: the query holds this option at OptionIndex, and the new test is in its list.
+    const UEnvQueryOption* ReadOption = NavEqs_OptionAt(Query, OptionIndex);
+    const int32 ReadTestIndex = ReadOption == Option ? ReadOption->Tests.Find(Test) : INDEX_NONE;
+    const bool bAdded = ReadTestIndex != INDEX_NONE;
+
     TSharedPtr<FJsonObject> Result = NavEqs_OptionReply(QueryPath, OptionIndex);
-    Result->SetStringField(TEXT("test_class"), TestClass->GetName());
-    Result->SetStringField(TEXT("test_path"), TestClass->GetPathName());
+    Result->SetStringField(TEXT("test_class"), Test->GetClass()->GetName());
+    Result->SetStringField(TEXT("test_path"), Test->GetClass()->GetPathName());
     Result->SetStringField(TEXT("test_name"), Test->GetName());
-    Result->SetNumberField(TEXT("test_index"), Option->Tests.Num() - 1);
+    Result->SetNumberField(TEXT("test_index"), ReadTestIndex);
     Result->SetNumberField(TEXT("test_count"), Option->Tests.Num());
     Result->SetBoolField(TEXT("already_existed"), false);
-    return mcp_common::MakeOkReply(Result);
+    return mcp_common::MakeOutcomeReply(Result, bAdded, bAdded ? FString() : FString::Printf(
+        TEXT("add_eqs_test: option %d of '%s' does not hold the new %s test when read back."),
+        OptionIndex, *QueryPath, *TestClass->GetName()));
 }
 
 // MCP:set_eqs_test_scoring - Set the scoring and filter settings of test test_index in option option_index of a UEnvQuery asset, in one undo step: TestPurpose, FilterType, ScoringEquation, the FloatValueMin and FloatValueMax bounds and, only when given, ScoringFactor. The first five are written on every call, so one left out goes back to its default (Score, Range, Linear, 0, 1); the reply reads the stored values back. Values equal to the stored ones are a no-op: changed=false, a note, nothing written. A changed asset is marked dirty, not saved: persist it with save_asset. An enum name the param does not list (the error names the accepted ones), a query that does not load or an index out of range is an error, and nothing changes. Add the test with add_eqs_test; read the indices with get_eqs_query_info; generator settings: set_eqs_generator_properties.
@@ -1243,11 +1326,11 @@ TSharedPtr<FJsonObject> HandleListEQSContextTypes(const TSharedPtr<FJsonObject>&
 // EQS authoring: generator properties, remove/add option/test/generator
 // ============================================================================
 
-// MCP:set_eqs_generator_properties - Set properties of the generator of one option (option_index) of a UEnvQuery asset by reflection, in one undo step; only the named properties change. Use it over set_properties, which needs the generator's object path: here a class property (SearchedActorClass, SearchCenter) takes a class path such as /Script/Engine.Pawn, checked against its base class, and an FAIDataProvider value (SearchRadius, GenerateOnlyActorsInRadius) takes {"DefaultValue": number or bool}; others take their JSON value. A property that is unknown or rejects the value lands in failed without failing the call; applied echoes each stored value. A query that does not load, an option_index out of range or an option with no generator (add_eqs_generator) is an error. Marked dirty, not saved (save_asset). Scoring: set_eqs_test_scoring; classes: list_eqs_generator_types; composition: get_eqs_query_info.
+// MCP:set_eqs_generator_properties - Set properties of the generator of one option (option_index) of a UEnvQuery asset by reflection, in one undo step; only the named properties change. Use it over set_properties, which needs the generator's object path: here a class property (SearchedActorClass, SearchCenter) takes a class path such as /Script/Engine.Pawn, checked against its base class, and an FAIDataProvider value (SearchRadius, GenerateOnlyActorsInRadius) takes {"DefaultValue": number or bool}; others take their JSON value. A property that is unknown or rejects the value lands in failed without failing the call; each written value is read back, and one the generator does not hold lands in failed and not_held and fails the call; applied shows each stored value. A query that does not load, an option_index out of range or an option with no generator (add_eqs_generator) is an error. Marked dirty, not saved (save_asset). Scoring: set_eqs_test_scoring; classes: list_eqs_generator_types; composition: get_eqs_query_info.
 //   @param query_path - /Game/... path to the UEnvQuery asset (required)
 //   @param option_index - Zero-based option index whose generator is edited (default 0); out of range is an error
 //   @param properties - JSON object { PropertyName: value, ... } applied to the generator, keys as named on its class (value formats in the description)
-//   @returns { query_path, option_index, generator_class, set:[name], failed:[{name, error}], applied:{name: stored_value_text} }
+//   @returns { query_path, option_index, generator_class, set:[name], failed:[{name, error}], applied:{name: stored_value_text}, not_held?:[name] }
 TSharedPtr<FJsonObject> HandleSetEQSGeneratorProperties(const TSharedPtr<FJsonObject>& Params)
 {
     FString QueryPath;
@@ -1280,6 +1363,8 @@ TSharedPtr<FJsonObject> HandleSetEQSGeneratorProperties(const TSharedPtr<FJsonOb
     Query->Modify();
 
     TArray<TSharedPtr<FJsonValue>> SetOk, Failed;
+    // Properties whose setter accepted the value but whose stored value reads back different.
+    TArray<FString> NotHeld;
     for (const TPair<FString, TSharedPtr<FJsonValue>>& Pair : (*PropsObj)->Values)
     {
         FProperty* Prop = Gen->GetClass()->FindPropertyByName(*Pair.Key);
@@ -1289,6 +1374,8 @@ TSharedPtr<FJsonObject> HandleSetEQSGeneratorProperties(const TSharedPtr<FJsonOb
             && StructProp->Struct->GetName().StartsWith(TEXT("AIDataProvider"));
         FString Err;
         bool bOk = false;
+        // Each branch re-reads the stored value right after its write.
+        bool bHeld = false;
 
         if (!Prop)
         {
@@ -1305,6 +1392,7 @@ TSharedPtr<FJsonObject> HandleSetEQSGeneratorProperties(const TSharedPtr<FJsonOb
             {
                 ClassProp->SetObjectPropertyValue_InContainer(Gen, Resolved);
                 bOk = true;
+                bHeld = ClassProp->GetObjectPropertyValue_InContainer(Gen) == Resolved;
             }
             else
             {
@@ -1328,11 +1416,23 @@ TSharedPtr<FJsonObject> HandleSetEQSGeneratorProperties(const TSharedPtr<FJsonOb
                 {
                     BP->SetPropertyValue(InnerAddr, DV->AsBool());
                     bOk = true;
+                    bHeld = BP->GetPropertyValue(InnerAddr) == DV->AsBool();
                 }
                 else if (FNumericProperty* NP = CastField<FNumericProperty>(Inner))
                 {
-                    if (NP->IsFloatingPoint()) { NP->SetFloatingPointPropertyValue(InnerAddr, DV->AsNumber()); }
-                    else { NP->SetIntPropertyValue(InnerAddr, static_cast<int64>(DV->AsNumber())); }
+                    const double Wanted = DV->AsNumber();
+                    if (NP->IsFloatingPoint())
+                    {
+                        NP->SetFloatingPointPropertyValue(InnerAddr, Wanted);
+                        // A float field stores the value narrowed: compare within its precision.
+                        bHeld = FMath::IsNearlyEqual(NP->GetFloatingPointPropertyValue(InnerAddr), Wanted,
+                            FMath::Max(1e-6, FMath::Abs(Wanted) * 1e-6));
+                    }
+                    else
+                    {
+                        NP->SetIntPropertyValue(InnerAddr, static_cast<int64>(Wanted));
+                        bHeld = NP->GetSignedIntPropertyValue(InnerAddr) == static_cast<int64>(Wanted);
+                    }
                     bOk = true;
                 }
                 else { Err = TEXT("unsupported AIDataProvider DefaultValue type"); }
@@ -1342,6 +1442,14 @@ TSharedPtr<FJsonObject> HandleSetEQSGeneratorProperties(const TSharedPtr<FJsonOb
         else
         {
             bOk = mcp_common::SetObjectProperty(Gen, Pair.Key, Pair.Value, Err);
+            bHeld = bOk && NavEqs_HoldsJsonValue(Gen, Prop, Pair.Key, Pair.Value);
+        }
+
+        if (bOk && !bHeld)
+        {
+            NotHeld.Add(Pair.Key);
+            bOk = false;
+            Err = TEXT("the setter accepted the value but the generator reads back a different stored value");
         }
 
         if (bOk)
@@ -1377,10 +1485,18 @@ TSharedPtr<FJsonObject> HandleSetEQSGeneratorProperties(const TSharedPtr<FJsonOb
     Result->SetArrayField(TEXT("set"), SetOk);
     Result->SetArrayField(TEXT("failed"), Failed);
     Result->SetObjectField(TEXT("applied"), AppliedObj);
-    return mcp_common::MakeOkReply(Result);
+    // A rejected property is reported in failed, not as a failure; a written value that does not hold is one.
+    const bool bAllHeld = NotHeld.Num() == 0;
+    if (!bAllHeld)
+    {
+        Result->SetArrayField(TEXT("not_held"), mcp_common::StringsToJson(NotHeld));
+    }
+    return mcp_common::MakeOutcomeReply(Result, bAllHeld, bAllHeld ? FString() : FString::Printf(
+        TEXT("set_eqs_generator_properties: %d propert(ies) of the option %d generator read back a value other than the one written: %s"),
+        NotHeld.Num(), OptionIndex, *FString::Join(NotHeld, TEXT(", "))));
 }
 
-// MCP:remove_eqs_generator - Remove the generator from one option of a UEnvQuery asset, keeping the option and its tests. The inverse of add_eqs_generator; to swap generators just call add_eqs_generator, which replaces it; to drop the whole option with its tests use remove_eqs_option, and one test remove_eqs_test. get_eqs_query_info shows each option's generator before and after. An option left without a generator is skipped, with an error log, when the query runs. One undo step; the asset is marked dirty, not saved (save_asset). Idempotent: an option that already has no generator answers removed=false and nothing changes. A query that does not load, or an option_index out of range, is an error and nothing changes.
+// MCP:remove_eqs_generator - Remove the generator from one option of a UEnvQuery asset, keeping the option and its tests. The inverse of add_eqs_generator; to swap generators just call add_eqs_generator, which replaces it; to drop the whole option with its tests use remove_eqs_option, and one test remove_eqs_test. get_eqs_query_info shows each option's generator before and after. An option left without a generator is skipped, with an error log, when the query runs. One undo step; the asset is marked dirty, not saved (save_asset). Idempotent: an option that already has no generator answers removed=false and nothing changes. A query that does not load, or an option_index out of range, is an error and nothing changes; an option that still holds a generator when read back fails the call.
 //   @param query_path - Asset path of the UEnvQuery, e.g. "/Game/EQS/EQ_FindCover" (the ".EQ_FindCover" object suffix is optional), as create_eqs_query or find_assets_by_name gives it (required)
 //   @param option_index - 0-based index of the option whose generator goes, as get_eqs_query_info lists the options (default 0); out of range is an error
 //   @returns { query_path, option_index, removed }
@@ -1399,8 +1515,8 @@ TSharedPtr<FJsonObject> HandleRemoveEQSGenerator(const TSharedPtr<FJsonObject>& 
     }
 
     UEnvQueryOption* Option = Query->GetOptions()[OptionIndex];
-    const bool bRemoved = Option && Option->Generator != nullptr;
-    if (bRemoved)
+    const bool bHadGenerator = Option && Option->Generator != nullptr;
+    if (bHadGenerator)
     {
         // Modify() before the write, so undo puts the generator back (RF_Transactional as in remove_eqs_test).
         Option->SetFlags(RF_Transactional);
@@ -1410,12 +1526,17 @@ TSharedPtr<FJsonObject> HandleRemoveEQSGenerator(const TSharedPtr<FJsonObject>& 
         Query->MarkPackageDirty();
     }
 
+    // Read back: the option at that index holds no generator (already none is the idempotent no-op).
+    const UEnvQueryOption* ReadOption = NavEqs_OptionAt(Query, OptionIndex);
+    const bool bNoGenerator = ReadOption == nullptr || ReadOption->Generator == nullptr;
+
     TSharedPtr<FJsonObject> Result = NavEqs_OptionReply(QueryPath, OptionIndex);
-    Result->SetBoolField(TEXT("removed"), bRemoved);
-    return mcp_common::MakeOkReply(Result);
+    Result->SetBoolField(TEXT("removed"), bHadGenerator && bNoGenerator);
+    return mcp_common::MakeOutcomeReply(Result, bNoGenerator, bNoGenerator ? FString() : FString::Printf(
+        TEXT("remove_eqs_generator: option %d of '%s' still holds a generator when read back."), OptionIndex, *QueryPath));
 }
 
-// MCP:remove_eqs_test - Remove the test at test_index from the option at option_index (default 0) of a UEnvQuery asset loaded by asset path; the tests after it shift down one index, and test_count is what the option keeps. One undo step puts the test back. The asset is marked dirty, not saved: persist it with save_asset. A query that does not load, or an option or test index out of range, is an error and nothing changes. Not idempotent: repeating the call removes the test that moved into that index, so read the indices with get_eqs_query_info first. Inverse: add_eqs_test; retune a test instead: set_eqs_test_scoring; a whole option: remove_eqs_option; the generator: remove_eqs_generator.
+// MCP:remove_eqs_test - Remove the test at test_index from the option at option_index (default 0) of a UEnvQuery asset loaded by asset path; the tests after it shift down one index, and test_count is what the option keeps. One undo step puts the test back. The asset is marked dirty, not saved: persist it with save_asset. A query that does not load, or an option or test index out of range, is an error and nothing changes; removed and test_count are read back. Not idempotent: repeating the call removes the test that moved into that index, so read the indices with get_eqs_query_info first. Inverse: add_eqs_test; retune a test instead: set_eqs_test_scoring; a whole option: remove_eqs_option; the generator: remove_eqs_generator.
 //   @param query_path - /Game/... path to the UEnvQuery asset (required)
 //   @param option_index - 0-based index of the query option that holds the test (default 0).
 //   @param test_index - Index of the test to remove within the option (required)
@@ -1440,6 +1561,8 @@ TSharedPtr<FJsonObject> HandleRemoveEQSTest(const TSharedPtr<FJsonObject>& Param
     if (!Option || !Option->Tests.IsValidIndex(TestIndex))
         return mcp_common::MakeErrorReply(FString::Printf(TEXT("Test index %d out of range (option has %d tests)"), TestIndex, Option ? Option->Tests.Num() : 0));
 
+    UEnvQueryTest* Doomed = Option->Tests[TestIndex];
+    const int32 CountBefore = Option->Tests.Num();
     // Modify() before the removal, so undo puts the test back. An option saved without RF_Transactional would be
     // skipped by Modify(); the EQS editor sets it too.
     Option->SetFlags(RF_Transactional);
@@ -1448,14 +1571,24 @@ TSharedPtr<FJsonObject> HandleRemoveEQSTest(const TSharedPtr<FJsonObject>& Param
     Option->Tests.RemoveAt(TestIndex);
     Query->MarkPackageDirty();
 
+    // Read back: the option at that index lost exactly one test, and the removed one is no longer in its list.
+    const UEnvQueryOption* ReadOption = NavEqs_OptionAt(Query, OptionIndex);
+    const int32 CountNow = ReadOption != nullptr ? ReadOption->Tests.Num() : 0;
+    const bool bRemoved = ReadOption == Option && CountNow == CountBefore - 1
+        && (Doomed == nullptr || !ReadOption->Tests.Contains(Doomed));
+
     TSharedPtr<FJsonObject> Result = NavEqs_OptionReply(QueryPath, OptionIndex);
     Result->SetNumberField(TEXT("test_index"), TestIndex);
-    Result->SetBoolField(TEXT("removed"), true);
-    Result->SetNumberField(TEXT("test_count"), Option->Tests.Num());
-    return mcp_common::MakeOkReply(Result);
+    Result->SetBoolField(TEXT("removed"), bRemoved);
+    Result->SetNumberField(TEXT("test_count"), CountNow);
+    return mcp_common::MakeOutcomeReply(Result, bRemoved, bRemoved ? FString() : FString::Printf(
+        TEXT("remove_eqs_test: option %d of '%s' reads back %d test(s), the removed one present=%s, after removing test %d of %d."),
+        OptionIndex, *QueryPath, CountNow,
+        (ReadOption != nullptr && Doomed != nullptr && ReadOption->Tests.Contains(Doomed)) ? TEXT("true") : TEXT("false"),
+        TestIndex, CountBefore));
 }
 
-// MCP:add_eqs_option - Append a new empty option (no generator, no tests) after the existing options of the UEnvQuery asset at query_path and return its option_index, always the last one. Each call adds another option (not idempotent). The asset is only marked dirty, not saved (save_asset), and the append is one undo step; a query that does not load is an error. An option without a generator is skipped, with an error log, when the query runs: give it one with add_eqs_generator (which can also append the option itself when option_index equals the option count), then add tests with add_eqs_test. Inspect with get_eqs_query_info; inverse: remove_eqs_option; a new query: create_eqs_query.
+// MCP:add_eqs_option - Append a new empty option (no generator, no tests) after the existing options of the UEnvQuery asset at query_path and return its option_index, always the last one. Each call adds another option (not idempotent). The asset is only marked dirty, not saved (save_asset), and the append is one undo step; a query that does not load is an error, and so is an option count that does not read back one higher. An option without a generator is skipped, with an error log, when the query runs: give it one with add_eqs_generator (which can also append the option itself when option_index equals the option count), then add tests with add_eqs_test. Inspect with get_eqs_query_info; inverse: remove_eqs_option; a new query: create_eqs_query.
 //   @param query_path - /Game/... path to the UEnvQuery asset (required)
 //   @returns { query_path, option_index, option_count }
 TSharedPtr<FJsonObject> HandleAddEQSOption(const TSharedPtr<FJsonObject>& Params)
@@ -1473,15 +1606,21 @@ TSharedPtr<FJsonObject> HandleAddEQSOption(const TSharedPtr<FJsonObject>& Params
     // creates it RF_Transactional, as the EQS editor does, so later edits of it are undoable too.
     Query->Modify();
     const int32 NewIndex = Query->GetOptions().Num();
-    NavEqs_EnsureOption(Query, NewIndex);
+    const UEnvQueryOption* NewOption = NavEqs_EnsureOption(Query, NewIndex);
     Query->MarkPackageDirty();
 
+    // Read back: exactly one option was appended, and the last one is the new option.
+    const int32 CountNow = Query->GetOptions().Num();
+    const bool bAdded = NewOption != nullptr && CountNow == NewIndex + 1 && NavEqs_OptionAt(Query, NewIndex) == NewOption;
+
     TSharedPtr<FJsonObject> Result = NavEqs_OptionReply(QueryPath, NewIndex);
-    Result->SetNumberField(TEXT("option_count"), Query->GetOptions().Num());
-    return mcp_common::MakeOkReply(Result);
+    Result->SetNumberField(TEXT("option_count"), CountNow);
+    return mcp_common::MakeOutcomeReply(Result, bAdded, bAdded ? FString() : FString::Printf(
+        TEXT("add_eqs_option: '%s' reads back %d option(s) after appending option %d to %d."),
+        *QueryPath, CountNow, NewIndex, NewIndex));
 }
 
-// MCP:remove_eqs_option - Remove the option at option_index from a UEnvQuery asset loaded by asset path, together with its generator and all its tests; the options after it shift down one index, and option_count is what remains. One undo step puts it back. The asset is marked dirty, not saved: persist it with save_asset. A query that does not load, or an option_index out of range, is an error and nothing changes. Not idempotent: repeating the call removes the option that moved into that index, so read the indices with get_eqs_query_info first. Inverse: add_eqs_option; keep the option but drop its generator: remove_eqs_generator; a single test: remove_eqs_test.
+// MCP:remove_eqs_option - Remove the option at option_index from a UEnvQuery asset loaded by asset path, together with its generator and all its tests; the options after it shift down one index, and option_count is what remains. One undo step puts it back. The asset is marked dirty, not saved: persist it with save_asset. A query that does not load, or an option_index out of range, is an error and nothing changes; removed and option_count are read back. Not idempotent: repeating the call removes the option that moved into that index, so read the indices with get_eqs_query_info first. Inverse: add_eqs_option; keep the option but drop its generator: remove_eqs_generator; a single test: remove_eqs_test.
 //   @param query_path - /Game/... path to the UEnvQuery asset (required)
 //   @param option_index - Index of the option to remove (required)
 //   @returns { query_path, option_index, removed, option_count }
@@ -1499,15 +1638,23 @@ TSharedPtr<FJsonObject> HandleRemoveEQSOption(const TSharedPtr<FJsonObject>& Par
         return Failure;
     }
 
+    UEnvQueryOption* Doomed = Query->GetOptions()[OptionIndex];
+    const int32 CountBefore = Query->GetOptions().Num();
     // Modify() before the removal, so undo puts the option back.
     Query->Modify();
     Query->GetOptionsMutable().RemoveAt(OptionIndex);
     Query->MarkPackageDirty();
 
+    // Read back: the query lost exactly one option, and the removed one is no longer in its list.
+    const int32 CountNow = Query->GetOptions().Num();
+    const bool bRemoved = CountNow == CountBefore - 1 && (Doomed == nullptr || !Query->GetOptions().Contains(Doomed));
+
     TSharedPtr<FJsonObject> Result = NavEqs_OptionReply(QueryPath, OptionIndex);
-    Result->SetBoolField(TEXT("removed"), true);
-    Result->SetNumberField(TEXT("option_count"), Query->GetOptions().Num());
-    return mcp_common::MakeOkReply(Result);
+    Result->SetBoolField(TEXT("removed"), bRemoved);
+    Result->SetNumberField(TEXT("option_count"), CountNow);
+    return mcp_common::MakeOutcomeReply(Result, bRemoved, bRemoved ? FString() : FString::Printf(
+        TEXT("remove_eqs_option: '%s' reads back %d option(s) after removing option %d of %d."),
+        *QueryPath, CountNow, OptionIndex, CountBefore));
 }
 
 // ============================================================================

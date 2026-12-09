@@ -25,7 +25,7 @@ Register a custom project collision channel (claims the first free ECC_GameTrace
 
 *Destructive.*
 
-Create a project collision profile, or replace an existing one of that name in full (omitted fields reset, custom responses cleared, can_modify not checked), then write Config/DefaultEngine.ini via TryUpdateDefaultConfigFile, unverified. Returns custom_response_count and already_existed; read it back with get_collision_profile; inverse: remove_collision_profile.
+Create a project collision profile, or replace an existing one of that name in full (omitted fields reset, custom responses cleared, can_modify not checked), then write Config/DefaultEngine.ini via TryUpdateDefaultConfigFile. The profile is read back by name (applied: object type, collision_enabled and response count match) and config_written is the write's own return; the call fails when either is false. Returns custom_response_count (read back) and already_existed; read it back with get_collision_profile; inverse: remove_collision_profile.
 
 | Parameter | Type | Required | Description |
 |---|---|---|---|
@@ -36,7 +36,7 @@ Create a project collision profile, or replace an existing one of that name in f
 | `can_modify` | boolean | no | Whether this profile is user-editable in the editor UI. Defaults to true. |
 | `help_message` | string | no | Editor tooltip text. |
 
-**Returns:** `{ profile_name: string, object_type_name: string, collision_enabled: string, custom_response_count: int, already_existed: bool }`
+**Returns:** `{ profile_name: string, object_type_name: string, collision_enabled: string, custom_response_count: int, already_existed: bool, applied: bool, config_written: bool }`
 
 ## `diff_project_config`
 

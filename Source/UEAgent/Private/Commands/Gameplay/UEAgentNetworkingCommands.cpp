@@ -308,7 +308,7 @@ TSharedPtr<FJsonObject> HandleConfigureReplication(const TSharedPtr<FJsonObject>
         bConfigured ? FString() : FString(TEXT("set_actor_replication: the actor does not read back the requested replication settings.")));
 }
 
-// MCP:set_network_authority - Set the local net role (AActor::SetRole) of an editor-world actor, found by object name rather than label, to Authority, SimulatedProxy, AutonomousProxy or None (case-insensitive; any other value is an error before anything changes). Only that placed instance's in-memory Role changes: RemoteRole and replication settings stay as they are, there is no undo entry and the level is not marked dirty. authority_set compares the role read back with the request. Read roles with get_actor_replication_info (one actor) or get_network_info (every replicated actor, filterable by role); choose what replicates with set_properties.
+// MCP:set_network_authority - Set the local net role (AActor::SetRole) of an editor-world actor, found by object name rather than label, to Authority, SimulatedProxy, AutonomousProxy or None (case-insensitive; any other value is an error before anything changes). Only that placed instance's in-memory Role changes: RemoteRole and replication settings stay as they are, there is no undo entry and the level is not marked dirty. authority_set compares the role read back with the request, and the call fails when they differ. Read roles with get_actor_replication_info (one actor) or get_network_info (every replicated actor, filterable by role); choose what replicates with set_properties.
 //   @param actor_name - Object name of the editor-world actor (case-insensitive); labels are not matched
 //   @param authority - The network authority role to set; valid values: Authority, SimulatedProxy, AutonomousProxy, None
 //   @returns { actor_name: string, authority_set: bool, previous_authority: string, requested_authority: string, actual_authority: string, actor_valid: bool, actor_class: string }
@@ -344,16 +344,19 @@ TSharedPtr<FJsonObject> HandleSetNetworkAuthority(const TSharedPtr<FJsonObject>&
     const ENetRole RoleBefore = Actor->GetLocalRole();
     Actor->SetRole(Wanted);
     const ENetRole RoleAfter = Actor->GetLocalRole();
+    const bool bAuthoritySet = RoleAfter == Wanted;
 
     TSharedPtr<FJsonObject> Report = MakeShared<FJsonObject>();
     Report->SetStringField(TEXT("actor_name"), Target);
-    Report->SetBoolField(TEXT("authority_set"), RoleAfter == Wanted);
+    Report->SetBoolField(TEXT("authority_set"), bAuthoritySet);
     Report->SetStringField(TEXT("previous_authority"), UEAgentNetworkingImpl::NetRoleLabel(RoleBefore));
     Report->SetStringField(TEXT("requested_authority"), RoleName);
     Report->SetStringField(TEXT("actual_authority"), UEAgentNetworkingImpl::NetRoleLabel(RoleAfter));
     Report->SetBoolField(TEXT("actor_valid"), IsValid(Actor));
     Report->SetStringField(TEXT("actor_class"), Actor->GetClass()->GetName());
-    return mcp_common::MakeOkReply(Report);
+    return mcp_common::MakeOutcomeReply(Report, bAuthoritySet, bAuthoritySet ? FString() : FString::Printf(
+        TEXT("set_network_authority: '%s' reads local role %s after asking for %s."),
+        *Target, UEAgentNetworkingImpl::NetRoleLabel(RoleAfter), *RoleName));
 }
 
 // MCP:get_network_info - Read a network snapshot of the editor world, never a PIE world: its net mode (with its code and the server/client flags); whether it has a net driver, and the driver's class, tick rates and client connection count; every replicating actor with its class, local and remote role and dormancy, optionally only those with one local role; when they exist, the GameState (class, player count, each player) and the first PlayerController; and the session keys of the [OnlineSubsystem] engine config. The editor world normally has no net driver, GameState or PlayerController, so net_driver_info comes back empty and those two blocks are left out. Nothing is written; without an editor world it is an error. One actor in detail: get_actor_replication_info; a whole-project Blueprint sweep: audit_replication.
