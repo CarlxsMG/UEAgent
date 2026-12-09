@@ -147,12 +147,12 @@ AActor* FindActorByName(const FString& Name)
 
 // Shape triggers: creation, inspection, overlap set-up and overlap queries.
 
-// MCP:create_trigger - Creates a trigger actor (TriggerBox or TriggerSphere) at a specified location. These two shapes only -- for a brush-based ATriggerVolume use spawn_box_volume(volume_class="TriggerVolume") instead.
+// MCP:create_trigger - Creates a trigger actor (TriggerBox or TriggerSphere) at a specified location. These two shapes only -- for a brush-based ATriggerVolume use spawn_box_volume(volume_class="TriggerVolume") instead. success is read back: the actor is in the editor world as that shape and carries the (trimmed) label; otherwise the call fails, the actor left in place.
 //   @retired spawn_actor - type="TriggerBox" or "TriggerSphere", name, location
 //   @param trigger_name - Name label for the trigger actor
 //   @param trigger_type - Trigger class: "TriggerBox" (default) or "TriggerSphere". "TriggerVolume" is deliberately REJECTED here -- ATriggerVolume derives from AVolume/ABrush and needs a real UModel brush built for it, so spawning it through this path would hand you a success-shaped actor with no real collision; use spawn_box_volume(volume_class="TriggerVolume"), which builds that brush.
 //   @param location - World [x, y, z] location to spawn the trigger (default 0,0,0)
-//   @returns { trigger_name, trigger_type, actor_name, actor_path, success }
+//   @returns { trigger_name, trigger_type, actor_name, actor_label (re-read), actor_class, actor_path, success }
 TSharedPtr<FJsonObject> HandleCreateTrigger(const TSharedPtr<FJsonObject>& Params)
 {
     FString Label;
@@ -188,13 +188,27 @@ TSharedPtr<FJsonObject> HandleCreateTrigger(const TSharedPtr<FJsonObject>& Param
     }
     Spawned->SetActorLabel(Label);
 
+    // Read back: the actor is live in the editor world as the requested shape and carries the label. The engine
+    // trims the label and keeps the default one for an empty or invalid label, so an empty request is not checked.
+    const FString WantedLabel = Label.TrimStartAndEnd();
+    const FString LabelNow = Spawned->GetActorLabel();
+    const bool bInWorld = IsValid(Spawned) && !Spawned->IsActorBeingDestroyed()
+        && Spawned->GetWorld() == mcp_common::GetEditorWorld() && Spawned->IsA(ShapeClass);
+    const bool bLabelled = WantedLabel.IsEmpty() || LabelNow == WantedLabel;
+    const bool bCreated = bInWorld && bLabelled;
+
     TSharedPtr<FJsonObject> Report = MakeShared<FJsonObject>();
-    Report->SetBoolField(TEXT("success"), true);
+    Report->SetBoolField(TEXT("success"), bCreated);
     Report->SetStringField(TEXT("trigger_name"), Label);
     Report->SetStringField(TEXT("trigger_type"), Shape);
     Report->SetStringField(TEXT("actor_name"), Spawned->GetName());
+    Report->SetStringField(TEXT("actor_label"), LabelNow);
+    Report->SetStringField(TEXT("actor_class"), Spawned->GetClass()->GetName());
     Report->SetStringField(TEXT("actor_path"), Spawned->GetPathName());
-    return mcp_common::MakeOkReply(Report);
+    return mcp_common::MakeOutcomeReply(Report, bCreated, bCreated ? FString() : FString::Printf(
+        TEXT("create_trigger: spawned '%s' reads back class %s, label '%s', in the editor world=%s after asking for a %s labelled '%s'."),
+        *Spawned->GetName(), *Spawned->GetClass()->GetName(), *LabelNow, bInWorld ? TEXT("true") : TEXT("false"),
+        *ShapeClass->GetName(), *WantedLabel));
 }
 
 // MCP:get_trigger_info - Read what kind of trigger an editor-world actor is and where it reaches: actor_class, is_trigger_box, is_trigger_sphere, and the world-space bounds of its root collision shape as bounds_origin and bounds_extent (half-size, cm, as "X=.. Y=.. Z=.." text; left out when the root is not a primitive). Use get_actors_in_trigger for what it overlaps now, get_trigger_events for its overlap and collision settings, get_volume_info for other volumes; resize with set_trigger_box_extent or set_trigger_sphere_radius. Read-only and idempotent; editor world only, not PIE. An unknown name, or an actor that is not a TriggerBox, TriggerSphere or TriggerVolume, is an error.
@@ -278,7 +292,7 @@ TSharedPtr<FJsonObject> HandleGetActorsInTrigger(const TSharedPtr<FJsonObject>& 
     return mcp_common::MakeOkReply(Report);
 }
 
-// MCP:set_trigger_events - Configure overlap-event generation on a trigger/volume's root primitive component: applies the built-in 'Trigger' collision profile (QueryOnly with overlap responses) and toggles SetGenerateOverlapEvents. Honesty note: this configures the component to FIRE overlap events, but binding an actual OnComponentBeginOverlap / OnActorBeginOverlap callback requires a Blueprint or native C++ class on the actor -- the cmd reports callback_bound=false to make that explicit.
+// MCP:set_trigger_events - Configure overlap-event generation on a trigger/volume's root primitive component: applies the built-in 'Trigger' collision profile (QueryOnly with overlap responses) and toggles SetGenerateOverlapEvents. Honesty note: this configures the component to FIRE overlap events, but binding an actual OnComponentBeginOverlap / OnActorBeginOverlap callback requires a Blueprint or native C++ class on the actor -- the cmd reports callback_bound=false to make that explicit. success is read back: the call fails when the component does not keep the Trigger profile or the requested overlap flag.
 //   @param actor_name [string!] - Trigger/volume actor name (required)
 //   @param generate_overlap_events [bool] - Whether the component generates overlap events (default true)
 //   @returns { actor_name, component_name, collision_profile, overlap_events_enabled, message, callback_bound, success }
@@ -313,24 +327,32 @@ TSharedPtr<FJsonObject> HandleSetTriggerEvents(const TSharedPtr<FJsonObject>& Pa
     // The engine's stock "Trigger" profile (BaseEngine.ini: QueryOnly, overlap responses) has no
     // named C++ constant, hence the literal. Together with the overlap flag it is what makes the
     // component actually produce overlap events.
-    Shape->SetCollisionProfileName(FName(TEXT("Trigger")));
+    const FName TriggerProfile(TEXT("Trigger"));
+    Shape->SetCollisionProfileName(TriggerProfile);
     Shape->SetGenerateOverlapEvents(bEmitOverlaps);
     Shape->MarkRenderStateDirty();
 
-    // Everything below re-reads the component. callback_bound stays false: a handler for
+    // Everything below re-reads the component: success needs the profile and the overlap flag to hold.
+    // callback_bound stays false: a handler for
     // OnComponentBeginOverlap / OnActorBeginOverlap needs a Blueprint graph or a native class,
     // and cannot be attached to an arbitrary placed actor from here.
+    const FName ProfileNow = Shape->GetCollisionProfileName();
+    const bool bOverlapsNow = Shape->GetGenerateOverlapEvents();
+    const bool bApplied = ProfileNow == TriggerProfile && bOverlapsNow == bEmitOverlaps;
     TSharedPtr<FJsonObject> Report = MakeShared<FJsonObject>();
     Report->SetStringField(TEXT("actor_name"), Wanted);
     Report->SetStringField(TEXT("component_name"), Shape->GetName());
-    Report->SetStringField(TEXT("collision_profile"), Shape->GetCollisionProfileName().ToString());
-    Report->SetBoolField(TEXT("overlap_events_enabled"), Shape->GetGenerateOverlapEvents());
-    Report->SetStringField(TEXT("message"),
-        TEXT("Overlap-event generation enabled and Trigger collision profile applied. ")
-        TEXT("Binding an actual overlap callback still requires a Blueprint or native class."));
+    Report->SetStringField(TEXT("collision_profile"), ProfileNow.ToString());
+    Report->SetBoolField(TEXT("overlap_events_enabled"), bOverlapsNow);
+    Report->SetStringField(TEXT("message"), bOverlapsNow
+        ? TEXT("Overlap-event generation enabled. Binding an actual overlap callback still requires a Blueprint or native class.")
+        : TEXT("Overlap-event generation disabled. Binding an actual overlap callback still requires a Blueprint or native class."));
     Report->SetBoolField(TEXT("callback_bound"), false);
-    Report->SetBoolField(TEXT("success"), true);
-    return mcp_common::MakeOkReply(Report);
+    Report->SetBoolField(TEXT("success"), bApplied);
+    return mcp_common::MakeOutcomeReply(Report, bApplied, bApplied ? FString() : FString::Printf(
+        TEXT("set_trigger_events: '%s' reads back profile '%s', overlap events %s after asking for profile 'Trigger', overlap events %s."),
+        *Shape->GetName(), *ProfileNow.ToString(), bOverlapsNow ? TEXT("on") : TEXT("off"),
+        bEmitOverlaps ? TEXT("on") : TEXT("off")));
 }
 
 // Brush volumes.
@@ -725,12 +747,12 @@ TSharedPtr<FJsonObject> HandleGetTriggerEvents(const TSharedPtr<FJsonObject>& Pa
 // re-renders.
 // ---------------------------------------------------------------------------
 
-// MCP:set_trigger_box_extent - Resize a TriggerBox in the editor world by setting the unscaled half-extent of its box collision component and updating its overlaps, in one undo step; the level is marked dirty, not saved (save_level). For a TriggerSphere use set_trigger_sphere_radius; a brush volume such as a TriggerVolume has no resize tool. Read the result with get_trigger_info (bounds, which include the actor scale) and what now overlaps with get_actors_in_trigger. Idempotent: the same extent again reports changed=false, though the level is still marked dirty. An extent of 0 or less or a missing one, an unknown name, an actor that is not a TriggerBox, or one without a box collision component is an error and nothing changes.
+// MCP:set_trigger_box_extent - Resize a TriggerBox in the editor world by setting the unscaled half-extent of its box collision component and updating its overlaps, in one undo step; the level is marked dirty, not saved (save_level). For a TriggerSphere use set_trigger_sphere_radius; a brush volume such as a TriggerVolume has no resize tool. Read the result with get_trigger_info (bounds, which include the actor scale) and what now overlaps with get_actors_in_trigger. Idempotent: the same extent again reports changed=false, though the level is still marked dirty. An extent of 0 or less or a missing one, an unknown name, an actor that is not a TriggerBox, or one without a box collision component is an error and nothing changes. new_extent is read back off the component; the call fails when it differs from the request.
 //   @param actor_name [string!] - Object name of the TriggerBox actor in the editor world, e.g. "TriggerBox_0", as spawn_actor returns it; its editor label is not matched (find_actors_by_name maps a label to its name).
 //   @param extent_x [number!] - Half-extent along local X in cm, greater than 0, e.g. 200; the box is twice as long, and the actor scale multiplies it in the world.
 //   @param extent_y [number!] - Half-extent along local Y in cm, greater than 0.
 //   @param extent_z [number!] - Half-extent along local Z in cm, greater than 0.
-//   @returns { actor_name, component_name, previous_extent: {x, y, z}, new_extent: {x, y, z}, changed }
+//   @returns { actor_name, component_name, previous_extent: {x, y, z}, new_extent: {x, y, z} (re-read), requested_extent: {x, y, z}, changed }
 TSharedPtr<FJsonObject> HandleSetTriggerBoxExtent(const TSharedPtr<FJsonObject>& Params)
 {
     FString Wanted;
@@ -764,19 +786,26 @@ TSharedPtr<FJsonObject> HandleSetTriggerBoxExtent(const TSharedPtr<FJsonObject>&
     Collision->SetBoxExtent(After, /*bUpdateOverlaps=*/true);
     Collision->MarkRenderStateDirty();
 
+    // Read the extent back off the component rather than echoing the request.
+    const FVector ReadExtent = Collision->GetUnscaledBoxExtent();
+    const bool bApplied = ReadExtent.Equals(After, 1e-3);
+
     TSharedPtr<FJsonObject> Report = MakeShared<FJsonObject>();
     Report->SetStringField(TEXT("actor_name"), Wanted);
     Report->SetStringField(TEXT("component_name"), Collision->GetName());
     Report->SetObjectField(TEXT("previous_extent"), mcp_common::VectorToJsonObject(Before));
-    Report->SetObjectField(TEXT("new_extent"), mcp_common::VectorToJsonObject(After));
-    Report->SetBoolField(TEXT("changed"), !Before.Equals(After));
-    return mcp_common::MakeOkReply(Report);
+    Report->SetObjectField(TEXT("new_extent"), mcp_common::VectorToJsonObject(ReadExtent));
+    Report->SetObjectField(TEXT("requested_extent"), mcp_common::VectorToJsonObject(After));
+    Report->SetBoolField(TEXT("changed"), !Before.Equals(ReadExtent));
+    return mcp_common::MakeOutcomeReply(Report, bApplied, bApplied ? FString() : FString::Printf(
+        TEXT("set_trigger_box_extent: '%s' reads back unscaled extent %s after asking for %s."),
+        *Collision->GetName(), *ReadExtent.ToString(), *After.ToString()));
 }
 
-// MCP:set_trigger_sphere_radius - Resize a TriggerSphere in the editor world by setting the unscaled radius of its sphere collision component and updating its overlaps, in one undo step; the level is marked dirty, not saved (save_level). Returns previous_radius, new_radius and changed. For a TriggerBox use set_trigger_box_extent; for a brush volume such as a TriggerVolume there is no resize tool. Read the result with get_trigger_info (bounds, which include the actor scale) and what now overlaps with get_actors_in_trigger. Idempotent: the same radius again reports changed=false, though the level is still marked dirty. A radius of 0 or less, an unknown name, an actor that is not a TriggerSphere, or one without a sphere collision component is an error and nothing changes.
+// MCP:set_trigger_sphere_radius - Resize a TriggerSphere in the editor world by setting the unscaled radius of its sphere collision component and updating its overlaps, in one undo step; the level is marked dirty, not saved (save_level). Returns previous_radius, new_radius and changed. For a TriggerBox use set_trigger_box_extent; for a brush volume such as a TriggerVolume there is no resize tool. Read the result with get_trigger_info (bounds, which include the actor scale) and what now overlaps with get_actors_in_trigger. Idempotent: the same radius again reports changed=false, though the level is still marked dirty. A radius of 0 or less, an unknown name, an actor that is not a TriggerSphere, or one without a sphere collision component is an error and nothing changes. new_radius is read back off the component; the call fails when it differs from the request.
 //   @param actor_name [string!] - Object name of the TriggerSphere actor in the editor world, e.g. "TriggerSphere_0", as spawn_actor returns it; its editor label is not matched.
 //   @param radius [number!] - New unscaled sphere radius in cm, greater than 0, e.g. 250; the actor scale multiplies it in the world.
-//   @returns { actor_name, component_name, previous_radius, new_radius, changed }
+//   @returns { actor_name, component_name, previous_radius, new_radius (re-read), requested_radius, changed }
 TSharedPtr<FJsonObject> HandleSetTriggerSphereRadius(const TSharedPtr<FJsonObject>& Params)
 {
     FString Wanted;
@@ -811,13 +840,20 @@ TSharedPtr<FJsonObject> HandleSetTriggerSphereRadius(const TSharedPtr<FJsonObjec
     Collision->SetSphereRadius(After, /*bUpdateOverlaps=*/true);
     Collision->MarkRenderStateDirty();
 
+    // Read the radius back off the component rather than echoing the request.
+    const float ReadRadius = Collision->GetUnscaledSphereRadius();
+    const bool bApplied = FMath::IsNearlyEqual(ReadRadius, After, 1e-3f);
+
     TSharedPtr<FJsonObject> Report = MakeShared<FJsonObject>();
     Report->SetStringField(TEXT("actor_name"), Wanted);
     Report->SetStringField(TEXT("component_name"), Collision->GetName());
     Report->SetNumberField(TEXT("previous_radius"), Before);
-    Report->SetNumberField(TEXT("new_radius"), After);
-    Report->SetBoolField(TEXT("changed"), Before != After);
-    return mcp_common::MakeOkReply(Report);
+    Report->SetNumberField(TEXT("new_radius"), ReadRadius);
+    Report->SetNumberField(TEXT("requested_radius"), After);
+    Report->SetBoolField(TEXT("changed"), Before != ReadRadius);
+    return mcp_common::MakeOutcomeReply(Report, bApplied, bApplied ? FString() : FString::Printf(
+        TEXT("set_trigger_sphere_radius: '%s' reads back unscaled radius %g after asking for %g."),
+        *Collision->GetName(), ReadRadius, After));
 }
 
 // UBrushBuilder has no Bounds UPROPERTY (bounds are derived from Vertices/Polys, and a

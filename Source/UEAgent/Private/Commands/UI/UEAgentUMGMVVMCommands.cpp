@@ -1893,7 +1893,7 @@ TSharedPtr<FJsonObject> HandleCreateCommonUIStack(const TSharedPtr<FJsonObject>&
 // PIE session. add_list_view only constructs an EMPTY view; this is the
 // headless way to populate and exercise one. Companion to that authoring tool.
 // =============================================================================
-// MCP:set_pie_list_view_items - Populate a LIVE UListView/UTileView in the running PIE session. Resolves widget_name (optionally drilling into child_name) among the active viewport UserWidgets using the same walk click_pie_widget uses, resolves each entry in items[] to a UObject* (an actor name/label in the PIE world, else a /Game asset path via FSoftObjectPath::TryLoad), then calls SetListItems (or AddItems when append=true). Companion to add_list_view (view_type List or Tile), which only constructs an EMPTY view.
+// MCP:set_pie_list_view_items - Populate a LIVE UListView/UTileView in the running PIE session. Resolves widget_name (optionally drilling into child_name) among the active viewport UserWidgets using the same walk click_pie_widget uses, resolves each entry in items[] to a UObject* (an actor name/label in the PIE world, else a /Game asset path via FSoftObjectPath::TryLoad), then calls SetListItems (or AddItems when append=true). The list is read back: success is false, with error, when the view does not hold exactly the expected items. Companion to add_list_view (view_type List or Tile), which only constructs an EMPTY view.
 //   @param widget_name - Required. Name of the target UListView/UTileView in the live tree (as reported by list_pie_widgets), resolved the same way click_pie_widget resolves widget_name.
 //   @param child_name - Optional: after resolving widget_name, drill into a descendant widget with this name and populate THAT widget instead.
 //   @param player_index - Optional (default 0): restrict widget resolution to viewport UserWidgets owned by this local player index (single-player PIE resolves globally).
@@ -2028,12 +2028,21 @@ TSharedPtr<FJsonObject> HandleSetPieListViewItems(const TSharedPtr<FJsonObject>&
             ItemsArray->Num()));
     }
 
+    // The list the view must hold afterwards: the resolved items, after the current ones when appending.
+    const TArray<UObject*> ItemsBefore(ListView->GetListItems());
+    TArray<UObject*> ExpectedItems;
+    if (bAppend)
+    {
+        ExpectedItems = ItemsBefore;
+    }
+    ExpectedItems.Append(ResolvedItems);
+
     if (bAppend)
     {
 #if UE_VERSION_OLDER_THAN(5, 8, 0)
         // UE 5.7's UListView has no AddItems (added in 5.8). The same list: the current items followed by the new
         // ones, set at once (SetListItems, like AddItems, drops null entries and keeps duplicates).
-        TArray<UObject*> CombinedItems(ListView->GetListItems());
+        TArray<UObject*> CombinedItems(ItemsBefore);
         CombinedItems.Append(ResolvedItems);
         ListView->SetListItems(CombinedItems);
 #else
@@ -2048,8 +2057,18 @@ TSharedPtr<FJsonObject> HandleSetPieListViewItems(const TSharedPtr<FJsonObject>&
     UE_LOG(LogTemp, Verbose, TEXT("[MCP] set_pie_list_view_items: %s resolved=%d/%d append=%d"),
            *WidgetName, ResolvedItems.Num(), ItemsArray->Num(), bAppend ? 1 : 0);
 
+    // Read back: the view holds exactly the expected items, in order.
+    const TArray<UObject*> ItemsAfter(ListView->GetListItems());
+    const bool bItemsHeld = ItemsAfter == ExpectedItems;
+
     TSharedPtr<FJsonObject> Out = MakeShared<FJsonObject>();
-    Out->SetBoolField(TEXT("success"), true);
+    Out->SetBoolField(TEXT("success"), bItemsHeld);
+    if (!bItemsHeld)
+    {
+        Out->SetStringField(TEXT("error"), FString::Printf(
+            TEXT("set_pie_list_view_items: '%s' holds %d item(s) after the write, not the %d expected (%s)"),
+            *Target->GetName(), ItemsAfter.Num(), ExpectedItems.Num(), bAppend ? TEXT("current items + resolved ones") : TEXT("the resolved items")));
+    }
     Out->SetStringField(TEXT("widget_name"), WidgetName);
     Out->SetStringField(TEXT("resolved_widget"), Target->GetName());
     Out->SetStringField(TEXT("resolved_class"), Target->GetClass()->GetName());

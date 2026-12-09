@@ -10,14 +10,14 @@ Back to the [index](README.md).
 
 *Additive, idempotent.*
 
-Add an entry to UGameplayTagsSettings::GameplayTagRedirects (the persistent redirect config), then call FGameplayTagRedirectors::RefreshTagRedirects() so the runtime map picks it up. Idempotent (same Old->New pair returns already_present=true). Requires a ConfigRestartRequired=true flag — UGameplayTagsSettings flags it as such; callers should note that the running game still resolves Old to itself until next process restart in Shipping, but in the editor the redirect is live immediately.
+Add an entry to UGameplayTagsSettings::GameplayTagRedirects (the persistent redirect config) and write DefaultGameplayTags.ini; the pair is read back from the list, and a failed ini write fails the call (saved false, save_error) with the entry in memory only. FGameplayTagRedirectors::RefreshTagRedirects() is not exported, so it is not called. Idempotent (same Old->New pair returns already_present=true, nothing written). The live redirect map is built from these settings when the tag manager starts and this tool does not refresh it, so the redirect takes effect after an editor restart, in the editor as in a game: needs_restart is true when this call added the pair, false when it was already there (nothing changed).
 
 | Parameter | Type | Required | Description |
 |---|---|---|---|
 | `old_tag_name` | string | yes | Source tag name (FName). |
 | `new_tag_name` | string | yes | Destination tag name (FName). |
 
-**Returns:** `{ old_tag_name, new_tag_name, added: bool, already_present: bool, total_redirects: int, needs_restart: bool }`
+**Returns:** `{ old_tag_name, new_tag_name, added: bool, already_present: bool, total_redirects: int, needs_restart: bool, saved?: bool, save_error?: string }`
 
 ## `add_gameplay_tag_to_table`
 
@@ -37,7 +37,7 @@ Add one tag (with an optional developer comment) as a row in a gameplay tag Data
 
 *Additive.*
 
-Grant a gameplay tag to an object that implements IGameplayTagAssetInterface -- the way to put an actor into a state (stunned, wet, on fire, alerted) so that tag-driven systems react without any of them knowing about each other. Reports already_present and echoes the resulting tag list, so the reply is its own oracle. Register the tag first (get_gameplay_tag_info / create_gameplay_tag): an unregistered string resolves to an empty tag and is added as nothing.
+Grant a gameplay tag to an object that implements IGameplayTagAssetInterface -- the way to put an actor into a state (stunned, wet, on fire, alerted) so that tag-driven systems react without any of them knowing about each other. Reports already_present and echoes the resulting tag list, so the reply is its own oracle; success is false when the object's GetOwnedGameplayTags does not report the tag after the write (the tag went to its first FGameplayTagContainer property, which the interface may not read). Register the tag first (get_gameplay_tag_info / create_gameplay_tag): an unregistered string resolves to an empty tag and is added as nothing.
 
 | Parameter | Type | Required | Description |
 |---|---|---|---|
@@ -50,7 +50,7 @@ Grant a gameplay tag to an object that implements IGameplayTagAssetInterface -- 
 
 *Destructive.*
 
-Add a new gameplay tag to the project's DefaultGameplayTags.ini AND register it LIVE in this editor session -- that live half is why you must call this before writing the tag into a DataTable row or a property, since an unregistered tag string is silently reset to None by the importers. But it REWRITES THE WHOLE INI: the list comes back alphabetised, every comment block is deleted, and other tags' DevComments are re-serialised and normalised, so adding one tag can produce a diff full of unrelated insertions and deletions. Copy the ini first; the oracle is `git diff --stat` showing your N insertions and ZERO deletions, and if not, git checkout the ini and re-insert only your line (the tag stays registered live either way -- confirm with get_gameplay_tag_info).
+Add a new gameplay tag to the project's DefaultGameplayTags.ini AND register it LIVE in this editor session -- that live half is why you must call this before writing the tag into a DataTable row or a property, since an unregistered tag string is silently reset to None by the importers. But it REWRITES THE WHOLE INI: the list comes back alphabetised, every comment block is deleted, and other tags' DevComments are re-serialised and normalised, so adding one tag can produce a diff full of unrelated insertions and deletions. Copy the ini first; the oracle is `git diff --stat` showing your N insertions and ZERO deletions, and if not, git checkout the ini and re-insert only your line (the tag stays registered live either way -- confirm with get_gameplay_tag_info). The tag is read back from the live registry: success is false when it does not resolve after the add.
 
 | Parameter | Type | Required | Description |
 |---|---|---|---|
@@ -58,7 +58,7 @@ Add a new gameplay tag to the project's DefaultGameplayTags.ini AND register it 
 | `dev_comment` | string | no | Optional developer comment for the tag |
 | `source_name` | string | no | Optional explicit source INI name |
 
-**Returns:** `{ tag_name: string, success: bool, tag_string: string, message: string }`
+**Returns:** `{ tag_name: string, success: bool, already_existed: bool, tag_string: string, message: string }`
 
 ## `create_gameplay_tag_table`
 
@@ -177,20 +177,20 @@ Remove a gameplay tag row (by tag, the row name) from a FGameplayTagTableRow dat
 
 *Destructive.*
 
-Delete the gameplay tag redirect(s) that rewrite a given old tag name -- cleanup once every asset has been resaved and nothing references the old name any more. Removing it too early silently breaks whatever still points at the old tag, since an unresolved tag becomes empty rather than an error. If the same old name was rewritten more than once over time there will be several entries: remove_all=true clears them all, and removed_count tells you how many went.
+Delete the gameplay tag redirect(s) that rewrite a given old tag name -- cleanup once every asset has been resaved and nothing references the old name any more. Removing it too early silently breaks whatever still points at the old tag, since an unresolved tag becomes empty rather than an error. If the same old name was rewritten more than once over time there will be several entries: remove_all=true clears them all, and removed_count tells you how many went. The list is read back (remaining_for_old_tag), and a removal also writes DefaultGameplayTags.ini: a failed write fails the call (saved false, save_error) with the change in memory only. Like add_gameplay_tag_redirect, it does not refresh the live redirect map: a removed redirect keeps applying until the editor restarts.
 
 | Parameter | Type | Required | Description |
 |---|---|---|---|
 | `old_tag_name` | string | yes | Source tag name to unmap. |
 | `remove_all` | boolean | no | If true (default false), remove every redirect with that OldTagName. |
 
-**Returns:** `{ old_tag_name, removed_count: int, already_absent: bool, total_redirects: int }`
+**Returns:** `{ old_tag_name, removed_count: int, already_absent: bool, remaining_for_old_tag: int, total_redirects: int, saved?: bool, save_error?: string }`
 
 ## `remove_tag_from_object`
 
 *Destructive.*
 
-Take a gameplay tag off an object implementing IGameplayTagAssetInterface -- clearing a state (no longer stunned, no longer burning) so the systems keyed on it stop reacting. The was_present flag distinguishes "removed it" from "it was never there", and the reply echoes the remaining tags. Exact match only: removing a parent tag does not remove its children.
+Take a gameplay tag off an object implementing IGameplayTagAssetInterface -- clearing a state (no longer stunned, no longer burning) so the systems keyed on it stop reacting. The was_present flag distinguishes "removed it" from "it was never there", and the reply echoes the remaining tags. Exact match only: removing a parent tag does not remove its children. success is false when GetOwnedGameplayTags still reports the tag afterwards (the edit clears only the object's first FGameplayTagContainer property).
 
 | Parameter | Type | Required | Description |
 |---|---|---|---|

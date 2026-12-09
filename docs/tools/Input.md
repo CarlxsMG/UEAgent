@@ -64,7 +64,7 @@ Bind a key to an InputAction in a saved Enhanced Input mapping context, addressi
 
 *Additive, idempotent.*
 
-Create a force feedback effect asset (the controller rumble a Play Force Feedback call plays) at package_path/name, with one default channel (all four motors affected, an intensity curve with no keys, so it does not vibrate until the curve is keyed), then save it; there is no undo step. Idempotent: when a force feedback effect already exists at that path it is loaded and returned as it is, with already_existed true, and nothing is saved. An asset of another type at the path, or an invalid name, is an error and nothing changes; a failed save is an error, the new asset staying only in memory. Edit its channels and curves with set_properties (ChannelDetails) on the asset path and read them back with get_properties.
+Create a force feedback effect asset (the controller rumble a Play Force Feedback call plays) at package_path/name, with one default channel (all four motors affected, an intensity curve with no keys, so it does not vibrate until the curve is keyed), then save it; there is no undo step. Idempotent: when a force feedback effect already exists at that path it is loaded and returned as it is, with already_existed true, and nothing is saved. An asset of another type at the path, or an invalid name, is an error and nothing changes; a failed save is an error, the new asset staying only in memory. The asset is found again by path afterwards (created is true only for a new one that resolves back with its channel), and the call fails when it does not. Edit its channels and curves with set_properties (ChannelDetails) on the asset path and read them back with get_properties.
 
 | Parameter | Type | Required | Description |
 |---|---|---|---|

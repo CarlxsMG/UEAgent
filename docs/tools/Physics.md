@@ -72,7 +72,7 @@ Kick a physics body: apply an impulse (or, with vel_change, a mass-independent v
 
 *Additive, idempotent.*
 
-Attach an InstancedStaticMeshComponent (ISM) with an optional static mesh to a placed editor-world actor (name or label), in one undo step, to scatter copies of one mesh through it with add_instanced_static_mesh_instance. Over add_component_to_actor it only saves the separate mesh write, and it is idempotent: an existing ISM (a HISM counts) is returned with already_existed=true and its mesh left as it is (static_mesh in the reply says which). Without static_mesh_path the new ISM has no mesh; a path that does not load is an error and nothing is added. Not saved (save_level). The working alternative to the foliage scatter tools, which crash the editor in this build.
+Attach an InstancedStaticMeshComponent (ISM) with an optional static mesh to a placed editor-world actor (name or label), in one undo step, to scatter copies of one mesh through it with add_instanced_static_mesh_instance. Over add_component_to_actor it only saves the separate mesh write, and it is idempotent: an existing ISM (a HISM counts) is returned with already_existed=true and its mesh left as it is (static_mesh in the reply says which). Without static_mesh_path the new ISM has no mesh; a path that does not load is an error and nothing is added. Not saved (save_level). A new ISM is read back (a registered instance component of the actor, holding the requested mesh); otherwise the call fails. The working alternative to the foliage scatter tools, which crash the editor in this build.
 
 | Parameter | Type | Required | Description |
 |---|---|---|---|
@@ -85,7 +85,7 @@ Attach an InstancedStaticMeshComponent (ISM) with an optional static mesh to a p
 
 *Additive.*
 
-Place one more instance of an InstancedStaticMeshComponent's mesh at a world transform -- the cheap way to scatter many copies of a mesh (rocks, props, vegetation) without spawning an actor each. Pair it with add_instanced_static_mesh_component to create the component first. Prefer this route over the foliage tools: scatter_foliage_in_box and add_foliage_instances both CRASH the editor in this build, and an ISM is the same code path a foliage actor and PCG use anyway.
+Place one more instance of an InstancedStaticMeshComponent's mesh at a world transform -- the cheap way to scatter many copies of a mesh (rocks, props, vegetation) without spawning an actor each. Pair it with add_instanced_static_mesh_component to create the component first. Prefer this route over the foliage tools: scatter_foliage_in_box and add_foliage_instances both CRASH the editor in this build, and an ISM is the same code path a foliage actor and PCG use anyway. The instance count and the new instance's transform are read back; the call fails when no instance was added or it holds another transform.
 
 | Parameter | Type | Required | Description |
 |---|---|---|---|
@@ -201,7 +201,7 @@ Creates a UGeometryCollection asset at package_path/name, optionally filled from
 
 *Additive, idempotent.*
 
-Create and save a UPhysicalMaterial asset, optionally setting surface/object properties.  Idempotent: if the asset already exists it is loaded, any provided values are re-applied, and a stable payload is returned.
+Create and save a UPhysicalMaterial asset, optionally setting surface/object properties.  Idempotent: if the asset already exists it is loaded, any provided values are re-applied, and a stable payload is returned. The values are read back off the asset (applied) and the package file is looked up on disk after the save; a value that differs, or a failed save, makes success false with saved=false and save_error for the latter. created is true only for a new asset whose package reached disk.
 
 | Parameter | Type | Required | Description |
 |---|---|---|---|
@@ -211,7 +211,7 @@ Create and save a UPhysicalMaterial asset, optionally setting surface/object pro
 | `restitution` | number | no | Optional Restitution value to set on creation |
 | `density` | number | no | Optional Density value (g/cm^3) to set on creation |
 
-**Returns:** `{ name: string, asset_path: string, package_path: string, friction: number, restitution: number, density: number, already_existed: bool, created: bool }`
+**Returns:** `{ name: string, asset_path: string, package_path: string, friction: number, restitution: number, density: number, already_existed: bool, created: bool, applied: bool, saved: bool, save_error?: string }`
 
 ## `create_physics_asset`
 
@@ -453,7 +453,7 @@ Remove a StaticMesh source reference from an existing geometry collection (inver
 
 *Destructive.*
 
-Delete ONE instance from an InstancedStaticMeshComponent by index, or, with all=true, wipe every instance in one call (the component itself stays) -- e.g. to reset a scatter before re-running it. Indices shift after a removal, so remove from the highest index down when deleting several one by one. Re-read num_instances from the reply (or get_instanced_static_mesh_instance_info) as the oracle -- removed:true alone is not proof of the final count.
+Delete ONE instance from an InstancedStaticMeshComponent by index, or, with all=true, wipe every instance in one call (the component itself stays) -- e.g. to reset a scatter before re-running it. Indices shift after a removal, so remove from the highest index down when deleting several one by one. The instance count is read back: the call fails when one removal did not drop it by exactly one (an index out of range included), or all=true left an instance.
 
 | Parameter | Type | Required | Description |
 |---|---|---|---|
@@ -552,7 +552,7 @@ Writes the mass settings of a UGeometryCollection asset (mass, mass_as_density, 
 
 *Destructive, idempotent.*
 
-Move, rotate or rescale ONE existing instance of an InstancedStaticMeshComponent in place, by index -- cheaper than remove + re-add and it keeps the index stable. Leave mark_render_state_dirty at its default true or the viewport keeps drawing the old transform.
+Move, rotate or rescale ONE existing instance of an InstancedStaticMeshComponent in place, by index -- cheaper than remove + re-add and it keeps the index stable. Leave mark_render_state_dirty at its default true or the viewport keeps drawing the old transform. The instance's transform is read back: the call fails when the engine refused the update (an index out of range) or the instance holds another transform.
 
 | Parameter | Type | Required | Description |
 |---|---|---|---|
@@ -723,7 +723,7 @@ Replace the simple collision of a UStaticMesh asset, found by path, with a V-HAC
 
 *Destructive, idempotent.*
 
-Configure ONE entry of a UChaosWheeledVehicleMovementComponent's WheelSetups array (wheel class, bone, offset) by index. USE THIS RATHER THAN the generic set_properties, which cannot reliably write the wheel class: it is a TSubclassOf nested in a struct nested in an array, and the generic path only FINDS an already-loaded class instead of loading it. This tool resolves the class explicitly and writes the whole struct element, growing the array to fit if wheel_index is past the end. READING them back needs no special tool -- the generic get_properties already resolves nested object refs correctly.
+Configure ONE entry of a UChaosWheeledVehicleMovementComponent's WheelSetups array (wheel class, bone, offset) by index. USE THIS RATHER THAN the generic set_properties, which cannot reliably write the wheel class: it is a TSubclassOf nested in a struct nested in an array, and the generic path only FINDS an already-loaded class instead of loading it. This tool resolves the class explicitly and writes the whole struct element, growing the array to fit if wheel_index is past the end. READING them back needs no special tool -- the generic get_properties already resolves nested object refs correctly. The element is re-read after the write: applied is false, and the call fails, when the class, bone or offset given does not hold.
 
 | Parameter | Type | Required | Description |
 |---|---|---|---|
@@ -733,7 +733,7 @@ Configure ONE entry of a UChaosWheeledVehicleMovementComponent's WheelSetups arr
 | `bone_name` | string | no | Skeletal bone this wheel is attached to. Optional. |
 | `additional_offset` | array | no | [x, y, z] additional offset applied to the wheel. Optional. |
 
-**Returns:** `{ actor_name: string, wheel_index: int, wheel_class: string, bone_name: string, additional_offset: {x,y,z}, num_wheels: int }`
+**Returns:** `{ actor_name: string, wheel_index: int, wheel_class: string, bone_name: string, additional_offset: {x,y,z}, num_wheels: int, applied: bool }`
 
 ## `slice_geometry_collection`
 
@@ -756,7 +756,7 @@ Slices all transforms of a UGeometryCollection asset with a regular grid of slic
 
 *Additive.*
 
-Spawns an APhysicsConstraintActor in the editor world at location (zero rotation) in an undo transaction and optionally sets the two actors it constrains, found by object name or label (first match), then recomputes the joint frames; spawn_actor has no constraint type. A name that matches no actor is skipped, not an error: check actor1_wired and actor2_wired. Each call adds a new actor; the level is not saved. Tune it with set_physics_constraint_limits and set_physics_constraint_drives, read it with get_physics_constraint_info; for joints inside a Physics Asset use add_physics_asset_constraint.
+Spawns an APhysicsConstraintActor in the editor world at location (zero rotation) in an undo transaction and optionally sets the two actors it constrains, found by object name or label (first match), then recomputes the joint frames; spawn_actor has no constraint type. A name that matches no actor is skipped, not an error: check actor1_wired and actor2_wired. The spawned actor (alive in the editor world at location) and each wired actor are read back; a mismatch fails the call. Each call adds a new actor; the level is not saved. Tune it with set_physics_constraint_limits and set_physics_constraint_drives, read it with get_physics_constraint_info; for joints inside a Physics Asset use add_physics_asset_constraint.
 
 | Parameter | Type | Required | Description |
 |---|---|---|---|

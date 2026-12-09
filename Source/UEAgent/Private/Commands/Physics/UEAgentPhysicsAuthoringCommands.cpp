@@ -354,13 +354,13 @@ namespace UEAgentPhysicsAuthoringImpl
 // --------------------------------------------------------------------------- //
 // create_physical_material
 // --------------------------------------------------------------------------- //
-// MCP:create_physical_material - Create and save a UPhysicalMaterial asset, optionally setting surface/object properties.  Idempotent: if the asset already exists it is loaded, any provided values are re-applied, and a stable payload is returned.
+// MCP:create_physical_material - Create and save a UPhysicalMaterial asset, optionally setting surface/object properties.  Idempotent: if the asset already exists it is loaded, any provided values are re-applied, and a stable payload is returned. The values are read back off the asset (applied) and the package file is looked up on disk after the save; a value that differs, or a failed save, makes success false with saved=false and save_error for the latter. created is true only for a new asset whose package reached disk.
 //   @param name - Asset name (e.g. 'PM_Rubber').
 //   @param package_path - Target /Game package path (optional, default "/Game/Physics")
 //   @param friction - Optional Friction value to set on creation
 //   @param restitution - Optional Restitution value to set on creation
 //   @param density - Optional Density value (g/cm^3) to set on creation
-//   @returns { name: string, asset_path: string, package_path: string, friction: number, restitution: number, density: number, already_existed: bool, created: bool }
+//   @returns { name: string, asset_path: string, package_path: string, friction: number, restitution: number, density: number, already_existed: bool, created: bool, applied: bool, saved: bool, save_error?: string }
 
 TSharedPtr<FJsonObject> HandleCreatePhysicalMaterial(const TSharedPtr<FJsonObject>& Params)
 {
@@ -425,22 +425,37 @@ TSharedPtr<FJsonObject> HandleCreatePhysicalMaterial(const TSharedPtr<FJsonObjec
     }
 
     FString SaveError;
-    if (!mcp_common::SaveAssetPackage(Package, PhysMat, SaveError))
+    bool bSaved = mcp_common::SaveAssetPackage(Package, PhysMat, SaveError);
+    // The package found again on disk is what makes the asset exist beyond this session.
+    FString PackageFile;
+    if (bSaved && !mcp_common::FindPackageFileOnDisk(FullPath, PackageFile))
     {
-        return mcp_common::MakeErrorReply(SaveError);
+        bSaved = false;
+        SaveError = FString::Printf(TEXT("the save reported success but no package file for %s is on disk"), *FullPath);
     }
+
+    // Read back the live values from the asset; each given value must hold as the float the asset stores.
+    const bool bApplied = (!bHasFriction || PhysMat->Friction == static_cast<float>(Friction))
+        && (!bHasRestitution || PhysMat->Restitution == static_cast<float>(Restitution))
+        && (!bHasDensity || PhysMat->Density == static_cast<float>(Density));
 
     TSharedPtr<FJsonObject> Result = MakeShared<FJsonObject>();
     Result->SetStringField(TEXT("name"), Name);
     Result->SetStringField(TEXT("asset_path"), FullPath);
     Result->SetStringField(TEXT("package_path"), PackagePath);
-    // Read back the live values from the asset.
     Result->SetNumberField(TEXT("friction"), PhysMat->Friction);
     Result->SetNumberField(TEXT("restitution"), PhysMat->Restitution);
     Result->SetNumberField(TEXT("density"), PhysMat->Density);
     Result->SetBoolField(TEXT("already_existed"), bAlreadyExisted);
-    Result->SetBoolField(TEXT("created"), true);
-    return mcp_common::MakeOkReply(Result);
+    Result->SetBoolField(TEXT("created"), !bAlreadyExisted && bSaved);
+    Result->SetBoolField(TEXT("applied"), bApplied);
+    if (!bApplied)
+    {
+        mcp_common::AddSaveOutcome(Result, bSaved, SaveError);
+        return mcp_common::MakeOutcomeReply(Result, false,
+            mcp_common::MeasuredOutcomeError(TEXT("create_physical_material"), TEXT("applied")));
+    }
+    return mcp_common::MakeSavedReply(Result, bSaved, TEXT("create_physical_material"), SaveError);
 }
 
 // --------------------------------------------------------------------------- //
@@ -637,7 +652,7 @@ TSharedPtr<FJsonObject> HandleSetPhysicalMaterialProperties(const TSharedPtr<FJs
 // --------------------------------------------------------------------------- //
 // spawn_physics_constraint
 // --------------------------------------------------------------------------- //
-// MCP:spawn_physics_constraint - Spawns an APhysicsConstraintActor in the editor world at location (zero rotation) in an undo transaction and optionally sets the two actors it constrains, found by object name or label (first match), then recomputes the joint frames; spawn_actor has no constraint type. A name that matches no actor is skipped, not an error: check actor1_wired and actor2_wired. Each call adds a new actor; the level is not saved. Tune it with set_physics_constraint_limits and set_physics_constraint_drives, read it with get_physics_constraint_info; for joints inside a Physics Asset use add_physics_asset_constraint.
+// MCP:spawn_physics_constraint - Spawns an APhysicsConstraintActor in the editor world at location (zero rotation) in an undo transaction and optionally sets the two actors it constrains, found by object name or label (first match), then recomputes the joint frames; spawn_actor has no constraint type. A name that matches no actor is skipped, not an error: check actor1_wired and actor2_wired. The spawned actor (alive in the editor world at location) and each wired actor are read back; a mismatch fails the call. Each call adds a new actor; the level is not saved. Tune it with set_physics_constraint_limits and set_physics_constraint_drives, read it with get_physics_constraint_info; for joints inside a Physics Asset use add_physics_asset_constraint.
 //   @param location - World [x, y, z] for the constraint actor (defaults to origin)
 //   @param actor1_name - Optional name/label of the first actor to constrain
 //   @param actor2_name - Optional name/label of the second actor to constrain
@@ -665,31 +680,39 @@ TSharedPtr<FJsonObject> HandleSpawnPhysicsConstraint(const TSharedPtr<FJsonObjec
 
     // Optionally wire the two constrained actors by label/name.
     FString Actor1Name, Actor2Name;
-    bool bWired1 = false, bWired2 = false;
+    AActor* A1 = nullptr;
+    AActor* A2 = nullptr;
     if (Params->TryGetStringField(TEXT("actor1_name"), Actor1Name) && !Actor1Name.IsEmpty())
     {
-        if (AActor* A1 = mcp_common::FindActorByName(World, Actor1Name))
+        A1 = mcp_common::FindActorByName(World, Actor1Name);
+        if (A1)
         {
             ConstraintComp->Modify();
             ConstraintComp->ConstraintActor1 = A1;
-            bWired1 = true;
         }
     }
     if (Params->TryGetStringField(TEXT("actor2_name"), Actor2Name) && !Actor2Name.IsEmpty())
     {
-        if (AActor* A2 = mcp_common::FindActorByName(World, Actor2Name))
+        A2 = mcp_common::FindActorByName(World, Actor2Name);
+        if (A2)
         {
             ConstraintComp->Modify();
             ConstraintComp->ConstraintActor2 = A2;
-            bWired2 = true;
         }
     }
 
-    if (bWired1 || bWired2)
+    if (A1 || A2)
     {
         // Re-evaluate the joint reference frames from the connected bodies.
         ConstraintComp->UpdateConstraintFrames();
     }
+
+    // Read back: the actor alive in the editor world where it was asked to be, and each resolved actor wired.
+    const bool bSpawned = IsValid(ConstraintActor) && !ConstraintActor->IsActorBeingDestroyed()
+        && ConstraintActor->GetWorld() == World && ConstraintActor->GetActorLocation().Equals(Location, 0.01);
+    const bool bWired1 = A1 != nullptr && ConstraintComp->ConstraintActor1 == A1;
+    const bool bWired2 = A2 != nullptr && ConstraintComp->ConstraintActor2 == A2;
+    const bool bOk = bSpawned && (A1 == nullptr || bWired1) && (A2 == nullptr || bWired2);
 
     TSharedPtr<FJsonObject> Result = MakeShared<FJsonObject>();
     Result->SetStringField(TEXT("actor_name"), ConstraintActor->GetActorLabel());
@@ -699,8 +722,12 @@ TSharedPtr<FJsonObject> HandleSpawnPhysicsConstraint(const TSharedPtr<FJsonObjec
     Result->SetBoolField(TEXT("actor1_wired"), bWired1);
     Result->SetBoolField(TEXT("actor2_wired"), bWired2);
     UEAgentPhysicsAuthoringImpl::AddConstrainedActorFields(Result, ConstraintComp);
-    Result->SetBoolField(TEXT("spawned"), true);
-    return mcp_common::MakeOkReply(Result);
+    Result->SetBoolField(TEXT("spawned"), bSpawned);
+    return mcp_common::MakeOutcomeReply(Result, bOk, bOk ? FString() : FString::Printf(
+        TEXT("spawn_physics_constraint: '%s' reads back spawned=%s (location %s, asked %s), actor1_wired=%s, actor2_wired=%s."),
+        *ConstraintActor->GetName(), bSpawned ? TEXT("true") : TEXT("false"),
+        *ConstraintActor->GetActorLocation().ToString(), *Location.ToString(),
+        bWired1 ? TEXT("true") : TEXT("false"), bWired2 ? TEXT("true") : TEXT("false")));
 }
 
 // --------------------------------------------------------------------------- //
@@ -987,13 +1014,13 @@ TSharedPtr<FJsonObject> HandleGetPhysicsConstraintInfo(const TSharedPtr<FJsonObj
     return mcp_common::MakeOkReply(Result);
 }
 
-// MCP:set_vehicle_wheel_setup - Configure ONE entry of a UChaosWheeledVehicleMovementComponent's WheelSetups array (wheel class, bone, offset) by index. USE THIS RATHER THAN the generic set_properties, which cannot reliably write the wheel class: it is a TSubclassOf nested in a struct nested in an array, and the generic path only FINDS an already-loaded class instead of loading it. This tool resolves the class explicitly and writes the whole struct element, growing the array to fit if wheel_index is past the end. READING them back needs no special tool -- the generic get_properties already resolves nested object refs correctly.
+// MCP:set_vehicle_wheel_setup - Configure ONE entry of a UChaosWheeledVehicleMovementComponent's WheelSetups array (wheel class, bone, offset) by index. USE THIS RATHER THAN the generic set_properties, which cannot reliably write the wheel class: it is a TSubclassOf nested in a struct nested in an array, and the generic path only FINDS an already-loaded class instead of loading it. This tool resolves the class explicitly and writes the whole struct element, growing the array to fit if wheel_index is past the end. READING them back needs no special tool -- the generic get_properties already resolves nested object refs correctly. The element is re-read after the write: applied is false, and the call fails, when the class, bone or offset given does not hold.
 //   @param actor_name [string!] - Editor-world actor with a UChaosWheeledVehicleMovementComponent
 //   @param wheel_index [number!] - Index into WheelSetups (>= 0). The array grows to fit if this is past the current end.
 //   @param wheel_class [string!] - Full class path of the UChaosVehicleWheel subclass, e.g. "/Script/ChaosVehicles.ChaosVehicleWheel"
 //   @param bone_name [string] - Skeletal bone this wheel is attached to. Optional.
 //   @param additional_offset [array] - [x, y, z] additional offset applied to the wheel. Optional.
-//   @returns { actor_name: string, wheel_index: int, wheel_class: string, bone_name: string, additional_offset: {x,y,z}, num_wheels: int }
+//   @returns { actor_name: string, wheel_index: int, wheel_class: string, bone_name: string, additional_offset: {x,y,z}, num_wheels: int, applied: bool }
 //   NOTE (impl): not a thin wrapper. The generic reflection layer (set_properties,
 //   mcp_common::SetObjectProperty) cannot write the wheel_class field reliably -- it's a
 //   TSubclassOf<UChaosVehicleWheel> nested inside a struct nested inside an array (FArrayProperty ->
@@ -1059,28 +1086,40 @@ TSharedPtr<FJsonObject> HandleSetVehicleWheelSetup(const TSharedPtr<FJsonObject>
     Setup->WheelClass = WheelClass;
 
     FString BoneName;
-    if (Params->TryGetStringField(TEXT("bone_name"), BoneName) && !BoneName.IsEmpty())
+    const bool bHasBone = Params->TryGetStringField(TEXT("bone_name"), BoneName) && !BoneName.IsEmpty();
+    if (bHasBone)
     {
         Setup->BoneName = FName(*BoneName);
     }
-    if (Params->HasField(TEXT("additional_offset")))
+    const bool bHasOffset = Params->HasField(TEXT("additional_offset"));
+    const FVector RequestedOffset = bHasOffset ? mcp_common::ReadJsonVector(Params, TEXT("additional_offset")) : FVector::ZeroVector;
+    if (bHasOffset)
     {
-        Setup->AdditionalOffset = mcp_common::ReadJsonVector(Params, TEXT("additional_offset"));
+        Setup->AdditionalOffset = RequestedOffset;
     }
 
     Actor->Modify();
     MovementComp->MarkPackageDirty();
 
-    TSharedPtr<FJsonObject> OffsetObj = mcp_common::VectorToJsonObject(Setup->AdditionalOffset);
+    // Re-read the element through a fresh view of the component's array: the count it reached and the fields given.
+    FScriptArrayHelper ReadHelper(ArrProp, ArrProp->ContainerPtrToValuePtr<void>(MovementComp));
+    const FChaosWheelSetup* ReadSetup = ReadHelper.IsValidIndex(WheelIndex)
+        ? reinterpret_cast<const FChaosWheelSetup*>(ReadHelper.GetRawPtr(WheelIndex)) : nullptr;
+    const bool bApplied = ReadSetup != nullptr && ReadSetup->WheelClass.Get() == WheelClass
+        && (!bHasBone || ReadSetup->BoneName == FName(*BoneName))
+        && (!bHasOffset || ReadSetup->AdditionalOffset.Equals(RequestedOffset, 1e-3));
 
     TSharedPtr<FJsonObject> Result = MakeShared<FJsonObject>();
     Result->SetStringField(TEXT("actor_name"), ActorName);
     Result->SetNumberField(TEXT("wheel_index"), WheelIndex);
-    Result->SetStringField(TEXT("wheel_class"), WheelClass->GetPathName());
-    Result->SetStringField(TEXT("bone_name"), Setup->BoneName.ToString());
-    Result->SetObjectField(TEXT("additional_offset"), OffsetObj);
-    Result->SetNumberField(TEXT("num_wheels"), Helper.Num());
-    return mcp_common::MakeOkReply(Result);
+    Result->SetStringField(TEXT("wheel_class"), (ReadSetup && ReadSetup->WheelClass.Get()) ? ReadSetup->WheelClass.Get()->GetPathName() : FString());
+    Result->SetStringField(TEXT("bone_name"), ReadSetup ? ReadSetup->BoneName.ToString() : FString());
+    Result->SetObjectField(TEXT("additional_offset"), mcp_common::VectorToJsonObject(ReadSetup ? ReadSetup->AdditionalOffset : FVector::ZeroVector));
+    Result->SetNumberField(TEXT("num_wheels"), ReadHelper.Num());
+    Result->SetBoolField(TEXT("applied"), bApplied);
+    return mcp_common::MakeOutcomeReply(Result, bApplied, bApplied ? FString() : FString::Printf(
+        TEXT("set_vehicle_wheel_setup: WheelSetups[%d] of '%s' does not read back the class '%s'%s%s that was written."),
+        WheelIndex, *ActorName, *WheelClass->GetPathName(), bHasBone ? TEXT(", bone") : TEXT(""), bHasOffset ? TEXT(", offset") : TEXT("")));
 }
 
 const McpCommandFamilies::FRegistrar Registration =

@@ -767,14 +767,14 @@ TSharedPtr<FJsonObject> HandleListTraces(const TSharedPtr<FJsonObject>& Params)
 // Headless-friendly (no Slate / no render).
 // ===========================================================================
 
-// MCP:create_runtime_virtual_texture - Create a URuntimeVirtualTexture asset at directory_path/asset_name with the given material type, tile count and tile size (both exponents, clamped silently), and save it; the save result is not checked. Returns asset_path, tile_count, tile_size and size in texels. Then use create_runtime_virtual_texture_volume and assign_runtime_virtual_texture_to_landscape.
+// MCP:create_runtime_virtual_texture - Create a URuntimeVirtualTexture asset at directory_path/asset_name with the given material type, tile count and tile size (both exponents, clamped silently), and save it. The settings are read back off the asset: applied is false, and the call fails, when one differs from the (clamped) request; a failed save also fails it, with saved=false and save_error. Returns asset_path, tile_count, tile_size and size in texels. Then use create_runtime_virtual_texture_volume and assign_runtime_virtual_texture_to_landscape.
 //   @param asset_name - Name of the new RVT asset (e.g. "RVT_Landscape"), without a folder.
 //   @param directory_path - Content folder as a long package path (e.g. "/Game/VirtualTextures"), not a relative one (default /Game).
 //   @param material_type - One of "BaseColor_Normal_Specular", "BaseColor_Normal_Roughness" or "WorldHeight", case-insensitive (default "BaseColor_Normal_Specular"); any other value, BaseColor_YCoCg included, is refused.
 //   @param tile_count - Exponent of the size in tiles: 2^n tiles, clamped to 0..12 (default 8 = 256 tiles); a texel value such as 256 is clamped to 12.
 //   @param tile_size - Exponent of the tile size: 2^(n+6) texels, clamped to 0..4 (default 2 = 256 texels).
 //   @param continuous_update - When true, already mapped pages are re-rendered round-robin (bContinuousUpdate); default false.
-//   @returns { asset_path, material_type, tile_count, tile_size, size }
+//   @returns { asset_path, material_type, tile_count, tile_size, size, applied, saved, save_error? }
 TSharedPtr<FJsonObject> HandleCreateRVTAsset(const TSharedPtr<FJsonObject>& Params)
 {
     FString AssetName, DirPath;
@@ -809,14 +809,16 @@ TSharedPtr<FJsonObject> HandleCreateRVTAsset(const TSharedPtr<FJsonObject>& Para
     }
     UPackage* Package = RVT->GetOutermost();
     // TileCount/TileSize/MaterialType/bContinuousUpdate are PROTECTED. Use reflection to set them.
-    if (FIntProperty* TileCountProp = FindFProperty<FIntProperty>(RVT->GetClass(), TEXT("TileCount")))
+    const int32 TileCountClamped = FMath::Clamp(TileCountLog2, 0, 12);
+    const int32 TileSizeClamped = FMath::Clamp(TileSizeLog2, 0, 4);
+    FIntProperty* TileCountProp = FindFProperty<FIntProperty>(RVT->GetClass(), TEXT("TileCount"));
+    if (TileCountProp)
     {
-        const int32 TileCountClamped = FMath::Clamp(TileCountLog2, 0, 12);
         TileCountProp->SetPropertyValue_InContainer(RVT, TileCountClamped);
     }
-    if (FIntProperty* TileSizeProp = FindFProperty<FIntProperty>(RVT->GetClass(), TEXT("TileSize")))
+    FIntProperty* TileSizeProp = FindFProperty<FIntProperty>(RVT->GetClass(), TEXT("TileSize"));
+    if (TileSizeProp)
     {
-        const int32 TileSizeClamped = FMath::Clamp(TileSizeLog2, 0, 4);
         TileSizeProp->SetPropertyValue_InContainer(RVT, TileSizeClamped);
     }
     if (FByteProperty* MatTypeProp = FindFProperty<FByteProperty>(RVT->GetClass(), TEXT("MaterialType")))
@@ -830,14 +832,14 @@ TSharedPtr<FJsonObject> HandleCreateRVTAsset(const TSharedPtr<FJsonObject>& Para
     }
 
     FAssetRegistryModule::AssetCreated(RVT);
-    Package->MarkPackageDirty();
-    const FString PackageFileName = FPackageName::LongPackageNameToFilename(
-        Package->GetName(), FPackageName::GetAssetPackageExtension());
-    FSavePackageArgs SaveArgs;
-    SaveArgs.TopLevelFlags = RF_Public | RF_Standalone;
-    SaveArgs.SaveFlags = SAVE_NoError;
-    SaveArgs.Error = GError;
-    UPackage::SavePackage(Package, RVT, *PackageFileName, SaveArgs);
+    FString SaveError;
+    const bool bSaved = mcp_common::SaveAssetPackage(Package, RVT, SaveError);
+
+    // Re-read the saved asset: a property the reflection lookup missed was never written.
+    const bool bApplied = TileCountProp != nullptr && TileCountProp->GetPropertyValue_InContainer(RVT) == TileCountClamped
+        && TileSizeProp != nullptr && TileSizeProp->GetPropertyValue_InContainer(RVT) == TileSizeClamped
+        && RVT->GetMaterialType() == MatType
+        && RVT->GetContinuousUpdate() == bContinuous;
 
     TSharedPtr<FJsonObject> Data = MakeShared<FJsonObject>();
     Data->SetStringField(TEXT("asset_path"), RVT->GetPathName());
@@ -845,7 +847,14 @@ TSharedPtr<FJsonObject> HandleCreateRVTAsset(const TSharedPtr<FJsonObject>& Para
     Data->SetNumberField(TEXT("tile_count"), RVT->GetTileCount());
     Data->SetNumberField(TEXT("tile_size"), RVT->GetTileSize());
     Data->SetNumberField(TEXT("size"), RVT->GetSize());
-    return mcp_common::MakeOkReply(Data);
+    Data->SetBoolField(TEXT("applied"), bApplied);
+    if (!bApplied)
+    {
+        mcp_common::AddSaveOutcome(Data, bSaved, SaveError);
+        return mcp_common::MakeOutcomeReply(Data, false,
+            mcp_common::MeasuredOutcomeError(TEXT("create_runtime_virtual_texture"), TEXT("applied")));
+    }
+    return mcp_common::MakeSavedReply(Data, bSaved, TEXT("create_runtime_virtual_texture"), SaveError);
 }
 
 // MCP:get_runtime_virtual_texture_info - Read a URuntimeVirtualTexture asset without changing it: material_type (full enum name, e.g. "ERuntimeVirtualTextureMaterialType::WorldHeight"), tile_count in tiles, tile_size and size in texels (not the exponents create_runtime_virtual_texture takes), and continuous_update.
@@ -895,12 +904,36 @@ TSharedPtr<FJsonObject> HandleGetRVTInfo(const TSharedPtr<FJsonObject>& Params)
 // (the URuntimeVirtualTextureComponent that registers the producer + defines the
 // world-space region) nothing PRODUCES the RVT -- the chain is incomplete.
 
-// MCP:create_runtime_virtual_texture_volume - Spawn an ARuntimeVirtualTextureVolume (the RVT producer that registers the runtime virtual texture into the scene and defines its world-space region) bound to an RVT asset. Without a volume, assign_runtime_virtual_texture_to_landscape only wires the landscape as a writer -- nothing produces the RVT. Optionally fits the volume bounds to an actor (usually the landscape) in the same call. Headless-safe: spawns with a null VirtualTexture (no render-state) then binds a valid RVT. Idempotent: returns the existing volume if one already targets this RVT.
+namespace UEAgentPerformanceImpl
+{
+    /**
+     * The actor URuntimeVirtualTextureComponent::BoundsAlignActor names now (a protected UPROPERTY, so it is read by
+     * reflection): null when unset, not loaded, or the property is not found.
+     */
+    const AActor* ReadRVTBoundsAlignActor(const URuntimeVirtualTextureComponent* Comp)
+    {
+        const FObjectPropertyBase* Prop = CastField<FObjectPropertyBase>(
+            URuntimeVirtualTextureComponent::StaticClass()->FindPropertyByName(TEXT("BoundsAlignActor")));
+        return Prop ? Cast<AActor>(Prop->GetObjectPropertyValue_InContainer(Comp)) : nullptr;
+    }
+
+    /** The fit's evidence: RuntimeVirtualTexture::SetBounds computes the transform itself, so it is reported, not checked. */
+    void AddRVTBoundsFitEvidence(const TSharedPtr<FJsonObject>& Data, const ARuntimeVirtualTextureVolume* Volume)
+    {
+        Data->SetArrayField(TEXT("volume_location"), mcp_common::VectorToJsonArray(Volume->GetActorLocation()));
+        Data->SetArrayField(TEXT("volume_scale"), mcp_common::VectorToJsonArray(Volume->GetActorScale3D()));
+        mcp_common::AddVerificationEvidence(Data, mcp_common::EMcpVerification::NotVerifiable,
+            TEXT("RuntimeVirtualTexture::SetBounds"),
+            TEXT("the align actor binding is re-read; the transform SetBounds computed is reported as volume_location/volume_scale, not compared with an expected box"));
+    }
+}
+
+// MCP:create_runtime_virtual_texture_volume - Spawn an ARuntimeVirtualTextureVolume (the RVT producer that registers the runtime virtual texture into the scene and defines its world-space region) bound to an RVT asset. Without a volume, assign_runtime_virtual_texture_to_landscape only wires the landscape as a writer -- nothing produces the RVT. Optionally fits the volume bounds to an actor (usually the landscape) in the same call. Headless-safe: spawns with a null VirtualTexture (no render-state) then binds a valid RVT. Idempotent: returns the existing volume if one already targets this RVT. The new volume is read back (alive in the editor world, RVT bound, label, align actor); a mismatch fails the call. The fitted transform is reported, not checked.
 //   @param rvt_asset_path - Required. /Game path to the URuntimeVirtualTexture asset (create_runtime_virtual_texture).
 //   @param bounds_align_actor - Optional. Name/label of an actor (usually the ALandscape) to fit the volume bounds to; runs the engine "Set Bounds" after binding.
 //   @param volume_name - Optional. Actor label for the spawned volume.
 //   @param location - Optional [x,y,z] spawn location (default [0,0,0]; overridden by the bounds-align when bounds_align_actor is given).
-//   @returns { volume_name, rvt_asset_path, bounds_aligned, bounds_align_actor?, already_existed }
+//   @returns { volume_name, rvt_asset_path, bounds_aligned, bounds_align_actor?, already_existed, rvt_bound?, volume_location?, volume_scale?, verification? }
 TSharedPtr<FJsonObject> HandleCreateRVTVolume(const TSharedPtr<FJsonObject>& Params)
 {
     UWorld* World = nullptr;
@@ -1000,24 +1033,36 @@ TSharedPtr<FJsonObject> HandleCreateRVTVolume(const TSharedPtr<FJsonObject>& Par
     }
     Volume->MarkPackageDirty();
 
+    // Read the new volume back: alive in the editor world, the RVT bound, the label and align actor it was given.
+    const bool bAlive = IsValid(Volume) && !Volume->IsActorBeingDestroyed() && Volume->GetWorld() == World;
+    const bool bRVTBound = Comp->GetVirtualTexture() == RVT;
+    const bool bLabelHolds = VolumeLabel.IsEmpty() || Volume->GetActorLabel() == VolumeLabel.TrimStartAndEnd();
+    const bool bAlignHolds = AlignActor == nullptr || UEAgentPerformanceImpl::ReadRVTBoundsAlignActor(Comp) == AlignActor;
+    const bool bCreated = bAlive && bRVTBound && bLabelHolds && bAlignHolds;
+
     TSharedPtr<FJsonObject> D = MakeShared<FJsonObject>();
     D->SetStringField(TEXT("volume_name"), Volume->GetActorLabel());
     D->SetStringField(TEXT("rvt_asset_path"), RVTPath);
-    D->SetBoolField(TEXT("bounds_aligned"), bAligned);
+    D->SetBoolField(TEXT("rvt_bound"), bRVTBound);
+    D->SetBoolField(TEXT("bounds_aligned"), bAligned && bAlignHolds);
     if (AlignActor)
     {
         D->SetStringField(TEXT("bounds_align_actor"), AlignName);
+        UEAgentPerformanceImpl::AddRVTBoundsFitEvidence(D, Volume);
     }
     D->SetBoolField(TEXT("already_existed"), false);
-    return mcp_common::MakeOkReply(D);
+    return mcp_common::MakeOutcomeReply(D, bCreated, bCreated ? FString() : FString::Printf(
+        TEXT("create_runtime_virtual_texture_volume: the spawned volume '%s' reads back alive=%s, rvt_bound=%s, label_ok=%s, align_actor_ok=%s."),
+        *Volume->GetActorLabel(), bAlive ? TEXT("true") : TEXT("false"), bRVTBound ? TEXT("true") : TEXT("false"),
+        bLabelHolds ? TEXT("true") : TEXT("false"), bAlignHolds ? TEXT("true") : TEXT("false")));
 }
 
-// MCP:set_runtime_virtual_texture_volume_bounds - Fit an existing ARuntimeVirtualTextureVolume's bounds to an actor -- the engine "Set Bounds" button (RuntimeVirtualTexture::SetBounds). Sets the volume's BoundsAlignActor and recomputes its transform to cover that actor (a landscape uses its complete bounds) plus any primitives writing to the volume's RVT. The volume must already have its RVT bound (create_runtime_virtual_texture_volume). Optional landscape texel-snap + bounds expansion.
+// MCP:set_runtime_virtual_texture_volume_bounds - Fit an existing ARuntimeVirtualTextureVolume's bounds to an actor -- the engine "Set Bounds" button (RuntimeVirtualTexture::SetBounds). Sets the volume's BoundsAlignActor and recomputes its transform to cover that actor (a landscape uses its complete bounds) plus any primitives writing to the volume's RVT. The volume must already have its RVT bound (create_runtime_virtual_texture_volume). Optional landscape texel-snap + bounds expansion. The align actor, snap and expand values are read back off the component and applied is false, failing the call, when one differs; the transform SetBounds computes is reported (volume_location/volume_scale), not checked.
 //   @param volume_name - Required. Actor name/label of the ARuntimeVirtualTextureVolume.
 //   @param bounds_align_actor - Required. Name/label of the actor (usually the ALandscape) to fit the bounds to.
 //   @param snap_to_landscape - Optional bool. Snap virtual-texture texels to landscape vertices (only meaningful when the align actor is a landscape).
 //   @param expand_bounds - Optional float >= 0. Amount to expand the computed bounds.
-//   @returns { volume_name, bounds_align_actor, snap_to_landscape, expand_bounds, applied }
+//   @returns { volume_name, bounds_align_actor, snap_to_landscape, expand_bounds, applied, volume_location, volume_scale, verification }
 TSharedPtr<FJsonObject> HandleSetRVTVolumeBounds(const TSharedPtr<FJsonObject>& Params)
 {
     UWorld* World = nullptr;
@@ -1056,18 +1101,25 @@ TSharedPtr<FJsonObject> HandleSetRVTVolumeBounds(const TSharedPtr<FJsonObject>& 
         return mcp_common::MakeErrorReply(FString::Printf(TEXT("bounds_align_actor not found: %s"), *AlignName));
     }
 
-    // snap/expand are protected UPROPERTYs with no public setter -> reflection.
+    // snap/expand are protected UPROPERTYs with no public setter -> reflection, and are read back the same way.
     bool bSnap = false;
+    bool bSnapHolds = true;
     if (Params->TryGetBoolField(TEXT("snap_to_landscape"), bSnap))
     {
         FString Err;
-        mcp_common::SetObjectProperty(Comp, TEXT("bSnapBoundsToLandscape"), MakeShared<FJsonValueBoolean>(bSnap), Err);
+        const bool bWritten = mcp_common::SetObjectProperty(Comp, TEXT("bSnapBoundsToLandscape"), MakeShared<FJsonValueBoolean>(bSnap), Err);
+        const FBoolProperty* SnapProp = FindFProperty<FBoolProperty>(Comp->GetClass(), TEXT("bSnapBoundsToLandscape"));
+        bSnapHolds = bWritten && SnapProp != nullptr && SnapProp->GetPropertyValue_InContainer(Comp) == bSnap;
     }
     double ExpandD = 0.0;
+    bool bExpandHolds = true;
     if (Params->TryGetNumberField(TEXT("expand_bounds"), ExpandD))
     {
         FString Err;
-        mcp_common::SetObjectProperty(Comp, TEXT("ExpandBounds"), MakeShared<FJsonValueNumber>(ExpandD), Err);
+        const bool bWritten = mcp_common::SetObjectProperty(Comp, TEXT("ExpandBounds"), MakeShared<FJsonValueNumber>(ExpandD), Err);
+        const FNumericProperty* ExpandProp = FindFProperty<FNumericProperty>(Comp->GetClass(), TEXT("ExpandBounds"));
+        bExpandHolds = bWritten && ExpandProp != nullptr && FMath::IsNearlyEqual(
+            ExpandProp->GetFloatingPointPropertyValue(ExpandProp->ContainerPtrToValuePtr<void>(Comp)), ExpandD, 1e-3);
     }
 
     FScopedTransaction Transaction(NSLOCTEXT("UEAgent", "SetRVTVolumeBounds", "Set RVT Volume Bounds (MCP)"));
@@ -1075,13 +1127,20 @@ TSharedPtr<FJsonObject> HandleSetRVTVolumeBounds(const TSharedPtr<FJsonObject>& 
     RuntimeVirtualTexture::SetBounds(Comp);  // Modify + SetActorTransform + PostEditMove on the volume
     Volume->MarkPackageDirty();
 
+    const bool bAlignHolds = UEAgentPerformanceImpl::ReadRVTBoundsAlignActor(Comp) == AlignActor;
+    const bool bApplied = bAlignHolds && bSnapHolds && bExpandHolds;
+
     TSharedPtr<FJsonObject> D = MakeShared<FJsonObject>();
     D->SetStringField(TEXT("volume_name"), Volume->GetActorLabel());
     D->SetStringField(TEXT("bounds_align_actor"), AlignName);
     D->SetBoolField(TEXT("snap_to_landscape"), bSnap);
     D->SetNumberField(TEXT("expand_bounds"), ExpandD);
-    D->SetBoolField(TEXT("applied"), true);
-    return mcp_common::MakeOkReply(D);
+    D->SetBoolField(TEXT("applied"), bApplied);
+    UEAgentPerformanceImpl::AddRVTBoundsFitEvidence(D, Volume);
+    return mcp_common::MakeOutcomeReply(D, bApplied, bApplied ? FString() : FString::Printf(
+        TEXT("set_runtime_virtual_texture_volume_bounds: '%s' reads back align_actor_ok=%s, snap_ok=%s, expand_ok=%s after the write."),
+        *Volume->GetActorLabel(), bAlignHolds ? TEXT("true") : TEXT("false"),
+        bSnapHolds ? TEXT("true") : TEXT("false"), bExpandHolds ? TEXT("true") : TEXT("false")));
 }
 
 namespace UEAgentPerformanceImpl
@@ -1297,10 +1356,10 @@ TSharedPtr<FJsonObject> HandleAssignRVTToLandscape(const TSharedPtr<FJsonObject>
 // Unassign RVT + region introspection.
 // ---------------------------------------------------------------------------
 
-// MCP:unassign_runtime_virtual_texture_from_landscape - Inverse of assign_runtime_virtual_texture_to_landscape: clears ONE slot of a landscape's RuntimeVirtualTextures array, breaking the binding without leaving a dangling entry behind. It unbinds only -- the RVT asset itself survives (delete_asset with expected_class "RuntimeVirtualTexture" destroys that). Reports the asset path that was in the slot, so the operation is reversible.
+// MCP:unassign_runtime_virtual_texture_from_landscape - Inverse of assign_runtime_virtual_texture_to_landscape: clears ONE slot of a landscape's RuntimeVirtualTextures array, and the same slot of each of its streaming proxies (assign writes them, and in World Partition they are what render), breaking the binding without leaving a dangling entry behind. The landscape and every proxy are read back: cleared is false, and the call fails, when any still holds an RVT in the slot. It unbinds only -- the RVT asset itself survives (delete_asset with expected_class "RuntimeVirtualTexture" destroys that). Reports the asset path that was in the slot, so the operation is reversible.
 //   @param landscape_name - Actor name (or label) of the ALandscape actor (omit for first landscape in world)
 //   @param slot_index - 0-based index to clear (default 0)
-//   @returns { cleared, slot_index, previous_rvt_asset_path?, landscape }
+//   @returns { cleared, slot_index, previous_rvt_asset_path?, landscape, proxies_cleared, proxies_still_bound }
 
 TSharedPtr<FJsonObject> HandleUnassignRVTFromLandscape(const TSharedPtr<FJsonObject>& Params)
 {
@@ -1351,19 +1410,58 @@ TSharedPtr<FJsonObject> HandleUnassignRVTFromLandscape(const TSharedPtr<FJsonObj
     {
         PreviousPath = Landscape->RuntimeVirtualTextures[SlotIdx]->GetPathName();
     }
-    Landscape->Modify();
-    Landscape->RuntimeVirtualTextures[SlotIdx] = nullptr;
-    Landscape->MarkPackageDirty();
+    UEAgentPerformanceImpl::WriteRVTSlot(*Landscape, SlotIdx, nullptr);
+
+    // The streaming proxies keep their own copy of the array (assign writes every one of them), and in World Partition
+    // they are what render, so the slot is cleared on each of them as well.
+    TArray<ALandscapeStreamingProxy*> Proxies;
+    if (ULandscapeInfo* Info = Landscape->GetLandscapeInfo())
+    {
+        Info->ForEachLandscapeProxy([&Proxies](ALandscapeProxy* Proxy) -> bool
+        {
+            if (ALandscapeStreamingProxy* StreamingProxy = Cast<ALandscapeStreamingProxy>(Proxy))
+            {
+                Proxies.AddUnique(StreamingProxy);
+            }
+            return true;   // keep walking
+        });
+    }
+    auto SlotIsBound = [SlotIdx](const ALandscapeProxy& Proxy)
+    {
+        return Proxy.RuntimeVirtualTextures.IsValidIndex(SlotIdx) && Proxy.RuntimeVirtualTextures[SlotIdx] != nullptr;
+    };
+    int32 ProxiesCleared = 0;
+    for (ALandscapeStreamingProxy* Proxy : Proxies)
+    {
+        if (Proxy && SlotIsBound(*Proxy))
+        {
+            UEAgentPerformanceImpl::WriteRVTSlot(*Proxy, SlotIdx, nullptr);
+            ++ProxiesCleared;
+        }
+    }
+
+    // Re-read the landscape and every proxy: none may still hold an RVT in the slot.
+    int32 ProxiesStillBound = 0;
+    for (const ALandscapeStreamingProxy* Proxy : Proxies)
+    {
+        ProxiesStillBound += (Proxy && SlotIsBound(*Proxy)) ? 1 : 0;
+    }
+    const bool bLandscapeCleared = !SlotIsBound(*Landscape);
+    const bool bCleared = bLandscapeCleared && ProxiesStillBound == 0;
 
     TSharedPtr<FJsonObject> Resp = MakeShared<FJsonObject>();
-    Resp->SetBoolField(TEXT("cleared"), true);
+    Resp->SetBoolField(TEXT("cleared"), bCleared);
     Resp->SetNumberField(TEXT("slot_index"), SlotIdx);
     if (!PreviousPath.IsEmpty())
     {
         Resp->SetStringField(TEXT("previous_rvt_asset_path"), PreviousPath);
     }
     Resp->SetStringField(TEXT("landscape"), Landscape->GetName());
-    return mcp_common::MakeOkReply(Resp);
+    Resp->SetNumberField(TEXT("proxies_cleared"), ProxiesCleared);
+    Resp->SetNumberField(TEXT("proxies_still_bound"), ProxiesStillBound);
+    return mcp_common::MakeOutcomeReply(Resp, bCleared, bCleared ? FString() : FString::Printf(
+        TEXT("unassign_runtime_virtual_texture_from_landscape: after the clear, slot %d of '%s' reads landscape_cleared=%s and %d streaming proxy(ies) still holding an RVT."),
+        SlotIdx, *Landscape->GetName(), bLandscapeCleared ? TEXT("true") : TEXT("false"), ProxiesStillBound));
 }
 
 // MCP:list_timing_regions - Read-side of start_timing_region: the named timing regions still OPEN in this bridge instance, each with how long it has been running. Use it to spot a region you forgot to close, or to read an elapsed time without ending the region. Entries disappear when end_timing_region closes them, one name at a time; the state is per bridge instance and does not survive a restart.

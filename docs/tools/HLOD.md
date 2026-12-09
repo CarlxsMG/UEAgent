@@ -60,14 +60,14 @@ List every World Partition HLOD layer asset (UHLODLayer and subclasses) under a 
 
 *Destructive, idempotent.*
 
-Assign a UHLODLayer to a BATCH of loaded actors in the current editor world -- or clear it from them by passing hlod_layer_path="". WORLD PARTITION ONLY: on a non-WP world it returns not_applicable=true and changes nothing. Idempotent per actor: one that already has that layer is not touched at all and comes back counted as unchanged, so the changed/unchanged/cleared split tells you exactly what really moved.
+Assign a UHLODLayer to a BATCH of loaded actors in the current editor world -- or clear it from them by passing hlod_layer_path="". WORLD PARTITION ONLY: on a non-WP world it returns not_applicable=true and changes nothing. Idempotent per actor: one that already has that layer is not touched at all and comes back counted as unchanged, so the changed/unchanged/cleared split tells you exactly what really moved. Each written actor's layer is read back: one that does not hold the requested layer lands in not_applied and fails the call.
 
 | Parameter | Type | Required | Description |
 |---|---|---|---|
 | `actor_paths` | array | yes | JSON array of actor paths (long package paths or object paths) to assign. |
 | `hlod_layer_path` | string | no | Full /Game path of the UHLODLayer asset. Pass empty string ("") to clear. |
 
-**Returns:** `{ hlod_layer_path, world, is_world_partition, not_applicable, note?, requested: int, changed: int, unchanged: int, cleared: int, not_found: [paths], changed_actors: [{actor_path, old_hlod_layer, new_hlod_layer}] }`
+**Returns:** `{ hlod_layer_path, world, is_world_partition, not_applicable, note?, requested: int, changed: int, unchanged: int, cleared: int, not_found: [paths], not_applied: [paths], changed_actors: [{actor_path, old_hlod_layer, new_hlod_layer}] }`
 
 ## `set_hlod_layer_parent`
 
