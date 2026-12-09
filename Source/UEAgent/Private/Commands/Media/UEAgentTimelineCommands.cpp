@@ -670,7 +670,7 @@ TSharedPtr<FJsonObject> HandleStopLevelSequenceRuntime(const TSharedPtr<FJsonObj
     return mcp_common::MakeOkReply(Report);
 }
 
-// MCP:set_level_sequence_time_runtime - Move a runtime Level Sequence player, found by the player_key play_level_sequence_runtime returned, to time seconds with SetPlaybackPosition and the Play update method: the sequence is evaluated from its current position to the new one as playback would, so events in between can fire, rather than jumping. It does not start, pause or stop the player. A negative time, or a key that is unknown, released by stop_level_sequence_runtime or gone with its PIE session, is an error. A time past the end is not refused: actual_time, read back right after, says where the player is, next to requested_time and the player frame_rate. Runtime state only: nothing is saved. Read the state with get_level_sequence_status_runtime; in the editor without PIE, set_timeline_time scrubs a sequence.
+// MCP:set_level_sequence_time_runtime - Move a runtime Level Sequence player, found by the player_key play_level_sequence_runtime returned, to time seconds with SetPlaybackPosition and the Play update method: the sequence is evaluated from its current position to the new one as playback would, so events in between can fire, rather than jumping. It does not start, pause or stop the player. A negative time, or a key that is unknown, released by stop_level_sequence_runtime or gone with its PIE session, is an error. A time past the end is not refused, but the call fails unless actual_time, read back right after, is within one player frame of requested_time (past the end the player clamps, loops or stops); frame_rate is the player's. Runtime state only: nothing is saved. Read the state with get_level_sequence_status_runtime; in the editor without PIE, set_timeline_time scrubs a sequence.
 //   @param player_key - Player key returned from play_level_sequence_runtime
 //   @param time - Playback time in seconds from the start of the sequence, must be >= 0
 //   @returns { player_key: string, requested_time: number, actual_time: number, frame_rate: number }
@@ -698,12 +698,20 @@ TSharedPtr<FJsonObject> HandleSetLevelSequenceTimeRuntime(const TSharedPtr<FJson
     Found.Player->SetPlaybackPosition(
         FMovieSceneSequencePlaybackParams(static_cast<float>(TimeInSeconds), EUpdatePositionMethod::Play));
 
+    // Read the player back: it sits within one of its frames of the requested time. Outside its range the player
+    // clamps, loops or stops instead, and the reply says where it is.
+    const double ActualSeconds = Found.Player->GetCurrentTime().AsSeconds();
+    const double FrameSeconds = Found.Player->GetFrameRate().AsInterval();
+    const bool bLanded = FMath::Abs(ActualSeconds - TimeInSeconds) <= FrameSeconds + UE_KINDA_SMALL_NUMBER;
+
     TSharedPtr<FJsonObject> Report = MakeShared<FJsonObject>();
     Report->SetStringField(TEXT("player_key"), PlayerKey);
     Report->SetNumberField(TEXT("requested_time"), TimeInSeconds);
-    Report->SetNumberField(TEXT("actual_time"), Found.Player->GetCurrentTime().AsSeconds());
+    Report->SetNumberField(TEXT("actual_time"), ActualSeconds);
     Report->SetNumberField(TEXT("frame_rate"), Found.Player->GetFrameRate().AsDecimal());
-    return mcp_common::MakeOkReply(Report);
+    return mcp_common::MakeOutcomeReply(Report, bLanded, bLanded ? FString() : FString::Printf(
+        TEXT("set_level_sequence_time_runtime: player '%s' is at %.4f s after asking for %.4f s (a time outside the player's range is clamped, looped or ends playback)."),
+        *PlayerKey, ActualSeconds, TimeInSeconds));
 }
 
 // MCP:get_level_sequence_status_runtime - Read the playback state of a runtime Level Sequence player in a PIE or game world, found by the player_key play_level_sequence_runtime returned, without changing it: status (Playing, Paused or Stopped), the playing, paused and reversed flags, current_time and duration in seconds, frame_rate in frames per second and playback_progress as a percentage (0 to 100; 0 for a zero-length sequence). Use it to check the effect of pause_level_sequence_runtime, resume_level_sequence_runtime or set_level_sequence_time_runtime; for a sequence asset's length and frame rates without any player use get_timeline_info instead. A key that was never issued, was released by stop_level_sequence_runtime, or whose player was destroyed (ending PIE destroys them all) is an error saying to call play_level_sequence_runtime first.
@@ -918,10 +926,10 @@ TSharedPtr<FJsonObject> HandleGetSequenceTracks(const TSharedPtr<FJsonObject>& P
     return mcp_common::MakeOkReply(Report);
 }
 
-// MCP:set_timeline_time - Move the editor Sequencer's playhead on a Level Sequence, found by asset name under /Game, to a time in seconds (a jump: nothing plays in between), first opening that sequence in the Sequencer when another one (or none) is shown. Editor preview only: to seek a sequence playing in PIE or a game use set_level_sequence_time_runtime. Changes no asset: the actors the sequence binds are only previewed at that time, as the Sequencer does. The same time again lands on the same frame. actual_frame is where the playhead landed, in display-rate frames, read back after the jump; time_set only says the jump was issued. A negative time, a sequence that is not found, or no Sequencer that can show it is an error and nothing moves. See the sequence length first with get_timeline_info; play or pause with play_timeline and pause_timeline.
+// MCP:set_timeline_time - Move the editor Sequencer's playhead on a Level Sequence, found by asset name under /Game, to a time in seconds (a jump: nothing plays in between), first opening that sequence in the Sequencer when another one (or none) is shown. Editor preview only: to seek a sequence playing in PIE or a game use set_level_sequence_time_runtime. Changes no asset: the actors the sequence binds are only previewed at that time, as the Sequencer does. The same time again lands on the same frame. actual_frame (display-rate frames) and actual_time (seconds) are where the playhead landed, read back after the jump; time_set is true, and the call succeeds, only when that is within one display frame of time (a time past the end may be held inside the playback range and then fails). A negative time, a sequence that is not found, or no Sequencer that can show it is an error and nothing moves. See the sequence length first with get_timeline_info; play or pause with play_timeline and pause_timeline.
 //   @param sequence_name - Asset name of the Level Sequence, not its path, e.g. "LS_Intro" (case-insensitive; the first match under /Game is used), as get_level_sequences returns it (sequences[].name).
 //   @param time - Playhead position in seconds from the sequence start, e.g. 2.5; must be 0 or more (a time past the end is not refused).
-//   @returns { sequence_name: string, requested_time: number, actual_frame: int, time_set: bool }
+//   @returns { sequence_name: string, requested_time: number, actual_frame: int, actual_time: number, time_set: bool }
 TSharedPtr<FJsonObject> HandleSetTimelineTime(const TSharedPtr<FJsonObject>& Params)
 {
     namespace Impl = UEAgentTimelineImpl;
@@ -945,11 +953,26 @@ TSharedPtr<FJsonObject> HandleSetTimelineTime(const TSharedPtr<FJsonObject>& Par
     const FMovieSceneSequencePlaybackParams Landed =
         ULevelSequenceEditorBlueprintLibrary::GetGlobalPosition(EMovieSceneTimeUnit::DisplayRate);
 
+    // The landed frame in seconds, at the display rate of the sequence shown: within one display frame of the request.
+    const ULevelSequence* Shown = ULevelSequenceEditorBlueprintLibrary::GetCurrentLevelSequence();
+    const UMovieScene* ShownScene = Shown ? Shown->GetMovieScene() : nullptr;
+    bool bLanded = false;
+    double LandedSeconds = 0.0;
+    if (ShownScene)
+    {
+        const FFrameRate DisplayRate = ShownScene->GetDisplayRate();
+        LandedSeconds = DisplayRate.AsSeconds(Landed.Frame);
+        bLanded = FMath::Abs(LandedSeconds - TimeInSeconds) <= DisplayRate.AsInterval() + UE_KINDA_SMALL_NUMBER;
+    }
+
     TSharedPtr<FJsonObject> Report = LevelSequenceUtils::NewNamePayload(SequenceName);
     Report->SetNumberField(TEXT("requested_time"), TimeInSeconds);
     Report->SetNumberField(TEXT("actual_frame"), Landed.Frame.FrameNumber.Value);
-    Report->SetBoolField(TEXT("time_set"), true);
-    return mcp_common::MakeOkReply(Report);
+    Report->SetNumberField(TEXT("actual_time"), LandedSeconds);
+    Report->SetBoolField(TEXT("time_set"), bLanded);
+    return mcp_common::MakeOutcomeReply(Report, bLanded, bLanded ? FString() : FString::Printf(
+        TEXT("set_timeline_time: the Sequencer playhead is at frame %d (%.4f s) after asking for %.4f s; the Sequencer may keep the playhead inside the playback range."),
+        Landed.Frame.FrameNumber.Value, LandedSeconds, TimeInSeconds));
 }
 
 // MCP:play_timeline - Starts playback in the editor's Sequencer on a Level Sequence found by asset name under /Game, first opening it there when it is not the sequence shown. Editor preview only, no PIE or game player (use play_level_sequence_runtime for that). Returns at once and changes no asset; calling it while playing keeps playing. playing is read right after the call. Errors when the sequence is missing or no Sequencer can show it. Pause with pause_timeline; move the playhead with set_timeline_time.

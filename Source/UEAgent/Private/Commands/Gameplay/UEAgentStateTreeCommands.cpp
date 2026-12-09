@@ -2045,9 +2045,28 @@ namespace
 	}
 
 	/**
-	 * Owner->Modify(), write Value into the property PropName of Node's struct, and save the tree. Returns the error
-	 * reply when the write fails, or when the save fails (success false, saved false, save_error); otherwise nullptr,
-	 * having added property, set, value_changed, saved and new_value to Data.
+	 * Whether the property Prop of the struct at Memory holds Value: Value is converted with FJsonObjectConverter into a
+	 * scratch copy of the held value, as ApplyJsonValueToProperty converts it, and compared element by element with
+	 * FProperty::Identical.
+	 */
+	bool StateTree_PropertyHoldsJson(FProperty* Prop, const void* Memory, const TSharedPtr<FJsonValue>& Value)
+	{
+		void* Expected = Prop->AllocateAndInitializeValue();
+		Prop->CopyCompleteValue(Expected, Prop->ContainerPtrToValuePtr<void>(Memory));
+		bool bHolds = FJsonObjectConverter::JsonValueToUProperty(Value, Prop, Expected, 0, 0);
+		for (int32 Element = 0; bHolds && Element < Prop->ArrayDim; ++Element)
+		{
+			bHolds = Prop->Identical(Prop->ContainerPtrToValuePtr<void>(Memory, Element),
+				static_cast<const uint8*>(Expected) + Element * Prop->GetElementSize(), PPF_None);
+		}
+		Prop->DestroyAndFreeValue(Expected);
+		return bHolds;
+	}
+
+	/**
+	 * Owner->Modify(), write Value into the property PropName of Node's struct, read it back, and save the tree. Returns
+	 * the reply: an error when the property is missing or the write fails; otherwise property, set (the value read
+	 * back is Value), value_changed, saved and new_value in Data, with success needing both the read-back and the save.
 	 */
 	TSharedPtr<FJsonObject> StateTree_WriteNodeProperty(const TSharedPtr<FJsonObject>& Data, FStateTreeEditorNode& Node,
 		const FString& PropName, const TSharedPtr<FJsonValue>& Value, const TCHAR* NoStructError, UObject* Owner, UStateTree* Tree,
@@ -2068,6 +2087,8 @@ namespace
 				FString::Printf(TEXT("Failed to apply JSON value to property '%s' (type %s)"),
 					*PropName, *Prop->GetCPPType()));
 		}
+		// Read back: the node's property holds the value asked for.
+		const bool bHeld = StateTree_PropertyHoldsJson(Prop, Mem, Value);
 		const TSharedPtr<FJsonValue> NewValue = PropertyToJsonValue(Prop, Mem);
 		const bool bValueChanged = !(OldValue.IsValid() && NewValue.IsValid()
 			&& JsonValueToSerializedString(OldValue) == JsonValueToSerializedString(NewValue));
@@ -2076,11 +2097,19 @@ namespace
 		const bool bSaved = mcp_common::SaveAssetPackage(Tree->GetPackage(), Tree, SaveError);
 
 		Data->SetStringField(TEXT("property"),      PropName);
-		Data->SetBoolField  (TEXT("set"),           true);
+		Data->SetBoolField  (TEXT("set"),           bHeld);
 		Data->SetBoolField  (TEXT("value_changed"), bValueChanged);
 		Data->SetBoolField  (TEXT("saved"),         bSaved);
 		if (NewValue.IsValid()) { Data->SetField(TEXT("new_value"), NewValue); }
-		return bSaved ? nullptr : mcp_common::MakeSavedReply(Data, false, Command, SaveError);
+		if (!bHeld)
+		{
+			mcp_common::AddSaveOutcome(Data, bSaved, SaveError);
+			return mcp_common::MakeOutcomeReply(Data, false, FString::Printf(
+				TEXT("%s: property '%s' (%s) reads back %s after writing %s."),
+				Command, *PropName, *Prop->GetCPPType(), *JsonValueToSerializedString(NewValue),
+				*JsonValueToSerializedString(Value)));
+		}
+		return mcp_common::MakeSavedReply(Data, bSaved, Command, SaveError);
 	}
 
 	/**
@@ -2160,7 +2189,7 @@ TSharedPtr<FJsonObject> HandleGetTaskInfo(
 // ---------------------------------------------------------------------------
 // set_task_property — edit one field of a task instance via reflection
 // ---------------------------------------------------------------------------
-// MCP:set_task_property - Write one property of a task's node struct on a StateTree state (state_name + task_index) and save the tree. set_properties cannot reach a StateTree node, so use this; instance data is not reachable. value_changed is false when the value was already held (the tree is still saved). A failed save makes success false, with saved=false and save_error. No undo step, not compiled (compile_state_tree). Read with get_task_property.
+// MCP:set_task_property - Write one property of a task's node struct on a StateTree state (state_name + task_index) and save the tree. set_properties cannot reach a StateTree node, so use this; instance data is not reachable. value_changed is false when the value was already held (the tree is still saved). A failed save makes success false, with saved=false and save_error. set is read back: a value the property does not hold makes success false. No undo step, not compiled (compile_state_tree). Read with get_task_property.
 //   @param tree_path - Asset path to the UStateTree.
 //   @param state_name [string!] - Name of the state.
 //   @param task_index - 0-based index into State->Tasks.
@@ -2189,12 +2218,8 @@ TSharedPtr<FJsonObject> HandleSetTaskProperty(
 
 	TSharedPtr<FJsonObject> Data = StateTree_NewStateData(Tree, State);
 	Data->SetNumberField(TEXT("task_index"),   Index);
-	if (TSharedPtr<FJsonObject> WriteError = StateTree_WriteNodeProperty(Data, *Node, PropName, Value,
-		TEXT("Task node has no script struct"), State, Tree, TEXT("set_task_property")))
-	{
-		return WriteError;
-	}
-	return mcp_common::MakeOkReply(Data);
+	return StateTree_WriteNodeProperty(Data, *Node, PropName, Value,
+		TEXT("Task node has no script struct"), State, Tree, TEXT("set_task_property"));
 }
 
 // ---------------------------------------------------------------------------
@@ -2348,7 +2373,7 @@ TSharedPtr<FJsonObject> HandleGetConsiderationInfo(
 // ---------------------------------------------------------------------------
 // set_consideration_property — edit one field of a consideration instance via reflection
 // ---------------------------------------------------------------------------
-// MCP:set_consideration_property - Write one property of a utility consideration node of a StateTree state (state_name, consideration_index) and save the asset. set_properties cannot reach it: the node is a struct in the state's Considerations list. Node struct properties only, not instance data. No undo, no compile (compile_state_tree); the same value again gives value_changed false yet saves, and a failed save makes success false, with saved=false and save_error. Read: get_consideration_property.
+// MCP:set_consideration_property - Write one property of a utility consideration node of a StateTree state (state_name, consideration_index) and save the asset. set_properties cannot reach it: the node is a struct in the state's Considerations list. Node struct properties only, not instance data. No undo, no compile (compile_state_tree); the same value again gives value_changed false yet saves, and a failed save makes success false, with saved=false and save_error. set is read back: a value the property does not hold makes success false. Read: get_consideration_property.
 //   @param tree_path - Asset path to the UStateTree.
 //   @param state_name [string!] - Name of the state.
 //   @param consideration_index - 0-based index into State->Considerations.
@@ -2377,12 +2402,8 @@ TSharedPtr<FJsonObject> HandleSetConsiderationProperty(
 
 	TSharedPtr<FJsonObject> Data = StateTree_NewStateData(Tree, State);
 	Data->SetNumberField(TEXT("consideration_index"), Index);
-	if (TSharedPtr<FJsonObject> WriteError = StateTree_WriteNodeProperty(Data, *Node, PropName, Value,
-		TEXT("Consideration node has no script struct"), State, Tree, TEXT("set_consideration_property")))
-	{
-		return WriteError;
-	}
-	return mcp_common::MakeOkReply(Data);
+	return StateTree_WriteNodeProperty(Data, *Node, PropName, Value,
+		TEXT("Consideration node has no script struct"), State, Tree, TEXT("set_consideration_property"));
 }
 
 // ---------------------------------------------------------------------------
@@ -2510,7 +2531,7 @@ TSharedPtr<FJsonObject> HandleGetConditionInfo(
 //   Same shape as task property helpers but routed to either EnterConditions
 //   or a transition's Conditions list by `target_kind`.
 // ---------------------------------------------------------------------------
-// MCP:set_condition_property - Write one property of a condition node on a StateTree state by reflection and save the asset: an enter condition, or with target_kind "transition" a condition of transition transition_index. set_properties cannot reach it: the node is a struct in the state's condition list, addressed here by state_name and condition_index. Only node struct properties, not instance data. No undo step, no compile (compile_state_tree). The same value again gives value_changed false and still saves; a failed save makes success false, with saved=false and save_error. Read: get_condition_property.
+// MCP:set_condition_property - Write one property of a condition node on a StateTree state by reflection and save the asset: an enter condition, or with target_kind "transition" a condition of transition transition_index. set_properties cannot reach it: the node is a struct in the state's condition list, addressed here by state_name and condition_index. Only node struct properties, not instance data. No undo step, no compile (compile_state_tree). The same value again gives value_changed false and still saves; a failed save makes success false, with saved=false and save_error. set is read back: a value the property does not hold makes success false. Read: get_condition_property.
 //   @param tree_path - Asset path of the StateTree, e.g. "/Game/AI/ST_Guard".
 //   @param state_name [string!] - Name of the state that owns the condition; the command fails without it.
 //   @param target_kind - Which list holds the condition: "state" (default, EnterConditions) or "transition" (Conditions of transition transition_index); any other value means "state".
@@ -2546,12 +2567,8 @@ TSharedPtr<FJsonObject> HandleSetConditionProperty(
 	Data->SetStringField(TEXT("target_kind"),    TargetKind);
 	if (TransitionIdx != INDEX_NONE) { Data->SetNumberField(TEXT("transition_index"), TransitionIdx); }
 	Data->SetNumberField(TEXT("condition_index"), CondIndex);
-	if (TSharedPtr<FJsonObject> WriteError = StateTree_WriteNodeProperty(Data, *Node, PropName, Value,
-		TEXT("Condition node has no script struct"), State, Tree, TEXT("set_condition_property")))
-	{
-		return WriteError;
-	}
-	return mcp_common::MakeOkReply(Data);
+	return StateTree_WriteNodeProperty(Data, *Node, PropName, Value,
+		TEXT("Condition node has no script struct"), State, Tree, TEXT("set_condition_property"));
 }
 
 // MCP:get_condition_property - Read one property of a condition node on a StateTree state by reflection, without changing the asset: an enter condition (condition_index), or with target_kind "transition" a condition of transition transition_index. Use it instead of get_properties, which cannot address a node inside a state's condition arrays. Returns the value as JSON with its C++ type and has_value; only node struct properties are reachable, not instance data. Whole node: get_condition_info; write: set_condition_property.
@@ -2719,7 +2736,7 @@ TSharedPtr<FJsonObject> HandleGetEvaluatorInfo(
 	return mcp_common::MakeOkReply(Data);
 }
 
-// MCP:set_evaluator_property - Write one property of a tree-scoped evaluator node of a StateTree asset (evaluator_index) by reflection and save the asset. set_properties cannot reach it: the evaluator is a struct in the tree's Evaluators list, not an addressable object. Only node struct properties are reachable, not instance data. No undo step and no compile (compile_state_tree). value_changed false means the value was already there; the asset is saved anyway, and a failed save makes success false, with saved=false and save_error. Read: get_evaluator_property; indexes: list_evaluators.
+// MCP:set_evaluator_property - Write one property of a tree-scoped evaluator node of a StateTree asset (evaluator_index) by reflection and save the asset. set_properties cannot reach it: the evaluator is a struct in the tree's Evaluators list, not an addressable object. Only node struct properties are reachable, not instance data. No undo step and no compile (compile_state_tree). value_changed false means the value was already there; the asset is saved anyway, and a failed save makes success false, with saved=false and save_error. set is read back: a value the property does not hold makes success false. Read: get_evaluator_property; indexes: list_evaluators.
 //   @param tree_path - Asset path of the StateTree, e.g. "/Game/AI/ST_Guard".
 //   @param evaluator_index - 0-based index into the tree Evaluators, as listed by list_evaluators; out of range is an error.
 //   @param property - Name of a property on the evaluator node struct; case-insensitive.
@@ -2749,12 +2766,8 @@ TSharedPtr<FJsonObject> HandleSetEvaluatorProperty(
 
 	TSharedPtr<FJsonObject> Data = StateTree_NewTreeData(Tree);
 	Data->SetNumberField(TEXT("evaluator_index"), Index);
-	if (TSharedPtr<FJsonObject> WriteError = StateTree_WriteNodeProperty(Data, ED->Evaluators[Index], PropName, Value,
-		TEXT("Evaluator node has no script struct"), ED, Tree, TEXT("set_evaluator_property")))
-	{
-		return WriteError;
-	}
-	return mcp_common::MakeOkReply(Data);
+	return StateTree_WriteNodeProperty(Data, ED->Evaluators[Index], PropName, Value,
+		TEXT("Evaluator node has no script struct"), ED, Tree, TEXT("set_evaluator_property"));
 }
 
 // MCP:get_evaluator_property - Read one property of a tree-scoped evaluator node of a StateTree asset (evaluator_index, from list_evaluators) by reflection, without changing it. Use it instead of get_properties, which cannot address a node inside the tree's Evaluators array. Returns the value as JSON with its C++ type and has_value; only node struct properties are reachable, not instance data. Whole node: get_evaluator_info; write: set_evaluator_property.
@@ -2934,11 +2947,11 @@ TSharedPtr<FJsonObject> HandleRemoveTreeBinding(
 // ---------------------------------------------------------------------------
 // set_state_tree_parameter — update the value of an existing root parameter
 // ---------------------------------------------------------------------------
-// MCP:set_state_tree_parameter - Set the value of an existing root parameter of a StateTree asset and save it. Works for bool, byte, int32, int64, float, double, name, string and text parameters; array and other types return an error. Add the parameter first with add_state_tree_parameter. Returns value_changed, new_value and saved.
+// MCP:set_state_tree_parameter - Set the value of an existing root parameter of a StateTree asset and save it. Works for bool, byte, int32, int64, float, double, name, string and text parameters; array and other types return an error. Add the parameter first with add_state_tree_parameter. Returns value_changed, new_value and saved. set is read back through the bag's typed getter; a value the parameter does not hold, or a failed save (saved=false, save_error), makes success false.
 //   @param tree_path - Asset path of the StateTree, e.g. "/Game/AI/ST_Guard".
 //   @param parameter - Name of a root parameter that already exists, as listed by get_state_tree_info (parameters[].name); an unknown name is an error.
 //   @param value [any!] - New value as JSON matching the parameter type: true or false, a number, or a string for name, string and text parameters.
-//   @returns { tree_path, parameter, set, value_changed, saved, new_value? }
+//   @returns { tree_path, parameter, set, value_changed, saved, new_value?, save_error? }
 TSharedPtr<FJsonObject> HandleSetTreeParameter(
 	const TSharedPtr<FJsonObject>& Params)
 {
@@ -2973,39 +2986,86 @@ TSharedPtr<FJsonObject> HandleSetTreeParameter(
 	// GetRootParametersPropertyBag() returns const& but the underlying bag is mutable;
 	// the editor reflection pipeline (CreateRootProperties + SetValueX) was designed
 	// to mutate through const access for editor-data convenience.
+	// Each case reads the bag back through the typed getter right after its write: bHeld is whether the parameter now
+	// holds the value written (after the narrowing the case applies, which is what the bag stores).
 	EPropertyBagResult SetResult = EPropertyBagResult::PropertyNotFound;
+	bool bHeld = false;
 	FInstancedPropertyBag& MutableBag = const_cast<FInstancedPropertyBag&>(ED->GetRootParametersPropertyBag());
+	const FName BagName = Desc->Name;
 	switch (Desc->ValueType)
 	{
 		case EPropertyBagPropertyType::Bool:
-			SetResult = MutableBag.SetValueBool(Desc->Name, ValuePtr->AsBool()); break;
+		{
+			const bool Wanted = ValuePtr->AsBool();
+			SetResult = MutableBag.SetValueBool(BagName, Wanted);
+			const auto Read = MutableBag.GetValueBool(BagName);
+			bHeld = Read.IsValid() && Read.GetValue() == Wanted;
+			break;
+		}
 		case EPropertyBagPropertyType::Byte:
-			SetResult = MutableBag.SetValueByte(Desc->Name, (uint8)FMath::Max(0, (int32)ValuePtr->AsNumber())); break;
+		{
+			const uint8 Wanted = (uint8)FMath::Max(0, (int32)ValuePtr->AsNumber());
+			SetResult = MutableBag.SetValueByte(BagName, Wanted);
+			const auto Read = MutableBag.GetValueByte(BagName);
+			bHeld = Read.IsValid() && Read.GetValue() == Wanted;
+			break;
+		}
 		case EPropertyBagPropertyType::Int32:
-			SetResult = MutableBag.SetValueInt32(Desc->Name, (int32)ValuePtr->AsNumber()); break;
+		{
+			const int32 Wanted = (int32)ValuePtr->AsNumber();
+			SetResult = MutableBag.SetValueInt32(BagName, Wanted);
+			const auto Read = MutableBag.GetValueInt32(BagName);
+			bHeld = Read.IsValid() && Read.GetValue() == Wanted;
+			break;
+		}
 		case EPropertyBagPropertyType::Int64:
-			SetResult = MutableBag.SetValueInt64(Desc->Name, (int64)ValuePtr->AsNumber()); break;
+		{
+			const int64 Wanted = (int64)ValuePtr->AsNumber();
+			SetResult = MutableBag.SetValueInt64(BagName, Wanted);
+			const auto Read = MutableBag.GetValueInt64(BagName);
+			bHeld = Read.IsValid() && Read.GetValue() == Wanted;
+			break;
+		}
 		case EPropertyBagPropertyType::Float:
-			SetResult = MutableBag.SetValueFloat(Desc->Name, (float)ValuePtr->AsNumber()); break;
+		{
+			const float Wanted = (float)ValuePtr->AsNumber();
+			SetResult = MutableBag.SetValueFloat(BagName, Wanted);
+			const auto Read = MutableBag.GetValueFloat(BagName);
+			bHeld = Read.IsValid() && FMath::IsNearlyEqual(Read.GetValue(), Wanted, FMath::Max(1e-6f, FMath::Abs(Wanted) * 1e-6f));
+			break;
+		}
 		case EPropertyBagPropertyType::Double:
-			SetResult = MutableBag.SetValueDouble(Desc->Name, ValuePtr->AsNumber()); break;
+		{
+			const double Wanted = ValuePtr->AsNumber();
+			SetResult = MutableBag.SetValueDouble(BagName, Wanted);
+			const auto Read = MutableBag.GetValueDouble(BagName);
+			bHeld = Read.IsValid() && FMath::IsNearlyEqual(Read.GetValue(), Wanted, FMath::Max(1e-9, FMath::Abs(Wanted) * 1e-9));
+			break;
+		}
 		case EPropertyBagPropertyType::Name:
 		{
 			FString Tmp; ValuePtr->TryGetString(Tmp);
-			SetResult = MutableBag.SetValueName(Desc->Name, FName(*Tmp));
+			const FName Wanted(*Tmp);
+			SetResult = MutableBag.SetValueName(BagName, Wanted);
+			const auto Read = MutableBag.GetValueName(BagName);
+			bHeld = Read.IsValid() && Read.GetValue() == Wanted;
 			break;
 		}
 		case EPropertyBagPropertyType::String:
 		{
 			FString Tmp; ValuePtr->TryGetString(Tmp);
-			SetResult = MutableBag.SetValueString(Desc->Name, Tmp);
+			SetResult = MutableBag.SetValueString(BagName, Tmp);
+			const auto Read = MutableBag.GetValueString(BagName);
+			bHeld = Read.IsValid() && Read.GetValue().Equals(Tmp, ESearchCase::CaseSensitive);
 			break;
 		}
 		case EPropertyBagPropertyType::Text:
 		{
 			// SetValueString only writes an FStrProperty: a text parameter needs SetValueText.
 			FString Tmp; ValuePtr->TryGetString(Tmp);
-			SetResult = MutableBag.SetValueText(Desc->Name, FText::FromString(Tmp));
+			SetResult = MutableBag.SetValueText(BagName, FText::FromString(Tmp));
+			const auto Read = MutableBag.GetValueText(BagName);
+			bHeld = Read.IsValid() && Read.GetValue().ToString().Equals(Tmp, ESearchCase::CaseSensitive);
 			break;
 		}
 		default:
@@ -3026,21 +3086,29 @@ TSharedPtr<FJsonObject> HandleSetTreeParameter(
 		&& JsonValueToSerializedString(OldValue) == JsonValueToSerializedString(NewValue));
 
 	ED->Modify();
-	const bool bSaved = mcp_common::SaveAssetPackage(Tree->GetPackage(), Tree);
+	FString SaveError;
+	const bool bSaved = mcp_common::SaveAssetPackage(Tree->GetPackage(), Tree, SaveError);
 
 	TSharedPtr<FJsonObject> Data = StateTree_NewTreeData(Tree);
 	Data->SetStringField(TEXT("parameter"),     ParamName);
-	Data->SetBoolField  (TEXT("set"),           true);
+	Data->SetBoolField  (TEXT("set"),           bHeld);
 	Data->SetBoolField  (TEXT("value_changed"), bValueChanged);
 	Data->SetBoolField  (TEXT("saved"),         bSaved);
 	if (NewValue.IsValid()) { Data->SetField(TEXT("new_value"), NewValue); }
-	return mcp_common::MakeOkReply(Data);
+	if (!bHeld)
+	{
+		mcp_common::AddSaveOutcome(Data, bSaved, SaveError);
+		return mcp_common::MakeOutcomeReply(Data, false, FString::Printf(
+			TEXT("set_state_tree_parameter: root parameter '%s' reads back %s after writing %s."),
+			*ParamName, *JsonValueToSerializedString(NewValue), *JsonValueToSerializedString(ValuePtr)));
+	}
+	return mcp_common::MakeSavedReply(Data, bSaved, TEXT("set_state_tree_parameter"), SaveError);
 }
 
 // ---------------------------------------------------------------------------
 // set_state_tree_global_task_property — set a property on a tree-scoped global task
 // ---------------------------------------------------------------------------
-// MCP:set_state_tree_global_task_property - Write one property of an existing global task's node struct in a StateTree asset, by global_task_index, and save the asset; despite the name it adds nothing (create the task with add_state_tree_global_task). set_properties cannot reach a StateTree node, so use this; instance data is not reachable. The tree is not compiled (compile_state_tree). Returns value_changed, new_value and saved; a failed save makes success false, with saved=false and save_error.
+// MCP:set_state_tree_global_task_property - Write one property of an existing global task's node struct in a StateTree asset, by global_task_index, and save the asset; despite the name it adds nothing (create the task with add_state_tree_global_task). set_properties cannot reach a StateTree node, so use this; instance data is not reachable. The tree is not compiled (compile_state_tree). Returns value_changed, new_value and saved; a failed save makes success false, with saved=false and save_error. set is read back: a value the property does not hold makes success false.
 //   @param tree_path - Asset path of the StateTree, e.g. "/Game/AI/ST_Guard".
 //   @param global_task_index - 0-based index into the tree GlobalTasks, as listed by list_state_tree_global_tasks; out of range is an error.
 //   @param property - Name of a property on the global task node struct, e.g. "FontScale" on a debug text task; case-insensitive.
@@ -3071,12 +3139,8 @@ TSharedPtr<FJsonObject> HandleAddStateTreeGlobalTaskProperty(
 
 	TSharedPtr<FJsonObject> Data = StateTree_NewTreeData(Tree);
 	Data->SetNumberField(TEXT("global_task_index"), Index);
-	if (TSharedPtr<FJsonObject> WriteError = StateTree_WriteNodeProperty(Data, ED->GlobalTasks[Index], PropName, Value,
-		TEXT("Global task node has no script struct"), ED, Tree, TEXT("set_state_tree_global_task_property")))
-	{
-		return WriteError;
-	}
-	return mcp_common::MakeOkReply(Data);
+	return StateTree_WriteNodeProperty(Data, ED->GlobalTasks[Index], PropName, Value,
+		TEXT("Global task node has no script struct"), ED, Tree, TEXT("set_state_tree_global_task_property"));
 }
 
 // ---------------------------------------------------------------------------
@@ -3359,13 +3423,13 @@ TSharedPtr<FJsonObject> HandleSetStateThemeColor(
 // set_state_tree_component_parameter_override (per-instance UStateTreeComponent)
 // ===========================================================================
 
-// MCP:set_state_tree_component_parameter_override - Override a single UStateTree root parameter on a UStateTreeComponent living on a placed actor. CRITICAL: the implementation calls UStateTreeStateTreeReference::SetPropertyOverridden(ParamGuid, true) — without this, the runtime reads from the asset default and the per-instance value is silently dropped. The value is written via FInstancedPropertyBag::SetValueSerializedString so the engine parses the string into the parameter's actual type (Bool/Int/Float/Vector/Struct/...). The tree must already declare the parameter; add it with add_state_tree_parameter first. Use clear_overrides=true to remove the override (asset default takes over again) without writing a value. If the component has no bound tree, pass state_tree_path to auto-bind before overriding (cold-start convenience); the public UStateTreeComponent::SetStateTree(UStateTree*) handles the bind through reflection on the protected StateTreeRef member.
+// MCP:set_state_tree_component_parameter_override - Override a single UStateTree root parameter on a UStateTreeComponent living on a placed actor. CRITICAL: the implementation calls UStateTreeStateTreeReference::SetPropertyOverridden(ParamGuid, true) — without this, the runtime reads from the asset default and the per-instance value is silently dropped. The value is written via FInstancedPropertyBag::SetValueSerializedString so the engine parses the string into the parameter's actual type (Bool/Int/Float/Vector/Struct/...). The tree must already declare the parameter; add it with add_state_tree_parameter first. Use clear_overrides=true to remove the override (asset default takes over again) without writing a value. Both paths are read back: value is the serialized value the component holds (requested_value the input), and success needs it to match with the override flag set, or, when clearing, no parameter left overridden (still_overridden lists them). If the component has no bound tree, pass state_tree_path to auto-bind before overriding (cold-start convenience); the public UStateTreeComponent::SetStateTree(UStateTree*) handles the bind through reflection on the protected StateTreeRef member.
 //   @param actor_label - Actor label/name that owns the UStateTreeComponent (resolved against the editor world)
 //   @param parameter_name - Root parameter name to override (must exist on the bound tree); required unless clear_overrides is true
 //   @param value - String-encoded value; type-driven by the parameter's FPropertyBagPropertyDesc. Required unless clear_overrides is true
 //   @param state_tree_path - Optional path to a UStateTree to bind the component to if no tree is already bound
 //   @param clear_overrides - If true, drop all per-instance overrides on the component (asset defaults take over); value is ignored
-//   @returns { actor_label, component_class, parameter_name, parameter_id, value, was_overridden, cleared, saved, bound_tree }
+//   @returns { actor_label, component_class, parameter_name, parameter_id, value (re-read), requested_value, was_overridden, cleared, saved, bound_tree, still_overridden? }
 TSharedPtr<FJsonObject> HandleSetComponentParameterOverride(
 	const TSharedPtr<FJsonObject>& Params)
 {
@@ -3429,22 +3493,51 @@ TSharedPtr<FJsonObject> HandleSetComponentParameterOverride(
 		CompRefPtr = STRefStructProp->ContainerPtrToValuePtr<FStateTreeReference>(Comp);
 	}
 
-	// Clear path: drop every per-instance override (asset defaults take over).
-	// SetPropertyOverridden toggles a single GUID; the canonical reset is to re-bind the
-	// same tree (SetStateTree calls SyncParameters which drops all overrides).
+	// Clear path: drop every per-instance override (asset defaults take over). Re-binding the same tree
+	// re-syncs the parameter bag, and every flag still set after it is cleared one GUID at a time with
+	// SetPropertyOverridden(false), so the outcome does not depend on what the re-sync keeps.
 	if (bClearOverrides)
 	{
-		Comp->SetStateTree(BoundTree);
 		Comp->Modify();
 		if (AActor* Owner = Comp->GetOwner()) { Owner->Modify(); }
+		Comp->SetStateTree(BoundTree);
+		if (const UPropertyBag* SyncedBag = CompRefPtr->GetParameters().GetPropertyBagStruct())
+		{
+			for (const FPropertyBagPropertyDesc& SyncedDesc : SyncedBag->GetPropertyDescs())
+			{
+				if (CompRefPtr->IsPropertyOverridden(SyncedDesc.ID))
+				{
+					CompRefPtr->SetPropertyOverridden(SyncedDesc.ID, false);
+				}
+			}
+		}
 		const bool bSaved = mcp_common::SaveAssetPackage(Comp->GetPackage(), Comp->GetOwner());
+		// Read back: the component still references the tree, and none of its parameters is marked overridden.
+		TArray<FString> StillOverridden;
+		if (const UPropertyBag* RefBag = CompRefPtr->GetParameters().GetPropertyBagStruct())
+		{
+			for (const FPropertyBagPropertyDesc& ParamDesc : RefBag->GetPropertyDescs())
+			{
+				if (CompRefPtr->IsPropertyOverridden(ParamDesc.ID))
+				{
+					StillOverridden.Add(ParamDesc.Name.ToString());
+				}
+			}
+		}
+		const bool bCleared = CompRefPtr->GetStateTree() == BoundTree && StillOverridden.Num() == 0;
 		TSharedPtr<FJsonObject> Data = MakeShared<FJsonObject>();
 		Data->SetStringField(TEXT("actor_label"), ActorLabel);
 		Data->SetStringField(TEXT("component_class"), Comp->GetClass()->GetName());
-		Data->SetBoolField(TEXT("cleared"), true);
+		Data->SetBoolField(TEXT("cleared"), bCleared);
 		Data->SetStringField(TEXT("bound_tree"), BoundTree ? BoundTree->GetPathName() : TEXT(""));
 		Data->SetBoolField(TEXT("saved"), bSaved);
-		return mcp_common::MakeOkReply(Data);
+		if (StillOverridden.Num() > 0)
+		{
+			Data->SetArrayField(TEXT("still_overridden"), mcp_common::StringsToJson(StillOverridden));
+		}
+		return mcp_common::MakeOutcomeReply(Data, bCleared, bCleared ? FString() : FString::Printf(
+			TEXT("set_state_tree_component_parameter_override: after re-binding '%s', the component on '%s' still marks %d parameter(s) overridden (%s) or references another tree."),
+			*BoundTree->GetPathName(), *ActorLabel, StillOverridden.Num(), *FString::Join(StillOverridden, TEXT(", "))));
 	}
 
 	// Add/update path: locate the parameter, set its value, mark as overridden. Both reads go into
@@ -3489,17 +3582,32 @@ TSharedPtr<FJsonObject> HandleSetComponentParameterOverride(
 
 	const bool bIsOverriddenNow = CompRefPtr->IsPropertyOverridden(Desc->ID);
 
+	// Read the value back off the component's bag, against the request parsed the same way into a scratch copy of
+	// that bag, so a value the engine normalises ("1" for a bool) still compares as the one stored.
+	const FName ParamFName(*ParameterName);
+	FInstancedPropertyBag ExpectedBag = CompRefPtr->GetParameters();
+	const bool bExpectedParsed = ExpectedBag.SetValueSerializedString(ParamFName, ValueStr) == EPropertyBagResult::Success;
+	const auto ExpectedText = ExpectedBag.GetValueSerializedString(ParamFName);
+	const auto HeldText = CompRefPtr->GetParameters().GetValueSerializedString(ParamFName);
+	const bool bValueHeld = bExpectedParsed && ExpectedText.IsValid() && HeldText.IsValid()
+		&& HeldText.GetValue() == ExpectedText.GetValue();
+	const bool bApplied = bIsOverriddenNow && bValueHeld;
+
 	TSharedPtr<FJsonObject> Data = MakeShared<FJsonObject>();
 	Data->SetStringField(TEXT("actor_label"), ActorLabel);
 	Data->SetStringField(TEXT("component_class"), Comp->GetClass()->GetName());
 	Data->SetStringField(TEXT("parameter_name"), ParameterName);
 	Data->SetStringField(TEXT("parameter_id"), Desc->ID.ToString(EGuidFormats::DigitsWithHyphens));
-	Data->SetStringField(TEXT("value"), ValueStr);
+	Data->SetStringField(TEXT("value"), HeldText.IsValid() ? HeldText.GetValue() : FString());
+	Data->SetStringField(TEXT("requested_value"), ValueStr);
 	Data->SetBoolField(TEXT("was_overridden"), bIsOverriddenNow);
 	Data->SetBoolField(TEXT("cleared"), false);
 	Data->SetStringField(TEXT("bound_tree"), BoundTree ? BoundTree->GetPathName() : TEXT(""));
 	Data->SetBoolField(TEXT("saved"), bSaved);
-	return mcp_common::MakeOkReply(Data);
+	return mcp_common::MakeOutcomeReply(Data, bApplied, bApplied ? FString() : FString::Printf(
+		TEXT("set_state_tree_component_parameter_override: parameter '%s' on '%s' reads back overridden=%s, value '%s' after asking for '%s'."),
+		*ParameterName, *ActorLabel, bIsOverriddenNow ? TEXT("true") : TEXT("false"),
+		HeldText.IsValid() ? *HeldText.GetValue() : TEXT(""), *ValueStr));
 }
 
 // ===========================================================================

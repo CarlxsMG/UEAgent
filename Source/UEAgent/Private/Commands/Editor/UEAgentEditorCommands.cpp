@@ -1387,7 +1387,7 @@ TSharedPtr<FJsonObject> HandleGetSelectedActors(const TSharedPtr<FJsonObject>& P
 
 // MCP:duplicate_actor - Copy one editor-world actor in place through the editor's duplicate path, keeping its component overrides, and return both the new actor's JSON and the original's. Undoable; it changes the editor SELECTION as a side effect. Matches the INTERNAL name only (no editor labels). The clone exists in memory until save_level writes the .umap -- and a save that answers success while `git status` stays clean means the .umap is read-only (e.g. a Git LFS `lockable` file you have not locked), not that the duplicate failed.
 //   @param actor_name - Actor's internal name (GetName), case-insensitive whole-string. Editor labels are NOT accepted; resolve one with find_actors_by_name first.
-//   @returns { duplicated_actor: actor JSON (its auto-assigned name lives here), original_actor: actor JSON }
+//   @returns { duplicated_actor: actor JSON (its auto-assigned name lives here), original_actor: actor JSON, success: bool (the copy reads back as a live actor of the source's class in the current level), error?: string }
 
 TSharedPtr<FJsonObject> HandleDuplicateActor(const TSharedPtr<FJsonObject>& Params)
 {
@@ -1433,10 +1433,22 @@ TSharedPtr<FJsonObject> HandleDuplicateActor(const TSharedPtr<FJsonObject>& Para
     {
         return mcp_common::MakeErrorReply(TEXT("Failed to duplicate actor"));
     }
+    // Read the copy back: a live actor of the source's class in the editor world's current level.
+    const bool bDuplicated = Copy->GetClass() == Source->GetClass()
+        && Copy->GetWorld() == EditorWorld
+        && Copy->GetLevel() == EditorWorld->GetCurrentLevel()
+        && !Copy->IsActorBeingDestroyed();
 
     TSharedPtr<FJsonObject> Reply = MakeShared<FJsonObject>();
     Reply->SetObjectField(TEXT("duplicated_actor"), mcp_common::DescribeActorObject(Copy));
     Reply->SetObjectField(TEXT("original_actor"), mcp_common::DescribeActorObject(Source));
+    Reply->SetBoolField(TEXT("success"), bDuplicated);
+    if (!bDuplicated)
+    {
+        Reply->SetStringField(TEXT("error"), FString::Printf(
+            TEXT("duplicate_actor: the actor selected after the duplicate ('%s', class %s) is not a live %s in the current level of the editor world."),
+            *Copy->GetName(), *Copy->GetClass()->GetName(), *Source->GetClass()->GetName()));
+    }
     return Reply;
 }
 

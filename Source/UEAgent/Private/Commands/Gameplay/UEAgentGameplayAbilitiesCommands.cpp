@@ -606,7 +606,7 @@ TSharedPtr<FJsonObject> HandleGetAbilityInfo(const TSharedPtr<FJsonObject>& Para
     return Reply;
 }
 
-// MCP:grant_ability - Grant a gameplay ability class to the ability system component of an actor in the editor world (not a PIE session) with GiveAbility at a whole-number level; granted says whether a valid spec handle came back, and false is still a success. Runtime state only: no undo step, nothing saved with the level. Not idempotent: granting the same class again adds another spec. Then run it with activate_ability, list the grants with get_active_abilities, and take one away with remove_ability. To grant it only while an effect is active, use set_gameplay_effect_component (component granted_abilities) on a GameplayEffect Blueprint instead. An unknown actor, an actor without an ability system component, or a class that does not load as a UGameplayAbility is an error and nothing is granted.
+// MCP:grant_ability - Grant a gameplay ability class to the ability system component of an actor in the editor world (not a PIE session) with GiveAbility at a whole-number level; granted is read back: the component finds a spec of that class under the returned handle, and false (the component refused the grant, e.g. its owner has no authority) makes success false. Runtime state only: no undo step, nothing saved with the level. Not idempotent: granting the same class again adds another spec. Then run it with activate_ability, list the grants with get_active_abilities, and take one away with remove_ability. To grant it only while an effect is active, use set_gameplay_effect_component (component granted_abilities) on a GameplayEffect Blueprint instead. An unknown actor, an actor without an ability system component, or a class that does not load as a UGameplayAbility is an error and nothing is granted.
 //   @param actor_name - Object name (not the label) of the editor-world actor, e.g. "BP_Hero_C_1", matched case-insensitively; find_actors_by_name maps labels to names
 //   @param ability_class - Class path of a UGameplayAbility subclass: "/Game/Abilities/GA_Jump.GA_Jump_C" for a Blueprint (note the _C), "/Script/MyGame.MyAbility" for C++; create_gameplay_ability_blueprint makes one.
 //   @param level - Spec level, a whole number, e.g. 3 (default 1).
@@ -638,9 +638,21 @@ TSharedPtr<FJsonObject> HandleGrantAbility(const TSharedPtr<FJsonObject>& Params
 
     const FGameplayAbilitySpecHandle GrantedHandle = Owner.Asc->GiveAbility(FGameplayAbilitySpec(AbilityClass, GrantLevel));
 
+    // Read the grant back: the component resolves the handle to a spec of the requested class.
+    const FGameplayAbilitySpec* GrantedSpec = GrantedHandle.IsValid() ? Owner.Asc->FindAbilitySpecFromHandle(GrantedHandle) : nullptr;
+    const bool bGranted = GrantedSpec != nullptr && GrantedSpec->Ability != nullptr && GrantedSpec->Ability->GetClass() == AbilityClass;
+
     TSharedPtr<FJsonObject> Reply = Impl::NewActorReply(ActorName, TEXT("ability_class"), AbilityClassPath);
-    Reply->SetNumberField(TEXT("level"), GrantLevel);
-    Reply->SetBoolField(TEXT("granted"), GrantedHandle.IsValid());
+    Reply->SetNumberField(TEXT("level"), GrantedSpec != nullptr ? GrantedSpec->Level : GrantLevel);
+    Reply->SetBoolField(TEXT("granted"), bGranted);
+    Reply->SetBoolField(TEXT("success"), bGranted);
+    if (!bGranted)
+    {
+        Reply->SetStringField(TEXT("error"), FString::Printf(
+            TEXT("grant_ability: '%s' holds no spec of %s after GiveAbility (%s); nothing was granted."),
+            *ActorName, *AbilityClass->GetName(),
+            GrantedHandle.IsValid() ? TEXT("the returned handle resolves to no matching spec") : TEXT("the component returned an invalid handle, usually because its owner is not authoritative")));
+    }
     return Reply;
 }
 
@@ -870,11 +882,11 @@ TSharedPtr<FJsonObject> HandleGetAttributeValue(const TSharedPtr<FJsonObject>& P
     return Reply;
 }
 
-// MCP:set_attribute_base_value - Set the base value of one attribute on the ability system component of an actor in the editor world (not a PIE session) with SetNumericAttributeBase; active modifiers keep applying on top, so value (the current value) can differ from base_value, both read back after the write. Use it to set a starting value directly; to change it through gameplay rules (modifiers, duration) apply a GameplayEffect with apply_gameplay_effect, and to change an attribute set class's metadata use set_attribute_meta_on_set_class. Read it with get_attribute_value, all attributes with get_attributes. Runtime state only: no undo step, the level is not marked dirty. When no registered attribute set has that attribute it is still a success with set=false, value echoing the request and no base_value; an unknown actor or one without an ability system component is an error. Repeating the call writes the same base again.
+// MCP:set_attribute_base_value - Set the base value of one attribute on the ability system component of an actor in the editor world (not a PIE session) with SetNumericAttributeBase; active modifiers keep applying on top, so value (the current value) can differ from base_value, both read back after the write. Use it to set a starting value directly; to change it through gameplay rules (modifiers, duration) apply a GameplayEffect with apply_gameplay_effect, and to change an attribute set class's metadata use set_attribute_meta_on_set_class. Read it with get_attribute_value, all attributes with get_attributes. Runtime state only: no undo step, the level is not marked dirty. When no registered attribute set has that attribute nothing is written and the call fails with set=false, value echoing the request and no base_value; when base_value reads back different from value (the attribute set's PreAttributeBaseChange clamped or refused it) set is false and the call fails, base_value saying what it holds. An unknown actor or one without an ability system component is an error. Repeating the call writes the same base again.
 //   @param actor_name - Object name (not the label) of the editor-world actor, e.g. "BP_Hero_C_1", matched case-insensitively; find_actors_by_name maps labels to names
 //   @param attribute_name - Attribute name ("Health") or "SetClass.Attribute" ("MyAttributeSet.Health"), case-insensitive, as get_attributes lists them; the first registered attribute that matches wins
 //   @param value - The new base value, a number such as 100 or 0.5; the tool does not clamp it, but the attribute set's own PreAttributeBaseChange may, so check base_value.
-//   @returns { actor_name, attribute_name, value, set, base_value }
+//   @returns { actor_name, attribute_name, value, set, base_value, requested_value } -- set: the base value reads back equal to the request
 TSharedPtr<FJsonObject> HandleSetAttributeBaseValue(const TSharedPtr<FJsonObject>& Params)
 {
     namespace Impl = UEAgentGameplayAbilitiesImpl;
@@ -901,6 +913,10 @@ TSharedPtr<FJsonObject> HandleSetAttributeBaseValue(const TSharedPtr<FJsonObject
         Reply->SetStringField(TEXT("attribute_name"), AttributeName);
         Reply->SetNumberField(TEXT("value"), RequestedBase);
         Reply->SetBoolField(TEXT("set"), false);
+        Reply->SetBoolField(TEXT("success"), false);
+        Reply->SetStringField(TEXT("error"), FString::Printf(
+            TEXT("set_attribute_base_value: no attribute set registered on '%s' has an attribute '%s'; nothing was written."),
+            *ActorName, *AttributeName));
         return Reply;
     }
 
@@ -912,10 +928,21 @@ TSharedPtr<FJsonObject> HandleSetAttributeBaseValue(const TSharedPtr<FJsonObject
     const float CurrentAfterWrite = Owner.Asc->GetGameplayAttributeValue(Attribute, bFoundAfterWrite);
     const float BaseAfterWrite = Owner.Asc->GetNumericAttributeBase(Attribute);
 
+    // The attribute set may clamp or refuse the base in PreAttributeBaseChange, so the re-read is the verdict.
+    const bool bSet = bFoundAfterWrite && FMath::IsNearlyEqual(BaseAfterWrite, RequestedBase, 1e-4f);
+
     Reply->SetStringField(TEXT("attribute_name"), Attribute.GetName());
     Reply->SetNumberField(TEXT("value"), CurrentAfterWrite);
     Reply->SetNumberField(TEXT("base_value"), BaseAfterWrite);
-    Reply->SetBoolField(TEXT("set"), true);
+    Reply->SetNumberField(TEXT("requested_value"), RequestedBase);
+    Reply->SetBoolField(TEXT("set"), bSet);
+    Reply->SetBoolField(TEXT("success"), bSet);
+    if (!bSet)
+    {
+        Reply->SetStringField(TEXT("error"), FString::Printf(
+            TEXT("set_attribute_base_value: '%s' on '%s' reads base value %g after asking for %g (the attribute set clamped or refused it)."),
+            *Attribute.GetName(), *ActorName, BaseAfterWrite, RequestedBase));
+    }
     return Reply;
 }
 
@@ -1072,12 +1099,12 @@ TSharedPtr<FJsonObject> HandleGetAbilityTasks(const TSharedPtr<FJsonObject>& Par
     return ResultObj;
 }
 
-// MCP:create_gameplay_effect_asset - Create a native UGameplayEffect data asset (not a Blueprint, and not a container) at package_path/name with the given duration policy, and save it; no undo transaction. apply_gameplay_effect needs a class, so for an effect you will apply use create_gameplay_effect_blueprint instead; read the result back with get_gameplay_effect_info. Idempotent: a GameplayEffect already at that path, native or Blueprint, is returned untouched with already_existed=true and nothing saved; its duration_policy and duration_magnitude are read from the asset, and requested_duration_policy echoes the request that was not applied. An asset of another class there is refused. An unknown duration_policy is an error and nothing is created. A failed save (always while PIE runs) is an error, and the new asset stays in memory unsaved.
+// MCP:create_gameplay_effect_asset - Create a native UGameplayEffect data asset (not a Blueprint, and not a container) at package_path/name with the given duration policy, and save it; no undo transaction. apply_gameplay_effect needs a class, so for an effect you will apply use create_gameplay_effect_blueprint instead; read the result back with get_gameplay_effect_info. Idempotent: a GameplayEffect already at that path, native or Blueprint, is returned untouched with already_existed=true and nothing saved; its duration_policy and duration_magnitude are read from the asset, and requested_duration_policy echoes the request that was not applied. An asset of another class there is refused. An unknown duration_policy is an error and nothing is created. A new asset is found again by its path and its duration policy (and HasDuration magnitude) read back; a mismatch, or a failed save (always while PIE runs, saved false with save_error), makes success false, and the new asset stays in memory unsaved.
 //   @param name - Asset name without a folder, e.g. "GE_Damage".
 //   @param package_path - Content folder as a long package path, e.g. "/Game/GAS/Effects" (default /Game/GameplayEffects; one trailing slash is dropped).
 //   @param duration_policy - "Instant", "HasDuration" or "Infinite", case ignored (default Instant).
 //   @param duration_magnitude - Duration in seconds as a constant magnitude, e.g. 5.0; used only with HasDuration and ignored otherwise (default 0.0).
-//   @returns { name, asset_path, already_existed, duration_policy, duration_magnitude?, requested_duration_policy?, created? }
+//   @returns { name, asset_path, already_existed, duration_policy, duration_magnitude?, requested_duration_policy?, created?, saved?, save_error? } -- created: the asset loads back from asset_path with the requested duration
 TSharedPtr<FJsonObject> HandleCreateGameplayEffectContainer(const TSharedPtr<FJsonObject>& Params)
 {
     UE_LOG(LogTemp, Verbose, TEXT("[UEAgent] create_gameplay_effect_asset: enter"));
@@ -1151,29 +1178,49 @@ TSharedPtr<FJsonObject> HandleCreateGameplayEffectContainer(const TSharedPtr<FJs
     // Mark + notify + save.
     FAssetRegistryModule::AssetCreated(NewEffect);
     FString SaveError;
-    if (!mcp_common::SaveAssetPackage(Package, NewEffect, SaveError))
-    {
-        return mcp_common::MakeErrorReply(SaveError);
-    }
+    const bool bSaved = mcp_common::SaveAssetPackage(Package, NewEffect, SaveError);
+
+    // Find the asset again by its path and read back what was authored on it.
+    const UGameplayEffect* Found = LoadGameplayEffectAsset(AssetPath);
+    float FoundMagnitude = 0.f;
+    const bool bHasStaticMagnitude = Found != nullptr && Found->DurationMagnitude.GetStaticMagnitudeIfPossible(1.f, FoundMagnitude);
+    const bool bCreated = Found == NewEffect && Found->DurationPolicy == DurationPolicy
+        && (DurationPolicy != EGameplayEffectDurationType::HasDuration
+            || (bHasStaticMagnitude && FMath::IsNearlyEqual(FoundMagnitude, DurationMagnitude, 1e-4f)));
 
     TSharedPtr<FJsonObject> ResultObj = MakeShared<FJsonObject>();
     ResultObj->SetStringField(TEXT("name"), Name);
     ResultObj->SetStringField(TEXT("asset_path"), AssetPath);
-    ResultObj->SetBoolField(TEXT("created"), true);
+    ResultObj->SetBoolField(TEXT("created"), bCreated);
     ResultObj->SetBoolField(TEXT("already_existed"), false);
     ResultObj->SetStringField(TEXT("duration_policy"), GameplayAbilities_DurationPolicyName(NewEffect->DurationPolicy));
-    ResultObj->SetNumberField(TEXT("duration_magnitude"), DurationMagnitude);
-    UE_LOG(LogTemp, Verbose, TEXT("[UEAgent] create_gameplay_effect_asset: created %s (policy=%s)"),
-        *AssetPath, *DurationPolicyStr);
+    if (bHasStaticMagnitude)
+    {
+        ResultObj->SetNumberField(TEXT("duration_magnitude"), FoundMagnitude);
+    }
+    mcp_common::AddSaveOutcome(ResultObj, bSaved, SaveError);
+    ResultObj->SetBoolField(TEXT("success"), bCreated && bSaved);
+    if (!bCreated)
+    {
+        ResultObj->SetStringField(TEXT("error"), FString::Printf(
+            TEXT("create_gameplay_effect_asset: %s does not load back as the new effect with duration policy %s; the payload carries what was read."),
+            *AssetPath, GameplayAbilities_DurationPolicyName(DurationPolicy)));
+    }
+    else if (!bSaved)
+    {
+        ResultObj->SetStringField(TEXT("error"), mcp_common::SavedOutcomeError(TEXT("create_gameplay_effect_asset")));
+    }
+    UE_LOG(LogTemp, Verbose, TEXT("[UEAgent] create_gameplay_effect_asset: created %s (policy=%s, saved=%s)"),
+        *AssetPath, *DurationPolicyStr, bSaved ? TEXT("true") : TEXT("false"));
     return ResultObj;
 }
 
-// MCP:apply_multiple_gameplay_effects - Apply several GameplayEffect classes at one level to an editor-world actor ability system component; each entry is loaded and applied separately, so a bad path does not stop the rest. Returns requested, applied_count, failed_count and the per-entry applied and failed lists.
+// MCP:apply_multiple_gameplay_effects - Apply several GameplayEffect classes at one level to an editor-world actor ability system component; each entry is loaded and applied separately, so a bad path does not stop the rest. Each entry's applied is the engine's verdict (WasSuccessfullyApplied, true for an instant effect that executed) and active says whether an active effect now stands for it. success is true only when every entry applied; otherwise the call fails, naming how many did not, and applied_count, failed_count and the per-entry applied and failed lists say which. An empty effect_classes is an error.
 //   @retired execute_batch - one apply_gameplay_effect per effect
 //   @param actor_name - Object name (not the label) of the editor-world actor, e.g. "BP_Hero_C_1", matched case-insensitively; find_actors_by_name maps labels to names
 //   @param effect_classes - JSON array of UGameplayEffect class path strings, e.g. ["/Game/Effects/GE_Burn.GE_Burn_C"]; non-string entries go to failed
 //   @param level - GameplayEffect/ability level applied to all effects (default 1.0)
-//   @returns { error, effect_class, applied, active_handle, actor_name, requested, applied_count, failed_count, failed }
+//   @returns { actor_name, requested, applied_count, failed_count, applied: [{effect_class, applied, active, active_handle?}], failed: [{effect_class?, error}] }
 TSharedPtr<FJsonObject> HandleApplyMultipleGameplayEffects(const TSharedPtr<FJsonObject>& Params)
 {
     UE_LOG(LogTemp, Verbose, TEXT("[UEAgent] apply_multiple_gameplay_effects: enter"));
@@ -1187,6 +1234,10 @@ TSharedPtr<FJsonObject> HandleApplyMultipleGameplayEffects(const TSharedPtr<FJso
     {
         return mcp_common::MakeErrorReply(
             TEXT("Missing required parameter: effect_classes (array of UGameplayEffect class paths)"));
+    }
+    if (EffectClassesArrayPtr->Num() == 0)
+    {
+        return mcp_common::MakeErrorReply(TEXT("effect_classes is empty: pass at least one UGameplayEffect class path"));
     }
 
     const Impl::FAbilityOwner Owner = Impl::ResolveAbilityOwner(ActorName);
@@ -1237,12 +1288,20 @@ TSharedPtr<FJsonObject> HandleApplyMultipleGameplayEffects(const TSharedPtr<FJso
             continue;
         }
         const FActiveGameplayEffectHandle Active = ASC->ApplyGameplayEffectSpecToSelf(*Spec.Data.Get());
+        // WasSuccessfullyApplied is the engine's verdict for every duration policy; IsValid() is false for an
+        // Instant effect that executed, since no active effect tracks it.
+        const bool bEntryApplied = Active.WasSuccessfullyApplied();
+        const bool bEntryActive = Active.IsValid() && ASC->GetActiveGameplayEffect(Active) != nullptr;
         TSharedPtr<FJsonObject> ApplyObj = MakeShared<FJsonObject>();
         ApplyObj->SetStringField(TEXT("effect_class"), EffectClassPath);
-        ApplyObj->SetBoolField(TEXT("applied"), Active.IsValid());
-        if (Active.IsValid())
+        ApplyObj->SetBoolField(TEXT("applied"), bEntryApplied);
+        ApplyObj->SetBoolField(TEXT("active"), bEntryActive);
+        if (bEntryActive)
         {
             ApplyObj->SetStringField(TEXT("active_handle"), Active.ToString());
+        }
+        if (bEntryApplied)
+        {
             ++AppliedCount;
         }
         else
@@ -1260,6 +1319,14 @@ TSharedPtr<FJsonObject> HandleApplyMultipleGameplayEffects(const TSharedPtr<FJso
     ResultObj->SetArrayField(TEXT("failed"), FailedJson);
     UE_LOG(LogTemp, Verbose, TEXT("[UEAgent] apply_multiple_gameplay_effects: %d/%d applied on %s"),
         AppliedCount, EffectClassesArrayPtr->Num(), *ActorName);
+    const bool bAllApplied = FailedCount == 0 && AppliedCount == EffectClassesArrayPtr->Num();
+    ResultObj->SetBoolField(TEXT("success"), bAllApplied);
+    if (!bAllApplied)
+    {
+        ResultObj->SetStringField(TEXT("error"), FString::Printf(
+            TEXT("apply_multiple_gameplay_effects: %d of %d effect(s) were not applied to '%s'; see failed and each applied entry."),
+            EffectClassesArrayPtr->Num() - AppliedCount, EffectClassesArrayPtr->Num(), *ActorName));
+    }
     return ResultObj;
 }
 
@@ -1322,9 +1389,9 @@ TSharedPtr<FJsonObject> HandleGetGameplayEffectModifiers(const TSharedPtr<FJsonO
 // Attribute metadata authoring on the AttributeSet CDO.
 //
 // Authors a DataTable<FAttributeMetaData> that UAttributeSet::InitFromMetaDataTable
-// expects at character init time. The AttributeSet CDO itself is NOT modified
-// directly — only the DataTable is created/updated (by design; the
-// runtime must call CDO->InitFromMetaDataTable(DataTable) at spawn time).
+// expects at character init time. Only the DataTable is saved; the validation call
+// InitFromMetaDataTable writes the AttributeSet CDO's values in memory for this session,
+// and the runtime must still call InitFromMetaDataTable(DataTable) at spawn time.
 //
 // Engine APIs used:
 //   FAttributeMetaData                      GameplayAbilities/Public/AttributeSet.h
@@ -1405,11 +1472,11 @@ namespace
     }
 }
 
-// MCP:set_attribute_meta_on_set_class - Author the DataTable<FAttributeMetaData> that gives a UAttributeSet class its starting/min/max values, then validate it by calling InitFromMetaDataTable on that class's CDO. WHAT IT DOES NOT DO: it never writes the CDO -- only the DataTable is authored, and the running game is still expected to call CDO->InitFromMetaDataTable(DataTable) itself at character init (typically from an ASC's InitStats path). Use set_attribute_base_value to change a LIVE actor's attribute instead.
+// MCP:set_attribute_meta_on_set_class - Author the DataTable<FAttributeMetaData> that gives a UAttributeSet class its starting/min/max values, then validate it by calling InitFromMetaDataTable on that class's CDO. That call WRITES the CDO's attribute values in memory for this editor session (not saved, no undo step), so instances of the class created afterwards in this session start from them; only the DataTable is saved, and the running game is still expected to call InitFromMetaDataTable(DataTable) itself at character init (typically from an ASC's InitStats path). Use set_attribute_base_value to change a LIVE actor's attribute instead. success needs every metadata row imported with no problem, each found again in the DataTable by its name, and the DataTable saved (saved false with save_error otherwise).
 //   @param attribute_set_class_path - Full UAttributeSet class path (e.g. "/Script/GameplayAbilities.AbilitySystemTestAttributeSet" or "/Game/MyAS")
 //   @param data_table_path - Target asset path (default "/Game/UEAgent/AttributeMeta/<ClassName>_Meta")
 //   @param metadata_rows - Array of {attribute_name, base_value, min_value, max_value, can_stack, derived_info}
-//   @returns { attribute_set_class, data_table_path, row_count, rows_imported, init_from_meta_succeeded, saved, problems }
+//   @returns { attribute_set_class, data_table_path, row_count, rows_imported, rows_held, init_from_meta_succeeded, saved, save_error?, problems } -- rows_held: imported rows found again in the DataTable
 TSharedPtr<FJsonObject> HandleSetAttributeMetaOnSetClass(const TSharedPtr<FJsonObject>& Params)
 {
     UE_LOG(LogTemp, Verbose, TEXT("[UEAgent] set_attribute_meta_on_set_class: enter"));
@@ -1488,6 +1555,7 @@ TSharedPtr<FJsonObject> HandleSetAttributeMetaOnSetClass(const TSharedPtr<FJsonO
     // payload) and a fresh default row is allocated when adding.
     UScriptStruct* RowStruct = FAttributeMetaData::StaticStruct();
     int32 RowsImported = 0;
+    TArray<FName> ImportedRowNames;
     TArray<FString> Problems;
     for (const TSharedPtr<FJsonValue>& RowVal : *RowsArr)
     {
@@ -1584,6 +1652,7 @@ TSharedPtr<FJsonObject> HandleSetAttributeMetaOnSetClass(const TSharedPtr<FJsonO
 
         // UDataTable::AddRow removes the existing row (if any) and copies in the new memory.
         DataTable->AddRow(RowFName, RowMemory, RowStruct);
+        ImportedRowNames.Add(RowFName);
         ++RowsImported;
     }
 
@@ -1609,17 +1678,37 @@ TSharedPtr<FJsonObject> HandleSetAttributeMetaOnSetClass(const TSharedPtr<FJsonO
         Problems.Add(FString(TEXT("AttributeSet CDO is not a UAttributeSet instance")));
     }
 
+    // Read the rows back: each imported row is found again in the table by its name.
+    int32 RowsHeld = 0;
+    for (const FName& ImportedRow : ImportedRowNames)
+    {
+        RowsHeld += DataTable->FindRowUnchecked(ImportedRow) != nullptr ? 1 : 0;
+    }
+    const bool bRowsOk = RowsHeld == RowsArr->Num() && Problems.Num() == 0 && bInitSucceeded;
+
     TSharedPtr<FJsonObject> ResultObj = MakeShared<FJsonObject>();
     ResultObj->SetStringField(TEXT("attribute_set_class"), AttributeSetClass->GetPathName());
     ResultObj->SetStringField(TEXT("attribute_set_class_name"), AttributeSetClass->GetName());
     ResultObj->SetStringField(TEXT("data_table_path"), DataTable->GetPathName());
     ResultObj->SetNumberField(TEXT("row_count"), DataTable->GetRowMap().Num());
     ResultObj->SetNumberField(TEXT("rows_imported"), RowsImported);
+    ResultObj->SetNumberField(TEXT("rows_held"), RowsHeld);
     ResultObj->SetStringField(TEXT("row_struct"), RowStruct->GetName());
     ResultObj->SetBoolField(TEXT("created"), bCreated);
     ResultObj->SetBoolField(TEXT("init_from_meta_succeeded"), bInitSucceeded);
-    ResultObj->SetBoolField(TEXT("saved"), bSaved);
+    mcp_common::AddSaveOutcome(ResultObj, bSaved, SaveError);
     ResultObj->SetArrayField(TEXT("problems"), mcp_common::StringsToJson(Problems));
+    ResultObj->SetBoolField(TEXT("success"), bRowsOk && bSaved);
+    if (!bRowsOk)
+    {
+        ResultObj->SetStringField(TEXT("error"), FString::Printf(
+            TEXT("set_attribute_meta_on_set_class: %d of %d metadata row(s) are in %s after the write, with %d problem(s); see problems."),
+            RowsHeld, RowsArr->Num(), *DataTable->GetPathName(), Problems.Num()));
+    }
+    else if (!bSaved)
+    {
+        ResultObj->SetStringField(TEXT("error"), mcp_common::SavedOutcomeError(TEXT("set_attribute_meta_on_set_class")));
+    }
 
     UE_LOG(LogTemp, Verbose, TEXT("[UEAgent] set_attribute_meta_on_set_class: %s -> %s, rows_imported=%d, saved=%s"),
         *AttributeSetClass->GetName(), *DataTable->GetPathName(), RowsImported, bSaved ? TEXT("true") : TEXT("false"));
@@ -1808,7 +1897,7 @@ void RecordGameplayTagEventFire(int64 SubscriptionId, int32 NewCount)
     }
 }
 
-// MCP:register_gameplay_tag_event - Registers a REAL listener on a target actor's UAbilitySystemComponent for a gameplay tag's count changes (UAbilitySystemComponent::RegisterGameplayTagEvent, AbilitySystemComponent.h), binding an actual callback (.AddLambda) and keeping its FDelegateHandle so unregister_gameplay_tag_event can honestly undo it later. Idempotent: re-registering the same (actor, tag, event_type) returns the existing subscription_id instead of stacking a duplicate listener. Poll fires with poll_gameplay_tag_events.
+// MCP:register_gameplay_tag_event - Registers a REAL listener on a target actor's UAbilitySystemComponent for a gameplay tag's count changes (UAbilitySystemComponent::RegisterGameplayTagEvent, AbilitySystemComponent.h), binding an actual callback (.AddLambda) and keeping its FDelegateHandle so unregister_gameplay_tag_event can honestly undo it later. Idempotent: re-registering the same (actor, tag, event_type) returns the existing subscription_id instead of stacking a duplicate listener. registered is read back: the subscription's handle is valid and the component's delegate for that tag and event type is bound; false (an existing subscription left on another or destroyed component: unregister it first) makes success false. Poll fires with poll_gameplay_tag_events.
 //   @param actor_name - Object name of the target editor-world actor, or an editor label only one actor has (required)
 //   @param event_tag - FGameplayTag name (e.g. "Gameplay.Event.Hit") (required)
 //   @param event_type - "NewOrRemoved" | "AnyCountChange" (default "NewOrRemoved")
@@ -1836,12 +1925,18 @@ TSharedPtr<FJsonObject> HandleRegisterGameplayTagEvent(const TSharedPtr<FJsonObj
 
     if (const int64* ExistingId = GTagEventKeyToId.Find(Key))
     {
+        // The existing subscription still listens only if it is bound on THIS component's delegate.
+        const FGameplayTagEventSubscription* Existing = GTagEventSubscriptions.Find(*ExistingId);
+        const bool bStillBound = Existing != nullptr && Existing->ASC.Get() == ASC && Existing->Handle.IsValid()
+            && ASC->RegisterGameplayTagEvent(EventTag, EventType).IsBound();
         TSharedPtr<FJsonObject> ExistResult = UEAgentGameplayAbilitiesImpl::NewActorReply(ActorName, TEXT("event_tag"), EventTag.ToString());
         ExistResult->SetStringField(TEXT("event_type"), GameplayTagEventTypeToString(EventType));
         ExistResult->SetNumberField(TEXT("subscription_id"), static_cast<double>(*ExistingId));
-        ExistResult->SetBoolField(TEXT("registered"), true);
+        ExistResult->SetBoolField(TEXT("registered"), bStillBound);
         ExistResult->SetBoolField(TEXT("already_existed"), true);
-        return mcp_common::MakeOkReply(ExistResult);
+        return mcp_common::MakeOutcomeReply(ExistResult, bStillBound, bStillBound ? FString() : FString::Printf(
+            TEXT("register_gameplay_tag_event: subscription %lld for '%s' is bound to another or a destroyed ability system component; unregister_gameplay_tag_event it, then register again."),
+            *ExistingId, *ActorName));
     }
 
     const int64 SubscriptionId = ++GNextTagEventSubscriptionId;
@@ -1864,12 +1959,17 @@ TSharedPtr<FJsonObject> HandleRegisterGameplayTagEvent(const TSharedPtr<FJsonObj
     Sub.Handle = Handle;
     GTagEventKeyToId.Add(Key, SubscriptionId);
 
+    // Read the binding back off the component: RegisterGameplayTagEvent hands out the same map entry again.
+    const bool bRegistered = Handle.IsValid() && ASC->RegisterGameplayTagEvent(EventTag, EventType).IsBound();
+
     TSharedPtr<FJsonObject> Result = UEAgentGameplayAbilitiesImpl::NewActorReply(ActorName, TEXT("event_tag"), EventTag.ToString());
     Result->SetStringField(TEXT("event_type"), GameplayTagEventTypeToString(EventType));
     Result->SetNumberField(TEXT("subscription_id"), static_cast<double>(SubscriptionId));
-    Result->SetBoolField(TEXT("registered"), true);
+    Result->SetBoolField(TEXT("registered"), bRegistered);
     Result->SetBoolField(TEXT("already_existed"), false);
-    return mcp_common::MakeOkReply(Result);
+    return mcp_common::MakeOutcomeReply(Result, bRegistered, bRegistered ? FString() : FString::Printf(
+        TEXT("register_gameplay_tag_event: the tag-count delegate of '%s' for %s is not bound after AddLambda."),
+        *ActorName, *EventTag.ToString()));
 }
 
 // ---------------------------------------------------------------------------
@@ -1922,9 +2022,9 @@ TSharedPtr<FJsonObject> HandlePollGameplayTagEvents(const TSharedPtr<FJsonObject
 // ---------------------------------------------------------------------------
 // unregister_gameplay_tag_event
 // ---------------------------------------------------------------------------
-// MCP:unregister_gameplay_tag_event - Honestly unbinds a register_gameplay_tag_event subscription (UAbilitySystemComponent::UnregisterGameplayTagEvent, AbilitySystemComponent.h) using the real FDelegateHandle captured at register time, and removes it from the registry. Idempotent: an unknown/already-removed subscription_id is a success with removed:false, not an error.
+// MCP:unregister_gameplay_tag_event - Honestly unbinds a register_gameplay_tag_event subscription (UAbilitySystemComponent::UnregisterGameplayTagEvent, AbilitySystemComponent.h) using the real FDelegateHandle captured at register time, and removes it from the registry. Idempotent: an unknown/already-removed subscription_id is a success with removed:false, not an error. Read back afterwards: the registry no longer holds the id, and a second UnregisterGameplayTagEvent with the same handle finds nothing to remove (listener_gone); either failing makes success false.
 //   @param subscription_id - subscription_id returned by register_gameplay_tag_event (required)
-//   @returns { subscription_id: number, removed: bool, was_registered: bool, engine_unregister_ok: bool }
+//   @returns { subscription_id: number, removed: bool, was_registered: bool, engine_unregister_ok: bool, listener_gone: bool }
 TSharedPtr<FJsonObject> HandleUnregisterGameplayTagEvent(const TSharedPtr<FJsonObject>& Params)
 {
     double SubscriptionIdRaw = 0.0;
@@ -1933,35 +2033,40 @@ TSharedPtr<FJsonObject> HandleUnregisterGameplayTagEvent(const TSharedPtr<FJsonO
 
     FScopeLock Lock(&GTagEventMutex);
     FGameplayTagEventSubscription* Sub = GTagEventSubscriptions.Find(SubscriptionId);
-    if (!Sub)
-    {
-        TSharedPtr<FJsonObject> Result = MakeShared<FJsonObject>();
-        Result->SetNumberField(TEXT("subscription_id"), static_cast<double>(SubscriptionId));
-        Result->SetBoolField(TEXT("removed"), false);
-        Result->SetBoolField(TEXT("was_registered"), false);
-        Result->SetBoolField(TEXT("engine_unregister_ok"), false);
-        return mcp_common::MakeOkReply(Result);
-    }
+    const bool bWasRegistered = Sub != nullptr;
 
     // If the ASC/actor is already gone there's nothing left to unbind on the engine side, but
     // our own registry entry is still stale and must be cleaned up regardless (matches the
     // TargetObject.IsValid() guard in UEAgentRuntimeEventsCommands' unsubscribe_delegate).
     bool bEngineUnregisterOk = false;
-    if (UAbilitySystemComponent* ASC = Sub->ASC.Get())
+    bool bListenerGone = true;
+    FString Key;
+    if (Sub)
     {
-        bEngineUnregisterOk = ASC->UnregisterGameplayTagEvent(Sub->Handle, Sub->Tag, Sub->EventType);
+        if (UAbilitySystemComponent* ASC = Sub->ASC.Get())
+        {
+            bEngineUnregisterOk = ASC->UnregisterGameplayTagEvent(Sub->Handle, Sub->Tag, Sub->EventType);
+            // Read back: a second unregister with the same handle finds nothing left to remove.
+            bListenerGone = !ASC->UnregisterGameplayTagEvent(Sub->Handle, Sub->Tag, Sub->EventType);
+        }
+        Key = MakeGameplayTagEventKey(Sub->ActorName, Sub->Tag, Sub->EventType);
+        GTagEventKeyToId.Remove(Key);
+        GTagEventSubscriptions.Remove(SubscriptionId);
     }
 
-    const FString Key = MakeGameplayTagEventKey(Sub->ActorName, Sub->Tag, Sub->EventType);
-    GTagEventKeyToId.Remove(Key);
-    GTagEventSubscriptions.Remove(SubscriptionId);
+    // Read the registry back: the id (and its key) no longer resolve.
+    const bool bRegistryClear = !GTagEventSubscriptions.Contains(SubscriptionId) && (Key.IsEmpty() || !GTagEventKeyToId.Contains(Key));
+    const bool bOk = bRegistryClear && bListenerGone;
 
     TSharedPtr<FJsonObject> Result = MakeShared<FJsonObject>();
     Result->SetNumberField(TEXT("subscription_id"), static_cast<double>(SubscriptionId));
-    Result->SetBoolField(TEXT("removed"), true);
-    Result->SetBoolField(TEXT("was_registered"), true);
+    Result->SetBoolField(TEXT("removed"), bWasRegistered && bRegistryClear);
+    Result->SetBoolField(TEXT("was_registered"), bWasRegistered);
     Result->SetBoolField(TEXT("engine_unregister_ok"), bEngineUnregisterOk);
-    return mcp_common::MakeOkReply(Result);
+    Result->SetBoolField(TEXT("listener_gone"), bListenerGone);
+    return mcp_common::MakeOutcomeReply(Result, bOk, bOk ? FString() : FString::Printf(
+        TEXT("unregister_gameplay_tag_event: subscription %lld %s after the unregister."),
+        SubscriptionId, bListenerGone ? TEXT("is still in the registry") : TEXT("still has its listener bound on the ability system component")));
 }
 
 const McpCommandFamilies::FRegistrar Registration =

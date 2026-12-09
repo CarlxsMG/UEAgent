@@ -895,10 +895,10 @@ static bool ResolveBreakpointTargetNode(
     return true;
 }
 
-// MCP:set_blueprint_breakpoint - Add an enabled Blueprint debugger breakpoint on one node of a Blueprint's function or event graphs, found by its title, so execution pauses there in the editor's Blueprint debugger the next time Play-in-Editor reaches it. It changes editor debug state only: the asset is not modified or saved, and there is no undo step. Idempotent: a node that already has a breakpoint answers already_existed true. The first node whose title contains node_name is used (function graphs first, then event graphs; macro graphs are not searched), so pass a distinctive part of the title; no matching node answers found_in_graph false and breakpoint_set false rather than an error. Inverse: remove_blueprint_breakpoint; find node titles with get_graph_nodes. A Blueprint that does not resolve, an asset that is not a Blueprint, or a bare name matching several Blueprints is an error.
+// MCP:set_blueprint_breakpoint - Add an enabled Blueprint debugger breakpoint on one node of a Blueprint's function or event graphs, found by its title, so execution pauses there in the editor's Blueprint debugger the next time Play-in-Editor reaches it. It changes editor debug state only: the asset is not modified or saved, and there is no undo step. Idempotent: a node that already has a breakpoint answers already_existed true. The first node whose title contains node_name is used (function graphs first, then event graphs; macro graphs are not searched), so pass a distinctive part of the title; no matching node answers found_in_graph false and breakpoint_set false rather than an error. breakpoint_set is read back from the debugger; a node found that has no breakpoint afterwards fails the call. Inverse: remove_blueprint_breakpoint; find node titles with get_graph_nodes. A Blueprint that does not resolve, an asset that is not a Blueprint, or a bare name matching several Blueprints is an error.
 //   @param blueprint_path - Blueprint to debug: object path, package path (e.g. "/Game/BP/BP_Door") or bare asset name (e.g. "BP_Door"); a bare name matching several Blueprints is an error that lists them.
 //   @param node_name - Part of the node title as the graph shows it, e.g. "Print String" or "Event BeginPlay"; matched case-insensitively against node titles (not object names), first match wins.
-//   @returns { blueprint_path: string, node_name: string, breakpoint_set: bool, already_existed: bool, found_in_graph: bool, node_class?: string, node_title?: string }
+//   @returns { blueprint_path: string, node_name: string, breakpoint_set: bool, already_existed: bool, found_in_graph: bool, node_class?: string, node_title?: string, success?: bool, error?: string }
 
 TSharedPtr<FJsonObject> HandleSetBlueprintBreakpoint(const TSharedPtr<FJsonObject>& Params)
 {
@@ -945,13 +945,21 @@ TSharedPtr<FJsonObject> HandleSetBlueprintBreakpoint(const TSharedPtr<FJsonObjec
     const bool bNowPresent = FKismetDebugUtilities::FindBreakpointForNode(TargetNode, Blueprint) != nullptr;
     UE_LOG(LogTemp, Verbose, TEXT("set_blueprint_breakpoint: CreateBreakpoint on node '%s' -> %s"),
         *NodeName, bNowPresent ? TEXT("set") : TEXT("FAILED-readback"));
+    // The read-back is the verdict: a node found but without a breakpoint afterwards fails the call.
+    Outcome->SetBoolField(TEXT("success"), bNowPresent);
+    if (!bNowPresent)
+    {
+        Outcome->SetStringField(TEXT("error"), FString::Printf(
+            TEXT("set_blueprint_breakpoint: node '%s' of %s has no breakpoint when read back after CreateBreakpoint."),
+            *TargetNode->GetNodeTitle(ENodeTitleType::ListView).ToString(), *BlueprintPath));
+    }
     return Finish(bNowPresent, false);
 }
 
-// MCP:remove_blueprint_breakpoint - Remove a debugging breakpoint from a specific node within a blueprint graph via FKismetDebugUtilities::RemoveBreakpointFromNode. Idempotent (already_absent when none exists).
+// MCP:remove_blueprint_breakpoint - Remove a debugging breakpoint from a specific node within a blueprint graph via FKismetDebugUtilities::RemoveBreakpointFromNode. Idempotent (already_absent when none exists). removed is read back from the debugger; a breakpoint still on the node afterwards fails the call.
 //   @param blueprint_path - Object path, package path, or bare short name of the blueprint (resolved via mcp_common::ResolveAssetFlexible; ambiguity errors out listing candidates)
 //   @param node_name - Name or title of the graph node to remove the breakpoint from (title-contains match)
-//   @returns { blueprint_path: string, node_name: string, removed: bool, already_absent: bool, found_in_graph: bool, node_class?: string, node_title?: string }
+//   @returns { blueprint_path: string, node_name: string, removed: bool, already_absent: bool, found_in_graph: bool, node_class?: string, node_title?: string, success?: bool, error?: string }
 
 TSharedPtr<FJsonObject> HandleRemoveBlueprintBreakpoint(const TSharedPtr<FJsonObject>& Params)
 {
@@ -1001,6 +1009,13 @@ TSharedPtr<FJsonObject> HandleRemoveBlueprintBreakpoint(const TSharedPtr<FJsonOb
 
     ResultObj->SetBoolField(TEXT("removed"), bRemoved);
     ResultObj->SetBoolField(TEXT("already_absent"), false);
+    ResultObj->SetBoolField(TEXT("success"), bRemoved);
+    if (!bRemoved)
+    {
+        ResultObj->SetStringField(TEXT("error"), FString::Printf(
+            TEXT("remove_blueprint_breakpoint: node '%s' of %s still has a breakpoint when read back after RemoveBreakpointFromNode."),
+            *TargetNode->GetNodeTitle(ENodeTitleType::ListView).ToString(), *BlueprintPath));
+    }
     return ResultObj;
 }
 

@@ -10,7 +10,7 @@ Back to the [index](README.md).
 
 *Additive, idempotent.*
 
-Attach a PCG component (the procedural generation engine) to an editor-world actor, found by name or label, and optionally point it at a PCG graph -- what turns a plain actor or volume into something that scatters meshes and points by rule. Over add_component_to_actor it assigns the graph via UPCGComponent::SetGraph, which set_properties cannot (the graph lives in a read-only GraphInstance). Idempotent: an actor that already has one (an APCGVolume does) gets it back, graph re-assigned. It generates within the actor's BOUNDS, so a volume with no brush geometry yields zero instances with no error -- check get_actor_bounds first. Then generate_pcg_component and get_pcg_component_info. Not saved.
+Attach a PCG component (the procedural generation engine) to an editor-world actor, found by name or label, and optionally point it at a PCG graph -- what turns a plain actor or volume into something that scatters meshes and points by rule. Over add_component_to_actor it assigns the graph via UPCGComponent::SetGraph, which set_properties cannot (the graph lives in a read-only GraphInstance). Idempotent: an actor that already has one (an APCGVolume does) gets it back, graph re-assigned. It generates within the actor's BOUNDS, so a volume with no brush geometry yields zero instances with no error -- check get_actor_bounds first. Then generate_pcg_component and get_pcg_component_info. Not saved. The component is read back (owned by the actor and, when added here, a registered instance component) with its graph; a mismatch fails the call.
 
 | Parameter | Type | Required | Description |
 |---|---|---|---|
@@ -23,7 +23,7 @@ Attach a PCG component (the procedural generation engine) to an editor-world act
 
 *Additive, idempotent.*
 
-Expose a tunable on a PCG graph (bool / int / float / double / string) so density, radius or a toggle can be driven from outside instead of being welded into a node. Idempotent (already_existed when the name is taken). Only worth doing on graphs you own -- adding one to a library graph means editing that asset. Set a value with set_pcg_graph_parameter and list them with get_pcg_graph_parameters; inverse: remove_pcg_graph_parameter.
+Expose a tunable on a PCG graph (bool / int / float / double / string) so density, radius or a toggle can be driven from outside instead of being welded into a node. Idempotent (already_existed when the name is taken; type is then the existing parameter's). The parameter is read back from the graph: a new one that is missing or of another type fails the call. Only worth doing on graphs you own -- adding one to a library graph means editing that asset. Set a value with set_pcg_graph_parameter and list them with get_pcg_graph_parameters; inverse: remove_pcg_graph_parameter.
 
 | Parameter | Type | Required | Description |
 |---|---|---|---|
@@ -31,7 +31,7 @@ Expose a tunable on a PCG graph (bool / int / float / double / string) so densit
 | `name` | string | yes | Parameter name (required) |
 | `type` | string | yes | "bool" \| "int" \| "float" \| "double" \| "string" (required); int32 and integer are accepted too. |
 
-**Returns:** `{ pcg_graph_path, name, type, added, already_existed, parameter_count }`
+**Returns:** `{ pcg_graph_path, name, type, requested_type, added, already_existed, parameter_count }`
 
 ## `cleanup_pcg_component`
 
@@ -138,7 +138,7 @@ Remove a user parameter from a PCG graph asset, in one undo step, and delete the
 
 *Destructive, idempotent.*
 
-Write the value of an existing PCG graph user parameter (bool / int / float / double) and read the stored value back, so the reply is its own oracle -- how you tune scatter density or a rule threshold without opening the graph. The parameter must already exist (add_pcg_graph_parameter) and the value type must match. IMPORTANT: it accepts a PCGGraph ASSET only and answers "PCG graph not found" for a PCGGraphInstance -- per-instance overrides have no headless route and must be ticked in the details panel. Changing a parameter does not update the world: cleanup_pcg_component then generate_pcg_component, or the cached output is reused.
+Write the value of an existing PCG graph user parameter (bool / int / float / double) and read the stored value back, so the reply is its own oracle -- how you tune scatter density or a rule threshold without opening the graph. The parameter must already exist (add_pcg_graph_parameter) and the value type must match. A value the bag refuses (set=false, as for a string or name parameter) or one that reads back different fails the call. IMPORTANT: it accepts a PCGGraph ASSET only and answers "PCG graph not found" for a PCGGraphInstance -- per-instance overrides have no headless route and must be ticked in the details panel. Changing a parameter does not update the world: cleanup_pcg_component then generate_pcg_component, or the cached output is reused.
 
 | Parameter | Type | Required | Description |
 |---|---|---|---|

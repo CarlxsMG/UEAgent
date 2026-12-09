@@ -197,12 +197,12 @@ TSharedPtr<FJsonObject> HandleCreateAIControllerBlueprint(const TSharedPtr<FJson
 
 // Runtime AI perception introspection and configuration.
 
-// MCP:set_ai_sight_radius - Set SightRadius and LoseSightRadius (default sight_radius times 1.5) on the sight config of the AIPerceptionComponent of an AI-possessed pawn or an AIController. The actor is looked up in the editor world, not PIE, so an unpossessed pawn is an error. Returns sight_radius, lose_sight_radius and sight_sense_count; 0 means no sight config, nothing changed.
+// MCP:set_ai_sight_radius - Set SightRadius and LoseSightRadius (default sight_radius times 1.5) on the sight config of the AIPerceptionComponent of an AI-possessed pawn or an AIController. The actor is looked up in the editor world, not PIE, so an unpossessed pawn is an error. Returns sight_radius and lose_sight_radius re-read off the sight config, and sight_sense_count; 0 means no sight config, nothing changed, and the call fails. Radii that re-read different from the request make applied false and the call fail.
 //   @renamed-from configure_ai_sight_radius
 //   @param actor_name - Object name or editor label of the pawn or AIController in the editor world; the first match is used.
 //   @param sight_radius - New SightRadius in cm, greater than 0.
 //   @param lose_sight_radius - New LoseSightRadius in cm, the distance at which an already seen target is lost, 0 or more; default sight_radius times 1.5.
-//   @returns { actor_name, sight_radius, lose_sight_radius, sight_sense_count }
+//   @returns { actor_name, sight_radius, lose_sight_radius, sight_sense_count, applied }
 TSharedPtr<FJsonObject> HandleConfigureAISightRadius(const TSharedPtr<FJsonObject>& Params)
 {
     FString ActorName;
@@ -232,26 +232,39 @@ TSharedPtr<FJsonObject> HandleConfigureAISightRadius(const TSharedPtr<FJsonObjec
     {
         return mcp_common::MakeErrorReply(FString::Printf(TEXT("Actor '%s' has no UAIPerceptionComponent."), *ActorName));
     }
-    float SightRadius = static_cast<float>(Sight);
-    float LoseRadius = static_cast<float>((Lose < 0.0) ? (Sight * 1.5) : Lose);
+    const float RequestedSight = static_cast<float>(Sight);
+    const float RequestedLose = static_cast<float>((Lose < 0.0) ? (Sight * 1.5) : Lose);
     // Mutate the Sight config in-place via the typed accessor; the runtime perception
     // system picks up the change on the next tick (headless-safe path).
     int32 SightSenseCount = 0;
+    float SightRadius = 0.0f;
+    float LoseRadius = 0.0f;
+    bool bApplied = false;
     if (UAISenseConfig_Sight* SightCfg = PercComp->GetSenseConfig<UAISenseConfig_Sight>())
     {
         ++SightSenseCount;
-        SightCfg->SightRadius = SightRadius;
-        SightCfg->LoseSightRadius = LoseRadius;
-        // Report what the config holds, not the request.
-        SightRadius = SightCfg->SightRadius;
-        LoseRadius = SightCfg->LoseSightRadius;
+        SightCfg->SightRadius = RequestedSight;
+        SightCfg->LoseSightRadius = RequestedLose;
+        // Report what the config the component resolves now holds, not the request.
+        if (const UAISenseConfig_Sight* ReadCfg = PercComp->GetSenseConfig<UAISenseConfig_Sight>())
+        {
+            SightRadius = ReadCfg->SightRadius;
+            LoseRadius = ReadCfg->LoseSightRadius;
+            bApplied = ReadCfg == SightCfg
+                && FMath::IsNearlyEqual(SightRadius, RequestedSight, 0.01f)
+                && FMath::IsNearlyEqual(LoseRadius, RequestedLose, 0.01f);
+        }
     }
     TSharedPtr<FJsonObject> R = MakeShared<FJsonObject>();
     R->SetStringField(TEXT("actor_name"), ActorName);
     R->SetNumberField(TEXT("sight_radius"), SightRadius);
     R->SetNumberField(TEXT("lose_sight_radius"), LoseRadius);
     R->SetNumberField(TEXT("sight_sense_count"), SightSenseCount);
-    return mcp_common::MakeOkReply(R);
+    R->SetBoolField(TEXT("applied"), bApplied);
+    return mcp_common::MakeOutcomeReply(R, bApplied, bApplied ? FString() : SightSenseCount == 0
+        ? FString::Printf(TEXT("set_ai_sight_radius: the AIPerceptionComponent of '%s' has no sight config; nothing changed."), *ActorName)
+        : FString::Printf(TEXT("set_ai_sight_radius: the sight config of '%s' re-reads SightRadius=%g, LoseSightRadius=%g after asking for %g, %g."),
+            *ActorName, SightRadius, LoseRadius, RequestedSight, RequestedLose));
 }
 
 // MCP:get_ai_perceived_actors - List the actors that the AIPerceptionComponent of an AI-possessed pawn, or of an AIController, currently perceives by any sense, without changing anything. The actor is looked up in the editor world, not PIE, so an unpossessed pawn is an error. Returns count and perceived [{actor_name}]; no last-sensed time is included.
@@ -453,7 +466,7 @@ TSharedPtr<FJsonObject> HandleGetActorTeam(const TSharedPtr<FJsonObject>& Params
 //   @param team_a - Required int in [0, 255].
 //   @param team_b - Required int in [0, 255].
 //   @param attitude - Required: "Friendly"|"Neutral"|"Hostile".
-//   @returns { team_a, team_b, attitude, resolved_attitude, solver_installed }
+//   @returns { team_a, team_b, attitude, resolved_attitude, solver_installed, applied } -- applied: FGenericTeamId::GetAttitude now resolves the pair, both ways, to attitude; false (another solver replaced ours) makes success false
 TSharedPtr<FJsonObject> HandleSetNativeTeamAttitude(const TSharedPtr<FJsonObject>& Params)
 {
     double TeamAD = 0.0, TeamBD = 0.0;
@@ -505,6 +518,10 @@ TSharedPtr<FJsonObject> HandleSetNativeTeamAttitude(const TSharedPtr<FJsonObject
     // Perception will observe the same value.
     const ETeamAttitude::Type Resolved = FGenericTeamId::GetAttitude(
         FGenericTeamId(static_cast<uint8>(TeamAInt)), FGenericTeamId(static_cast<uint8>(TeamBInt)));
+    const ETeamAttitude::Type ResolvedReverse = FGenericTeamId::GetAttitude(
+        FGenericTeamId(static_cast<uint8>(TeamBInt)), FGenericTeamId(static_cast<uint8>(TeamAInt)));
+    // Game code can install its own solver after ours (SetAttitudeSolver replaces it), so the pipeline is the verdict.
+    const bool bApplied = Resolved == Parsed && ResolvedReverse == Parsed;
 
     TSharedPtr<FJsonObject> Result = MakeShared<FJsonObject>();
     Result->SetNumberField(TEXT("team_a"), TeamAInt);
@@ -512,7 +529,10 @@ TSharedPtr<FJsonObject> HandleSetNativeTeamAttitude(const TSharedPtr<FJsonObject
     Result->SetStringField(TEXT("attitude"), AttitudeStr);
     Result->SetNumberField(TEXT("resolved_attitude"), static_cast<int32>(Resolved));
     Result->SetBoolField(TEXT("solver_installed"), GMcpNativeTeamAttitudeSolverInstalled);
-    return mcp_common::MakeOkReply(Result);
+    Result->SetBoolField(TEXT("applied"), bApplied);
+    return mcp_common::MakeOutcomeReply(Result, bApplied, bApplied ? FString() : FString::Printf(
+        TEXT("set_native_team_attitude: FGenericTeamId::GetAttitude resolves teams %d/%d to %d (and %d reversed) after recording %d; another attitude solver replaced the MCP one."),
+        TeamAInt, TeamBInt, static_cast<int32>(Resolved), static_cast<int32>(ResolvedReverse), static_cast<int32>(Parsed)));
 }
 
 const McpCommandFamilies::FRegistrar Registration =

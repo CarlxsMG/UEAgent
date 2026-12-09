@@ -37,7 +37,7 @@ Add a URuntimeVirtualTexture to the landscape's RuntimeVirtualTextures array (sl
 
 *Additive.*
 
-Create a URuntimeVirtualTexture asset at directory_path/asset_name with the given material type, tile count and tile size (both exponents, clamped silently), and save it; the save result is not checked. Returns asset_path, tile_count, tile_size and size in texels. Then use create_runtime_virtual_texture_volume and assign_runtime_virtual_texture_to_landscape.
+Create a URuntimeVirtualTexture asset at directory_path/asset_name with the given material type, tile count and tile size (both exponents, clamped silently), and save it. The settings are read back off the asset: applied is false, and the call fails, when one differs from the (clamped) request; a failed save also fails it, with saved=false and save_error. Returns asset_path, tile_count, tile_size and size in texels. Then use create_runtime_virtual_texture_volume and assign_runtime_virtual_texture_to_landscape.
 
 | Parameter | Type | Required | Description |
 |---|---|---|---|
@@ -48,13 +48,13 @@ Create a URuntimeVirtualTexture asset at directory_path/asset_name with the give
 | `tile_size` | integer | no | Exponent of the tile size: 2^(n+6) texels, clamped to 0..4 (default 2 = 256 texels). |
 | `continuous_update` | boolean | no | When true, already mapped pages are re-rendered round-robin (bContinuousUpdate); default false. |
 
-**Returns:** `{ asset_path, material_type, tile_count, tile_size, size }`
+**Returns:** `{ asset_path, material_type, tile_count, tile_size, size, applied, saved, save_error? }`
 
 ## `create_runtime_virtual_texture_volume`
 
 *Additive, idempotent.*
 
-Spawn an ARuntimeVirtualTextureVolume (the RVT producer that registers the runtime virtual texture into the scene and defines its world-space region) bound to an RVT asset. Without a volume, assign_runtime_virtual_texture_to_landscape only wires the landscape as a writer -- nothing produces the RVT. Optionally fits the volume bounds to an actor (usually the landscape) in the same call. Headless-safe: spawns with a null VirtualTexture (no render-state) then binds a valid RVT. Idempotent: returns the existing volume if one already targets this RVT.
+Spawn an ARuntimeVirtualTextureVolume (the RVT producer that registers the runtime virtual texture into the scene and defines its world-space region) bound to an RVT asset. Without a volume, assign_runtime_virtual_texture_to_landscape only wires the landscape as a writer -- nothing produces the RVT. Optionally fits the volume bounds to an actor (usually the landscape) in the same call. Headless-safe: spawns with a null VirtualTexture (no render-state) then binds a valid RVT. Idempotent: returns the existing volume if one already targets this RVT. The new volume is read back (alive in the editor world, RVT bound, label, align actor); a mismatch fails the call. The fitted transform is reported, not checked.
 
 | Parameter | Type | Required | Description |
 |---|---|---|---|
@@ -63,7 +63,7 @@ Spawn an ARuntimeVirtualTextureVolume (the RVT producer that registers the runti
 | `volume_name` | string | no | Optional. Actor label for the spawned volume. |
 | `location` | array | no | Optional [x,y,z] spawn location (default [0,0,0]; overridden by the bounds-align when bounds_align_actor is given). |
 
-**Returns:** `{ volume_name, rvt_asset_path, bounds_aligned, bounds_align_actor?, already_existed }`
+**Returns:** `{ volume_name, rvt_asset_path, bounds_aligned, bounds_align_actor?, already_existed, rvt_bound?, volume_location?, volume_scale?, verification? }`
 
 ## `end_timing_region`
 
@@ -156,7 +156,7 @@ Enumerate .utrace files in &lt;ProjectDir>/Saved/Profiling/, returning their pat
 
 *Destructive, idempotent.*
 
-Fit an existing ARuntimeVirtualTextureVolume's bounds to an actor -- the engine "Set Bounds" button (RuntimeVirtualTexture::SetBounds). Sets the volume's BoundsAlignActor and recomputes its transform to cover that actor (a landscape uses its complete bounds) plus any primitives writing to the volume's RVT. The volume must already have its RVT bound (create_runtime_virtual_texture_volume). Optional landscape texel-snap + bounds expansion.
+Fit an existing ARuntimeVirtualTextureVolume's bounds to an actor -- the engine "Set Bounds" button (RuntimeVirtualTexture::SetBounds). Sets the volume's BoundsAlignActor and recomputes its transform to cover that actor (a landscape uses its complete bounds) plus any primitives writing to the volume's RVT. The volume must already have its RVT bound (create_runtime_virtual_texture_volume). Optional landscape texel-snap + bounds expansion. The align actor, snap and expand values are read back off the component and applied is false, failing the call, when one differs; the transform SetBounds computes is reported (volume_location/volume_scale), not checked.
 
 | Parameter | Type | Required | Description |
 |---|---|---|---|
@@ -165,7 +165,7 @@ Fit an existing ARuntimeVirtualTextureVolume's bounds to an actor -- the engine 
 | `snap_to_landscape` | boolean | no | Optional bool. Snap virtual-texture texels to landscape vertices (only meaningful when the align actor is a landscape). |
 | `expand_bounds` | number | no | Optional float >= 0. Amount to expand the computed bounds. |
 
-**Returns:** `{ volume_name, bounds_align_actor, snap_to_landscape, expand_bounds, applied }`
+**Returns:** `{ volume_name, bounds_align_actor, snap_to_landscape, expand_bounds, applied, volume_location, volume_scale, verification }`
 
 ## `start_timing_region`
 
@@ -206,11 +206,11 @@ No parameters.
 
 *Destructive.*
 
-Inverse of assign_runtime_virtual_texture_to_landscape: clears ONE slot of a landscape's RuntimeVirtualTextures array, breaking the binding without leaving a dangling entry behind. It unbinds only -- the RVT asset itself survives (delete_asset with expected_class "RuntimeVirtualTexture" destroys that). Reports the asset path that was in the slot, so the operation is reversible.
+Inverse of assign_runtime_virtual_texture_to_landscape: clears ONE slot of a landscape's RuntimeVirtualTextures array, and the same slot of each of its streaming proxies (assign writes them, and in World Partition they are what render), breaking the binding without leaving a dangling entry behind. The landscape and every proxy are read back: cleared is false, and the call fails, when any still holds an RVT in the slot. It unbinds only -- the RVT asset itself survives (delete_asset with expected_class "RuntimeVirtualTexture" destroys that). Reports the asset path that was in the slot, so the operation is reversible.
 
 | Parameter | Type | Required | Description |
 |---|---|---|---|
 | `landscape_name` | string | no | Actor name (or label) of the ALandscape actor (omit for first landscape in world) |
 | `slot_index` | integer | no | 0-based index to clear (default 0) |
 
-**Returns:** `{ cleared, slot_index, previous_rvt_asset_path?, landscape }`
+**Returns:** `{ cleared, slot_index, previous_rvt_asset_path?, landscape, proxies_cleared, proxies_still_bound }`

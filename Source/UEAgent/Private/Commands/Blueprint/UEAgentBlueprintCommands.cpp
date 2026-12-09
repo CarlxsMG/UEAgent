@@ -2846,22 +2846,8 @@ TSharedPtr<FJsonObject> HandleRemoveBlueprintFunction(const TSharedPtr<FJsonObje
     //     and additionally requires bAllowDeletion, which an interface-override graph has FALSE.
     // Either way the delete is a silent no-op that leaves the graph whole (same NodeGuids, same
     // wiring), so success is decided by re-reading FunctionGraphs afterwards.
-    const bool bWasOwnFunctionGraph = Blueprint->FunctionGraphs.Contains(ResolvedGraph);
-
-    UBlueprintEditorLibrary::RemoveFunctionGraph(Blueprint, GraphFName);
-
-    // POST-CHECK: FBlueprintEditorUtils::RemoveGraph does FunctionGraphs.Remove(GraphToRemove)
-    // (BlueprintEditorUtils.cpp), so a real delete leaves this Contains false. Report BEFORE
-    // marking the asset modified -- nothing changed, so nothing should be dirtied.
-    if (Blueprint->FunctionGraphs.Contains(ResolvedGraph))
-    {
-        return mcp_common::MakeErrorReply(FString::Printf(
-            TEXT("Graph '%s' resolved but was NOT removed (bAllowDeletion=%d). RemoveFunctionGraph only "
-                 "deletes user-deletable graphs of Blueprint->FunctionGraphs. Nothing was changed."),
-            *FunctionName, ResolvedGraph->bAllowDeletion ? 1 : 0));
-    }
-
-    if (!bWasOwnFunctionGraph)
+    // Only an own function graph can go: anything else is refused before the delete runs, so nothing changes.
+    if (!Blueprint->FunctionGraphs.Contains(ResolvedGraph))
     {
         return mcp_common::MakeErrorReply(FString::Printf(
             TEXT("Graph '%s' exists but is NOT an own function graph (interface override / macro / "
@@ -2872,13 +2858,28 @@ TSharedPtr<FJsonObject> HandleRemoveBlueprintFunction(const TSharedPtr<FJsonObje
             *FunctionName));
     }
 
-    // Only a confirmed delete dirties the asset.
-    FBlueprintEditorUtils::MarkBlueprintAsModified(Blueprint);
+    UBlueprintEditorLibrary::RemoveFunctionGraph(Blueprint, GraphFName);
+
+    // POST-CHECK: FBlueprintEditorUtils::RemoveGraph does FunctionGraphs.Remove(GraphToRemove)
+    // (BlueprintEditorUtils.cpp), so a real delete leaves this Contains false. Only a confirmed
+    // delete dirties the asset -- otherwise nothing changed, so nothing should be dirtied.
+    const bool bRemoved = !Blueprint->FunctionGraphs.Contains(ResolvedGraph);
+    if (bRemoved)
+    {
+        FBlueprintEditorUtils::MarkBlueprintAsModified(Blueprint);
+    }
 
     TSharedPtr<FJsonObject> Reply = MakeShared<FJsonObject>();
     Reply->SetStringField(TEXT("blueprint_name"), BlueprintName);
     Reply->SetStringField(TEXT("removed_function"), FunctionName);
-    Reply->SetBoolField(TEXT("success"), true);
+    Reply->SetBoolField(TEXT("success"), bRemoved);
+    if (!bRemoved)
+    {
+        Reply->SetStringField(TEXT("error"), FString::Printf(
+            TEXT("Graph '%s' resolved but was NOT removed (bAllowDeletion=%d). RemoveFunctionGraph only "
+                 "deletes user-deletable graphs of Blueprint->FunctionGraphs. Nothing was changed."),
+            *FunctionName, ResolvedGraph->bAllowDeletion ? 1 : 0));
+    }
     return Reply;
 }
 

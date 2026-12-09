@@ -170,6 +170,39 @@ namespace
         return Result;
     }
 
+    // Reads the Blueprint of a create_* command back: it loads again from its asset path as the same object, its
+    // generated class derives from the requested parent, and a new one has its package file on disk (its creation
+    // saved it). Adds already_existed, created, found_by_path and file_on_disk to Result; true when all of it holds.
+    bool GASAuthoring_ReadBackCreated(const FGASAuthoringCreatedBlueprint& Created, const TSharedPtr<FJsonObject>& Result)
+    {
+        const FString AssetPath = GASAuthoring_CreateTargetPath(Created);
+        const UBlueprint* Found = LoadObject<UBlueprint>(nullptr, *AssetPath);
+        const bool bFound = Found != nullptr && Found == Created.Blueprint;
+        const bool bIsKind = bFound && Found->GeneratedClass && Found->GeneratedClass->IsChildOf(Created.ParentClass);
+        const bool bOnDisk = FPackageName::DoesPackageExist(AssetPath);
+        Result->SetBoolField(TEXT("already_existed"), Created.bAlreadyExisted);
+        Result->SetBoolField(TEXT("created"), !Created.bAlreadyExisted && bFound);
+        Result->SetBoolField(TEXT("found_by_path"), bFound);
+        Result->SetBoolField(TEXT("file_on_disk"), bOnDisk);
+        // A Blueprint that was already there is returned untouched, so only a new one must have reached disk.
+        return bIsKind && (Created.bAlreadyExisted || bOnDisk);
+    }
+
+    // The reply of a create_* command: the fields every create reply starts with, and a verdict read back by
+    // GASAuthoring_ReadBackCreated.
+    TSharedPtr<FJsonObject> GASAuthoring_CreatedReply(const FGASAuthoringCreatedBlueprint& Created, const TCHAR* ParentClassName,
+                                                      const TCHAR* IsKindField, const TCHAR* Command)
+    {
+        TSharedPtr<FJsonObject> Result = GASAuthoring_CreatedBlueprintFields(Created, ParentClassName, IsKindField);
+        const bool bOk = GASAuthoring_ReadBackCreated(Created, Result);
+        return mcp_common::MakeOutcomeReply(Result, bOk, bOk ? FString() : FString::Printf(
+            TEXT("%s: %s read back as found_by_path=%s, %s=%s, file_on_disk=%s after asking for a %s Blueprint there."),
+            Command, *GASAuthoring_CreateTargetPath(Created),
+            Result->GetBoolField(TEXT("found_by_path")) ? TEXT("true") : TEXT("false"), IsKindField,
+            Result->GetBoolField(IsKindField) ? TEXT("true") : TEXT("false"),
+            Result->GetBoolField(TEXT("file_on_disk")) ? TEXT("true") : TEXT("false"), ParentClassName));
+    }
+
     // The CDO of the Blueprint at BlueprintPath as a T. Null with OutError when no Blueprint loads there ("<Kind>
     // Blueprint not found"), it has no GeneratedClass, or its CDO is not a T.
     template <typename T>
@@ -966,10 +999,10 @@ namespace
 
 // Blueprint creation
 
-// MCP:create_gameplay_ability_blueprint - Create a Blueprint parented to UGameplayAbility at package_path/name, compile and save it; returns asset_path, generated_class and is_gameplay_ability. A GameplayAbility Blueprint already at that path is returned untouched (created false, already_existed true); a Blueprint of another class there is an error. Refused during PIE.
+// MCP:create_gameplay_ability_blueprint - Create a Blueprint parented to UGameplayAbility at package_path/name, compile and save it; returns asset_path, generated_class and is_gameplay_ability. A GameplayAbility Blueprint already at that path is returned untouched (created false, already_existed true); a Blueprint of another class there is an error. Refused during PIE. The Blueprint is read back: success is false unless it loads again from asset_path with a generated class derived from UGameplayAbility and, when new, its package file is on disk.
 //   @param name - Asset name without a path, e.g. "GA_Fireball".
 //   @param package_path - Content folder for the new asset, e.g. "/Game/GAS/Abilities"; defaults to /Game/Blueprints.
-//   @returns { name: string, asset_path: string, parent_class: string, generated_class: string, is_gameplay_ability: bool, already_existed: bool, created: bool }
+//   @returns { name: string, asset_path: string, parent_class: string, generated_class: string, is_gameplay_ability: bool, already_existed: bool, created: bool, found_by_path: bool, file_on_disk: bool }
 TSharedPtr<FJsonObject> HandleCreateGameplayAbilityBlueprint(const TSharedPtr<FJsonObject>& Params)
 {
     FGASAuthoringCreatedBlueprint Created;
@@ -978,16 +1011,13 @@ TSharedPtr<FJsonObject> HandleCreateGameplayAbilityBlueprint(const TSharedPtr<FJ
         return Error;
     }
 
-    TSharedPtr<FJsonObject> Result = GASAuthoring_CreatedBlueprintFields(Created, TEXT("GameplayAbility"), TEXT("is_gameplay_ability"));
-    Result->SetBoolField(TEXT("already_existed"), Created.bAlreadyExisted);
-    Result->SetBoolField(TEXT("created"), !Created.bAlreadyExisted);
-    return mcp_common::MakeOkReply(Result);
+    return GASAuthoring_CreatedReply(Created, TEXT("GameplayAbility"), TEXT("is_gameplay_ability"), TEXT("create_gameplay_ability_blueprint"));
 }
 
-// MCP:create_gameplay_effect_blueprint - Create a Blueprint parented to UGameplayEffect at package_path/name, compile and save it; returns asset_path, generated_class and is_gameplay_effect. A GameplayEffect Blueprint already at that path is returned untouched (created false, already_existed true); a Blueprint of another class there is an error. Refused during PIE.
+// MCP:create_gameplay_effect_blueprint - Create a Blueprint parented to UGameplayEffect at package_path/name, compile and save it; returns asset_path, generated_class and is_gameplay_effect. A GameplayEffect Blueprint already at that path is returned untouched (created false, already_existed true); a Blueprint of another class there is an error. Refused during PIE. The Blueprint is read back: success is false unless it loads again from asset_path with a generated class derived from UGameplayEffect and, when new, its package file is on disk.
 //   @param name - Asset name without a path, e.g. "GE_Damage".
 //   @param package_path - Content folder for the new asset, e.g. "/Game/GAS/Effects"; defaults to /Game/Blueprints.
-//   @returns { name: string, asset_path: string, parent_class: string, generated_class: string, is_gameplay_effect: bool, already_existed: bool, created: bool }
+//   @returns { name: string, asset_path: string, parent_class: string, generated_class: string, is_gameplay_effect: bool, already_existed: bool, created: bool, found_by_path: bool, file_on_disk: bool }
 TSharedPtr<FJsonObject> HandleCreateGameplayEffectBlueprint(const TSharedPtr<FJsonObject>& Params)
 {
     FGASAuthoringCreatedBlueprint Created;
@@ -996,10 +1026,7 @@ TSharedPtr<FJsonObject> HandleCreateGameplayEffectBlueprint(const TSharedPtr<FJs
         return Error;
     }
 
-    TSharedPtr<FJsonObject> Result = GASAuthoring_CreatedBlueprintFields(Created, TEXT("GameplayEffect"), TEXT("is_gameplay_effect"));
-    Result->SetBoolField(TEXT("already_existed"), Created.bAlreadyExisted);
-    Result->SetBoolField(TEXT("created"), !Created.bAlreadyExisted);
-    return mcp_common::MakeOkReply(Result);
+    return GASAuthoring_CreatedReply(Created, TEXT("GameplayEffect"), TEXT("is_gameplay_effect"), TEXT("create_gameplay_effect_blueprint"));
 }
 
 // AttributeSet authoring: create an AttributeSet Blueprint with FGameplayAttributeData member variables, or
@@ -1231,7 +1258,7 @@ TSharedPtr<FJsonObject> HandleAddAttributeToSet(const TSharedPtr<FJsonObject>& P
 
 // GameplayEffect CDO authoring
 
-// MCP:set_gameplay_effect_duration - Set DurationPolicy on a GameplayEffect -- the class default object of a GameplayEffect Blueprint, or a native UGameplayEffect asset when no Blueprint is at that path -- and, for HasDuration, a constant DurationMagnitude of duration_seconds (Instant and Infinite leave the stored magnitude as it was), then save the asset without recompiling and without an undo entry. A bad policy, HasDuration without duration_seconds, a Blueprint that is not a GE, a path with neither, a running PIE session, a read-only root or a .uasset read-only on disk fails before any edit, and a failed save undoes the edit. old_duration_policy is read before the write; duration_seconds and duration_readback_ok come back only for HasDuration. For periodic ticks, set_gameplay_effect_period.
+// MCP:set_gameplay_effect_duration - Set DurationPolicy on a GameplayEffect -- the class default object of a GameplayEffect Blueprint, or a native UGameplayEffect asset when no Blueprint is at that path -- and, for HasDuration, a constant DurationMagnitude of duration_seconds (Instant and Infinite leave the stored magnitude as it was), then save the asset without recompiling and without an undo entry. A bad policy, HasDuration without duration_seconds, a Blueprint that is not a GE, a path with neither, a running PIE session, a read-only root or a .uasset read-only on disk fails before any edit, and a failed save undoes the edit. old_duration_policy is read before the write; duration_seconds and duration_readback_ok come back only for HasDuration. set (and success) is false when the policy, or for HasDuration the duration, reads back different after the save. For periodic ticks, set_gameplay_effect_period.
 //   @param ge_blueprint_path - Full asset path of the GE Blueprint, or of a native UGameplayEffect asset (create_gameplay_effect_asset)
 //   @param duration_policy - Instant, Infinite, or HasDuration (any case)
 //   @param duration_seconds - Duration in seconds; required when duration_policy is HasDuration, ignored for Instant and Infinite
@@ -1335,8 +1362,7 @@ TSharedPtr<FJsonObject> HandleSetGameplayEffectDuration(const TSharedPtr<FJsonOb
     }
 
     // Read back from the CDO (still holds our edit; no recompile occurred).
-    UGameplayEffect* ReadCDO = GECDO;
-    const EGameplayEffectDurationType ReadPolicy = ReadCDO ? ReadCDO->DurationPolicy : Policy;
+    const EGameplayEffectDurationType ReadPolicy = GECDO->DurationPolicy;
 
     const auto PolicyName = [](EGameplayEffectDurationType In) -> FString
     {
@@ -1354,17 +1380,26 @@ TSharedPtr<FJsonObject> HandleSetGameplayEffectDuration(const TSharedPtr<FJsonOb
     Result->SetBoolField(TEXT("native_asset"), bNativeAsset);
     Result->SetStringField(TEXT("old_duration_policy"), PolicyName(OldPolicy));
     Result->SetStringField(TEXT("duration_policy"), PolicyName(ReadPolicy));
-    Result->SetBoolField(TEXT("policy_matches"), ReadPolicy == Policy);
-    if (bHasDuration && ReadCDO && ReadPolicy == EGameplayEffectDurationType::HasDuration)
+    const bool bPolicyMatches = ReadPolicy == Policy;
+    Result->SetBoolField(TEXT("policy_matches"), bPolicyMatches);
+    // Instant and Infinite write no magnitude, so only the policy is checked for them.
+    bool bDurationMatches = !bHasDuration;
+    if (bHasDuration && ReadPolicy == EGameplayEffectDurationType::HasDuration)
     {
         // Read the static magnitude back out for confirmation (GetStaticMagnitudeIfPossible).
         float ReadDuration = 0.f;
-        const bool bGotMag = ReadCDO->DurationMagnitude.GetStaticMagnitudeIfPossible(1.0f, ReadDuration);
-        Result->SetBoolField(TEXT("duration_readback_ok"), bGotMag);
+        const bool bGotMag = GECDO->DurationMagnitude.GetStaticMagnitudeIfPossible(1.0f, ReadDuration);
+        // The magnitude is stored as a float, so it is compared with the float the request was narrowed to.
+        bDurationMatches = bGotMag && FMath::IsNearlyEqual(ReadDuration, (float)DurationSeconds, 1e-3f);
+        Result->SetBoolField(TEXT("duration_readback_ok"), bDurationMatches);
         Result->SetNumberField(TEXT("duration_seconds"), ReadDuration);
     }
-    Result->SetBoolField(TEXT("set"), true);
-    return mcp_common::MakeOkReply(Result);
+    const bool bSet = bPolicyMatches && bDurationMatches;
+    Result->SetBoolField(TEXT("set"), bSet);
+    return mcp_common::MakeOutcomeReply(Result, bSet, bSet ? FString() : FString::Printf(
+        TEXT("set_gameplay_effect_duration: after the save the effect reads back duration_policy %s (policy_matches=%s, duration_readback_ok=%s) after asking for %s%s."),
+        *PolicyName(ReadPolicy), bPolicyMatches ? TEXT("true") : TEXT("false"), bDurationMatches ? TEXT("true") : TEXT("false"),
+        *PolicyName(Policy), bHasDuration ? *FString::Printf(TEXT(" of %g s"), DurationSeconds) : TEXT("")));
 }
 
 // GameplayEffect period (DoT/HoT) + stacking policy (native UGameplayEffect UPROPERTYs).
@@ -1374,7 +1409,7 @@ TSharedPtr<FJsonObject> HandleSetGameplayEffectDuration(const TSharedPtr<FJsonOb
 //   UGameplayEffect::StackDurationRefreshPolicy / StackPeriodResetPolicy                     GameplayEffect.h
 //   FScalableFloat::GetValue() (UE_API)  ScalableFloat.h ; EGameplayEffectStackingType (None/AggregateBySource/AggregateByTarget)
 
-// MCP:set_gameplay_effect_period - Set Period (seconds between periodic executions, 0 = not periodic) and bExecutePeriodicEffectOnApplication on the class default object of a GameplayEffect Blueprint, then save it without recompiling and without an undo entry. execute_on_application is always written, so leaving it out sets false. A non-GE Blueprint, a running PIE session, a read-only root or a .uasset read-only on disk fails before any edit, and a failed save undoes the edit. For damage or heal over time also give the effect a duration with set_gameplay_effect_duration; stacking is set_gameplay_effect_stacking.
+// MCP:set_gameplay_effect_period - Set Period (seconds between periodic executions, 0 = not periodic) and bExecutePeriodicEffectOnApplication on the class default object of a GameplayEffect Blueprint, then save it without recompiling and without an undo entry. execute_on_application is always written, so leaving it out sets false. A non-GE Blueprint, a running PIE session, a read-only root or a .uasset read-only on disk fails before any edit, and a failed save undoes the edit. Both values are read back after the save; set (and success) is false when either differs. For damage or heal over time also give the effect a duration with set_gameplay_effect_duration; stacking is set_gameplay_effect_stacking.
 //   @param ge_blueprint_path - Full asset path of the GE Blueprint.
 //   @param period_seconds - Period in seconds between executions (0 = non-periodic).
 //   @param execute_on_application - Optional: if true the effect also executes immediately on application (default false).
@@ -1414,23 +1449,28 @@ TSharedPtr<FJsonObject> HandleSetGameplayEffectPeriod(const TSharedPtr<FJsonObje
     }
 
     const float ReadPeriod = GECDO->Period.GetValue();
+    const bool bPeriodMatches = FMath::IsNearlyEqual(ReadPeriod, (float)PeriodSeconds, 0.01f);
+    const bool bReadExecOnApp = GECDO->bExecutePeriodicEffectOnApplication;
+    const bool bSet = bPeriodMatches && bReadExecOnApp == bExecOnApp;
 
     TSharedPtr<FJsonObject> Result = MakeShared<FJsonObject>();
     Result->SetStringField(TEXT("ge_blueprint_path"), BlueprintPath);
     Result->SetNumberField(TEXT("period_seconds"), ReadPeriod);
-    Result->SetBoolField(TEXT("period_readback_ok"), FMath::IsNearlyEqual(ReadPeriod, (float)PeriodSeconds, 0.01f));
-    Result->SetBoolField(TEXT("execute_on_application"), GECDO->bExecutePeriodicEffectOnApplication);
-    Result->SetBoolField(TEXT("set"), true);
-    return mcp_common::MakeOkReply(Result);
+    Result->SetBoolField(TEXT("period_readback_ok"), bPeriodMatches);
+    Result->SetBoolField(TEXT("execute_on_application"), bReadExecOnApp);
+    Result->SetBoolField(TEXT("set"), bSet);
+    return mcp_common::MakeOutcomeReply(Result, bSet, bSet ? FString() : FString::Printf(
+        TEXT("set_gameplay_effect_period: after the save the effect reads back period %g s and execute_on_application=%s after asking for %g s and %s."),
+        ReadPeriod, bReadExecOnApp ? TEXT("true") : TEXT("false"), PeriodSeconds, bExecOnApp ? TEXT("true") : TEXT("false")));
 }
 
-// MCP:set_gameplay_effect_stacking - Write the stacking policy on the class default object of a GameplayEffect Blueprint, loaded by asset path: StackingType always, and StackLimitCount, StackDurationRefreshPolicy and StackPeriodResetPolicy only when given (omitted ones keep their values), then save it without recompiling. Policy strings match case-insensitively. Every call writes and saves, even with the same values; stacking_type, stack_limit and stacking_matches are read back. An unknown stacking_type or policy, a non-GE Blueprint, a running PIE session, a read-only root or a .uasset read-only on disk fails before any edit, and a failed save undoes the edit. Stacking only matters for effects that last: give it a duration with set_gameplay_effect_duration and a tick with set_gameplay_effect_period; the modifiers are add_gameplay_effect_modifier.
+// MCP:set_gameplay_effect_stacking - Write the stacking policy on the class default object of a GameplayEffect Blueprint, loaded by asset path: StackingType always, and StackLimitCount, StackDurationRefreshPolicy and StackPeriodResetPolicy only when given (omitted ones keep their values), then save it without recompiling. Policy strings match case-insensitively. Every call writes and saves, even with the same values; stacking_type, stack_limit and stacking_matches are read back (an Instant effect reads stacking_type None while stored_stacking_type keeps the value written). set (and success) is false when the stored stacking type, or a given limit or policy, reads back different after the save. An unknown stacking_type or policy, a non-GE Blueprint, a running PIE session, a read-only root or a .uasset read-only on disk fails before any edit, and a failed save undoes the edit. Stacking only matters for effects that last: give it a duration with set_gameplay_effect_duration and a tick with set_gameplay_effect_period; the modifiers are add_gameplay_effect_modifier.
 //   @param ge_blueprint_path - Full asset path of the GE Blueprint.
 //   @param stacking_type - None | AggregateBySource | AggregateByTarget.
 //   @param stack_limit - Optional max stack count (int; 0 = no limit).
 //   @param duration_refresh_policy - Optional: RefreshOnSuccessfulApplication | NeverRefresh.
 //   @param period_reset_policy - Optional: ResetOnSuccessfulApplication | NeverReset.
-//   @returns { ge_blueprint_path, stacking_type, stack_limit, stacking_matches, set }
+//   @returns { ge_blueprint_path, stacking_type, stored_stacking_type, stack_limit, stacking_matches, set }
 TSharedPtr<FJsonObject> HandleSetGameplayEffectStacking(const TSharedPtr<FJsonObject>& Params)
 {
     FString BlueprintPath;
@@ -1488,7 +1528,8 @@ TSharedPtr<FJsonObject> HandleSetGameplayEffectStacking(const TSharedPtr<FJsonOb
     GECDO->StackingType = StackType;
     PRAGMA_ENABLE_DEPRECATION_WARNINGS
 
-    { double L = 0.0; if (Params->TryGetNumberField(TEXT("stack_limit"), L)) { GECDO->StackLimitCount = (int32)L; } }
+    TOptional<int32> StackLimit;
+    { double L = 0.0; if (Params->TryGetNumberField(TEXT("stack_limit"), L)) { StackLimit = (int32)L; GECDO->StackLimitCount = StackLimit.GetValue(); } }
 
     if (RefreshPolicy.IsSet())
     {
@@ -1522,16 +1563,32 @@ TSharedPtr<FJsonObject> HandleSetGameplayEffectStacking(const TSharedPtr<FJsonOb
 #else
     const EGameplayEffectStackingType ReadStackType = GECDO->GetStackingType();
 #endif
+    // The stored field, which the verdict checks: an Instant effect keeps the stacking type written but reads back
+    // None through GetStackingType, which stacking_type and stacking_matches report.
+    PRAGMA_DISABLE_DEPRECATION_WARNINGS
+    const EGameplayEffectStackingType StoredStackType = GECDO->StackingType;
+    PRAGMA_ENABLE_DEPRECATION_WARNINGS
+    const bool bLimitMatches = !StackLimit.IsSet() || GECDO->StackLimitCount == StackLimit.GetValue();
+    const bool bRefreshMatches = !RefreshPolicy.IsSet() || GECDO->StackDurationRefreshPolicy == RefreshPolicy.GetValue();
+    const bool bResetMatches = !ResetPolicy.IsSet() || GECDO->StackPeriodResetPolicy == ResetPolicy.GetValue();
+    const bool bSet = StoredStackType == StackType && bLimitMatches && bRefreshMatches && bResetMatches;
+
     TSharedPtr<FJsonObject> Result = MakeShared<FJsonObject>();
     Result->SetStringField(TEXT("ge_blueprint_path"), BlueprintPath);
     Result->SetStringField(TEXT("stacking_type"), StackTypeToStr(ReadStackType));
+    Result->SetStringField(TEXT("stored_stacking_type"), StackTypeToStr(StoredStackType));
     Result->SetNumberField(TEXT("stack_limit"), GECDO->StackLimitCount);
     Result->SetBoolField(TEXT("stacking_matches"), ReadStackType == StackType);
-    Result->SetBoolField(TEXT("set"), true);
-    return mcp_common::MakeOkReply(Result);
+    Result->SetBoolField(TEXT("set"), bSet);
+    return mcp_common::MakeOutcomeReply(Result, bSet, bSet ? FString() : FString::Printf(
+        TEXT("set_gameplay_effect_stacking: after the save the effect stores stacking type %s after asking for %s, ")
+        TEXT("stack limit %d (matches: %s), refresh policy matches: %s, reset policy matches: %s."),
+        *StackTypeToStr(StoredStackType), *StackTypeToStr(StackType), GECDO->StackLimitCount,
+        bLimitMatches ? TEXT("true") : TEXT("false"), bRefreshMatches ? TEXT("true") : TEXT("false"),
+        bResetMatches ? TEXT("true") : TEXT("false")));
 }
 
-// MCP:add_gameplay_effect_modifier - Append one modifier with a constant magnitude to the Modifiers array on the class default object of a GameplayEffect Blueprint, then save it without recompiling and without an undo entry. attribute_name is looked up across every loaded AttributeSet class; an unknown attribute or modifier_op, a running PIE session, a read-only root or a .uasset read-only on disk fails before any edit, and a failed save undoes the edit. Each call appends a new entry, even an identical one; modifier_index says where it went. Change its magnitude type with set_gameplay_effect_modifier; remove_gameplay_effect_modifier drops it; get_gameplay_effect_modifiers lists them.
+// MCP:add_gameplay_effect_modifier - Append one modifier with a constant magnitude to the Modifiers array on the class default object of a GameplayEffect Blueprint, then save it without recompiling and without an undo entry. attribute_name is looked up across every loaded AttributeSet class; an unknown attribute or modifier_op, a running PIE session, a read-only root or a .uasset read-only on disk fails before any edit, and a failed save undoes the edit. Each call appends a new entry, even an identical one; modifier_index says where it went. The entry is read back after the save: added (and success) is false unless the array grew by one and the entry holds the attribute, operation and magnitude asked for. Change its magnitude type with set_gameplay_effect_modifier; remove_gameplay_effect_modifier drops it; get_gameplay_effect_modifiers lists them.
 //   @param ge_blueprint_path - Full asset path of the GE Blueprint
 //   @param attribute_name - Attribute to modify, Health or MySet.Health: the bare name or AttributeSetClass.Attribute, case-insensitive, first match among the loaded AttributeSet classes
 //   @param modifier_op - Add, Multiply, Divide, or Override (case-insensitive)
@@ -1605,6 +1662,7 @@ TSharedPtr<FJsonObject> HandleAddGameplayEffectModifier(const TSharedPtr<FJsonOb
     ModInfo.ModifierOp = ModOp;
     ModInfo.ModifierMagnitude = FGameplayEffectModifierMagnitude(FScalableFloat((float)Magnitude));
 
+    const int32 CountBefore = GECDO->Modifiers.Num();
     const int32 IndexAdded = GECDO->Modifiers.Add(ModInfo);
 
     // Persist the CDO edit without recompiling (Modifiers is a native UProperty on the
@@ -1615,16 +1673,21 @@ TSharedPtr<FJsonObject> HandleAddGameplayEffectModifier(const TSharedPtr<FJsonOb
     }
 
     // Read back the modifier count from the same CDO (no recompile occurred).
-    UGameplayEffect* ReadCDO = GECDO;
-    const int32 ModifierCount = ReadCDO ? ReadCDO->Modifiers.Num() : (IndexAdded + 1);
+    const int32 ModifierCount = GECDO->Modifiers.Num();
 
-    // Confirm the appended modifier's magnitude reads back.
+    // Confirm the appended modifier reads back: its attribute, its operation and its magnitude.
     float ReadMagnitude = 0.f;
     bool bMagReadOk = false;
-    if (ReadCDO && ReadCDO->Modifiers.IsValidIndex(IndexAdded))
+    bool bEntryMatches = false;
+    if (GECDO->Modifiers.IsValidIndex(IndexAdded))
     {
-        bMagReadOk = ReadCDO->Modifiers[IndexAdded].ModifierMagnitude.GetStaticMagnitudeIfPossible(1.0f, ReadMagnitude);
+        const FGameplayModifierInfo& ReadInfo = GECDO->Modifiers[IndexAdded];
+        bMagReadOk = ReadInfo.ModifierMagnitude.GetStaticMagnitudeIfPossible(1.0f, ReadMagnitude);
+        bEntryMatches = ReadInfo.Attribute == Attribute && ReadInfo.ModifierOp == ModOp;
     }
+    // The magnitude is stored as a float, so it is compared with the float the request was narrowed to.
+    const bool bAdded = ModifierCount == CountBefore + 1 && bEntryMatches && bMagReadOk
+        && FMath::IsNearlyEqual(ReadMagnitude, (float)Magnitude, 1e-4f * FMath::Max(1.f, FMath::Abs((float)Magnitude)));
 
     TSharedPtr<FJsonObject> Result = MakeShared<FJsonObject>();
     Result->SetStringField(TEXT("ge_blueprint_path"), BlueprintPath);
@@ -1635,11 +1698,15 @@ TSharedPtr<FJsonObject> HandleAddGameplayEffectModifier(const TSharedPtr<FJsonOb
     Result->SetNumberField(TEXT("modifier_count"), ModifierCount);
     Result->SetBoolField(TEXT("magnitude_readback_ok"), bMagReadOk);
     Result->SetNumberField(TEXT("magnitude_readback"), ReadMagnitude);
-    Result->SetBoolField(TEXT("added"), true);
-    return mcp_common::MakeOkReply(Result);
+    Result->SetBoolField(TEXT("added"), bAdded);
+    return mcp_common::MakeOutcomeReply(Result, bAdded, bAdded ? FString() : FString::Printf(
+        TEXT("add_gameplay_effect_modifier: after the save Modifiers holds %d entries (was %d) and entry %d reads back ")
+        TEXT("attribute/op matching=%s, magnitude %g (readable=%s) after asking for %s %s %g."),
+        ModifierCount, CountBefore, IndexAdded, bEntryMatches ? TEXT("true") : TEXT("false"), ReadMagnitude,
+        bMagReadOk ? TEXT("true") : TEXT("false"), *Attribute.GetName(), *ModifierOpStr, Magnitude));
 }
 
-// MCP:remove_gameplay_effect_modifier - Remove a modifier from a GameplayEffect CDO's Modifiers array by index (the D in add/set CRUD). A running PIE session, a read-only root or a .uasset read-only on disk fails before any edit, and a failed save undoes the edit.
+// MCP:remove_gameplay_effect_modifier - Remove a modifier from a GameplayEffect CDO's Modifiers array by index (the D in add/set CRUD); removed is read back after the save (the array holds one entry fewer), and false makes success false. A running PIE session, a read-only root or a .uasset read-only on disk fails before any edit, and a failed save undoes the edit.
 //   @param ge_blueprint_path - Full asset path of the GE Blueprint
 //   @param modifier_index - Index into the GE CDO Modifiers array to remove (0 = first; add_gameplay_effect_modifier appends)
 //   @returns { ge_blueprint_path: string, removed_index: int, modifier_count: int, removed: bool }
@@ -1658,6 +1725,7 @@ TSharedPtr<FJsonObject> HandleRemoveGameplayEffectModifier(const TSharedPtr<FJso
 
     FGASAuthoringCDOEdit Edit(Modifier.GECDO);
     Modifier.GECDO->Modify();
+    const int32 CountBefore = Modifier.GECDO->Modifiers.Num();
 
     // Remove the entry. UGameplayEffect::Modifiers is a public native UProperty
     // (TArray<FGameplayModifierInfo>) already mutated directly via .Add() in
@@ -1672,15 +1740,18 @@ TSharedPtr<FJsonObject> HandleRemoveGameplayEffectModifier(const TSharedPtr<FJso
         return SaveFailed;
     }
 
-    // Read back the modifier count from the same CDO (no recompile occurred).
+    // Read back the modifier count from the same CDO (no recompile occurred): one entry fewer.
     const int32 ModifierCount = Modifier.GECDO->Modifiers.Num();
+    const bool bRemoved = ModifierCount == CountBefore - 1;
 
     TSharedPtr<FJsonObject> Result = MakeShared<FJsonObject>();
     Result->SetStringField(TEXT("ge_blueprint_path"), Modifier.BlueprintPath);
     Result->SetNumberField(TEXT("removed_index"), Modifier.Index);
     Result->SetNumberField(TEXT("modifier_count"), ModifierCount);
-    Result->SetBoolField(TEXT("removed"), true);
-    return mcp_common::MakeOkReply(Result);
+    Result->SetBoolField(TEXT("removed"), bRemoved);
+    return mcp_common::MakeOutcomeReply(Result, bRemoved, bRemoved ? FString() : FString::Printf(
+        TEXT("remove_gameplay_effect_modifier: after the save Modifiers holds %d entries, not %d, after asking to remove index %d."),
+        ModifierCount, CountBefore - 1, Modifier.Index));
 }
 
 // GAS magnitude types: switch an existing GE modifier's magnitude calculation to
@@ -1928,10 +1999,10 @@ TSharedPtr<FJsonObject> HandleSetGameplayEffectModifierAttributeBased(const TSha
         : mcp_common::MeasuredOutcomeError(TEXT("set_gameplay_effect_modifier_attribute_based"), TEXT("set")));
 }
 
-// MCP:create_gameplay_mod_magnitude_calculation_blueprint - Create a Blueprint parented to UGameplayModMagnitudeCalculation (a custom magnitude calc class for GE modifiers), compile and save it. A Blueprint of that class already at the path is returned untouched (created false, already_existed true); one of another class there is an error.
+// MCP:create_gameplay_mod_magnitude_calculation_blueprint - Create a Blueprint parented to UGameplayModMagnitudeCalculation (a custom magnitude calc class for GE modifiers), compile and save it. A Blueprint of that class already at the path is returned untouched (created false, already_existed true); one of another class there is an error. The Blueprint is read back: success is false unless it loads again from asset_path with a generated class derived from UGameplayModMagnitudeCalculation and, when new, its package file is on disk.
 //   @param name - Asset name, e.g. MMC_Damage
 //   @param package_path - Target content path, defaults to /Game/Blueprints
-//   @returns { name: string, asset_path: string, parent_class: string, generated_class: string, is_mod_magnitude_calculation: bool, already_existed: bool, created: bool }
+//   @returns { name: string, asset_path: string, parent_class: string, generated_class: string, is_mod_magnitude_calculation: bool, already_existed: bool, created: bool, found_by_path: bool, file_on_disk: bool }
 TSharedPtr<FJsonObject> HandleCreateGameplayModMagnitudeCalculationBlueprint(const TSharedPtr<FJsonObject>& Params)
 {
     // UGameplayModMagnitudeCalculation is Abstract + Blueprintable (a UObject, not an Actor). CreateBlueprint
@@ -1943,10 +2014,7 @@ TSharedPtr<FJsonObject> HandleCreateGameplayModMagnitudeCalculationBlueprint(con
         return Error;
     }
 
-    TSharedPtr<FJsonObject> Result = GASAuthoring_CreatedBlueprintFields(Created, TEXT("GameplayModMagnitudeCalculation"), TEXT("is_mod_magnitude_calculation"));
-    Result->SetBoolField(TEXT("already_existed"), Created.bAlreadyExisted);
-    Result->SetBoolField(TEXT("created"), !Created.bAlreadyExisted);
-    return mcp_common::MakeOkReply(Result);
+    return GASAuthoring_CreatedReply(Created, TEXT("GameplayModMagnitudeCalculation"), TEXT("is_mod_magnitude_calculation"), TEXT("create_gameplay_mod_magnitude_calculation_blueprint"));
 }
 
 // MCP:set_gameplay_effect_modifier_custom - Replace the magnitude of the modifier at modifier_index on the class default object of a GameplayEffect Blueprint with a CustomCalculationClass one: calculation_class computes the base value, scaled as (value + pre_multiply_add) * coefficient + post_multiply_add, and the asset is saved without recompiling. The modifier keeps its attribute and operation, but its previous magnitude is discarded whole (a FinalLookupCurve included), and omitted coefficients take their defaults, not the old values. An unknown, abstract or non-UGameplayModMagnitudeCalculation class, an out-of-range modifier_index, a running PIE session, a read-only root or a .uasset read-only on disk fails before any edit, and a failed save undoes the edit. Make the class with create_gameplay_mod_magnitude_calculation_blueprint, add a lookup curve with set_gameplay_effect_modifier_custom_curve; other magnitudes: set_gameplay_effect_modifier_attribute_based, set_gameplay_effect_modifier_set_by_caller. set is whether the modifier reads back as written after the save; false makes success false.
@@ -2301,7 +2369,7 @@ TSharedPtr<FJsonObject> HandleSetAbilityCooldown(const TSharedPtr<FJsonObject>& 
     return SetAbilityGameplayEffectClass(Params, TEXT("CooldownGameplayEffectClass"), TEXT("cooldown_effect_path"), TEXT("cooldown_effect_class"), TEXT("set_ability_cooldown"));
 }
 
-// MCP:set_ability_asset_tags - Replace the asset tags on the class default object of a GameplayAbility Blueprint, loaded by asset path, with the registered tags in asset_tags, then save the asset without recompiling. The list is the whole new set: tags already there and not listed are dropped, an empty list clears them all, and a string that is not a registered tag is skipped and listed in unknown_tags instead of failing the call. Every call writes and saves, even when the tags are unchanged. A path that is not a GameplayAbility Blueprint, a running PIE session, a read-only root or a .uasset read-only on disk fails before any edit, and a failed save undoes the edit. Read back: get_ability_asset_tags; register a tag first: create_gameplay_tag; tags a GameplayEffect owns: set_gameplay_effect_component.
+// MCP:set_ability_asset_tags - Replace the asset tags on the class default object of a GameplayAbility Blueprint, loaded by asset path, with the registered tags in asset_tags, then save the asset without recompiling. The list is the whole new set: tags already there and not listed are dropped, an empty list clears them all, and a string that is not a registered tag is skipped and listed in unknown_tags instead of failing the call. Every call writes and saves, even when the tags are unchanged. A path that is not a GameplayAbility Blueprint, a running PIE session, a read-only root or a .uasset read-only on disk fails before any edit, and a failed save undoes the edit. The tags are read back after the save: configured (and success) is false unless the ability holds exactly the resolved tags. Read back: get_ability_asset_tags; register a tag first: create_gameplay_tag; tags a GameplayEffect owns: set_gameplay_effect_component.
 //   @param ability_blueprint_path - Asset path of the GameplayAbility Blueprint, e.g. "/Game/GAS/Abilities/GA_Fireball".
 //   @param asset_tags - Array of gameplay tag strings that becomes the whole asset-tag set, e.g. ["Ability.Fire", "Ability.Type.Magic"]; an empty array clears every asset tag.
 //   @returns { ability_blueprint_path: string, resolved_tags: [string], unknown_tags: [string], ability_tags: [string], tag_count: int, configured: bool }
@@ -2349,9 +2417,9 @@ TSharedPtr<FJsonObject> HandleConfigureAbilityTags(const TSharedPtr<FJsonObject>
         return SaveFailed;
     }
 
-    // Read back from the same CDO via the public const accessor GetAssetTags().
-    UGameplayAbility* ReadCDO = AbilityCDO;
-    const FGameplayTagContainer& ReadTags = ReadCDO ? ReadCDO->GetAssetTags() : NewContainer;
+    // Read back from the same CDO via the public const accessor GetAssetTags(): exactly the resolved tags.
+    const FGameplayTagContainer& ReadTags = AbilityCDO->GetAssetTags();
+    const bool bConfigured = ReadTags == NewContainer;
 
     TSharedPtr<FJsonObject> Result = MakeShared<FJsonObject>();
     Result->SetStringField(TEXT("ability_blueprint_path"), BlueprintPath);
@@ -2359,8 +2427,10 @@ TSharedPtr<FJsonObject> HandleConfigureAbilityTags(const TSharedPtr<FJsonObject>
     Result->SetArrayField(TEXT("unknown_tags"), UnknownTags);
     Result->SetArrayField(TEXT("ability_tags"), mcp_common::GameplayTagsToJson(ReadTags));
     Result->SetNumberField(TEXT("tag_count"), ReadTags.Num());
-    Result->SetBoolField(TEXT("configured"), true);
-    return mcp_common::MakeOkReply(Result);
+    Result->SetBoolField(TEXT("configured"), bConfigured);
+    return mcp_common::MakeOutcomeReply(Result, bConfigured, bConfigured ? FString() : FString::Printf(
+        TEXT("set_ability_asset_tags: after the save the ability holds %d asset tag(s) [%s] after asking for exactly [%s]."),
+        ReadTags.Num(), *ReadTags.ToStringSimple(), *NewContainer.ToStringSimple()));
 }
 
 // ===========================================================================
@@ -2386,41 +2456,65 @@ namespace
         }
     }
 
+    // The GameplayCueTag of a UGameplayCueNotify_Static or AGameplayCueNotify_Actor CDO, and whether its
+    // GameplayCueName mirrors it; an invalid tag for any other object.
+    FGameplayTag GASAuthoring_GetCueNotifyTag(const UObject* CueCDO, bool& bOutNameMirrors)
+    {
+        bOutNameMirrors = false;
+        if (const UGameplayCueNotify_Static* StaticCue = Cast<UGameplayCueNotify_Static>(CueCDO))
+        {
+            bOutNameMirrors = StaticCue->GameplayCueName == StaticCue->GameplayCueTag.GetTagName();
+            return StaticCue->GameplayCueTag;
+        }
+        if (const AGameplayCueNotify_Actor* ActorCue = Cast<AGameplayCueNotify_Actor>(CueCDO))
+        {
+            bOutNameMirrors = ActorCue->GameplayCueName == ActorCue->GameplayCueTag.GetTagName();
+            return ActorCue->GameplayCueTag;
+        }
+        return FGameplayTag();
+    }
+
     // create_gameplay_cue_notify: sets the optional gameplay_cue_tag on the new notify's CDO and saves the
     // Blueprint. The tag is resolved against the registered tag dictionary (ErrorIfNotFound=false: a project
     // may not have authored GameplayCue.* tags, so an unknown one is reported, not an error). Adds
-    // cue_tag_set, cue_tag_requested and cue_tag to Result. The error reply when the save fails.
+    // cue_tag_set (the tag and the mirrored name read back from the CDO after the save), cue_tag_requested and
+    // cue_tag (read back) to Result. bOutTagHolds is false only when a registered tag was asked for and the CDO
+    // does not hold it after the call. The error reply when the save fails.
     TSharedPtr<FJsonObject> GASAuthoring_SetCreatedCueTag(const TSharedPtr<FJsonObject>& Params, const FGASAuthoringCreatedBlueprint& Created,
-                                                          const TSharedPtr<FJsonObject>& Result)
+                                                          const TSharedPtr<FJsonObject>& Result, bool& bOutTagHolds)
     {
+        bOutTagHolds = true;
         bool bCueTagSet = false;
         FString CueTagApplied;
         FString CueTagStr;
         if (Params->TryGetStringField(TEXT("gameplay_cue_tag"), CueTagStr) && !CueTagStr.IsEmpty())
         {
+            const FGameplayTag Tag = UGameplayTagsManager::Get().RequestGameplayTag(FName(*CueTagStr), /*ErrorIfNotFound=*/false);
             UBlueprint* Blueprint = Created.Blueprint;
             UObject* CueCDO = Blueprint->GeneratedClass ? Blueprint->GeneratedClass->GetDefaultObject() : nullptr;
-            if (CueCDO && CueCDO->IsA(Created.ParentClass))
+            if (Tag.IsValid() && CueCDO && CueCDO->IsA(Created.ParentClass))
             {
-                const FGameplayTag Tag = UGameplayTagsManager::Get().RequestGameplayTag(FName(*CueTagStr), /*ErrorIfNotFound=*/false);
-                if (Tag.IsValid())
+                if (TSharedPtr<FJsonObject> Refused = GASAuthoring_RefuseUnsavableEdit(Blueprint))
                 {
-                    if (TSharedPtr<FJsonObject> Refused = GASAuthoring_RefuseUnsavableEdit(Blueprint))
-                    {
-                        return Refused;
-                    }
-                    FGASAuthoringCDOEdit Edit(CueCDO);
-                    CueCDO->Modify();
-                    GASAuthoring_SetCueNotifyTag(CueCDO, Tag);
-                    bCueTagSet = true;
-                    CueTagApplied = Tag.ToString();
-
-                    if (TSharedPtr<FJsonObject> SaveFailed = GASAuthoring_SaveBlueprint(Blueprint, Edit))
-                    {
-                        return SaveFailed;
-                    }
+                    return Refused;
                 }
+                FGASAuthoringCDOEdit Edit(CueCDO);
+                CueCDO->Modify();
+                GASAuthoring_SetCueNotifyTag(CueCDO, Tag);
+
+                if (TSharedPtr<FJsonObject> SaveFailed = GASAuthoring_SaveBlueprint(Blueprint, Edit))
+                {
+                    return SaveFailed;
+                }
+
+                // Read back from the CDO the save kept (no recompile occurred).
+                bool bNameMirrors = false;
+                const FGameplayTag ReadTag = GASAuthoring_GetCueNotifyTag(CueCDO, bNameMirrors);
+                bCueTagSet = ReadTag == Tag && bNameMirrors;
+                CueTagApplied = ReadTag.ToString();
             }
+            // A registered tag the CDO does not hold after the call is a failure; an unregistered one is only reported.
+            bOutTagHolds = !Tag.IsValid() || bCueTagSet;
         }
 
         Result->SetBoolField(TEXT("cue_tag_set"), bCueTagSet);
@@ -2428,7 +2522,7 @@ namespace
         {
             Result->SetStringField(TEXT("cue_tag_requested"), CueTagStr);
         }
-        if (bCueTagSet)
+        if (!CueTagApplied.IsEmpty())
         {
             Result->SetStringField(TEXT("cue_tag"), CueTagApplied);
         }
@@ -2628,12 +2722,12 @@ namespace
 
 // GameplayCueNotify authoring
 
-// MCP:create_gameplay_cue_notify - Create a GameplayCueNotify Blueprint of the kind notify_type names -- Static (UGameplayCueNotify_Static, non-instanced one-shot, the default), Burst (UGameplayCueNotify_Burst, modern non-instanced one-shot), Actor (AGameplayCueNotify_Actor, a spawned, instanced cue actor) or Looping (AGameplayCueNotify_Looping, modern instanced looping notify) -- at package_path/name, compile and save it, or reuse the one of that class already there (created false, already_existed true); a Blueprint of another class there, or an unknown notify_type, is an error. A registered gameplay_cue_tag is written to the CDO and saved: a read-only root or a .uasset read-only on disk refuses that write and a failed save undoes it; an unregistered tag only yields cue_tag_set=false. Refused during PIE. Edit it with set_properties (Static, Burst) or set_properties (Actor, Looping).
+// MCP:create_gameplay_cue_notify - Create a GameplayCueNotify Blueprint of the kind notify_type names -- Static (UGameplayCueNotify_Static, non-instanced one-shot, the default), Burst (UGameplayCueNotify_Burst, modern non-instanced one-shot), Actor (AGameplayCueNotify_Actor, a spawned, instanced cue actor) or Looping (AGameplayCueNotify_Looping, modern instanced looping notify) -- at package_path/name, compile and save it, or reuse the one of that class already there (created false, already_existed true); a Blueprint of another class there, or an unknown notify_type, is an error. A registered gameplay_cue_tag is written to the CDO and saved: a read-only root or a .uasset read-only on disk refuses that write and a failed save undoes it; an unregistered tag only yields cue_tag_set=false. Refused during PIE. Read back: success is false unless the Blueprint loads again from asset_path with a generated class of that kind and, when new, its file is on disk, and a registered tag reads back from the CDO (cue_tag_set). Edit it with set_properties (Static, Burst) or set_properties (Actor, Looping).
 //   @param name - Asset name without a path, e.g. "GCN_Hit".
 //   @param package_path - Content folder for the new asset, e.g. "/Game/GAS/Cues"; defaults to /Game/Blueprints.
 //   @param notify_type - Optional kind of notify, any case: Static (default), Burst, Actor or Looping.
 //   @param gameplay_cue_tag - Registered gameplay tag written as GameplayCueTag and GameplayCueName, e.g. "GameplayCue.Hit"; an unregistered tag is skipped (cue_tag_set=false), not an error.
-//   @returns { name: string, asset_path: string, parent_class: string, generated_class: string, notify_type: string, is_gameplay_cue_notify: bool, cue_tag_set: bool, cue_tag_requested: string, cue_tag: string, already_existed: bool, created: bool }
+//   @returns { name: string, asset_path: string, parent_class: string, generated_class: string, notify_type: string, is_gameplay_cue_notify: bool, cue_tag_set: bool, cue_tag_requested: string, cue_tag: string, already_existed: bool, created: bool, found_by_path: bool, file_on_disk: bool }
 TSharedPtr<FJsonObject> HandleCreateGameplayCueNotify(const TSharedPtr<FJsonObject>& Params)
 {
     // The parent class notify_type names, resolved before anything is created.
@@ -2672,13 +2766,21 @@ TSharedPtr<FJsonObject> HandleCreateGameplayCueNotify(const TSharedPtr<FJsonObje
 
     TSharedPtr<FJsonObject> Result = GASAuthoring_CreatedBlueprintFields(Created, ParentClassName, TEXT("is_gameplay_cue_notify"));
     Result->SetStringField(TEXT("notify_type"), CanonicalType);
-    if (TSharedPtr<FJsonObject> Error = GASAuthoring_SetCreatedCueTag(Params, Created, Result))
+    bool bTagHolds = false;
+    if (TSharedPtr<FJsonObject> Error = GASAuthoring_SetCreatedCueTag(Params, Created, Result, bTagHolds))
     {
         return Error;
     }
-    Result->SetBoolField(TEXT("already_existed"), Created.bAlreadyExisted);
-    Result->SetBoolField(TEXT("created"), !Created.bAlreadyExisted);
-    return mcp_common::MakeOkReply(Result);
+    const bool bCreatedOk = GASAuthoring_ReadBackCreated(Created, Result);
+    const bool bOk = bCreatedOk && bTagHolds;
+    return mcp_common::MakeOutcomeReply(Result, bOk, bOk ? FString()
+        : !bCreatedOk ? FString::Printf(
+            TEXT("create_gameplay_cue_notify: %s read back as found_by_path=%s, is_gameplay_cue_notify=%s, file_on_disk=%s after asking for a %s Blueprint there."),
+            *GASAuthoring_CreateTargetPath(Created),
+            Result->GetBoolField(TEXT("found_by_path")) ? TEXT("true") : TEXT("false"),
+            Result->GetBoolField(TEXT("is_gameplay_cue_notify")) ? TEXT("true") : TEXT("false"),
+            Result->GetBoolField(TEXT("file_on_disk")) ? TEXT("true") : TEXT("false"), ParentClassName)
+        : mcp_common::MeasuredOutcomeError(TEXT("create_gameplay_cue_notify"), TEXT("cue_tag_set")));
 }
 
 // Advanced GameplayCue: modern looping class + deep config of the actor notify CDO.
@@ -2868,7 +2970,7 @@ TSharedPtr<FJsonObject> HandleSetGameplayCueNotifyStaticProperties(const TShared
 
 // GameplayEffect component authoring
 
-// MCP:add_gameplay_effect_component - Add one empty UGameplayEffectComponent of a standard type to the GEComponents array of a GameplayEffect Blueprint's CDO and save without recompiling. GE components are instanced subobjects of the effect, not actor components, so add_component_to_blueprint and add_component_to_actor cannot add them. Idempotent: an existing component of that type returns already_existed=true. Configure it with the set_gameplay_effect_component_* tools; get_gameplay_effect_components lists them. A running PIE session, a read-only root or a .uasset read-only on disk fails before any edit, and a failed save undoes the edit.
+// MCP:add_gameplay_effect_component - Add one empty UGameplayEffectComponent of a standard type to the GEComponents array of a GameplayEffect Blueprint's CDO and save without recompiling. GE components are instanced subobjects of the effect, not actor components, so add_component_to_blueprint and add_component_to_actor cannot add them. Idempotent: an existing component of that type returns already_existed=true and saves nothing. The GEComponents array is read back: success is false unless it holds the component (and, after an add, one more entry than before). Configure it with the set_gameplay_effect_component_* tools; get_gameplay_effect_components lists them. A running PIE session, a read-only root or a .uasset read-only on disk fails before any edit, and a failed save undoes the edit.
 //   @param gameplay_effect_path - Asset path of the GameplayEffect Blueprint, e.g. "/Game/GAS/Effects/GE_Damage".
 //   @param component_type - Bare type name, case-insensitive: AssetTags, TargetTags, AdditionalEffects, ChanceToApply, Immunity, TargetTagRequirements, RemoveOther, CustomCanApply, BlockAbilityTags, Abilities or CancelAbilityTags (not the full class name).
 //   @returns { gameplay_effect_path: string, component_type: string, component_class: string, component_count: int, component_added: bool, already_existed: bool }
@@ -2890,64 +2992,69 @@ TSharedPtr<FJsonObject> HandleAddGameplayEffectComponent(const TSharedPtr<FJsonO
     // Idempotent: a GameplayEffect must not hold two components of the same type
     // (the engine errors "two or more types of X in GE" and drops one). The concrete
     // class name is always "<Type>GameplayEffectComponent", so if one already exists
-    // return it instead of adding a duplicate.
+    // it is returned instead of adding a duplicate.
+    const FString ExpectedClassName = ComponentType + TEXT("GameplayEffectComponent");
+    TArray<UObject*> ExistingComps;
+    ReadGEComponents(GECDO, ExistingComps);
+    UObject* Existing = nullptr;
+    for (UObject* Comp : ExistingComps)
     {
-        const FString ExpectedClassName = ComponentType + TEXT("GameplayEffectComponent");
-        TArray<UObject*> ExistingComps;
-        ReadGEComponents(GECDO, ExistingComps);
-        for (UObject* Comp : ExistingComps)
+        if (Comp && Comp->GetClass()->GetName().Equals(ExpectedClassName, ESearchCase::IgnoreCase))
         {
-            if (Comp && Comp->GetClass()->GetName().Equals(ExpectedClassName, ESearchCase::IgnoreCase))
-            {
-                TSharedPtr<FJsonObject> Resp = MakeShared<FJsonObject>();
-                Resp->SetStringField(TEXT("gameplay_effect_path"), BlueprintPath);
-                Resp->SetStringField(TEXT("component_type"), ComponentType);
-                Resp->SetStringField(TEXT("component_class"), Comp->GetClass()->GetName());
-                Resp->SetNumberField(TEXT("component_count"), ExistingComps.Num());
-                Resp->SetBoolField(TEXT("component_added"), false);
-                Resp->SetBoolField(TEXT("already_existed"), true);
-                return mcp_common::MakeOkReply(Resp);
-            }
+            Existing = Comp;
+            break;
         }
     }
 
-    if (TSharedPtr<FJsonObject> Refused = GASAuthoring_RefuseUnsavableEdit(Blueprint))
+    // The component the reply is about: the one already there, or the one added and saved now.
+    UObject* Expected = Existing;
+    if (!Existing)
     {
-        return Refused;
-    }
-    FGASAuthoringCDOEdit Edit(GECDO);
-    GECDO->Modify();
+        if (TSharedPtr<FJsonObject> Refused = GASAuthoring_RefuseUnsavableEdit(Blueprint))
+        {
+            return Refused;
+        }
+        FGASAuthoringCDOEdit Edit(GECDO);
+        GECDO->Modify();
 
-    // Add the component to the GE CDO's GEComponents array via the public AddComponent<T>()
-    // template (the protected GEComponents array's only public mutator).
-    UClass* ComponentClass = nullptr;
-    FString MapError;
-    UGameplayEffectComponent* Added = AddGEComponentByType(GECDO, ComponentType, ComponentClass, MapError);
-    if (!Added)
-    {
-        return mcp_common::MakeErrorReply(MapError);
+        // Add the component to the GE CDO's GEComponents array via the public AddComponent<T>()
+        // template (the protected GEComponents array's only public mutator).
+        UClass* ComponentClass = nullptr;
+        FString MapError;
+        UGameplayEffectComponent* Added = AddGEComponentByType(GECDO, ComponentType, ComponentClass, MapError);
+        if (!Added)
+        {
+            return mcp_common::MakeErrorReply(MapError);
+        }
+
+        // Persist the CDO edit. GEComponents is a native UPROPERTY (Instanced) on the
+        // UGameplayEffect parent, so the value serializes with the package; mark dirty + save
+        // without recompiling (mirrors set_gameplay_effect_duration's rationale).
+        if (TSharedPtr<FJsonObject> SaveFailed = GASAuthoring_SaveBlueprint(Blueprint, Edit))
+        {
+            return SaveFailed;
+        }
+        Expected = Added;
     }
 
-    // Persist the CDO edit. GEComponents is a native UPROPERTY (Instanced) on the
-    // UGameplayEffect parent, so the value serializes with the package; mark dirty + save
-    // without recompiling (mirrors set_gameplay_effect_duration's rationale).
-    if (TSharedPtr<FJsonObject> SaveFailed = GASAuthoring_SaveBlueprint(Blueprint, Edit))
-    {
-        return SaveFailed;
-    }
-
-    // Verify by reading the GEComponents array back via reflection.
+    // Verify by reading the GEComponents array back via reflection: the component is in it, and an add grew it by one.
     TArray<UObject*> Components;
     ReadGEComponents(GECDO, Components);
     const int32 ComponentCount = Components.Num();
+    const bool bPresent = Components.Contains(Expected)
+        && (Existing != nullptr || ComponentCount == ExistingComps.Num() + 1);
 
     TSharedPtr<FJsonObject> Result = MakeShared<FJsonObject>();
     Result->SetStringField(TEXT("gameplay_effect_path"), BlueprintPath);
     Result->SetStringField(TEXT("component_type"), ComponentType);
-    Result->SetStringField(TEXT("component_class"), ComponentClass ? ComponentClass->GetName() : FString());
+    Result->SetStringField(TEXT("component_class"), Expected->GetClass()->GetName());
     Result->SetNumberField(TEXT("component_count"), ComponentCount);
-    Result->SetBoolField(TEXT("component_added"), true);
-    return mcp_common::MakeOkReply(Result);
+    Result->SetBoolField(TEXT("component_added"), Existing == nullptr && bPresent);
+    Result->SetBoolField(TEXT("already_existed"), Existing != nullptr);
+    return mcp_common::MakeOutcomeReply(Result, bPresent, bPresent ? FString() : FString::Printf(
+        TEXT("add_gameplay_effect_component: after the save GEComponents holds %d component(s) (was %d) and the %s is %s it."),
+        ComponentCount, ExistingComps.Num(), *Expected->GetClass()->GetName(),
+        Components.Contains(Expected) ? TEXT("in") : TEXT("not in")));
 }
 
 // MCP:get_gameplay_effect_components - List the GameplayEffectComponents (the GEComponents array) on the class default object of a GameplayEffect Blueprint without changing it, in array order, each with its class and, for the standard ones, its configured values: target, asset and blocked-ability tags (with their combined tags), chance to apply (read at level 0), application, ongoing and removal require and ignore tags, and granted abilities (class, path, input_id); any other component class comes back with its class only. Use it to check what add_gameplay_effect_component, set_gameplay_effect_component or the set_gameplay_effect_component_* tools wrote, and to find the index remove_gameplay_effect_component takes; for duration, period, stacking and modifiers use get_gameplay_effect_info and get_gameplay_effect_modifiers. A GE with no components gives component_count 0. A path that does not load as a Blueprint, has no generated class, or is not a GameplayEffect Blueprint is an error; a native GameplayEffect asset (create_gameplay_effect_asset) is not read here.
@@ -3260,10 +3367,13 @@ namespace
         return GECDO;
     }
 
-    // A tag setter's reply: the tags it resolved, and the component's Added tags read back under TagsField.
+    // A tag setter's reply: the tags it resolved, and the component's Added tags read back under TagsField. set, also
+    // returned in bOutSet, is whether the read-back Added list is exactly the resolved tags and Removed is empty.
     TSharedPtr<FJsonObject> GASAuthoring_TagComponentResult(const FGASAuthoringTagRequest& Request, const UGameplayEffectComponent& Component,
-                                                            const TCHAR* TagsField, const FInheritedTagContainer& Readback, bool bAlreadyExisted)
+                                                            const TCHAR* TagsField, const FInheritedTagContainer& Readback, bool bAlreadyExisted,
+                                                            bool& bOutSet)
     {
+        bOutSet = Readback.Added == Request.Tags && Readback.Removed.Num() == 0;
         TSharedPtr<FJsonObject> Result = MakeShared<FJsonObject>();
         Result->SetStringField(TEXT("ge_blueprint_path"), Request.BlueprintPath);
         Result->SetStringField(TEXT("component_class"), Component.GetClass()->GetName());
@@ -3272,7 +3382,7 @@ namespace
         Result->SetArrayField(TagsField, mcp_common::GameplayTagsToJson(Readback.Added));
         Result->SetNumberField(TEXT("tag_count"), Readback.Added.Num());
         Result->SetBoolField(TEXT("already_existed"), bAlreadyExisted);
-        Result->SetBoolField(TEXT("set"), Readback.Added.Num() == Request.Resolved.Num());
+        Result->SetBoolField(TEXT("set"), bOutSet);
         return Result;
     }
 
@@ -3303,7 +3413,7 @@ namespace
 //       Application/Ongoing/RemovalTagRequirements (FGameplayTagRequirements RequireTags/IgnoreTags)
 //   set_..._granted_abilities  -> UAbilitiesGameplayEffectComponent::AddGrantedAbilityConfig (AddUnique dedup)
 
-// MCP:set_gameplay_effect_component_target_tags - Set the gameplay tags a GameplayEffect grants its target actor while active: the Added tags of the TargetTagsGameplayEffectComponent on the class default object of a GE Blueprint loaded by asset path, adding the component when missing (already_existed says which), then save without recompiling. tags becomes the whole Added list and the Removed list is emptied (tags inherited from a parent GE remain); unregistered strings are skipped into unknown_tags and the call still succeeds, with granted_tags read back. A running PIE session, an enforced read-only root or a read-only .uasset is refused before any edit; no undo step, and a failed save rolls the edit back. Repeat calls write the same tags (idempotent). Owned asset tags: set_gameplay_effect_component_asset_tags; blocked abilities: set_gameplay_effect_component_block_ability_tags; require/ignore tags: set_gameplay_effect_component_target_tag_requirements; read back: get_gameplay_effect_components.
+// MCP:set_gameplay_effect_component_target_tags - Set the gameplay tags a GameplayEffect grants its target actor while active: the Added tags of the TargetTagsGameplayEffectComponent on the class default object of a GE Blueprint loaded by asset path, adding the component when missing (already_existed says which), then save without recompiling. tags becomes the whole Added list and the Removed list is emptied (tags inherited from a parent GE remain); unregistered strings are skipped into unknown_tags and the call still succeeds, with granted_tags read back; set (and success) is false unless the read-back Added list is exactly the registered tags and Removed is empty. A running PIE session, an enforced read-only root or a read-only .uasset is refused before any edit; no undo step, and a failed save rolls the edit back. Repeat calls write the same tags (idempotent). Owned asset tags: set_gameplay_effect_component_asset_tags; blocked abilities: set_gameplay_effect_component_block_ability_tags; require/ignore tags: set_gameplay_effect_component_target_tag_requirements; read back: get_gameplay_effect_components.
 //   @retired set_gameplay_effect_component - component="target_tags", tags
 //   @param ge_blueprint_path - Full asset path of the GE Blueprint
 //   @param tags - List of gameplay tag strings to grant to the target (replaces the component's Added tags)
@@ -3335,11 +3445,13 @@ TSharedPtr<FJsonObject> HandleSetGameplayEffectComponentTargetTags(const TShared
         return SaveFailed;
     }
 
-    TSharedPtr<FJsonObject> Result = GASAuthoring_TagComponentResult(Request, Comp, TEXT("granted_tags"), Comp.GetConfiguredTargetTagChanges(), bAlreadyExisted);
-    return mcp_common::MakeOkReply(Result);
+    bool bSet = false;
+    TSharedPtr<FJsonObject> Result = GASAuthoring_TagComponentResult(Request, Comp, TEXT("granted_tags"), Comp.GetConfiguredTargetTagChanges(), bAlreadyExisted, bSet);
+    return mcp_common::MakeOutcomeReply(Result, bSet, bSet ? FString()
+        : mcp_common::MeasuredOutcomeError(TEXT("set_gameplay_effect_component_target_tags"), TEXT("set")));
 }
 
-// MCP:set_gameplay_effect_component_asset_tags - Set the gameplay tags a GameplayEffect asset owns (they describe the GE and are not given to its target): the Added tags of the AssetTagsGameplayEffectComponent on the class default object of a GE Blueprint loaded by asset path, adding the component when missing (already_existed says which), then save without recompiling. tags becomes the whole Added list and the Removed list is emptied (tags inherited from a parent GE remain); unregistered strings are skipped into unknown_tags and the call still succeeds, with asset_tags read back. A running PIE session, an enforced read-only root or a read-only .uasset is refused before any edit; no undo step, and a failed save rolls the edit back. Repeat calls write the same tags (idempotent). Tags granted to the target: set_gameplay_effect_component_target_tags; blocked abilities: set_gameplay_effect_component_block_ability_tags; read back: get_gameplay_effect_components.
+// MCP:set_gameplay_effect_component_asset_tags - Set the gameplay tags a GameplayEffect asset owns (they describe the GE and are not given to its target): the Added tags of the AssetTagsGameplayEffectComponent on the class default object of a GE Blueprint loaded by asset path, adding the component when missing (already_existed says which), then save without recompiling. tags becomes the whole Added list and the Removed list is emptied (tags inherited from a parent GE remain); unregistered strings are skipped into unknown_tags and the call still succeeds, with asset_tags read back; set (and success) is false unless the read-back Added list is exactly the registered tags and Removed is empty. A running PIE session, an enforced read-only root or a read-only .uasset is refused before any edit; no undo step, and a failed save rolls the edit back. Repeat calls write the same tags (idempotent). Tags granted to the target: set_gameplay_effect_component_target_tags; blocked abilities: set_gameplay_effect_component_block_ability_tags; read back: get_gameplay_effect_components.
 //   @retired set_gameplay_effect_component - component="asset_tags", tags
 //   @param ge_blueprint_path - Full asset path of the GE Blueprint
 //   @param tags - List of gameplay tag strings the GE asset owns (replaces the component's Added tags)
@@ -3367,11 +3479,13 @@ TSharedPtr<FJsonObject> HandleSetGameplayEffectComponentAssetTags(const TSharedP
         return SaveFailed;
     }
 
-    TSharedPtr<FJsonObject> Result = GASAuthoring_TagComponentResult(Request, Comp, TEXT("asset_tags"), Comp.GetConfiguredAssetTagChanges(), bAlreadyExisted);
-    return mcp_common::MakeOkReply(Result);
+    bool bSet = false;
+    TSharedPtr<FJsonObject> Result = GASAuthoring_TagComponentResult(Request, Comp, TEXT("asset_tags"), Comp.GetConfiguredAssetTagChanges(), bAlreadyExisted, bSet);
+    return mcp_common::MakeOutcomeReply(Result, bSet, bSet ? FString()
+        : mcp_common::MeasuredOutcomeError(TEXT("set_gameplay_effect_component_asset_tags"), TEXT("set")));
 }
 
-// MCP:set_gameplay_effect_component_block_ability_tags - Set which abilities, by ability tag, a GameplayEffect blocks on its target while active: the Added tags of the BlockAbilityTagsGameplayEffectComponent on the class default object of a GE Blueprint loaded by asset path, adding the component when missing (already_existed says which), then save without recompiling. tags becomes the whole Added list and the Removed list is emptied (tags inherited from a parent GE remain); unregistered strings are skipped into unknown_tags and the call still succeeds, with block_ability_tags read back. A running PIE session, an enforced read-only root or a read-only .uasset is refused before any edit; no undo step, and a failed save rolls the edit back. Repeat calls write the same tags (idempotent). Tags granted to the target: set_gameplay_effect_component_target_tags; owned tags: set_gameplay_effect_component_asset_tags; read back: get_gameplay_effect_components.
+// MCP:set_gameplay_effect_component_block_ability_tags - Set which abilities, by ability tag, a GameplayEffect blocks on its target while active: the Added tags of the BlockAbilityTagsGameplayEffectComponent on the class default object of a GE Blueprint loaded by asset path, adding the component when missing (already_existed says which), then save without recompiling. tags becomes the whole Added list and the Removed list is emptied (tags inherited from a parent GE remain); unregistered strings are skipped into unknown_tags and the call still succeeds, with block_ability_tags read back; set (and success) is false unless the read-back Added list is exactly the registered tags and Removed is empty. A running PIE session, an enforced read-only root or a read-only .uasset is refused before any edit; no undo step, and a failed save rolls the edit back. Repeat calls write the same tags (idempotent). Tags granted to the target: set_gameplay_effect_component_target_tags; owned tags: set_gameplay_effect_component_asset_tags; read back: get_gameplay_effect_components.
 //   @retired set_gameplay_effect_component - component="block_ability_tags", tags
 //   @param ge_blueprint_path - Full asset path of the GE Blueprint
 //   @param tags - List of gameplay tag strings of abilities to block (replaces the component's Added tags)
@@ -3399,11 +3513,13 @@ TSharedPtr<FJsonObject> HandleSetGameplayEffectComponentBlockAbilityTags(const T
         return SaveFailed;
     }
 
-    TSharedPtr<FJsonObject> Result = GASAuthoring_TagComponentResult(Request, Comp, TEXT("block_ability_tags"), Comp.GetConfiguredBlockedAbilityTagChanges(), bAlreadyExisted);
-    return mcp_common::MakeOkReply(Result);
+    bool bSet = false;
+    TSharedPtr<FJsonObject> Result = GASAuthoring_TagComponentResult(Request, Comp, TEXT("block_ability_tags"), Comp.GetConfiguredBlockedAbilityTagChanges(), bAlreadyExisted, bSet);
+    return mcp_common::MakeOutcomeReply(Result, bSet, bSet ? FString()
+        : mcp_common::MeasuredOutcomeError(TEXT("set_gameplay_effect_component_block_ability_tags"), TEXT("set")));
 }
 
-// MCP:set_gameplay_effect_component_chance_to_apply - Configure a ChanceToApplyGameplayEffectComponent with the probability (0.0..1.0) that the GE applies to its target (creates the component if absent; idempotent via FindOrAddComponent + set-to-fixed-value). A running PIE session, a read-only root or a .uasset read-only on disk fails before any edit, and a failed save undoes the edit.
+// MCP:set_gameplay_effect_component_chance_to_apply - Configure a ChanceToApplyGameplayEffectComponent with the probability (0.0..1.0) that the GE applies to its target (creates the component if absent; idempotent via FindOrAddComponent + set-to-fixed-value). A running PIE session, a read-only root or a .uasset read-only on disk fails before any edit, and a failed save undoes the edit. The chance is read back at level 0 after the save; set (and success) is false when it differs.
 //   @retired set_gameplay_effect_component - component="chance_to_apply", chance
 //   @param ge_blueprint_path - Full asset path of the GE Blueprint
 //   @param chance - Probability the GE applies (0.0 = never, 1.0 = always)
@@ -3454,10 +3570,12 @@ TSharedPtr<FJsonObject> HandleSetGameplayEffectComponentChanceToApply(const TSha
     Result->SetBoolField(TEXT("chance_matches"), bMatches);
     Result->SetBoolField(TEXT("already_existed"), bAlreadyExisted);
     Result->SetBoolField(TEXT("set"), bMatches);
-    return mcp_common::MakeOkReply(Result);
+    return mcp_common::MakeOutcomeReply(Result, bMatches, bMatches ? FString() : FString::Printf(
+        TEXT("set_gameplay_effect_component_chance_to_apply: after the save the component reads back a chance of %g at level 0 after asking for %g."),
+        Readback, Chance));
 }
 
-// MCP:set_gameplay_effect_component_target_tag_requirements - Configure a TargetTagRequirementsGameplayEffectComponent's Application/Ongoing/Removal require & ignore tags (creates the component if absent; idempotent via FindOrAddComponent + set-to-fixed-value). A running PIE session, a read-only root or a .uasset read-only on disk fails before any edit, and a failed save undoes the edit.
+// MCP:set_gameplay_effect_component_target_tag_requirements - Configure a TargetTagRequirementsGameplayEffectComponent's Application/Ongoing/Removal require & ignore tags (creates the component if absent; idempotent via FindOrAddComponent + set-to-fixed-value). A running PIE session, a read-only root or a .uasset read-only on disk fails before any edit, and a failed save undoes the edit. Unregistered strings are skipped into unknown_tags without failing the call; set (and success) is false unless every given list reads back as exactly its registered tags after the save.
 //   @retired set_gameplay_effect_component - component="target_tag_requirements" and its six require/ignore tag lists
 //   @param ge_blueprint_path - Full asset path of the GE Blueprint
 //   @param application_require_tags [array] - Optional array of gameplay tag strings: the target must have for the GE to apply
@@ -3521,6 +3639,8 @@ TSharedPtr<FJsonObject> HandleSetGameplayEffectComponentTargetTagRequirements(co
     };
 
     TArray<TSharedPtr<FJsonValue>> AllUnknown;
+    // Each field written, with the tags written to it, for the read-back after the save.
+    TArray<TPair<const FReqField*, FGameplayTagContainer>> Written;
     for (FReqField& F : Fields)
     {
         const TArray<TSharedPtr<FJsonValue>>* Arr = nullptr;
@@ -3531,6 +3651,7 @@ TSharedPtr<FJsonObject> HandleSetGameplayEffectComponentTargetTagRequirements(co
             GASAuthoring_ParseTags(*Arr, Container, Resolved, Unknown);
             *F.Target = Container;
             AllUnknown.Append(Unknown);
+            Written.Emplace(&F, Container);
         }
     }
 
@@ -3550,11 +3671,23 @@ TSharedPtr<FJsonObject> HandleSetGameplayEffectComponentTargetTagRequirements(co
     Result->SetArrayField(TEXT("removal_require_tags"), mcp_common::GameplayTagsToJson(Comp.RemovalTagRequirements.RequireTags));
     Result->SetArrayField(TEXT("removal_ignore_tags"), mcp_common::GameplayTagsToJson(Comp.RemovalTagRequirements.IgnoreTags));
     Result->SetArrayField(TEXT("unknown_tags"), AllUnknown);
-    Result->SetBoolField(TEXT("set"), AllUnknown.Num() == 0);
-    return mcp_common::MakeOkReply(Result);
+    // Read back each given list from the component: it holds exactly the registered tags written to it.
+    TArray<FString> NotHeld;
+    for (const TPair<const FReqField*, FGameplayTagContainer>& Entry : Written)
+    {
+        if (!(*Entry.Key->Target == Entry.Value))
+        {
+            NotHeld.Add(Entry.Key->Param);
+        }
+    }
+    const bool bSet = NotHeld.Num() == 0;
+    Result->SetBoolField(TEXT("set"), bSet);
+    return mcp_common::MakeOutcomeReply(Result, bSet, bSet ? FString() : FString::Printf(
+        TEXT("set_gameplay_effect_component_target_tag_requirements: after the save %s read back other tags than the ones written."),
+        *FString::Join(NotHeld, TEXT(", "))));
 }
 
-// MCP:set_gameplay_effect_component_granted_abilities - Configure an AbilitiesGameplayEffectComponent to grant a GameplayAbility (by BP path/class name) to the target while the GE is active (creates the component if absent; AddGrantedAbilityConfig dedups via AddUnique). A running PIE session, a read-only root or a .uasset read-only on disk fails before any edit, and a failed save undoes the edit.
+// MCP:set_gameplay_effect_component_granted_abilities - Configure an AbilitiesGameplayEffectComponent to grant a GameplayAbility (by BP path/class name) to the target while the GE is active (creates the component if absent; AddGrantedAbilityConfig dedups via AddUnique). A running PIE session, a read-only root or a .uasset read-only on disk fails before any edit, and a failed save undoes the edit. The granted configs are read back after the save; set (and success) is false unless one grants the ability with the requested input_id.
 //   @retired set_gameplay_effect_component - component="granted_abilities", ability_path, input_id
 //   @param ge_blueprint_path - Full asset path of the GE Blueprint
 //   @param ability_path - GameplayAbility Blueprint asset path or bare class name to grant
@@ -3609,7 +3742,8 @@ TSharedPtr<FJsonObject> HandleSetGameplayEffectComponentGrantedAbilities(const T
         return SaveFailed;
     }
 
-    // Read back the granted-config count via reflection (GrantAbilityConfigs is protected, no getter).
+    // Read back the granted configs via reflection (GrantAbilityConfigs is protected, no getter): an entry
+    // granting AbilityClass with the requested InputID.
     int32 ConfigCount = 0;
     bool bAbilityFound = false;
     if (FArrayProperty* ArrayProp = FindFProperty<FArrayProperty>(
@@ -3620,13 +3754,15 @@ TSharedPtr<FJsonObject> HandleSetGameplayEffectComponentGrantedAbilities(const T
         ConfigCount = Helper.Num();
         if (FStructProperty* InnerStruct = CastField<FStructProperty>(ArrayProp->Inner))
         {
-            if (FClassProperty* AbilityProp = FindFProperty<FClassProperty>(InnerStruct->Struct, TEXT("Ability")))
+            FClassProperty* AbilityProp = FindFProperty<FClassProperty>(InnerStruct->Struct, TEXT("Ability"));
+            FIntProperty* InputProp = FindFProperty<FIntProperty>(InnerStruct->Struct, TEXT("InputID"));
+            if (AbilityProp && InputProp)
             {
                 for (int32 Index = 0; Index < Helper.Num(); ++Index)
                 {
-                    UObject* Val = AbilityProp->GetObjectPropertyValue(
-                        AbilityProp->ContainerPtrToValuePtr<void>(Helper.GetRawPtr(Index)));
-                    if (Cast<UClass>(Val) == AbilityClass)
+                    const void* EntryPtr = Helper.GetRawPtr(Index);
+                    UObject* Val = AbilityProp->GetObjectPropertyValue(AbilityProp->ContainerPtrToValuePtr<void>(EntryPtr));
+                    if (Cast<UClass>(Val) == AbilityClass && InputProp->GetPropertyValue_InContainer(EntryPtr) == InputID)
                     {
                         bAbilityFound = true;
                         break;
@@ -3645,7 +3781,9 @@ TSharedPtr<FJsonObject> HandleSetGameplayEffectComponentGrantedAbilities(const T
     Result->SetBoolField(TEXT("already_existed"), bAlreadyExisted);
     Result->SetBoolField(TEXT("ability_resolved"), true);
     Result->SetBoolField(TEXT("set"), bAbilityFound);
-    return mcp_common::MakeOkReply(Result);
+    return mcp_common::MakeOutcomeReply(Result, bAbilityFound, bAbilityFound ? FString() : FString::Printf(
+        TEXT("set_gameplay_effect_component_granted_abilities: after the save none of the component's %d granted config(s) holds %s with input_id %d."),
+        ConfigCount, *AbilityClass->GetName(), InputID));
 }
 
 // ============================================================================
