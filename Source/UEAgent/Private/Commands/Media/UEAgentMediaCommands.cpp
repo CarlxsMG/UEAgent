@@ -138,7 +138,8 @@ TSharedPtr<FJsonObject> HandleCreateMediaPlayer(const TSharedPtr<FJsonObject>& P
         {
             Data->SetStringField(TEXT("media_texture_path"), TexObjectPath);
         }
-        return mcp_common::MakeOkReply(Data);
+        Data->SetBoolField(TEXT("saved"), false);
+        return mcp_common::MakeNoChangeReply(Data, TEXT("mcp_common::ResolveAsset found a UMediaPlayer at that path"));
     }
 
     FString CreateError;
@@ -263,7 +264,8 @@ TSharedPtr<FJsonObject> HandleCreateFileMediaSource(const TSharedPtr<FJsonObject
     {
         TSharedPtr<FJsonObject> Data = UEAgentMediaImpl::NewAssetPayload(TEXT("media_source_name"), Existing, Target.ObjectPath, false);
         Data->SetStringField(TEXT("file_path"), Existing->GetFilePath());
-        return mcp_common::MakeOkReply(Data);
+        Data->SetBoolField(TEXT("saved"), false);
+        return mcp_common::MakeNoChangeReply(Data, TEXT("mcp_common::ResolveAsset found a UFileMediaSource at that path"));
     }
 
     FString CreateError;
@@ -315,7 +317,8 @@ TSharedPtr<FJsonObject> HandleCreateMediaTexture(const TSharedPtr<FJsonObject>& 
         {
             Data->SetStringField(TEXT("media_player_path"), LinkedPlayer->GetPathName());
         }
-        return mcp_common::MakeOkReply(Data);
+        Data->SetBoolField(TEXT("saved"), false);
+        return mcp_common::MakeNoChangeReply(Data, TEXT("mcp_common::ResolveAsset found a UMediaTexture at that path"));
     }
 
     FString CreateError;
