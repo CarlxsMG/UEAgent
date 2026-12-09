@@ -92,12 +92,12 @@ namespace
 // Uses CreateSourcePresetBuilder or CreatePatchPresetBuilder to create a
 // transient preset builder, then BuildToAsset to persist it as a new asset.
 // ---------------------------------------------------------------------------
-// MCP:create_metasound_preset - Creates a MetaSound preset from an existing source or patch asset.  Uses UMetaSoundBuilderSubsystem::CreateSourcePresetBuilder (or CreatePatchPresetBuilder) to create a transient preset builder referencing the source, then BuildToAsset to persist it as a new /Game asset. A preset of that type already at the path is returned unchanged with already_exists=true, saved=false and preset_type read from its class, nothing saved; an asset of another class there (a MetaSound of the other type included) is an error and nothing is created.
+// MCP:create_metasound_preset - Creates a MetaSound preset from an existing source or patch asset.  Uses UMetaSoundBuilderSubsystem::CreateSourcePresetBuilder (or CreatePatchPresetBuilder) to create a transient preset builder referencing the source, then BuildToAsset to persist it as a new /Game asset. A preset of that type already at the path is returned unchanged with already_exists=true, saved=false and preset_type read from its class, nothing saved; an asset of another class there (a MetaSound of the other type included) is an error and nothing is created. A built asset that is not of the requested class makes success false.
 //   @param preset_name - Name of the new MetaSound preset asset.
 //   @param package_path - Destination /Game folder (default /Game/MetaSounds).
 //   @param source_asset_path - Content path of the existing MetaSound source/patch to use as the preset's template.
 //   @param preset_type - "source" (default) or "patch".
-//   @returns { preset_path: string, preset_type: string, success: bool, saved: bool, already_exists: bool, message: string? }
+//   @returns { preset_path: string, preset_type: string, success: bool, saved: bool, already_exists: bool, message: string?, changed?: bool }
 
 TSharedPtr<FJsonObject> HandleCreateMetasoundPreset(
     const TSharedPtr<FJsonObject>& Params)
@@ -133,19 +133,20 @@ TSharedPtr<FJsonObject> HandleCreateMetasoundPreset(
     if (UEditorAssetLibrary::DoesAssetExist(PresetFullPath))
     {
         UObject* Existing = UEditorAssetLibrary::LoadAsset(PresetFullPath);
-        if (Existing)
+        // AssetNameConflict above refused another class: an asset that loads as the requested class is the preset.
+        if (Existing && Existing->IsA(PresetClass))
         {
-            // AssetNameConflict above proved the asset is of the requested class: the preset is already there.
             TSharedPtr<FJsonObject> ResultObj = MakeShared<FJsonObject>();
             ResultObj->SetStringField(TEXT("preset_path"), Existing->GetPathName());
             // The type read from the asset's class, not echoed from the request.
             ResultObj->SetStringField(TEXT("preset_type"), Existing->IsA<UMetaSoundPatch>() ? TEXT("patch") : TEXT("source"));
-            ResultObj->SetBoolField(TEXT("success"), true);
+            ResultObj->SetBoolField(TEXT("success"), Existing->IsA(PresetClass));
             ResultObj->SetBoolField(TEXT("already_exists"), true);
             // Returned unchanged: nothing was built or written, so nothing is saved.
             ResultObj->SetBoolField(TEXT("saved"), false);
             ResultObj->SetStringField(TEXT("message"), TEXT("the preset already exists; returned it unchanged, nothing saved"));
-            return mcp_common::MakeOkReply(ResultObj);
+            return mcp_common::MakeNoChangeReply(ResultObj,
+                TEXT("UEditorAssetLibrary::LoadAsset loads the path as the requested MetaSound class"));
         }
     }
 
@@ -226,6 +227,8 @@ TSharedPtr<FJsonObject> HandleCreateMetasoundPreset(
 
     UObject* PresetObj = PresetDoc.GetObject();
     const FString PresetPath = PresetObj->GetPathName();
+    // The build is read back: the built asset is of the requested MetaSound class.
+    const bool bBuilt = PresetObj->IsA(PresetClass);
 
     // Ensure the package is persisted.
     FString SaveError;
@@ -234,7 +237,13 @@ TSharedPtr<FJsonObject> HandleCreateMetasoundPreset(
     TSharedPtr<FJsonObject> ResultObj = MakeShared<FJsonObject>();
     ResultObj->SetStringField(TEXT("preset_path"), PresetPath);
     ResultObj->SetStringField(TEXT("preset_type"), PresetObj->IsA<UMetaSoundPatch>() ? TEXT("patch") : TEXT("source"));
-    ResultObj->SetBoolField(TEXT("success"), true);
+    ResultObj->SetBoolField(TEXT("success"), bBuilt);
+    if (!bBuilt)
+    {
+        mcp_common::AddSaveOutcome(ResultObj, bSaved, SaveError);
+        return mcp_common::MakeOutcomeReply(ResultObj, false, FString::Printf(
+            TEXT("create_metasound_preset: BuildToAsset made a %s, not a %s"), *PresetObj->GetClass()->GetName(), *PresetClass->GetName()));
+    }
     return mcp_common::MakeSavedReply(ResultObj, bSaved, TEXT("create_metasound_preset"), SaveError);
 }
 
@@ -653,7 +662,7 @@ TSharedPtr<FJsonObject> HandleSetSoundMixClassOverride(
 // MCP:remove_sound_mix_class_override - Remove the sound class adjuster for one sound class from a USoundMix, in one undo step, then save the mix. Inverse of set_sound_mix_class_override, which adds or updates that adjuster. A mix with no adjuster for the class is an honest no-op (removed=false, nothing saved); a mix or class that does not load is an error. The reply re-reads the mix's adjusters (remaining_classes). A failed save makes success false with save_error.
 //   @param sound_mix_path - Content path of the USoundMix asset.
 //   @param sound_class_path - Content path of the USoundClass whose adjuster to remove.
-//   @returns { sound_mix_path: string, sound_class_path: string, removed: bool, removed_count: int, total_adjusters: int, remaining_classes: [string], saved: bool, save_error?: string }
+//   @returns { sound_mix_path: string, sound_class_path: string, removed: bool, removed_count: int, total_adjusters: int, remaining_classes: [string], saved: bool, save_error?: string, changed?: bool }
 
 TSharedPtr<FJsonObject> HandleRemoveSoundMixClassOverride(const TSharedPtr<FJsonObject>& Params)
 {
@@ -690,7 +699,7 @@ TSharedPtr<FJsonObject> HandleRemoveSoundMixClassOverride(const TSharedPtr<FJson
         ResultObj->SetNumberField(TEXT("total_adjusters"), SoundMix->SoundClassEffects.Num());
         ResultObj->SetArrayField(TEXT("remaining_classes"), mcp_common::StringsToJson(RemainingClasses()));
         ResultObj->SetBoolField(TEXT("saved"), false);
-        return mcp_common::MakeOkReply(ResultObj);
+        return mcp_common::MakeNoChangeReply(ResultObj, TEXT("USoundMix::SoundClassEffects has no adjuster for the class"));
     }
 
     FScopedTransaction Transaction(NSLOCTEXT("UEAgent", "RemoveSoundMixOverride", "Remove Sound Mix Class Override"));
