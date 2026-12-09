@@ -327,8 +327,9 @@ namespace
 
 	/**
 	 * Remove Items[Index] (Owner->Modify() first, the tree saved after), add removed, remaining and saved to Data and
-	 * return Command's reply: a failed save answers success false with save_error (MakeSavedReply). An out-of-range
-	 * Index removes and saves nothing, adds OutOfRangeNote as note and succeeds (the idempotent no-op).
+	 * return Command's reply. removed is read back (the list holds one item fewer); success needs it and the save,
+	 * a failed save adding save_error. An out-of-range Index removes and saves nothing, adds OutOfRangeNote as note
+	 * and succeeds: the idempotent no-op, whose removed false and remaining are read from the untouched list.
 	 */
 	template <typename ItemType>
 	TSharedPtr<FJsonObject> StateTree_RemoveAtIndex(const TSharedPtr<FJsonObject>& Data, UStateTree* Tree, UObject* Owner,
@@ -342,13 +343,17 @@ namespace
 			Data->SetStringField(TEXT("note"),      OutOfRangeNote);
 			return mcp_common::MakeOkReply(Data);
 		}
+		const int32 CountBefore = Items.Num();
 		Owner->Modify();
 		Items.RemoveAt(Index, 1, EAllowShrinking::No);
+		const bool bRemoved = Items.Num() == CountBefore - 1;
 		FString SaveError;
 		const bool bSaved = mcp_common::SaveAssetPackage(Tree->GetPackage(), Tree, SaveError);
-		Data->SetBoolField  (TEXT("removed"),   true);
+		Data->SetBoolField  (TEXT("removed"),   bRemoved);
 		Data->SetNumberField(TEXT("remaining"), Items.Num());
-		return mcp_common::MakeSavedReply(Data, bSaved, Command, SaveError);
+		const bool bOk = bRemoved && bSaved;
+		mcp_common::AddSaveOutcome(Data, bSaved, SaveError);
+		return mcp_common::MakeOutcomeReply(Data, bOk, bOk ? FString() : mcp_common::SavedOutcomeError(Command));
 	}
 
 	/** Map a friendly type string to EPropertyBagPropertyType. */
@@ -1641,7 +1646,7 @@ TSharedPtr<FJsonObject> HandleRemoveState(
 // ---------------------------------------------------------------------------
 // remove_state_transition — remove a transition by index from a state's Transitions
 // ---------------------------------------------------------------------------
-// MCP:remove_state_transition - Remove one transition, with its conditions, from a state of a StateTree asset by its 0-based index, in one undo step, then save the asset without compiling it; later transitions shift down one index. Find the index in get_state_tree_info (transitions[].index, filtered by from_state). Use it to delete a transition; to change one in place use set_state_transition, to drop only a condition of it use remove_state_transition_condition; inverse: add_state_transition. An out-of-range index removes and saves nothing and still succeeds, with removed false and a note. A missing tree, editor data or state, or a missing transition_index, is an error. A failed save (for example while PIE runs) leaves saved false while success stays true.
+// MCP:remove_state_transition - Remove one transition, with its conditions, from a state of a StateTree asset by its 0-based index, in one undo step, then save the asset without compiling it; later transitions shift down one index. Find the index in get_state_tree_info (transitions[].index, filtered by from_state). Use it to delete a transition; to change one in place use set_state_transition, to drop only a condition of it use remove_state_transition_condition; inverse: add_state_transition. An out-of-range index removes and saves nothing and still succeeds, with removed false and a note. A missing tree, editor data or state, or a missing transition_index, is an error. removed is read back (one transition fewer); a failed save (for example while PIE runs) makes success false, with saved false and save_error, the removal only in memory.
 //   @renamed-from remove_transition
 //   @param tree_path - Asset path of the StateTree, e.g. "/Game/AI/ST_Guard", as list_state_trees (trees[].path) returns it.
 //   @param state_name [string!] - Name of the state that owns the transition (its from_state); the first state with that name in a depth-first walk is used.
