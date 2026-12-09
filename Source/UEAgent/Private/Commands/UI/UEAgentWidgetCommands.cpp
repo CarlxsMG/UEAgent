@@ -2971,7 +2971,7 @@ TSharedPtr<FJsonObject> HandleStopWidgetAnimation(const TSharedPtr<FJsonObject>&
         // begin with (a paused one is still reset by StopAnimation, so that path is a write too).
         const bool bNotPlaying = !bStillPlaying;
         return mcp_common::MakeOutcomeReply(Resp, bNotPlaying, bNotPlaying ? FString()
-            : TEXT("stop_widget_animation: the animation is still playing after UUserWidget::StopAnimation."));
+            : FString(TEXT("stop_widget_animation: the animation is still playing after UUserWidget::StopAnimation.")));
     }
 
     // An honest no-op: the search found no live instance of this Widget Blueprint, so nothing of it is playing.
