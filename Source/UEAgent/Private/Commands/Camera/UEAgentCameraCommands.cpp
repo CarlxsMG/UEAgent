@@ -138,7 +138,7 @@ namespace
         {
             Data->SetBoolField(TEXT("saved"), false);
             Data->SetStringField(TEXT("note"), TEXT("An asset of this class was already at that path; it was returned unchanged and nothing was saved."));
-            return mcp_common::MakeOkReply(Data);
+            return mcp_common::MakeNoChangeReply(Data, TEXT("mcp_common::ResolveObjectByPath finds an asset of the class at the path"));
         }
         return mcp_common::MakeSavedReply(Data, bSaved, Command, SaveError);
     }
@@ -161,7 +161,7 @@ namespace
 // MCP:create_camera_rig_asset - Create an empty camera rig asset (UCameraRigAsset, from the Experimental Gameplay Cameras plugin) at package_path/name and save it; it has no root node yet. Idempotent: a camera rig already at that path is returned unchanged with created=false, already_existed=true and saved=false, since nothing is written; an asset of another class there is an error. Not an undo step. Then give it a root node with set_camera_rig_root_node, tune it with add_camera_node_child or set_properties on a node path from get_camera_rig_nodes, build it with build_camera_rig, and run it from a camera asset (create_camera_asset) through set_camera_asset_director; get_camera_rig_nodes reads it back. A failed save of a new rig makes success false, with saved=false and save_error, and the rig left in memory.
 //   @param name - Asset name, e.g. 'CR_Player'; package_path/name must form a valid long package name.
 //   @param package_path - Content folder as a long package path, e.g. '/Game/Cameras/Rigs' (default "/Game/Cameras").
-//   @returns { name, asset_path, asset_class, created, already_existed, saved, save_error?, note? }
+//   @returns { name, asset_path, asset_class, created, already_existed, saved, save_error?, note?, changed?: bool }
 TSharedPtr<FJsonObject> HandleCreateCameraRigAsset(const TSharedPtr<FJsonObject>& Params)
 {
     bool bCreated = false;
@@ -180,7 +180,7 @@ TSharedPtr<FJsonObject> HandleCreateCameraRigAsset(const TSharedPtr<FJsonObject>
 // MCP:create_camera_asset - Create a UCameraAsset (Gameplay Camera System, Experimental plugin) at package_path/name and save it; one already there is returned unchanged with created=false, already_existed=true and saved=false (nothing is written), another asset class there is an error. A failed save of a new asset makes success false, with saved=false and save_error. Returns asset_path and saved. Next: set_camera_asset_director, then add_gameplay_camera_component.
 //   @param name - Name of the UCameraAsset to create, e.g. "CA_Player"; also the last segment of its path
 //   @param package_path - Target content folder (default "/Game/Cameras")
-//   @returns { name, asset_path, asset_class, created, already_existed, saved, save_error?, note? }
+//   @returns { name, asset_path, asset_class, created, already_existed, saved, save_error?, note?, changed?: bool }
 TSharedPtr<FJsonObject> HandleCreateCameraAsset(const TSharedPtr<FJsonObject>& Params)
 {
     bool bCreated = false;
@@ -646,10 +646,15 @@ TSharedPtr<FJsonObject> HandleSetCameraNodeParameters(const TSharedPtr<FJsonObje
         Data->SetArrayField(TEXT("set"), TArray<TSharedPtr<FJsonValue>>());
         ReadBack();
         Data->SetBoolField(TEXT("saved"), false);
-        Data->SetStringField(TEXT("note"), Parsed.Num() == 0
-            ? TEXT("properties is empty; nothing was written or saved")
-            : TEXT("The node already holds every requested value; nothing was written or saved"));
-        return mcp_common::MakeOkReply(Data);
+        if (Parsed.Num() == 0)
+        {
+            // Nothing was asked for, so nothing was compared.
+            Data->SetStringField(TEXT("note"), TEXT("properties is empty; nothing was written or saved"));
+            return mcp_common::MakeVerifiedReply(Data, true, mcp_common::EMcpVerification::NotAttempted,
+                TEXT("empty properties"), TEXT("no property was requested"));
+        }
+        Data->SetStringField(TEXT("note"), TEXT("The node already holds every requested value; nothing was written or saved"));
+        return mcp_common::MakeNoChangeReply(Data, TEXT("FProperty::Identical_InContainer of each parsed value against the node"));
     }
 
     // Same undo rule as set_camera_rig_root_node: Modify() before the writes, inside an open

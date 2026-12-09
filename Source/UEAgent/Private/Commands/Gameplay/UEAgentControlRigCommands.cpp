@@ -344,7 +344,7 @@ namespace
 // MCP:create_control_rig_blueprint - Create a Control Rig Blueprint (non-modular) at package_path/name with UControlRigBlueprintFactory, compile it and save it. Idempotent: an existing Control Rig Blueprint there is returned unchanged (already_existed=true). Returns asset_path, generated_class, is_control_rig and saved; refused while PIE runs unless force is set.
 //   @param package_path - Content folder starting with "/", e.g. "/Game/Rigs"; a trailing slash is ignored
 //   @param name - Asset name of the Control Rig Blueprint, e.g. "CR_Hero"
-//   @returns { asset_path: string, name: string, generated_class: string, is_control_rig: bool, created: bool, already_existed: bool, saved: bool, save_error: string }
+//   @returns { asset_path: string, name: string, generated_class: string, is_control_rig: bool, created: bool, already_existed: bool, saved: bool, save_error: string, changed?: bool }
 
 TSharedPtr<FJsonObject> HandleCreateControlRigBlueprint(const TSharedPtr<FJsonObject>& Params)
 {
@@ -364,7 +364,8 @@ TSharedPtr<FJsonObject> HandleCreateControlRigBlueprint(const TSharedPtr<FJsonOb
         UControlRigBlueprint* Existing = mcp_common::LoadAssetOrSoftPath<UControlRigBlueprint>(FullPath);
         if (Existing)
         {
-            return mcp_common::MakeOkReply(ControlRig_CreateReply(Existing, Name, /*bCreated=*/false));
+            return mcp_common::MakeNoChangeReply(ControlRig_CreateReply(Existing, Name, /*bCreated=*/false),
+                TEXT("UEditorAssetLibrary::DoesAssetExist, and the path loads as a UControlRigBlueprint"));
         }
     }
 
@@ -618,7 +619,7 @@ TSharedPtr<FJsonObject> HandleRemoveRigElement(const TSharedPtr<FJsonObject>& Pa
 //   @param element_type - Element type ("Bone"/"Null"/"Control"/"Curve"/"Socket"/"Connector"), case-insensitive; "Space" also means Null
 //   @param element_name - Current name of the element to rename, as get_rig_hierarchy lists it (case-insensitive)
 //   @param new_name - Desired new name for the element, e.g. "spine_01_ctrl"; a name in use gets a numeric suffix
-//   @returns { asset_path: string, old_name: string, element_key: string, element_type: string, renamed: bool, already_named: bool, name_adjusted: bool, bone_count: int, null_count: int, control_count: int, curve_count: int, other_count: int, total: int, saved: bool, save_error: string }
+//   @returns { asset_path: string, old_name: string, element_key: string, element_type: string, renamed: bool, already_named: bool, name_adjusted: bool, bone_count: int, null_count: int, control_count: int, curve_count: int, other_count: int, total: int, saved: bool, save_error: string, changed?: bool }
 
 TSharedPtr<FJsonObject> HandleRenameRigElement(const TSharedPtr<FJsonObject>& Params)
 {
@@ -657,7 +658,7 @@ TSharedPtr<FJsonObject> HandleRenameRigElement(const TSharedPtr<FJsonObject>& Pa
         Resp->SetBoolField(TEXT("already_named"), true);
         Resp->SetBoolField(TEXT("name_adjusted"), false);
         FillHierarchyCounts(CRBP->GetHierarchy(), Resp, nullptr);
-        return mcp_common::MakeOkReply(Resp);
+        return mcp_common::MakeNoChangeReply(Resp, TEXT("URigHierarchy::GetIndex finds element_name, which already equals new_name"));
     }
 
     const FRigElementKey NewKey = Controller->RenameElement(Key, FName(*NewName), /*bSetupUndo*/ false, /*bPrintPythonCommand*/ false);
