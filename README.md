@@ -20,6 +20,8 @@
   <a href="https://glama.ai/mcp/servers/CarlxsMG/UEAgent"><img alt="UEAgent MCP server on Glama" src="https://glama.ai/mcp/servers/CarlxsMG/UEAgent/badges/score.svg"></a>
 </p>
 
+[![Indexed on TensorBlock MCP Index](https://mcp-index.tensorblock.co/v1/servers/github-carlxsmg-ueagent-79f2b7df/badge.svg)](https://www.tensorblock.co/mcp/servers/github-carlxsmg-ueagent-79f2b7df)
+
 <p align="center"><b>English</b> · <a href="README.es.md">Español</a></p>
 
 ---
