@@ -24,7 +24,7 @@ Get or create a UGameplayBehaviorConfig data asset at package_path/config_name: 
 
 *Destructive, idempotent.*
 
-Interrupt the gameplay behaviors that the editor world UGameplayBehaviorSubsystem runs on a Pawn found by its label: every running behavior that is a behavior_class (subclasses included), or every one when behavior_class is omitted, gets EndBehavior with interrupted=true. behavior_class is a class path, or the exact name of a loaded UGameplayBehavior subclass; a name two classes share, or one that does not resolve to such a class, is an error and nothing stops. ended is read back from the subsystem: true once every matching behavior stopped, while still_running counts the ones that did not and makes success false. With none running it succeeds with ended false and a note, so a repeat call is idempotent. Runtime only: nothing is saved or undoable. A missing actor, a non-Pawn or no subsystem is an error. Start one: trigger_behavior_on_actor; subsystem check: get_behavior_subsystem_info.
+Interrupt the gameplay behaviors that the editor world UGameplayBehaviorSubsystem runs on a Pawn found by its label: every running behavior that is a behavior_class (subclasses included), or every one when behavior_class is omitted, gets EndBehavior with interrupted=true. behavior_class is a class path, or the exact name of a loaded UGameplayBehavior subclass; a name two classes share, or one that does not resolve to such a class, is an error and nothing stops. ended is read back from the subsystem: true once every matching behavior stopped, while still_running counts the ones that did not and makes success false. With none running it succeeds with ended false and a note, so a repeat call is idempotent; on an engine whose running list cannot be read, the stop is reported not verifiable. Runtime only: nothing is saved or undoable. A missing actor, a non-Pawn or no subsystem is an error. Start one: trigger_behavior_on_actor; subsystem check: get_behavior_subsystem_info.
 
 | Parameter | Type | Required | Description |
 |---|---|---|---|
@@ -98,11 +98,11 @@ Set which UGameplayBehavior class an existing UGameplayBehaviorConfig asset runs
 
 *Destructive.*
 
-Start the behavior of a UGameplayBehaviorConfig on a Pawn found by label in the editor world: the config supplies its UGameplayBehavior, whose Trigger runs on the pawn, and the world UGameplayBehaviorSubsystem tracks it until it ends or end_behavior_on_actor stops it. triggered=false means the behavior refused. Runtime only: nothing is saved or undoable. A config without BehaviorClass (see set_behavior_class), no subsystem in the editor world (see get_behavior_subsystem_info), a missing actor or a non-Pawn is an error.
+Start the behavior of a UGameplayBehaviorConfig on a Pawn found by label in the editor world: the config supplies its UGameplayBehavior, whose Trigger runs on the pawn, and the world UGameplayBehaviorSubsystem tracks it until it ends or end_behavior_on_actor stops it. triggered is the engine verdict: a refusal makes success false. running is the count of that class the subsystem then lists on the pawn (-1 when this engine does not expose it); verification says whether the list grew. Runtime only: nothing is saved or undoable. A config without BehaviorClass (see set_behavior_class), no subsystem in the editor world (see get_behavior_subsystem_info), a missing actor or a non-Pawn is an error.
 
 | Parameter | Type | Required | Description |
 |---|---|---|---|
 | `config_path` | string | yes | Content path of the UGameplayBehaviorConfig. |
 | `actor_label` | string | yes | Label of the Pawn actor in the editor world to receive the behavior. |
 
-**Returns:** `{ config_path: string, actor_label: string, behavior_class: string, triggered: bool }`
+**Returns:** `{ config_path: string, actor_label: string, behavior_class: string, triggered: bool, running: int }`

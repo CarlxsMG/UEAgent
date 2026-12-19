@@ -65,10 +65,9 @@ namespace
 {
     /**
      * The fields every create reply of this family opens with: what was asked for and the Blueprint at that path,
-     * whose parent_class falls back to FallbackParentName when the Blueprint has none.
+     * with the parent_class it holds (empty when it has none).
      */
-    TSharedPtr<FJsonObject> BlueprintReply_EditorUtility(const FString& Name, const FString& PackagePath,
-                                                        const UBlueprint* Blueprint, const FString& FallbackParentName)
+    TSharedPtr<FJsonObject> BlueprintReply_EditorUtility(const FString& Name, const FString& PackagePath, const UBlueprint* Blueprint)
     {
         const UClass* Parent = Blueprint->ParentClass;
         TSharedPtr<FJsonObject> Resp = MakeShared<FJsonObject>();
@@ -76,7 +75,7 @@ namespace
         Resp->SetStringField(TEXT("package_path"), PackagePath);
         Resp->SetStringField(TEXT("asset_path"), Blueprint->GetPathName());
         Resp->SetStringField(TEXT("blueprint_class"), Blueprint->GetClass()->GetName());
-        Resp->SetStringField(TEXT("parent_class"), Parent ? Parent->GetName() : FallbackParentName);
+        Resp->SetStringField(TEXT("parent_class"), Parent ? Parent->GetName() : FString());
         return Resp;
     }
 
@@ -156,7 +155,7 @@ UClass* ResolveEditorUtilityParentClass(const FString& ParentClass, FString& Out
 // ---------------------------------------------------------------------------
 // create_editor_utility_blueprint
 // ---------------------------------------------------------------------------
-// MCP:create_editor_utility_blueprint - Create an Editor Utility Blueprint at package_path/name with the editor factory, parented to parent_class, then compile and save it. Idempotent by path: an Editor Utility Blueprint already there is returned as it is (created=false, already_existed=true, saved=false), nothing compiled or saved, with the parent_class it really has; the requested parent_class is not applied to it. A parent_class that does not resolve or cannot back a Blueprint, another kind of asset at that path, or an invalid path is an error and nothing is created. A failed save makes success false with save_error and keeps the new asset in memory. Refused during PIE unless force=true. A tool with a UI panel: create_editor_utility_widget_blueprint. Right-click actions are made here too: parent_class "AssetActionUtility" (Content Browser assets) or "ActorActionUtility" (level actors) -- their CallInEditor functions become the actions.
+// MCP:create_editor_utility_blueprint - Create an Editor Utility Blueprint at package_path/name with the editor factory, parented to parent_class, then compile and save it. Idempotent by path: an Editor Utility Blueprint already there is returned as it is (created=false, already_existed=true, saved=false), nothing compiled or saved, with the parent_class it really has; the requested parent_class is not applied to it. A parent_class that does not resolve or cannot back a Blueprint, another kind of asset at that path, or an invalid path is an error and nothing is created. A new Blueprint is read back: one whose parent_class is not the requested class, or a failed save, makes success false (save_error for the save) and keeps the new asset in memory. Refused during PIE unless force=true. A tool with a UI panel: create_editor_utility_widget_blueprint. Right-click actions are made here too: parent_class "AssetActionUtility" (Content Browser assets) or "ActorActionUtility" (level actors) -- their CallInEditor functions become the actions.
 //   @param package_path - Content folder for the asset, e.g. "/Game/EditorUtilities"; a trailing slash is ignored.
 //   @param name - Asset name without path or extension, e.g. "EUB_BatchRename".
 //   @param parent_class - Parent class by name without the U or A prefix, e.g. "EditorUtilityActor", or by path such as "/Script/Blutility.EditorUtilityObject" (default EditorUtilityObject); it must be Blueprintable.
@@ -210,11 +209,12 @@ TSharedPtr<FJsonObject> HandleCreateEditorUtilityBlueprint(const TSharedPtr<FJso
                 TEXT("an asset already exists at %s but does not load as an Editor Utility Blueprint; nothing was created"),
                 *FullPath));
         }
-        TSharedPtr<FJsonObject> Resp = BlueprintReply_EditorUtility(Name, PackagePath, Existing, FString());
+        TSharedPtr<FJsonObject> Resp = BlueprintReply_EditorUtility(Name, PackagePath, Existing);
         Resp->SetBoolField(TEXT("created"), false);
         Resp->SetBoolField(TEXT("already_existed"), true);
         Resp->SetBoolField(TEXT("saved"), false);
-        return mcp_common::MakeOkReply(Resp);
+        return mcp_common::MakeNoChangeReply(Resp,
+            TEXT("UEditorAssetLibrary::LoadAsset found an Editor Utility Blueprint at the path"));
     }
 
     // Create via the real editor factory. IAssetTools::CreateAsset does NOT call
@@ -229,7 +229,8 @@ TSharedPtr<FJsonObject> HandleCreateEditorUtilityBlueprint(const TSharedPtr<FJso
 
     UObject* NewAsset = AssetTools.CreateAsset(Name, NormalizedPath, UEditorUtilityBlueprint::StaticClass(), Factory);
     UEditorUtilityBlueprint* NewBP = Cast<UEditorUtilityBlueprint>(NewAsset);
-    if (!NewBP)
+    const bool bCreated = NewBP != nullptr;
+    if (!bCreated)
     {
         return mcp_common::MakeErrorReply(
             FString::Printf(TEXT("Failed to create Editor Utility Blueprint at %s"), *FullPath));
@@ -237,17 +238,23 @@ TSharedPtr<FJsonObject> HandleCreateEditorUtilityBlueprint(const TSharedPtr<FJso
 
     FString SaveErr;
     const bool bSaved = SaveBlueprintAsset(NewBP, SaveErr);
+    // Read the new Blueprint back: it holds the requested parent.
+    const bool bParentHeld = NewBP->ParentClass.Get() == ParentClass;
 
-    TSharedPtr<FJsonObject> Resp = BlueprintReply_EditorUtility(Name, PackagePath, NewBP, ParentClass->GetName());
-    Resp->SetBoolField(TEXT("created"), true);
+    TSharedPtr<FJsonObject> Resp = BlueprintReply_EditorUtility(Name, PackagePath, NewBP);
+    Resp->SetBoolField(TEXT("created"), bCreated);
     Resp->SetBoolField(TEXT("already_existed"), false);
-    return mcp_common::MakeSavedReply(Resp, bSaved, TEXT("create_editor_utility_blueprint"), SaveErr);
+    mcp_common::AddSaveOutcome(Resp, bSaved, SaveErr);
+    return mcp_common::MakeOutcomeReply(Resp, bParentHeld && bSaved, !bParentHeld
+        ? FString::Printf(TEXT("create_editor_utility_blueprint: '%s' was created with parent '%s' instead of '%s'."), *NewBP->GetName(),
+            NewBP->ParentClass ? *NewBP->ParentClass->GetName() : TEXT("None"), *ParentClass->GetName())
+        : mcp_common::SavedOutcomeError(TEXT("create_editor_utility_blueprint")));
 }
 
 // ---------------------------------------------------------------------------
 // create_editor_utility_widget_blueprint
 // ---------------------------------------------------------------------------
-// MCP:create_editor_utility_widget_blueprint - Create an Editor Utility Widget Blueprint at package_path/name with the editor factory, parented to UEditorUtilityWidget, give it a CanvasPanel root named RootCanvas when the factory made no root, then compile and save it. Idempotent by path: an Editor Utility Widget Blueprint already there is returned as it is (created=false, already_existed=true, saved=false), nothing compiled or saved, with the parent_class and root it really has. Another kind of asset at that path, or an invalid path, is an error and nothing is created. A failed save makes success false with save_error and keeps the new asset in memory. Refused during PIE unless force=true. Open it as a tab with run_editor_utility_widget; find them with list_editor_utility_widgets; a plain Widget Blueprint is create_widget_blueprint.
+// MCP:create_editor_utility_widget_blueprint - Create an Editor Utility Widget Blueprint at package_path/name with the editor factory, parented to UEditorUtilityWidget, give it a CanvasPanel root named RootCanvas when the factory made no root, then compile and save it. Idempotent by path: an Editor Utility Widget Blueprint already there is returned as it is (created=false, already_existed=true, saved=false), nothing compiled or saved, with the parent_class and root it really has. Another kind of asset at that path, or an invalid path, is an error and nothing is created. A new Blueprint is read back: one whose parent is not UEditorUtilityWidget or that has no root widget, or a failed save, makes success false (save_error for the save) and keeps the new asset in memory. Refused during PIE unless force=true. Open it as a tab with run_editor_utility_widget; find them with list_editor_utility_widgets; a plain Widget Blueprint is create_widget_blueprint.
 //   @param package_path - Content folder for the asset, e.g. "/Game/EditorUtilities"; a trailing slash is ignored.
 //   @param name - Asset name without path or extension, e.g. "EUW_LevelTools".
 //   @returns { name, package_path, asset_path, blueprint_class, parent_class, root_widget, root_widget_class, created, already_existed, root_created, saved, save_error? }
@@ -284,14 +291,15 @@ TSharedPtr<FJsonObject> HandleCreateEditorUtilityWidgetBlueprint(const TSharedPt
                 *FullPath));
         }
         const UWidget* Root = Existing->WidgetTree ? Existing->WidgetTree->RootWidget : nullptr;
-        TSharedPtr<FJsonObject> Resp = BlueprintReply_EditorUtility(Name, PackagePath, Existing, FString());
+        TSharedPtr<FJsonObject> Resp = BlueprintReply_EditorUtility(Name, PackagePath, Existing);
         Resp->SetStringField(TEXT("root_widget"), Root ? Root->GetName() : TEXT(""));
         Resp->SetStringField(TEXT("root_widget_class"), Root ? Root->GetClass()->GetName() : TEXT(""));
         Resp->SetBoolField(TEXT("created"), false);
         Resp->SetBoolField(TEXT("already_existed"), true);
         Resp->SetBoolField(TEXT("root_created"), false);
         Resp->SetBoolField(TEXT("saved"), false);
-        return mcp_common::MakeOkReply(Resp);
+        return mcp_common::MakeNoChangeReply(Resp,
+            TEXT("UEditorAssetLibrary::LoadAsset found an Editor Utility Widget Blueprint at the path"));
     }
 
     // Create via the real editor factory. We set ParentClass (UEditorUtilityWidget)
@@ -309,7 +317,8 @@ TSharedPtr<FJsonObject> HandleCreateEditorUtilityWidgetBlueprint(const TSharedPt
 
     UObject* NewAsset = AssetTools.CreateAsset(Name, NormalizedPath, UEditorUtilityWidgetBlueprint::StaticClass(), Factory);
     UEditorUtilityWidgetBlueprint* NewBP = Cast<UEditorUtilityWidgetBlueprint>(NewAsset);
-    if (!NewBP)
+    const bool bCreated = NewBP != nullptr;
+    if (!bCreated)
     {
         return mcp_common::MakeErrorReply(
             FString::Printf(TEXT("Failed to create Editor Utility Widget Blueprint at %s"), *FullPath));
@@ -340,22 +349,29 @@ TSharedPtr<FJsonObject> HandleCreateEditorUtilityWidgetBlueprint(const TSharedPt
     FString SaveErr;
     const bool bSaved = SaveBlueprintAsset(NewBP, SaveErr);
 
+    // Read the new Blueprint back: an Editor Utility Widget parent and a root widget.
     const UWidget* RootWidget = NewBP->WidgetTree->RootWidget;
+    const bool bParentHeld = NewBP->ParentClass.Get() == UEditorUtilityWidget::StaticClass();
+    const bool bShaped = bParentHeld && RootWidget != nullptr;
 
-    TSharedPtr<FJsonObject> Resp = BlueprintReply_EditorUtility(Name, PackagePath, NewBP,
-                                                                UEditorUtilityWidget::StaticClass()->GetName());
-    Resp->SetBoolField(TEXT("created"), true);
+    TSharedPtr<FJsonObject> Resp = BlueprintReply_EditorUtility(Name, PackagePath, NewBP);
+    Resp->SetBoolField(TEXT("created"), bCreated);
     Resp->SetBoolField(TEXT("already_existed"), false);
     Resp->SetBoolField(TEXT("root_created"), bCreatedRoot);
     Resp->SetStringField(TEXT("root_widget"), RootWidget ? RootWidget->GetName() : TEXT(""));
     Resp->SetStringField(TEXT("root_widget_class"), RootWidget ? RootWidget->GetClass()->GetName() : TEXT(""));
-    return mcp_common::MakeSavedReply(Resp, bSaved, TEXT("create_editor_utility_widget_blueprint"), SaveErr);
+    mcp_common::AddSaveOutcome(Resp, bSaved, SaveErr);
+    return mcp_common::MakeOutcomeReply(Resp, bShaped && bSaved, !bShaped
+        ? FString::Printf(TEXT("create_editor_utility_widget_blueprint: '%s' reads parent '%s' and %s after creation; compare parent_class and root_widget."),
+            *NewBP->GetName(), NewBP->ParentClass ? *NewBP->ParentClass->GetName() : TEXT("None"),
+            RootWidget ? TEXT("a root widget") : TEXT("no root widget"))
+        : mcp_common::SavedOutcomeError(TEXT("create_editor_utility_widget_blueprint")));
 }
 
 // ---------------------------------------------------------------------------
 // run_editor_utility_widget
 // ---------------------------------------------------------------------------
-// MCP:run_editor_utility_widget - Open an Editor Utility Widget Blueprint (by asset path) as an editor tab through UEditorUtilitySubsystem: register its tab spawner and invoke the tab, which creates the widget and so runs whatever its Blueprint does on construct. The tab ID is the asset path plus _ActiveTab, so a repeat call brings back the same tab instead of adding a second one. Nothing is saved. widget_spawned is false when no live widget came back; in a commandlet nothing is registered and tab_id is empty. A missing asset, or one that is not an Editor Utility Widget Blueprint, is an error. Create one with create_editor_utility_widget_blueprint; find them with list_editor_utility_widgets; right-click actions: run_asset_action_utility.
+// MCP:run_editor_utility_widget - Open an Editor Utility Widget Blueprint (by asset path) as an editor tab through UEditorUtilitySubsystem: register its tab spawner and invoke the tab, which creates the widget and so runs whatever its Blueprint does on construct. The tab ID is the asset path plus _ActiveTab, so a repeat call brings back the same tab instead of adding a second one. Nothing is saved. tab_exists is read back from the subsystem and is the verdict: the call fails when no live tab exists, as in a commandlet, where nothing is registered and tab_id is empty. widget_spawned is false when no live widget came back. A missing asset, or one that is not an Editor Utility Widget Blueprint, is an error. Create one with create_editor_utility_widget_blueprint; find them with list_editor_utility_widgets; right-click actions: run_asset_action_utility.
 //   @param widget_blueprint_path - Asset path of the Editor Utility Widget Blueprint, e.g. "/Game/EditorTools/EUW_Tools" (the object path form also works).
 //   @returns { widget_blueprint_path, asset_path, tab_id, registration_name, registered, tab_exists, widget_spawned }
 TSharedPtr<FJsonObject> HandleRunEditorUtilityWidget(const TSharedPtr<FJsonObject>& Params)
@@ -407,7 +423,10 @@ TSharedPtr<FJsonObject> HandleRunEditorUtilityWidget(const TSharedPtr<FJsonObjec
     Resp->SetBoolField(TEXT("registered"), bRegistered);
     Resp->SetBoolField(TEXT("tab_exists"), bTabExists);
     Resp->SetBoolField(TEXT("widget_spawned"), SpawnedWidget != nullptr);
-    return mcp_common::MakeOkReply(Resp);
+    // The verdict is the tab the subsystem reads back as live: no tab means nothing was opened.
+    return mcp_common::MakeOutcomeReply(Resp, bTabExists, bTabExists ? FString() : FString::Printf(
+        TEXT("run_editor_utility_widget: no live tab exists for '%s' after spawning it (tab_id '%s', widget_spawned=%s); a headless editor cannot open one."),
+        *WidgetBP->GetName(), *NewTabID.ToString(), SpawnedWidget ? TEXT("true") : TEXT("false")));
 }
 
 // ---------------------------------------------------------------------------
@@ -543,10 +562,10 @@ TSharedPtr<FJsonObject> HandleListScriptedActionUtilities(const TSharedPtr<FJson
 // ProcessEvent it on a transient instance of the utility class. Functions that depend on a
 // content-browser / level selection (which the engine surfaces only through the
 // interactive right-click menu) are reported with an honest invoked=false note.
-// MCP:run_asset_action_utility - Invoke one CallInEditor action of a scripted Asset or Actor Action Utility Blueprint (by asset path) on a new transient instance of its class, as the right-click menu does but with no Content Browser or level selection. function_name picks the action, case-insensitive, else the first one found; the reply always lists every action in action_functions. Only a parameterless action runs: one that takes parameters, a name that matches no action, a utility with no actions or an abstract utility class is a success with invoked=false and a note saying why. What the action does is up to its Blueprint; this tool saves nothing itself. A missing asset, one that is not a Blueprint, or a Blueprint that is not an Asset/Actor Action Utility is an error. Find them with list_scripted_action_utilities; create one with create_editor_utility_blueprint (parent_class "AssetActionUtility" or "ActorActionUtility").
+// MCP:run_asset_action_utility - Invoke one CallInEditor action of a scripted Asset or Actor Action Utility Blueprint (by asset path) on a new transient instance of its class, as the right-click menu does but with no Content Browser or level selection. function_name picks the action, case-insensitive, else the first one found; the reply always lists every action in action_functions. Only a parameterless action runs: one that takes parameters, a name that matches no action, a utility with no actions or an abstract utility class fails with invoked=false and a note saying why. What the action does is up to its Blueprint and is not read back (verification not_verifiable); this tool saves nothing itself. A missing asset, one that is not a Blueprint, or a Blueprint that is not an Asset/Actor Action Utility is an error. Find them with list_scripted_action_utilities; create one with create_editor_utility_blueprint (parent_class "AssetActionUtility" or "ActorActionUtility").
 //   @param utility_path - Asset path of the utility Blueprint, e.g. "/Game/EditorTools/EUA_RenameTextures" (the object path form also works).
 //   @param function_name - Name of the CallInEditor action to run, case-insensitive; when absent the first action found on the class runs.
-//   @returns { utility_path, kind, generated_class, action_functions, function_name, function_found, invoked, note }
+//   @returns { utility_path, kind, generated_class, action_functions, function_name, function_found, invoked, note, verification? }
 TSharedPtr<FJsonObject> HandleRunAssetActionUtility(const TSharedPtr<FJsonObject>& Params)
 {
     FString UtilityPath;
@@ -623,16 +642,21 @@ TSharedPtr<FJsonObject> HandleRunAssetActionUtility(const TSharedPtr<FJsonObject
         TargetFunc ? TargetFunc->GetName() : RequestedFunction);
     Resp->SetBoolField(TEXT("function_found"), bFunctionFound);
 
+    // An action that is not run fails the call: invoked=false, and the note says why.
+    const auto NotInvoked = [&Resp](const FString& Note)
+    {
+        Resp->SetBoolField(TEXT("invoked"), false);
+        Resp->SetStringField(TEXT("note"), Note);
+        return mcp_common::MakeOutcomeReply(Resp, false, TEXT("run_asset_action_utility: nothing was run. ") + Note);
+    };
+
     if (!bFunctionFound)
     {
-        // No CallInEditor action exists (a freshly-created utility BP has none until
-        // the user authors one). This is the honest, expected state -- report it.
-        Resp->SetBoolField(TEXT("invoked"), false);
-        Resp->SetStringField(TEXT("note"),
-            ActionFuncs.Num() == 0
-                ? TEXT("No CallInEditor scripted action functions are authored on this utility yet")
-                : FString::Printf(TEXT("Requested function '%s' was not found among the scripted actions"), *RequestedFunction));
-        return mcp_common::MakeOkReply(Resp);
+        // No CallInEditor action exists (a freshly-created utility BP has none until the user authors one), or the
+        // requested one is not among them.
+        return NotInvoked(ActionFuncs.Num() == 0
+            ? FString(TEXT("No CallInEditor scripted action functions are authored on this utility yet"))
+            : FString::Printf(TEXT("Requested function '%s' was not found among the scripted actions"), *RequestedFunction));
     }
 
     // We have a real action UFUNCTION. Only parameterless functions can be invoked
@@ -640,11 +664,8 @@ TSharedPtr<FJsonObject> HandleRunAssetActionUtility(const TSharedPtr<FJsonObject
     const bool bHasParams = (TargetFunc->NumParms > 0);
     if (bHasParams)
     {
-        Resp->SetBoolField(TEXT("invoked"), false);
-        Resp->SetStringField(TEXT("note"),
-            TEXT("Scripted action takes parameters and requires a content-browser/level selection ")
+        return NotInvoked(TEXT("Scripted action takes parameters and requires a content-browser/level selection ")
             TEXT("supplied by the interactive right-click menu; cannot be invoked headless without a selection"));
-        return mcp_common::MakeOkReply(Resp);
     }
 
     // Invoke the parameterless CallInEditor action for real, as the editor's scripted-action menu does
@@ -655,10 +676,7 @@ TSharedPtr<FJsonObject> HandleRunAssetActionUtility(const TSharedPtr<FJsonObject
     // action is not run.
     if (GenClass->HasAnyClassFlags(CLASS_Abstract))
     {
-        Resp->SetBoolField(TEXT("invoked"), false);
-        Resp->SetStringField(TEXT("note"),
-            TEXT("The utility class is abstract, so there is no instance to run the scripted action on"));
-        return mcp_common::MakeOkReply(Resp);
+        return NotInvoked(TEXT("The utility class is abstract, so there is no instance to run the scripted action on"));
     }
 
     UObject* Instance = NewObject<UObject>(GetTransientPackage(), GenClass);
@@ -672,7 +690,9 @@ TSharedPtr<FJsonObject> HandleRunAssetActionUtility(const TSharedPtr<FJsonObject
     Resp->SetBoolField(TEXT("invoked"), true);
     Resp->SetStringField(TEXT("note"),
         TEXT("Invoked parameterless CallInEditor action headlessly (no content-browser/level selection was present)"));
-    return mcp_common::MakeOkReply(Resp);
+    // The call ran; what the action changes is up to its Blueprint, and ProcessEvent reports nothing back.
+    return mcp_common::MakeVerifiedReply(Resp, true, mcp_common::EMcpVerification::NotVerifiable, TEXT("process_event"),
+        TEXT("The action ran on a transient instance; its effects are whatever its Blueprint does and are not read back."));
 }
 
 const McpCommandFamilies::FRegistrar Registration =

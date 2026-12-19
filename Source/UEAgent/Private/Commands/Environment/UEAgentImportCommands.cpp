@@ -15,6 +15,7 @@
 #include "Factories/TextureFactory.h"
 #include "HAL/FileManager.h"
 #include "Misc/Paths.h"
+#include "Misc/PackageName.h"
 #include "UObject/Package.h"
 #include "UObject/UObjectGlobals.h"
 #include "UObject/UnrealType.h"
@@ -95,6 +96,14 @@ namespace
         return nullptr;
     }
 
+    // Whether the imported asset's package reached disk: the import helper saves it but only logs a failed save, so
+    // the package is read back -- clean (the save clears the dirty flag) and present on disk.
+    bool Import_PackageSaved(const UObject* Imported)
+    {
+        const UPackage* Package = Imported->GetOutermost();
+        return Package != nullptr && !Package->IsDirty() && FPackageName::DoesPackageExist(Package->GetName());
+    }
+
     // Image extensions the legacy UTextureFactory path imports; anything else is refused before the factory runs.
     bool Import_IsTextureExtension(const FString& Extension)
     {
@@ -107,12 +116,12 @@ namespace
     }
 }
 
-// MCP:import_texture_file - Import an external image file into a UTexture2D asset.  Uses the legacy UTextureFactory path inline (no Interchange, no IAssetTools::ImportAssets, which asserts when re-entered from the engine tick). Images only -- png/jpg/jpeg/bmp/tga/dds/exr/hdr/tif/tiff/psd/pcx: any other extension is refused before anything is touched (import_sound_file for .wav, import_landscape_heightmap for terrain, import_interchange_asset for FBX/glTF meshes). The new texture is saved to disk and verified by loading it back; the response reports the resulting asset_path, width and height.
+// MCP:import_texture_file - Import an external image file into a UTexture2D asset.  Uses the legacy UTextureFactory path inline (no Interchange, no IAssetTools::ImportAssets, which asserts when re-entered from the engine tick). Images only -- png/jpg/jpeg/bmp/tga/dds/exr/hdr/tif/tiff/psd/pcx: any other extension is refused before anything is touched (import_sound_file for .wav, import_landscape_heightmap for terrain, import_interchange_asset for FBX/glTF meshes). The new texture is saved to disk and verified by loading it back; the response reports the resulting asset_path, width and height. saved is read back (package clean and on disk): a save that did not reach disk fails the call, the texture staying in memory only.
 //   @param file_path - Absolute path to the source image on disk; its existence is checked before any work starts.
 //   @param package_path - Destination content folder, e.g. /Game/Imported. Must start with '/'.
 //   @param asset_name - Optional destination asset name (default = source file stem).
 //   @param replace_existing - Optional bool, default true: overwrite an asset already at the destination. false refuses with an error when the destination already holds an asset.
-//   @returns { file_path: string, package_path: string, asset_path: string, asset_name: string, width: int, height: int, imported: bool }
+//   @returns { file_path: string, package_path: string, asset_path: string, asset_name: string, width: int, height: int, imported: bool, saved: bool, save_error?: string }
 
 TSharedPtr<FJsonObject> HandleImportTextureFile(const TSharedPtr<FJsonObject>& Params)
 {
@@ -150,16 +159,18 @@ TSharedPtr<FJsonObject> HandleImportTextureFile(const TSharedPtr<FJsonObject>& P
     Data->SetStringField(TEXT("asset_name"), Texture->GetName());
     Data->SetNumberField(TEXT("width"), Texture->GetSizeX());
     Data->SetNumberField(TEXT("height"), Texture->GetSizeY());
+    // imported: the texture loaded back from ImportedPath above (a miss is an error before this point).
     Data->SetBoolField(TEXT("imported"), true);
-    return mcp_common::MakeOkReply(Data);
+    return mcp_common::MakeSavedReply(Data, Import_PackageSaved(Texture), TEXT("import_texture_file"),
+        TEXT("the package is still dirty or not on disk after the import's save; see the editor log"));
 }
 
-// MCP:import_sound_file - Import an external WAV file into a USoundWave asset.  Uses the legacy USoundFactory (AudioEditor module) path, no Interchange. The new sound wave is saved to disk and verified by loading it back; the response reports the resulting asset_path, duration (seconds) and num_channels.
+// MCP:import_sound_file - Import an external WAV file into a USoundWave asset.  Uses the legacy USoundFactory (AudioEditor module) path, no Interchange. The new sound wave is saved to disk and verified by loading it back; the response reports the resulting asset_path, duration (seconds) and num_channels. saved is read back (package clean and on disk): a save that did not reach disk fails the call, the sound staying in memory only.
 //   @param file_path - Absolute path to the source .wav on disk.
 //   @param package_path - Destination content folder, e.g. /Game/Imported.
 //   @param asset_name - Optional destination asset name (default = source file stem).
 //   @param replace_existing - Optional bool, default true: overwrite an asset already at the destination. false refuses with an error when the destination already holds an asset.
-//   @returns { file_path: string, package_path: string, asset_path: string, asset_name: string, duration: float, num_channels: int, imported: bool }
+//   @returns { file_path: string, package_path: string, asset_path: string, asset_name: string, duration: float, num_channels: int, imported: bool, saved: bool, save_error?: string }
 
 TSharedPtr<FJsonObject> HandleImportSoundFile(const TSharedPtr<FJsonObject>& Params)
 {
@@ -200,8 +211,10 @@ TSharedPtr<FJsonObject> HandleImportSoundFile(const TSharedPtr<FJsonObject>& Par
     Data->SetStringField(TEXT("asset_name"), SoundWave->GetName());
     Data->SetNumberField(TEXT("duration"), SoundWave->GetDuration());
     Data->SetNumberField(TEXT("num_channels"), SoundWave->NumChannels);
+    // imported: the sound wave loaded back from ImportedPath above (a miss is an error before this point).
     Data->SetBoolField(TEXT("imported"), true);
-    return mcp_common::MakeOkReply(Data);
+    return mcp_common::MakeSavedReply(Data, Import_PackageSaved(SoundWave), TEXT("import_sound_file"),
+        TEXT("the package is still dirty or not on disk after the import's save; see the editor log"));
 }
 
 // MCP:reimport_asset - Reimport an asset from the source file it was imported from (texture, sound, mesh or anything with UAssetImportData), through the legacy FReimportManager handlers, fully automated with no dialogs, overwriting the asset's content in memory with the file's current content. The asset is marked dirty but not saved: save it with save_asset. It cannot be undone. Use it after the source file changed on disk; for assets imported through Interchange pipelines use reimport_interchange_asset; to see the recorded source file first use get_asset_import_data; to bring in a new file use import_texture_file or import_sound_file. success is true only when the asset was reimported. It is false, with reimported false and the reason, when no legacy handler accepts the asset (can_reimport false), when no source file is recorded, when a recorded file is missing on disk (missing_files; refused before the reimport, which can crash the editor then, so nothing changes), or when the handler reports a failure. source_validated says the recorded files were found. Repeating it reimports again. An asset that does not load is an error.

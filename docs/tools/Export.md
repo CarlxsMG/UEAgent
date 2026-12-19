@@ -10,19 +10,19 @@ Back to the [index](README.md).
 
 *Destructive.*
 
-Cancels the in-progress movie render, if one is running (honest headless gate).  Movie renders run inside a Play-In-Editor session (UMoviePipelinePIEExecutor), so in a headless / non-interactive editor there is normally no active executor. When an active render exists it is canceled via UMoviePipelineExecutorBase::CancelAllJobs; otherwise this reports was_rendering:false honestly (an expected headless state, not an error).
+Cancels the in-progress movie render, if one is running (honest headless gate).  Movie renders run inside a Play-In-Editor session (UMoviePipelinePIEExecutor), so in a headless / non-interactive editor there is normally no active executor. When an active render exists it is canceled via UMoviePipelineExecutorBase::CancelAllJobs; otherwise this reports was_rendering:false honestly (an expected headless state, not an error). The PIE session shuts down asynchronously, so canceled re-reads whether the executor has already stopped and still_rendering says it has not yet; the stop itself is declared not_verifiable in data.verification.
 
 | Parameter | Type | Required | Description |
 |---|---|---|---|
 | `job_name` | string | no | Optional job name (informational only; cancellation stops the active executor's whole render). |
 
-**Returns:** `{ canceled: bool, was_rendering: bool, note: string }`
+**Returns:** `{ canceled: bool, was_rendering: bool, still_rendering?: bool, note: string, verification }`
 
 ## `create_render_job`
 
 *Additive.*
 
-Adds a new job for a Level Sequence to this editor session's Movie Render Queue, without rendering: the job points at the sequence, renders in map_path or, without it, in the level open in the editor (as the Movie Render Queue window does), and has its default primary configuration. A map that is not the package path of a saved map (an unsaved level included) is refused before the job is added, since the renderer would stop the whole queue at once. One undo step; the queue lives in memory, so nothing is saved to disk and the job is gone when the editor closes. Works headless. Each call adds another job, even with a job_name the queue already has (tools that take job_name then act on the first match). Next, set resolution, folder and image format with set_render_job_output and render with render_sequence_to_movie, which renders every job in the queue; get_render_queue lists the jobs and delete_render_job takes one out. For a quick render with default PNG output, render_sequence_to_movie alone is enough.
+Adds a new job for a Level Sequence to this editor session's Movie Render Queue, without rendering: the job points at the sequence, renders in map_path or, without it, in the level open in the editor (as the Movie Render Queue window does), and has its default primary configuration. A map that is not the package path of a saved map (an unsaved level included) is refused before the job is added, since the renderer would stop the whole queue at once. One undo step; the queue lives in memory, so nothing is saved to disk and the job is gone when the editor closes. Works headless. job_created is read back (the job is in the queue with the sequence, map and a configuration), and the call fails when it is false. Each call adds another job, even with a job_name the queue already has (tools that take job_name then act on the first match). Next, set resolution, folder and image format with set_render_job_output and render with render_sequence_to_movie, which renders every job in the queue; get_render_queue lists the jobs and delete_render_job takes one out. For a quick render with default PNG output, render_sequence_to_movie alone is enough.
 
 | Parameter | Type | Required | Description |
 |---|---|---|---|
@@ -36,7 +36,7 @@ Adds a new job for a Level Sequence to this editor session's Movie Render Queue,
 
 *Destructive, idempotent.*
 
-Deletes one job, by name, from this editor session's Movie Render Queue, or every job with delete_all true. Only the queued job goes: its sequence, its map and any frames already rendered stay. One undo step; nothing is saved to disk, since the queue lives in memory. Works headless. Idempotent: a job_name the queue does not have succeeds with already_absent true and nothing changes; when several jobs share the name, only the first is deleted. A call with neither job_name nor delete_all is an error. get_render_queue lists the job names, create_render_job and render_sequence_to_movie add jobs, and cancel_render_job stops a render in progress, which this tool does not do.
+Deletes one job, by name, from this editor session's Movie Render Queue, or every job with delete_all true. Only the queued job goes: its sequence, its map and any frames already rendered stay. One undo step; nothing is saved to disk, since the queue lives in memory. Works headless. Idempotent: a job_name the queue does not have succeeds with already_absent true and nothing changes; when several jobs share the name, only the first is deleted. The queue is read back afterwards, and a job still in it fails the call. A call with neither job_name nor delete_all is an error. get_render_queue lists the job names, create_render_job and render_sequence_to_movie add jobs, and cancel_render_job stops a render in progress, which this tool does not do.
 
 | Parameter | Type | Required | Description |
 |---|---|---|---|
@@ -89,7 +89,7 @@ Exports the actors of one section of the editor world (name, class, transform) t
 
 *Destructive.*
 
-Block until all in-flight async package loads finish (::FlushAsyncLoading).
+Block until all in-flight async package loads finish (::FlushAsyncLoading). success (flushed) is the async package count re-read after the flush being 0.
 
 No parameters.
 
@@ -99,7 +99,7 @@ No parameters.
 
 *Additive.*
 
-Load an asset and write a property report to a new file Saved/Reports/Assets/&lt;Name>_Report_&lt;YYYYMMDD_HHMMSS>.json or .txt in the project: every reflected property of its class (editable or not) with its type and value text, counts of editable and Blueprint-visible properties, and the package file size -- or, with visible_only, just the editable or Blueprint-visible properties as details-panel text. Those statistics go only into the file; the reply carries its path, size and status, and the package file size. The asset is not modified. A missing asset is an error; an unsupported format writes nothing (report_success=false). export_asset_as_text returns a canonical dump inline.
+Load an asset and write a property report to a new file Saved/Reports/Assets/&lt;Name>_Report_&lt;YYYYMMDD_HHMMSS>.json or .txt in the project: every reflected property of its class (editable or not) with its type and value text, counts of editable and Blueprint-visible properties, and the package file size -- or, with visible_only, just the editable or Blueprint-visible properties as details-panel text. Those statistics go only into the file; the reply carries its path, size and status, and the package file size. The asset is not modified. A missing asset is an error; an unsupported format writes nothing (report_success=false), and the call fails whenever the report file is not on disk afterwards (re-stat of report_file_path). export_asset_as_text returns a canonical dump inline.
 
 | Parameter | Type | Required | Description |
 |---|---|---|---|
@@ -107,7 +107,7 @@ Load an asset and write a property report to a new file Saved/Reports/Assets/&lt
 | `report_format` | string | yes | Report format: 'json' or 'txt'. |
 | `visible_only` | boolean | no | Optional bool (default false): write only the editable or Blueprint-visible properties, each as its details-panel text (a JSON `properties` object of name -> text), with report_type "Visible Properties", instead of the full census. |
 
-**Returns:** `{ asset_path: string, report_format: string, report_success: bool, report_message: string, report_file_path: string, report_file_name: string, report_file_size_bytes: int, report_file_size_mb: number, asset_class: string, package_name: string, original_file_size_bytes: int, original_file_size_mb: number, report_timestamp: string, report_status: string, report_type: string, report_directory: string }`
+**Returns:** `{ asset_path: string, report_format: string, report_success: bool, report_message: string, report_file_path: string, report_file_name: string, report_file_size_bytes: int, report_file_size_mb: number, asset_class: string, package_name: string, original_file_size_bytes: int, original_file_size_mb: number, report_timestamp: string, report_status: string, report_type: string, report_directory: string, success: bool, error?: string }`
 
 ## `get_render_queue`
 
@@ -136,7 +136,7 @@ Renders a Level Sequence to PNG frames with Movie Render Queue: adds a job named
 
 *Destructive, idempotent.*
 
-Set where and how a Movie Render Queue job writes its frames: resolution, output folder and image format, on the job's configuration. Use it after create_render_job, which makes the job; the queue is rendered by render_sequence_to_movie, which adds a job of its own for a sequence and then renders every job in the queue, this one included; read the queue back with get_render_queue. Each format adds its image-sequence output to the job and none is removed, so calling it with png and then jpg writes both (delete_render_job and create_render_job start the job over). Settings that are not given keep their value; an unknown format, or a resolution with only one side or a side of 0 or less, is refused and nothing changes. exr falls back to png when the EXR output is not available, and format says which was used. The queue lives in this editor session: nothing is saved to disk, and the job is lost when the editor closes.
+Set where and how a Movie Render Queue job writes its frames: resolution, output folder and image format, on the job's configuration. Use it after create_render_job, which makes the job; the queue is rendered by render_sequence_to_movie, which adds a job of its own for a sequence and then renders every job in the queue, this one included; read the queue back with get_render_queue. Each format adds its image-sequence output to the job and none is removed, so calling it with png and then jpg writes both (delete_render_job and create_render_job start the job over). Settings that are not given keep their value; an unknown format, or a resolution with only one side or a side of 0 or less, is refused and nothing changes. exr falls back to png when the EXR output is not available, and format says which was used. configured is read back off the configuration (both settings on it, the given resolution and folder held), and the call fails when it is false. The queue lives in this editor session: nothing is saved to disk, and the job is lost when the editor closes.
 
 | Parameter | Type | Required | Description |
 |---|---|---|---|

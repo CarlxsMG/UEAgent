@@ -130,6 +130,24 @@ namespace
         }
     }
 
+    // The Weight UPROPERTY of a channel class: a float on each concrete channel class (Pose, Trajectory...), not on
+    // the base UPoseSearchFeatureChannel. Null when the class has none.
+    FFloatProperty* PoseSearch_WeightProperty(const UClass* ChannelClass)
+    {
+        return ChannelClass ? FindFProperty<FFloatProperty>(ChannelClass, TEXT("Weight")) : nullptr;
+    }
+
+    // The error of an edit whose verdict needs BOTH its effect, measured into AppliedField, and the save of its asset
+    // (empty when both hold): an effect that re-read false is named as the cause even when the save went through.
+    FString PoseSearch_EditError(bool bApplied, const TCHAR* AppliedField, bool bSaved, const TCHAR* Command)
+    {
+        if (!bApplied)
+        {
+            return mcp_common::MeasuredOutcomeError(Command, AppliedField);
+        }
+        return bSaved ? FString() : mcp_common::SavedOutcomeError(Command);
+    }
+
     // The schema's finalized channels as [{ class, channel_name, weight }] (weight 1 without a Weight property).
     TArray<TSharedPtr<FJsonValue>> PoseSearch_ChannelsJson(const UPoseSearchSchema* Schema)
     {
@@ -144,7 +162,7 @@ namespace
             ChanObj->SetStringField(TEXT("class"), ChannelPtr->GetClass()->GetName());
             ChanObj->SetStringField(TEXT("channel_name"),
                 ChannelPtr->GetClass()->GetName().Replace(TEXT("PoseSearchFeatureChannel_"), TEXT("")));
-            const FFloatProperty* WeightProp = FindFProperty<FFloatProperty>(ChannelPtr->GetClass(), TEXT("Weight"));
+            const FFloatProperty* WeightProp = PoseSearch_WeightProperty(ChannelPtr->GetClass());
             ChanObj->SetNumberField(TEXT("weight"),
                 WeightProp ? WeightProp->GetPropertyValue_InContainer(ChannelPtr) : 1.0f);
             ChannelsJson.Add(MakeShared<FJsonValueObject>(ChanObj));
@@ -192,11 +210,11 @@ TSharedPtr<FJsonObject> HandleCreatePoseSearchSchema(const TSharedPtr<FJsonObjec
 
     auto BuildPayload = [&](UPoseSearchSchema* Schema, bool bCreated) -> TSharedPtr<FJsonObject>
     {
-        TSharedPtr<FJsonObject> Obj = MakeShared<FJsonObject>();
-        Obj->SetStringField(TEXT("name"), Name);
-        Obj->SetStringField(TEXT("package_path"), PackagePath);
-        Obj->SetStringField(TEXT("asset_path"), Schema->GetPathName());
-        Obj->SetStringField(TEXT("schema_path"), FullPath);
+        TSharedPtr<FJsonObject> Payload = MakeShared<FJsonObject>();
+        Payload->SetStringField(TEXT("name"), Name);
+        Payload->SetStringField(TEXT("package_path"), PackagePath);
+        Payload->SetStringField(TEXT("asset_path"), Schema->GetPathName());
+        Payload->SetStringField(TEXT("schema_path"), FullPath);
         // The schema's own skeletons, read back from it rather than echoed from the request: skeleton_path is
         // the first one, skeleton_paths all of them.
         TArray<FString> SkeletonPaths;
@@ -207,19 +225,19 @@ TSharedPtr<FJsonObject> HandleCreatePoseSearchSchema(const TSharedPtr<FJsonObjec
                 SkeletonPaths.Add(RoledSkeleton.Skeleton->GetPathName());
             }
         }
-        Obj->SetStringField(TEXT("skeleton_path"), SkeletonPaths.IsEmpty() ? FString() : SkeletonPaths[0]);
+        Payload->SetStringField(TEXT("skeleton_path"), SkeletonPaths.IsEmpty() ? FString() : SkeletonPaths[0]);
         TArray<TSharedPtr<FJsonValue>> SkeletonPathsJson;
         for (const FString& Path : SkeletonPaths)
         {
             SkeletonPathsJson.Add(MakeShared<FJsonValueString>(Path));
         }
-        Obj->SetArrayField(TEXT("skeleton_paths"), SkeletonPathsJson);
-        Obj->SetNumberField(TEXT("sample_rate"), Schema->SampleRate);
-        Obj->SetNumberField(TEXT("schema_cardinality"), Schema->SchemaCardinality);
-        Obj->SetNumberField(TEXT("channel_count"), Schema->GetChannels().Num());
-        PoseSearch_AddFinalizeState(Obj, Schema);
-        Obj->SetBoolField(TEXT("created"), bCreated);
-        return Obj;
+        Payload->SetArrayField(TEXT("skeleton_paths"), SkeletonPathsJson);
+        Payload->SetNumberField(TEXT("sample_rate"), Schema->SampleRate);
+        Payload->SetNumberField(TEXT("schema_cardinality"), Schema->SchemaCardinality);
+        Payload->SetNumberField(TEXT("channel_count"), Schema->GetChannels().Num());
+        PoseSearch_AddFinalizeState(Payload, Schema);
+        Payload->SetBoolField(TEXT("created"), bCreated);
+        return Payload;
     };
 
     // Idempotent: an existing schema is returned as it is. Nothing is applied to it, so nothing is saved, and
@@ -231,7 +249,7 @@ TSharedPtr<FJsonObject> HandleCreatePoseSearchSchema(const TSharedPtr<FJsonObjec
         Obj->SetBoolField(TEXT("saved"), false);
         Obj->SetStringField(TEXT("message"),
             TEXT("UPoseSearchSchema already exists; loaded the existing asset unchanged, nothing saved"));
-        return mcp_common::MakeOkReply(Obj);
+        return mcp_common::MakeNoChangeReply(Obj, TEXT("AnimAssetUtils::FindExisting loaded a UPoseSearchSchema at that path"));
     }
     // An asset of another class at that path is refused before the skeleton is loaded.
     if (const FString Conflict = mcp_common::AssetNameConflict(FullPath, Name, UPoseSearchSchema::StaticClass()); !Conflict.IsEmpty())
@@ -306,18 +324,18 @@ TSharedPtr<FJsonObject> HandleCreatePoseSearchDatabase(const TSharedPtr<FJsonObj
 
     auto BuildPayload = [&](UPoseSearchDatabase* Database, bool bCreated) -> TSharedPtr<FJsonObject>
     {
-        TSharedPtr<FJsonObject> Obj = MakeShared<FJsonObject>();
-        Obj->SetStringField(TEXT("name"), Name);
-        Obj->SetStringField(TEXT("package_path"), PackagePath);
-        Obj->SetStringField(TEXT("asset_path"), Database->GetPathName());
-        Obj->SetStringField(TEXT("database_path"), FullPath);
+        TSharedPtr<FJsonObject> Payload = MakeShared<FJsonObject>();
+        Payload->SetStringField(TEXT("name"), Name);
+        Payload->SetStringField(TEXT("package_path"), PackagePath);
+        Payload->SetStringField(TEXT("asset_path"), Database->GetPathName());
+        Payload->SetStringField(TEXT("database_path"), FullPath);
         // The database's own schema, read back from it rather than echoed from the request.
-        Obj->SetStringField(TEXT("schema_path"), Database->Schema ? Database->Schema->GetPathName() : FString());
-        Obj->SetNumberField(TEXT("schema_cardinality"),
+        Payload->SetStringField(TEXT("schema_path"), Database->Schema ? Database->Schema->GetPathName() : FString());
+        Payload->SetNumberField(TEXT("schema_cardinality"),
             Database->Schema ? Database->Schema->SchemaCardinality : 0);
-        Obj->SetNumberField(TEXT("animation_asset_count"), Database->GetNumAnimationAssets());
-        Obj->SetBoolField(TEXT("created"), bCreated);
-        return Obj;
+        Payload->SetNumberField(TEXT("animation_asset_count"), Database->GetNumAnimationAssets());
+        Payload->SetBoolField(TEXT("created"), bCreated);
+        return Payload;
     };
 
     // Idempotent: an existing database is returned as it is. Nothing is applied to it, so nothing is saved, and
@@ -329,7 +347,7 @@ TSharedPtr<FJsonObject> HandleCreatePoseSearchDatabase(const TSharedPtr<FJsonObj
         Obj->SetBoolField(TEXT("saved"), false);
         Obj->SetStringField(TEXT("message"),
             TEXT("UPoseSearchDatabase already exists; loaded the existing asset unchanged, nothing saved"));
-        return mcp_common::MakeOkReply(Obj);
+        return mcp_common::MakeNoChangeReply(Obj, TEXT("AnimAssetUtils::FindExisting loaded a UPoseSearchDatabase at that path"));
     }
     // An asset of another class at that path is refused before the schema is loaded.
     if (const FString Conflict = mcp_common::AssetNameConflict(FullPath, Name, UPoseSearchDatabase::StaticClass()); !Conflict.IsEmpty())
@@ -370,11 +388,11 @@ TSharedPtr<FJsonObject> HandleCreatePoseSearchDatabase(const TSharedPtr<FJsonObj
 // ---------------------------------------------------------------------------
 // add_pose_search_channel_to_schema
 // ---------------------------------------------------------------------------
-// MCP:add_pose_search_channel_to_schema - Add a feature channel (what motion matching compares: Pose, Trajectory, Position, Velocity or Heading) to a Pose Search schema, or, when the schema already has a channel of that class, set that channel's weight instead (already_existed true), then re-finalize the schema and save it. Use it to shape what a database built on the schema matches on; remove one with remove_pose_search_channel_from_schema, read the result with get_pose_search_schema_info, and rebuild the index afterwards with build_pose_search_database_index, which this does not do. Idempotent per channel class: the check looks at every channel the schema has, finalized or not, so a repeat call never adds a duplicate. finalized says whether the schema finalized with the change: when false (schema_cardinality 0, a finalize_warning, usually a channel naming a bone the skeleton lacks) the channel is still added and saved, but the schema cannot be built until that is fixed. An unknown channel_type or a schema that does not load is an error and nothing changes; a failed save answers success false with the change kept in memory.
+// MCP:add_pose_search_channel_to_schema - Add a feature channel (what motion matching compares: Pose, Trajectory, Position, Velocity or Heading) to a Pose Search schema, or, when the schema already has a channel of that class, set that channel's weight instead (already_existed true), then re-finalize the schema and save it. Use it to shape what a database built on the schema matches on; remove one with remove_pose_search_channel_from_schema, read the result with get_pose_search_schema_info, and rebuild the index afterwards with build_pose_search_database_index, which this does not do. Idempotent per channel class: the check looks at every channel the schema has, finalized or not, so a repeat call never adds a duplicate. finalized says whether the schema finalized with the change: when false (schema_cardinality 0, a finalize_warning, usually a channel naming a bone the skeleton lacks) the channel is still added and saved, but the schema cannot be built until that is fixed. An unknown channel_type or a schema that does not load is an error and nothing changes; a new channel missing from the schema afterwards, a weight that re-reads different from the request, or a failed save answers success false with the change kept in memory.
 //   @param schema_path - Asset path of the UPoseSearchSchema (required).
 //   @param channel_type - One of 'Pose', 'Trajectory', 'Position', 'Velocity', 'Heading' (required).
 //   @param weight - How much this channel counts against the others when matching, a float >= 0 (default 1.0); omitting it on an existing channel resets that channel's weight to 1.0.
-//   @returns { schema_path, channel_type, channel_class, weight, schema_cardinality, channel_count (finalized), source_channel_count, finalized, finalize_warning?, added, already_existed, weight_updated, saved, save_error?, message }
+//   @returns { schema_path, channel_type, channel_class, weight (re-read), requested_weight, weight_applied, schema_cardinality, channel_count (finalized), source_channel_count, finalized, finalize_warning?, added, already_existed, weight_updated, saved, save_error?, message }
 TSharedPtr<FJsonObject> HandleAddPoseSearchChannelToSchema(const TSharedPtr<FJsonObject>& Params)
 {
     FString SchemaPath;
@@ -400,34 +418,41 @@ TSharedPtr<FJsonObject> HandleAddPoseSearchChannelToSchema(const TSharedPtr<FJso
 
     Schema->Modify();
 
-    auto BuildPayload = [&](bool bAlreadyExisted, bool bWeightUpdated) -> TSharedPtr<FJsonObject>
+    // Weight is a public float UPROPERTY of the concrete channel classes (Pose/Trajectory/Position/etc.), not of the
+    // base UPoseSearchFeatureChannel, so it is written and read back by reflection for any channel subclass.
+    FFloatProperty* WeightProp = PoseSearch_WeightProperty(ChannelClass);
+
+    // Channel is the channel the call wrote, read after the finalize: weight is what it stores, weight_applied
+    // whether that is the requested weight (also returned in bOutWeightApplied), added whether a new channel is
+    // among the schema's source channels.
+    auto BuildPayload = [&](const UPoseSearchFeatureChannel* Channel, bool bAlreadyExisted, bool bAdded,
+        bool& bOutWeightApplied) -> TSharedPtr<FJsonObject>
     {
-        TSharedPtr<FJsonObject> Obj = MakeShared<FJsonObject>();
-        Obj->SetStringField(TEXT("schema_path"), SchemaPath);
-        Obj->SetStringField(TEXT("channel_type"), ChannelType);
-        Obj->SetStringField(TEXT("channel_class"), ChannelClass->GetName());
-        Obj->SetNumberField(TEXT("weight"), Weight);
-        Obj->SetNumberField(TEXT("schema_cardinality"), Schema->SchemaCardinality);
-        Obj->SetNumberField(TEXT("channel_count"), Schema->GetChannels().Num());
-        PoseSearch_AddFinalizeState(Obj, Schema);
-        Obj->SetBoolField(TEXT("added"), !bAlreadyExisted);
-        Obj->SetBoolField(TEXT("already_existed"), bAlreadyExisted);
-        Obj->SetBoolField(TEXT("weight_updated"), bWeightUpdated);
-        return Obj;
+        const float StoredWeight = WeightProp ? WeightProp->GetPropertyValue_InContainer(Channel) : 1.0f;
+        bOutWeightApplied = WeightProp != nullptr && FMath::IsNearlyEqual(StoredWeight, Weight);
+        TSharedPtr<FJsonObject> Payload = MakeShared<FJsonObject>();
+        Payload->SetStringField(TEXT("schema_path"), SchemaPath);
+        Payload->SetStringField(TEXT("channel_type"), ChannelType);
+        Payload->SetStringField(TEXT("channel_class"), ChannelClass->GetName());
+        Payload->SetNumberField(TEXT("weight"), StoredWeight);
+        Payload->SetNumberField(TEXT("requested_weight"), Weight);
+        Payload->SetBoolField(TEXT("weight_applied"), bOutWeightApplied);
+        Payload->SetNumberField(TEXT("schema_cardinality"), Schema->SchemaCardinality);
+        Payload->SetNumberField(TEXT("channel_count"), Schema->GetChannels().Num());
+        PoseSearch_AddFinalizeState(Payload, Schema);
+        Payload->SetBoolField(TEXT("added"), bAdded);
+        Payload->SetBoolField(TEXT("already_existed"), bAlreadyExisted);
+        Payload->SetBoolField(TEXT("weight_updated"), bAlreadyExisted && bOutWeightApplied);
+        return Payload;
     };
 
     // Idempotent: if a channel of this exact class is already on the schema,
     // update its Weight and return already_existed=true (no append).
-    if (const UPoseSearchFeatureChannel* Existing = FindChannelOfClass(Schema, ChannelClass))
+    if (UPoseSearchFeatureChannel* Existing = FindChannelOfClass(Schema, ChannelClass))
     {
-        // FinalizedChannels entries are typed const but Weight is a public float
-        // UPROPERTY on the DERIVED classes (Pose/Trajectory/Position/etc.), NOT on
-        // the base UPoseSearchFeatureChannel. Use reflection so this works for any
-        // concrete channel subclass we add later. Modify() above keeps the txn clean.
-        if (FFloatProperty* WeightProp = FindFProperty<FFloatProperty>(Existing->GetClass(), TEXT("Weight")))
+        if (WeightProp)
         {
-            WeightProp->SetPropertyValue_InContainer(
-                const_cast<UPoseSearchFeatureChannel*>(Existing), Weight);
+            WeightProp->SetPropertyValue_InContainer(Existing, Weight);
         }
 
         // PostEditChange triggers Schema's WITH_EDITOR PostEditChangeProperty
@@ -438,11 +463,16 @@ TSharedPtr<FJsonObject> HandleAddPoseSearchChannelToSchema(const TSharedPtr<FJso
         FString SaveError;
         const bool bSaved = mcp_common::SaveAssetPackage(Schema->GetPackage(), Schema, SaveError);
 
-        TSharedPtr<FJsonObject> Obj = BuildPayload(/*bAlreadyExisted=*/true, /*bWeightUpdated=*/true);
-        Obj->SetStringField(TEXT("message"), bSaved
-            ? TEXT("Channel of requested type already existed; weight updated and saved")
+        bool bWeightApplied = false;
+        TSharedPtr<FJsonObject> Obj = BuildPayload(Existing, /*bAlreadyExisted=*/true, /*bAdded=*/false, bWeightApplied);
+        Obj->SetStringField(TEXT("message"), !bWeightApplied
+            ? FString(TEXT("Channel of requested type already existed, but its weight re-reads different from the request"))
+            : bSaved
+            ? FString(TEXT("Channel of requested type already existed; weight updated and saved"))
             : FString::Printf(TEXT("Channel exists, weight updated, save failed: %s"), *SaveError));
-        return mcp_common::MakeSavedReply(Obj, bSaved, TEXT("add_pose_search_channel_to_schema"), SaveError);
+        mcp_common::AddSaveOutcome(Obj, bSaved, SaveError);
+        return mcp_common::MakeOutcomeReply(Obj, bWeightApplied && bSaved,
+            PoseSearch_EditError(bWeightApplied, TEXT("weight_applied"), bSaved, TEXT("add_pose_search_channel_to_schema")));
     }
 
     // Append a fresh channel instance and let the post-edit finalize it.
@@ -453,7 +483,7 @@ TSharedPtr<FJsonObject> HandleAddPoseSearchChannelToSchema(const TSharedPtr<FJso
         return mcp_common::MakeErrorReply(
             FString::Printf(TEXT("Failed to NewObject channel of class %s"), *ChannelClass->GetName()));
     }
-    if (FFloatProperty* WeightProp = FindFProperty<FFloatProperty>(ChannelClass, TEXT("Weight")))
+    if (WeightProp)
     {
         WeightProp->SetPropertyValue_InContainer(NewChannel, Weight);
     }
@@ -467,17 +497,27 @@ TSharedPtr<FJsonObject> HandleAddPoseSearchChannelToSchema(const TSharedPtr<FJso
     FString SaveError;
     const bool bSaved = mcp_common::SaveAssetPackage(Schema->GetPackage(), Schema, SaveError);
 
-    TSharedPtr<FJsonObject> Obj = BuildPayload(/*bAlreadyExisted=*/false, /*bWeightUpdated=*/false);
-    Obj->SetStringField(TEXT("message"), bSaved
-        ? TEXT("Channel added and saved")
+    // Read back: the new channel is one of the schema's source channels, finalized or not.
+    const bool bAdded = PoseSearch_SourceChannels(Schema).Contains(NewChannel);
+    bool bWeightApplied = false;
+    TSharedPtr<FJsonObject> Obj = BuildPayload(NewChannel, /*bAlreadyExisted=*/false, bAdded, bWeightApplied);
+    Obj->SetStringField(TEXT("message"), !bAdded
+        ? FString(TEXT("The new channel is not among the schema's channels after AddChannel; nothing was added"))
+        : !bWeightApplied
+        ? FString(TEXT("Channel added, but its weight re-reads different from the request"))
+        : bSaved
+        ? FString(TEXT("Channel added and saved"))
         : FString::Printf(TEXT("Channel added but save failed: %s"), *SaveError));
-    return mcp_common::MakeSavedReply(Obj, bSaved, TEXT("add_pose_search_channel_to_schema"), SaveError);
+    mcp_common::AddSaveOutcome(Obj, bSaved, SaveError);
+    return mcp_common::MakeOutcomeReply(Obj, bAdded && bWeightApplied && bSaved,
+        PoseSearch_EditError(bAdded && bWeightApplied, bAdded ? TEXT("weight_applied") : TEXT("added"), bSaved,
+            TEXT("add_pose_search_channel_to_schema")));
 }
 
 // ---------------------------------------------------------------------------
 // remove_pose_search_channel_from_schema  (inverse of add_pose_search_channel_to_schema)
 // ---------------------------------------------------------------------------
-// MCP:remove_pose_search_channel_from_schema - Remove one feature channel (a UPoseSearchFeatureChannel_* such as Pose or Trajectory) from a motion-matching UPoseSearchSchema, chosen by index or by type, in one undo step; the schema is then re-finalized (PostEditChange) and saved. The inverse of add_pose_search_channel_to_schema; to only lower a channel's influence, set its weight with that tool instead. List the channels first with get_pose_search_schema_info, and rebuild every database that uses the schema with build_pose_search_database_index afterwards, since the old index no longer matches. An index out of range or no channel of that type is a success with removed=false, already_absent=true and nothing saved. Not idempotent: indices shift after a removal, and by type each call takes the next channel of that class. Passing neither selector, an unknown channel_type, or a schema that does not load is an error. previous_count and channel_count count the schema's source channels (the list channel_index indexes) before and after the call, so a removal shows as one less; finalized_channel_count is the finalized view, 0 when finalizing fails, and finalized and finalize_warning say whether the schema finalized. A failed save (always while PIE runs) makes success false, with saved=false and save_error.
+// MCP:remove_pose_search_channel_from_schema - Remove one feature channel (a UPoseSearchFeatureChannel_* such as Pose or Trajectory) from a motion-matching UPoseSearchSchema, chosen by index or by type, in one undo step; the schema is then re-finalized (PostEditChange) and saved. The inverse of add_pose_search_channel_to_schema; to only lower a channel's influence, set its weight with that tool instead. List the channels first with get_pose_search_schema_info, and rebuild every database that uses the schema with build_pose_search_database_index afterwards, since the old index no longer matches. An index out of range or no channel of that type is a success with removed=false, already_absent=true and nothing saved. Not idempotent: indices shift after a removal, and by type each call takes the next channel of that class. Passing neither selector, an unknown channel_type, or a schema that does not load is an error. previous_count and channel_count count the schema's source channels (the list channel_index indexes) before and after the call, so a removal shows as one less; finalized_channel_count is the finalized view, 0 when finalizing fails, and finalized and finalize_warning say whether the schema finalized. removed is read back (the source list is one shorter without that channel); a channel still there, or a failed save (always while PIE runs, saved=false and save_error), makes success false.
 //   @param schema_path - UPoseSearchSchema asset as a package or object path, e.g. "/Game/MotionMatching/PSS_Locomotion" (required).
 //   @param channel_index - 0-based index into the schema's source channel list (the order of get_pose_search_schema_info's finalized_channels once the schema is finalized; that tool lists none before); takes precedence over channel_type when both are given.
 //   @param channel_type - "Pose", "Trajectory", "Position", "Velocity" or "Heading", case ignored; removes the first channel of that class, subclasses included. Used only when channel_index is absent.
@@ -573,23 +613,23 @@ TSharedPtr<FJsonObject> HandleRemovePoseSearchChannelFromSchema(const TSharedPtr
 
     auto BuildPayload = [&](bool bRemoved) -> TSharedPtr<FJsonObject>
     {
-        TSharedPtr<FJsonObject> Obj = MakeShared<FJsonObject>();
-        Obj->SetStringField(TEXT("schema_path"), SchemaPath);
-        Obj->SetNumberField(TEXT("channel_index"), bHasIndex ? ChannelIndex : RemoveIndex);
-        Obj->SetStringField(TEXT("channel_type"), bHasType ? ChannelType : FString());
-        Obj->SetStringField(TEXT("channel_class"),
+        TSharedPtr<FJsonObject> Payload = MakeShared<FJsonObject>();
+        Payload->SetStringField(TEXT("schema_path"), SchemaPath);
+        Payload->SetNumberField(TEXT("channel_index"), bHasIndex ? ChannelIndex : RemoveIndex);
+        Payload->SetStringField(TEXT("channel_type"), bHasType ? ChannelType : FString());
+        Payload->SetStringField(TEXT("channel_class"),
             ResolvedClass ? ResolvedClass->GetName()
                           : (ChannelClass ? ChannelClass->GetName() : FString()));
-        Obj->SetNumberField(TEXT("schema_cardinality"), Schema->SchemaCardinality);
+        Payload->SetNumberField(TEXT("schema_cardinality"), Schema->SchemaCardinality);
         // channel_count and previous_count count the same list, the schema's source channels (the one channel_index
         // indexes), after and before; the finalized view, empty when finalizing fails, is finalized_channel_count.
-        Obj->SetNumberField(TEXT("channel_count"), Helper.Num());
-        Obj->SetNumberField(TEXT("previous_count"), PreviousCount);
-        Obj->SetNumberField(TEXT("finalized_channel_count"), Schema->GetChannels().Num());
-        PoseSearch_AddFinalizeState(Obj, Schema);
-        Obj->SetBoolField(TEXT("removed"), bRemoved);
-        Obj->SetBoolField(TEXT("already_absent"), !bRemoved);
-        return Obj;
+        Payload->SetNumberField(TEXT("channel_count"), Helper.Num());
+        Payload->SetNumberField(TEXT("previous_count"), PreviousCount);
+        Payload->SetNumberField(TEXT("finalized_channel_count"), Schema->GetChannels().Num());
+        PoseSearch_AddFinalizeState(Payload, Schema);
+        Payload->SetBoolField(TEXT("removed"), bRemoved);
+        Payload->SetBoolField(TEXT("already_absent"), !bRemoved);
+        return Payload;
     };
 
     // Idempotent: no matching channel (out-of-range index, or no channel of the
@@ -602,8 +642,13 @@ TSharedPtr<FJsonObject> HandleRemovePoseSearchChannelFromSchema(const TSharedPtr
         Obj->SetStringField(TEXT("message"), bHasIndex
             ? FString::Printf(TEXT("channel_index %d out of range [0, %d); nothing removed, nothing saved"), ChannelIndex, PreviousCount)
             : FString::Printf(TEXT("No channel of type '%s' on schema; nothing removed, nothing saved"), *ChannelType));
-        return mcp_common::MakeOkReply(Obj);
+        return mcp_common::MakeNoChangeReply(Obj, bHasIndex
+            ? TEXT("FScriptArrayHelper::Num of UPoseSearchSchema::Channels is at most channel_index")
+            : TEXT("UPoseSearchSchema::Channels holds no channel of that class"));
     }
+
+    const FObjectPropertyBase* ChannelPtrProp = CastField<FObjectPropertyBase>(ChannelsProp->Inner);
+    const UObject* RemovedChannel = ChannelPtrProp ? ChannelPtrProp->GetObjectPropertyValue(Helper.GetRawPtr(RemoveIndex)) : nullptr;
 
     Schema->Modify();
 
@@ -619,17 +664,24 @@ TSharedPtr<FJsonObject> HandleRemovePoseSearchChannelFromSchema(const TSharedPtr
     FString SaveError;
     const bool bSaved = mcp_common::SaveAssetPackage(Schema->GetPackage(), Schema, SaveError);
 
-    TSharedPtr<FJsonObject> Obj = BuildPayload(/*bRemoved=*/true);
-    Obj->SetStringField(TEXT("message"), bSaved
-        ? TEXT("Channel removed and saved")
+    // Read back: the source list is one shorter and no longer holds the removed channel.
+    const bool bRemoved = Helper.Num() == PreviousCount - 1
+        && !PoseSearch_SourceChannels(Schema).Contains(RemovedChannel);
+    TSharedPtr<FJsonObject> Obj = BuildPayload(bRemoved);
+    Obj->SetStringField(TEXT("message"), !bRemoved
+        ? FString(TEXT("The channel is still in the schema's source channels after the removal"))
+        : bSaved
+        ? FString(TEXT("Channel removed and saved"))
         : FString::Printf(TEXT("Channel removed but save failed: %s"), *SaveError));
-    return mcp_common::MakeSavedReply(Obj, bSaved, TEXT("remove_pose_search_channel_from_schema"), SaveError);
+    mcp_common::AddSaveOutcome(Obj, bSaved, SaveError);
+    return mcp_common::MakeOutcomeReply(Obj, bRemoved && bSaved,
+        PoseSearch_EditError(bRemoved, TEXT("removed"), bSaved, TEXT("remove_pose_search_channel_from_schema")));
 }
 
 // ---------------------------------------------------------------------------
 // add_animation_asset_to_pose_search_database
 // ---------------------------------------------------------------------------
-// MCP:add_animation_asset_to_pose_search_database - Append an animation asset to a UPoseSearchDatabase as an enabled entry over its full range, then save the database; an asset already in it is left alone (already_existed=true, saved=false, nothing saved). The asset type is not checked, and the search index is not rebuilt: run build_pose_search_database_index afterwards.
+// MCP:add_animation_asset_to_pose_search_database - Append an animation asset to a UPoseSearchDatabase as an enabled entry over its full range, then save the database; an asset already in it is left alone (already_existed=true, saved=false, nothing saved). The asset type is not checked, and the search index is not rebuilt: run build_pose_search_database_index afterwards. added is read back (one more entry, holding the asset); false, or a failed save, makes success false.
 //   @param database_path - Asset path of the UPoseSearchDatabase (required).
 //   @param animation_asset_path - Asset path of a UAnimSequenceBase / UAnimComposite / UAnimMontage / UBlendSpace (required).
 //   @returns { database_path, animation_asset_path, animation_asset_count, added, already_existed, saved, message }
@@ -662,10 +714,11 @@ TSharedPtr<FJsonObject> HandleAddAnimationAssetToPoseSearchDatabase(const TShare
         Obj->SetBoolField(TEXT("already_existed"), true);
         Obj->SetBoolField(TEXT("saved"), false);
         Obj->SetStringField(TEXT("message"), TEXT("Animation asset already in database; nothing added, nothing saved"));
-        return mcp_common::MakeOkReply(Obj);
+        return mcp_common::MakeNoChangeReply(Obj, TEXT("UPoseSearchDatabase::Contains found the animation asset"));
     }
 
     Database->Modify();
+    const int32 PreviousCount = Database->GetNumAnimationAssets();
 
     // Defaults match a freshly-authored asset entry: bEnabled=true,
     // SamplingRange={0,0} (entire frame range), MirrorOption=UnmirroredOnly.
@@ -678,16 +731,26 @@ TSharedPtr<FJsonObject> HandleAddAnimationAssetToPoseSearchDatabase(const TShare
     FString SaveError;
     const bool bSaved = mcp_common::SaveAssetPackage(Database->GetPackage(), Database, SaveError);
 
+    // Read back: one more entry, and the appended one holds the asset.
+    const int32 NewCount = Database->GetNumAnimationAssets();
+    const FPoseSearchDatabaseAnimationAsset* AddedEntry =
+        NewCount == PreviousCount + 1 ? Database->GetDatabaseAnimationAsset(PreviousCount) : nullptr;
+    const bool bAdded = AddedEntry && AddedEntry->GetAnimationAsset() == AnimAsset;
+
     TSharedPtr<FJsonObject> Obj = MakeShared<FJsonObject>();
     Obj->SetStringField(TEXT("database_path"), DatabasePath);
     Obj->SetStringField(TEXT("animation_asset_path"), AnimationAssetPath);
-    Obj->SetNumberField(TEXT("animation_asset_count"), Database->GetNumAnimationAssets());
-    Obj->SetBoolField(TEXT("added"), true);
+    Obj->SetNumberField(TEXT("animation_asset_count"), NewCount);
+    Obj->SetBoolField(TEXT("added"), bAdded);
     Obj->SetBoolField(TEXT("already_existed"), false);
-    Obj->SetStringField(TEXT("message"), bSaved
-        ? TEXT("Animation asset added and saved")
+    Obj->SetStringField(TEXT("message"), !bAdded
+        ? FString(TEXT("The database holds no new entry for the animation asset after AddAnimationAsset"))
+        : bSaved
+        ? FString(TEXT("Animation asset added and saved"))
         : FString::Printf(TEXT("Animation asset added but save failed: %s"), *SaveError));
-    return mcp_common::MakeSavedReply(Obj, bSaved, TEXT("add_animation_asset_to_pose_search_database"), SaveError);
+    mcp_common::AddSaveOutcome(Obj, bSaved, SaveError);
+    return mcp_common::MakeOutcomeReply(Obj, bAdded && bSaved,
+        PoseSearch_EditError(bAdded, TEXT("added"), bSaved, TEXT("add_animation_asset_to_pose_search_database")));
 }
 
 // ---------------------------------------------------------------------------
@@ -902,7 +965,7 @@ TSharedPtr<FJsonObject> HandleInspectPoseSearchDatabase(const TSharedPtr<FJsonOb
 // Database animation-asset removal.
 // ---------------------------------------------------------------------------
 
-// MCP:remove_animation_asset_from_pose_search_database - Remove one FPoseSearchDatabaseAnimationAsset entry from a UPoseSearchDatabase by 0-based index (inverse of add_animation_asset_to_pose_search_database). Idempotent: an out-of-range index returns removed:false + note, not an error. The database index is NOT rebuilt here -- run build_pose_search_database_index afterwards.
+// MCP:remove_animation_asset_from_pose_search_database - Remove one FPoseSearchDatabaseAnimationAsset entry from a UPoseSearchDatabase by 0-based index (inverse of add_animation_asset_to_pose_search_database). Idempotent: an out-of-range index returns removed:false + note, not an error. removed is read back (new_count one below previous_count); false, or a failed save, makes success false. The database index is NOT rebuilt here -- run build_pose_search_database_index afterwards.
 //   @param database_path - Full /Game/... asset path of the database.
 //   @param animation_asset_index - 0-based index into DatabaseAnimationAssets[].
 //   @returns { database_path, animation_asset_index, removed, previous_count, new_count }
@@ -931,19 +994,24 @@ TSharedPtr<FJsonObject> HandleRemoveAnimationAssetFromPoseSearchDatabase(const T
         Resp->SetNumberField(TEXT("new_count"), PrevCount);
         Resp->SetStringField(TEXT("note"),
             FString::Printf(TEXT("animation_asset_index %d out of range [0, %d)"), AnimAssetIndex, PrevCount));
-        return mcp_common::MakeOkReply(Resp);
+        return mcp_common::MakeNoChangeReply(Resp, TEXT("UPoseSearchDatabase::GetNumAnimationAssets holds no entry at that index"));
     }
     Database->Modify();
     Database->RemoveAnimationAssetAt(AnimAssetIndex);
     FString SaveError;
     const bool bSaved = mcp_common::SaveAssetPackage(Database->GetPackage(), Database, SaveError);
+    // Read back: the database holds one entry less.
+    const int32 NewCount = Database->GetNumAnimationAssets();
+    const bool bRemoved = NewCount == PrevCount - 1;
     TSharedPtr<FJsonObject> Resp = MakeShared<FJsonObject>();
     Resp->SetStringField(TEXT("database_path"), Database->GetPathName());
     Resp->SetNumberField(TEXT("animation_asset_index"), AnimAssetIndex);
-    Resp->SetBoolField(TEXT("removed"), true);
+    Resp->SetBoolField(TEXT("removed"), bRemoved);
     Resp->SetNumberField(TEXT("previous_count"), PrevCount);
-    Resp->SetNumberField(TEXT("new_count"), Database->GetNumAnimationAssets());
-    return mcp_common::MakeSavedReply(Resp, bSaved, TEXT("remove_animation_asset_from_pose_search_database"), SaveError);
+    Resp->SetNumberField(TEXT("new_count"), NewCount);
+    mcp_common::AddSaveOutcome(Resp, bSaved, SaveError);
+    return mcp_common::MakeOutcomeReply(Resp, bRemoved && bSaved,
+        PoseSearch_EditError(bRemoved, TEXT("removed"), bSaved, TEXT("remove_animation_asset_from_pose_search_database")));
 }
 
 // ---------------------------------------------------------------------------
@@ -1496,7 +1564,7 @@ TSharedPtr<FJsonObject> HandleSetPoseSearchSchemaRole(const TSharedPtr<FJsonObje
 //   the roled-skeleton set) and are WITH_EDITOR-gated (Finalize is editor-only).
 // ---------------------------------------------------------------------------
 
-// MCP:remove_pose_search_roled_skeleton - Remove one roled skeleton entry (FPoseSearchRoledSkeleton: a role name bound to a USkeleton and optional mirror table) from a UPoseSearchSchema, chosen by role or by index, in one undo step; the schema is then re-finalized (PostEditChange), which can change its finalized channels, and saved. Use it to drop a character from a multi-character schema; it is the inverse of set_pose_search_schema_skeleton with a new role. To swap the skeleton of a role use set_pose_search_schema_skeleton, to rename a role set_pose_search_schema_role, and list the entries with get_pose_search_schema_info. Idempotent by role: no matching entry (or an index out of range) is a success with removed=false, already_absent=true, saved=false and a note, and nothing is written; by index a repeat removes the next entry, since indices shift. Passing both or neither selector, or a schema that does not load, is an error. Rebuild databases on the schema with build_pose_search_database_index afterwards. A failed save (always while PIE runs) makes success false, with saved=false and save_error.
+// MCP:remove_pose_search_roled_skeleton - Remove one roled skeleton entry (FPoseSearchRoledSkeleton: a role name bound to a USkeleton and optional mirror table) from a UPoseSearchSchema, chosen by role or by index, in one undo step; the schema is then re-finalized (PostEditChange), which can change its finalized channels, and saved. Use it to drop a character from a multi-character schema; it is the inverse of set_pose_search_schema_skeleton with a new role. To swap the skeleton of a role use set_pose_search_schema_skeleton, to rename a role set_pose_search_schema_role, and list the entries with get_pose_search_schema_info. Idempotent by role: no matching entry (or an index out of range) is a success with removed=false, already_absent=true, saved=false and a note, and nothing is written; by index a repeat removes the next entry, since indices shift. Passing both or neither selector, or a schema that does not load, is an error. Rebuild databases on the schema with build_pose_search_database_index afterwards. removed is read back (roled_skeleton_count one below previous_count); false, or a failed save (always while PIE runs, saved=false and save_error), makes success false.
 //   @param asset_path - UPoseSearchSchema asset as a package or object path, e.g. "/Game/MotionMatching/PSS_Interaction" (required).
 //   @param role - Role name of the entry to remove, compared as an FName (case ignored), e.g. "Defender"; an empty string means the default (None) role. Give this OR skeleton_index.
 //   @param skeleton_index - 0-based index of the entry in the schema's roled-skeleton list, in get_pose_search_schema_info order. Give this OR role.
@@ -1575,7 +1643,9 @@ TSharedPtr<FJsonObject> HandleRemovePoseSearchRoledSkeleton(const TSharedPtr<FJs
         Obj->SetBoolField(TEXT("already_absent"), true);
         Obj->SetBoolField(TEXT("saved"), false);
         Obj->SetStringField(TEXT("note"), TEXT("no roled skeleton matches; nothing removed, nothing saved"));
-        return mcp_common::MakeOkReply(Obj);
+        return mcp_common::MakeNoChangeReply(Obj, bHasIndex
+            ? TEXT("FScriptArrayHelper::Num of UPoseSearchSchema::Skeletons is at most skeleton_index")
+            : TEXT("UPoseSearchSchema::GetRoledSkeletons holds no entry with that role"));
     }
 
     // Capture the removed skeleton's path (via the public getter) before erasing.
@@ -1597,16 +1667,21 @@ TSharedPtr<FJsonObject> HandleRemovePoseSearchRoledSkeleton(const TSharedPtr<FJs
     FString SaveError;
     const bool bSaved = mcp_common::SaveAssetPackage(Schema->GetPackage(), Schema, SaveError);
 
+    // Read back: the schema holds one roled skeleton less.
+    const int32 NewCount = Schema->GetRoledSkeletons().Num();
+    const bool bRemoved = NewCount == PreviousCount - 1;
     TSharedPtr<FJsonObject> Obj = MakeShared<FJsonObject>();
     Obj->SetStringField(TEXT("asset_path"), Schema->GetPathName());
     Obj->SetStringField(TEXT("role"), bHasRole ? RoleStr : FString());
     Obj->SetNumberField(TEXT("skeleton_index"), RemoveIndex);
     Obj->SetStringField(TEXT("removed_skeleton_path"), RemovedSkeletonPath);
-    Obj->SetNumberField(TEXT("roled_skeleton_count"), Schema->GetRoledSkeletons().Num());
+    Obj->SetNumberField(TEXT("roled_skeleton_count"), NewCount);
     Obj->SetNumberField(TEXT("previous_count"), PreviousCount);
-    Obj->SetBoolField(TEXT("removed"), true);
+    Obj->SetBoolField(TEXT("removed"), bRemoved);
     Obj->SetBoolField(TEXT("already_absent"), false);
-    return mcp_common::MakeSavedReply(Obj, bSaved, TEXT("remove_pose_search_roled_skeleton"), SaveError);
+    mcp_common::AddSaveOutcome(Obj, bSaved, SaveError);
+    return mcp_common::MakeOutcomeReply(Obj, bRemoved && bSaved,
+        PoseSearch_EditError(bRemoved, TEXT("removed"), bSaved, TEXT("remove_pose_search_roled_skeleton")));
 }
 
 // ---------------------------------------------------------------------------

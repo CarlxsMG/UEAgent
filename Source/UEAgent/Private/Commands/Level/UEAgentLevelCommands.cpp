@@ -52,6 +52,7 @@
 #include "GameFramework/DamageType.h"
 #include "GameFramework/Pawn.h"
 #include "GameFramework/PlayerController.h"
+#include "Camera/PlayerCameraManager.h"            // APlayerCameraManager::PendingViewTarget: the blend read-back of set_view_target
 #include "GameFramework/HUD.h"
 // Navigation System - Reference: UNavigationSystemV1 (Runtime/NavigationSystem)
 #include "NavigationSystem.h"
@@ -1132,13 +1133,13 @@ namespace McpPieDirtyAdvisory
     }
 }
 
-// MCP:start_play_in_editor - Press Play: starts a real PlayInEditor session (a true play world with a spawned PlayerController, not SimulateInEditor), optionally multi-client and networked for co-op testing via number_of_clients + net_mode=ListenServer. WARNING: RequestPlaySession is ASYNC and this tool probes right after asking, so `pie_started` comes back FALSE on a start that is perfectly fine -- the oracle is a follow-up is_play_in_editor_active, never this field. With 2+ clients the worlds are UEDPIE_0 (server) and UEDPIE_1 (client), and later reads must be anchored with world='server'/'client' because PIE actor NAMES are swapped between them. Refuses if another MCP session (or a human) already owns PIE unless force=true, and while a test started by run_automation_test or run_functional_test_in_pie runs.
+// MCP:start_play_in_editor - Press Play: starts a real PlayInEditor session (a true play world with a spawned PlayerController, not SimulateInEditor), optionally multi-client and networked for co-op testing via number_of_clients + net_mode=ListenServer. WARNING: RequestPlaySession is ASYNC and this tool probes right after asking, so `pie_started` comes back FALSE on a start that is perfectly fine -- the oracle is a follow-up is_play_in_editor_active, never this field. The call succeeds when the session runs or the editor holds the request (play_session_queued), and fails when neither is read back. With 2+ clients the worlds are UEDPIE_0 (server) and UEDPIE_1 (client), and later reads must be anchored with world='server'/'client' because PIE actor NAMES are swapped between them. Refuses if another MCP session (or a human) already owns PIE unless force=true, and while a test started by run_automation_test or run_functional_test_in_pie runs.
 //   @pack play
 //   @param number_of_clients - Optional int (default 1, clamped 1-10). >1 opens additional client windows -- that is what makes a co-op reading possible at all.
 //   @param net_mode - Optional string: "Standalone"|"ListenServer"|"Client" (default "Standalone"). Any other value is a clean error, not a silent fallback. Use ListenServer for co-op.
 //   @param run_under_one_process - Optional bool (default true). Must stay true for multi-client windows to open inside this single editor process.
 //   @param force [bool] - Optional bool (default false). Override the PIE-ownership guard: start even if another session (or a manually-started PIE) currently owns Play-in-Editor. Read by the server before the tool runs, so a non-owner session can seize PIE.
-//   @returns { pie_started: bool (probed synchronously right after an ASYNC request -- usually false even on success; confirm with is_play_in_editor_active), already_in_pie: bool, message: string, number_of_clients: int, net_mode: string, dirty_package_count: int, readonly_dirty_count: int, dirty_packages: [string] (capped at 25), dirty_packages_truncated: bool }
+//   @returns { pie_started: bool (probed synchronously right after an ASYNC request -- usually false even on success; confirm with is_play_in_editor_active), already_in_pie: bool, play_session_queued: bool, message: string, number_of_clients?: int, net_mode?: string, dirty_package_count: int, readonly_dirty_count: int, dirty_packages: [string] (capped at 25), dirty_packages_truncated: bool }
 //   WARNING: The dirty_* fields are an ADVISORY, not a gate: they are what a PIE session that kills the editor would take with it. A non-zero dirty_package_count is the cue to save first. readonly_dirty_count > 0 is a louder alarm — something edited a vendor library in place. The fields are emitted on every path, including already_in_pie.
 
 TSharedPtr<FJsonObject> HandleStartPlayInEditor(const TSharedPtr<FJsonObject>& Params)
@@ -1154,78 +1155,81 @@ TSharedPtr<FJsonObject> HandleStartPlayInEditor(const TSharedPtr<FJsonObject>& P
     }
 
     // Already playing: say so (with the unsaved-work advisory) instead of requesting a second session.
-    if (EditorLevels->IsInPlayInEditor())
-    {
-        TSharedPtr<FJsonObject> AlreadyRunning = MakeShared<FJsonObject>();
-        AlreadyRunning->SetBoolField(TEXT("already_in_pie"), true);
-        AlreadyRunning->SetBoolField(TEXT("pie_started"), false);
-        AlreadyRunning->SetStringField(TEXT("message"), TEXT("Play-in-Editor is already active"));
-        McpPieDirtyAdvisory::Stamp(AlreadyRunning);
-        return mcp_common::MakeOkReply(AlreadyRunning);
-    }
-
-    // Optional session shape: client count (clamped to 1-10), net mode and process model.
+    const bool bAlreadyRunning = EditorLevels->IsInPlayInEditor();
     int32 ClientCount = 1;
-    double RequestedClients = 0.0;
-    if (Params->TryGetNumberField(TEXT("number_of_clients"), RequestedClients))
-    {
-        ClientCount = FMath::Clamp(static_cast<int32>(RequestedClients), 1, 10);
-    }
     FString NetModeText = TEXT("Standalone");
-    Params->TryGetStringField(TEXT("net_mode"), NetModeText);
-    EPlayNetMode NetMode = PIE_Standalone;
-    if (!UEAgentLevelCommandsImpl::ParsePlayNetMode(NetModeText, NetMode))
+    if (!bAlreadyRunning)
     {
-        return mcp_common::MakeErrorReply(
-            FString::Printf(TEXT("Unknown net_mode '%s' (expected Standalone|ListenServer|Client)"), *NetModeText));
-    }
-    bool bSingleProcess = true;
-    Params->TryGetBoolField(TEXT("run_under_one_process"), bSingleProcess);
+        // Optional session shape: client count (clamped to 1-10), net mode and process model.
+        double RequestedClients = 0.0;
+        if (Params->TryGetNumberField(TEXT("number_of_clients"), RequestedClients))
+        {
+            ClientCount = FMath::Clamp(static_cast<int32>(RequestedClients), 1, 10);
+        }
+        Params->TryGetStringField(TEXT("net_mode"), NetModeText);
+        EPlayNetMode NetMode = PIE_Standalone;
+        if (!UEAgentLevelCommandsImpl::ParsePlayNetMode(NetModeText, NetMode))
+        {
+            return mcp_common::MakeErrorReply(
+                FString::Printf(TEXT("Unknown net_mode '%s' (expected Standalone|ListenServer|Client)"), *NetModeText));
+        }
+        bool bSingleProcess = true;
+        Params->TryGetBoolField(TEXT("run_under_one_process"), bSingleProcess);
 
-    FLevelEditorModule& LevelEditor = FModuleManager::GetModuleChecked<FLevelEditorModule>(TEXT("LevelEditor"));
-    TSharedPtr<IAssetViewport> HostViewport = LevelEditor.GetFirstActiveViewport();
-    if (!HostViewport.IsValid())
-    {
-        return mcp_common::MakeErrorReply(TEXT("No active level viewport available to start Play-in-Editor in"));
+        FLevelEditorModule& LevelEditor = FModuleManager::GetModuleChecked<FLevelEditorModule>(TEXT("LevelEditor"));
+        TSharedPtr<IAssetViewport> HostViewport = LevelEditor.GetFirstActiveViewport();
+        if (!HostViewport.IsValid())
+        {
+            return mcp_common::MakeErrorReply(TEXT("No active level viewport available to start Play-in-Editor in"));
+        }
+
+        // GEditor->RequestPlaySession is called directly, not via the subsystem's EditorRequestBeginPlay():
+        // only the direct call takes a per-request settings object for multi-client / net-mode sessions.
+        FRequestPlaySessionParams Request;
+        Request.WorldType = EPlaySessionWorldType::PlayInEditor;
+        Request.DestinationSlateViewport = HostViewport;
+        if (ClientCount != 1 || NetMode != PIE_Standalone || !bSingleProcess)
+        {
+            // A transient settings object, not the CDO: the user's own Play settings are left alone.
+            ULevelEditorPlaySettings* SessionSettings = NewObject<ULevelEditorPlaySettings>();
+            SessionSettings->SetPlayNumberOfClients(ClientCount);
+            SessionSettings->SetPlayNetMode(NetMode);
+            SessionSettings->SetRunUnderOneProcess(bSingleProcess);
+            Request.EditorPlaySettings = SessionSettings;
+        }
+        GEditor->RequestPlaySession(Request);
     }
 
-    // GEditor->RequestPlaySession is called directly, not via the subsystem's EditorRequestBeginPlay():
-    // only the direct call takes a per-request settings object for multi-client / net-mode sessions.
-    FRequestPlaySessionParams Request;
-    Request.WorldType = EPlaySessionWorldType::PlayInEditor;
-    Request.DestinationSlateViewport = HostViewport;
-    if (ClientCount != 1 || NetMode != PIE_Standalone || !bSingleProcess)
-    {
-        // A transient settings object, not the CDO: the user's own Play settings are left alone.
-        ULevelEditorPlaySettings* SessionSettings = NewObject<ULevelEditorPlaySettings>();
-        SessionSettings->SetPlayNumberOfClients(ClientCount);
-        SessionSettings->SetPlayNetMode(NetMode);
-        SessionSettings->SetRunUnderOneProcess(bSingleProcess);
-        Request.EditorPlaySettings = SessionSettings;
-    }
-    GEditor->RequestPlaySession(Request);
-
-    // The request is served on a later tick, so this immediate probe usually still answers false.
+    // The request is served on a later tick, so this immediate probe usually still answers false; the queued
+    // request is what the editor holds until then.
     const bool bRunningNow = EditorLevels->IsInPlayInEditor();
+    const bool bQueued = GEditor->IsPlaySessionRequestQueued();
 
     TSharedPtr<FJsonObject> Outcome = MakeShared<FJsonObject>();
-    Outcome->SetBoolField(TEXT("already_in_pie"), false);
-    Outcome->SetBoolField(TEXT("pie_started"), bRunningNow);
-    Outcome->SetStringField(TEXT("message"), bRunningNow
-        ? TEXT("Play-in-Editor started successfully")
-        : TEXT("Play-in-Editor requested (async); use wait_for_pie_completion or is_play_in_editor_active to confirm"));
-    Outcome->SetNumberField(TEXT("number_of_clients"), ClientCount);
-    Outcome->SetStringField(TEXT("net_mode"), NetModeText);
+    Outcome->SetBoolField(TEXT("already_in_pie"), bAlreadyRunning);
+    Outcome->SetBoolField(TEXT("pie_started"), !bAlreadyRunning && bRunningNow);
+    Outcome->SetBoolField(TEXT("play_session_queued"), bQueued);
+    Outcome->SetStringField(TEXT("message"), bAlreadyRunning ? TEXT("Play-in-Editor is already active")
+        : bRunningNow ? TEXT("Play-in-Editor started successfully")
+        : bQueued ? TEXT("Play-in-Editor requested (async); use wait_for_pie_completion or is_play_in_editor_active to confirm")
+        : TEXT("Play-in-Editor is neither running nor queued after the request"));
+    if (!bAlreadyRunning)
+    {
+        Outcome->SetNumberField(TEXT("number_of_clients"), ClientCount);
+        Outcome->SetStringField(TEXT("net_mode"), NetModeText);
+    }
     // Taken after the request but before returning: nothing has been torn down yet, so this is the
     // set of unsaved packages the new session puts at risk.
     McpPieDirtyAdvisory::Stamp(Outcome);
-    return mcp_common::MakeOkReply(Outcome);
+    const bool bStarting = bRunningNow || bQueued;
+    return mcp_common::MakeOutcomeReply(Outcome, bStarting, bStarting ? FString()
+        : FString(TEXT("start_play_in_editor: after RequestPlaySession the editor neither runs Play-in-Editor nor holds the request; the editor log says why it was refused")));
 }
 
-// MCP:stop_play_in_editor - Press Stop: requests the end of the Play-in-Editor session (EditorRequestEndPlay). WARNING: `pie_stopped` is HARDCODED true whenever PIE was running and teardown is async, so the only oracle is a follow-up is_play_in_editor_active. WARNING: Treat every call as an operation that CAN KILL THE EDITOR: any UWorld/UPackage handle left in an execute_python global keeps the PIE world rooted and the engine aborts with "Object ... from PIE level still referenced" -- purge the __main__ namespace and gc.collect() BEFORE calling. Refuses when another MCP session (or a human) started the PIE, and then needs force=true; refused too while a test started by run_automation_test or run_functional_test_in_pie runs (cancel_automation_test stops it).
+// MCP:stop_play_in_editor - Press Stop: requests the end of the Play-in-Editor session (EditorRequestEndPlay). Teardown is async: `pie_stopped` is true when PIE was running and is now gone or its end is queued (end_play_queued), and the call fails when neither is read back; a follow-up is_play_in_editor_active is the oracle for the session being gone. With no session it changes nothing and succeeds. WARNING: Treat every call as an operation that CAN KILL THE EDITOR: any UWorld/UPackage handle left in an execute_python global keeps the PIE world rooted and the engine aborts with "Object ... from PIE level still referenced" -- purge the __main__ namespace and gc.collect() BEFORE calling. Refuses when another MCP session (or a human) started the PIE, and then needs force=true; refused too while a test started by run_automation_test or run_functional_test_in_pie runs (cancel_automation_test stops it).
 //   @pack play
 //   @param force [bool] - Optional bool (default false). Override the PIE-ownership guard: stop even if another session (or a manually-started PIE) currently owns Play-in-Editor. Read by the server before the tool runs; without it, stopping a PIE your session does not own is refused with pie_owner/requester in the payload.
-//   @returns { pie_stopped: bool (hardcoded true when PIE was up -- not a measurement), was_in_pie: bool, still_in_pie: bool (read immediately, so usually still true: teardown is async), message: string }
+//   @returns { pie_stopped: bool (PIE was up and is gone or its end is queued), was_in_pie: bool, end_play_queued: bool, still_in_pie: bool (read immediately, so usually still true: teardown is async), message: string }
 
 TSharedPtr<FJsonObject> HandleStopPlayInEditor(const TSharedPtr<FJsonObject>& Params)
 {
@@ -1240,25 +1244,27 @@ TSharedPtr<FJsonObject> HandleStopPlayInEditor(const TSharedPtr<FJsonObject>& Pa
     }
 
     const bool bWasRunning = EditorLevels->IsInPlayInEditor();
-    if (!bWasRunning)
+    if (bWasRunning)
     {
-        TSharedPtr<FJsonObject> Idle = MakeShared<FJsonObject>();
-        Idle->SetBoolField(TEXT("pie_stopped"), false);
-        Idle->SetBoolField(TEXT("was_in_pie"), false);
-        Idle->SetStringField(TEXT("message"), TEXT("Play-in-Editor is not active"));
-        return mcp_common::MakeOkReply(Idle);
+        // Ending the session is asynchronous: teardown finishes on later ticks, so the state read right
+        // after the request normally still shows the session running (still_in_pie).
+        EditorLevels->EditorRequestEndPlay();
     }
 
-    // Ending the session is asynchronous: teardown finishes on later ticks, so the state read right
-    // after the request normally still shows the session running (still_in_pie).
-    EditorLevels->EditorRequestEndPlay();
+    // Read back: no session runs now, or the editor holds the end request it serves on its next tick.
+    const bool bStillRunning = EditorLevels->IsInPlayInEditor();
+    const bool bEndQueued = GEditor->ShouldEndPlayMap();
+    const bool bStopping = !bStillRunning || bEndQueued;
 
     TSharedPtr<FJsonObject> StopRequested = MakeShared<FJsonObject>();
-    StopRequested->SetBoolField(TEXT("pie_stopped"), true);
+    StopRequested->SetBoolField(TEXT("pie_stopped"), bWasRunning && bStopping);
     StopRequested->SetBoolField(TEXT("was_in_pie"), bWasRunning);
-    StopRequested->SetStringField(TEXT("message"), TEXT("Play-in-Editor stop requested. Use is_play_in_editor_active to verify."));
-    StopRequested->SetBoolField(TEXT("still_in_pie"), EditorLevels->IsInPlayInEditor());
-    return mcp_common::MakeOkReply(StopRequested);
+    StopRequested->SetBoolField(TEXT("end_play_queued"), bEndQueued);
+    StopRequested->SetStringField(TEXT("message"), !bWasRunning ? TEXT("Play-in-Editor is not active")
+        : TEXT("Play-in-Editor stop requested. Use is_play_in_editor_active to verify."));
+    StopRequested->SetBoolField(TEXT("still_in_pie"), bStillRunning);
+    return mcp_common::MakeOutcomeReply(StopRequested, bStopping, bStopping ? FString()
+        : FString(TEXT("stop_play_in_editor: after EditorRequestEndPlay the session still runs and no end request is queued")));
 }
 
 // MCP:is_play_in_editor_active - THE oracle for "is the game running right now": asks ULevelEditorSubsystem::IsInPlayInEditor and returns is_pie_active plus status 'Playing'/'Stopped' and the current level name. Cheap, read-only, no params. Use it to confirm start_play_in_editor / stop_play_in_editor (both answer from before the async transition finishes) and as the gate before any save -- saving with PIE up is refused by the engine. is_paused says whether pause_play_in_editor (or the editor's Pause button) holds the play world, and frames_pending how many frames step_play_in_editor_frame has still to advance. WARNING: Do NOT use the pie_active field of list_dirty_packages for this: it can report false with PIE running and answering.
@@ -1287,21 +1293,28 @@ TSharedPtr<FJsonObject> HandleIsPlayInEditorActive(const TSharedPtr<FJsonObject>
     return mcp_common::MakeOkReply(State);
 }
 
-/** The reply of pause_play_in_editor and resume_play_in_editor. */
-static TSharedPtr<FJsonObject> MakePauseReply(bool bPieActive, bool bWasPaused)
+/**
+ * The reply of pause_play_in_editor and resume_play_in_editor: paused is read back off the play world, and the call
+ * succeeds only when a session runs and its pause state is bWantPaused.
+ */
+static TSharedPtr<FJsonObject> MakePauseReply(bool bPieActive, bool bWasPaused, bool bWantPaused)
 {
+    const bool bPaused = bPieActive && UEAgentLevelCommandsImpl::IsPlayWorldPaused();
     TSharedPtr<FJsonObject> Data = MakeShared<FJsonObject>();
     Data->SetBoolField(TEXT("pie_active"), bPieActive);
     Data->SetBoolField(TEXT("was_paused"), bWasPaused);
-    Data->SetBoolField(TEXT("paused"), bPieActive && UEAgentLevelCommandsImpl::IsPlayWorldPaused());
+    Data->SetBoolField(TEXT("paused"), bPaused);
     if (!bPieActive)
     {
         Data->SetStringField(TEXT("note"), TEXT("Play-in-Editor is not running; nothing to pause or resume."));
     }
-    return mcp_common::MakeOkReply(Data);
+    const bool bHeld = bPieActive && bPaused == bWantPaused;
+    return mcp_common::MakeOutcomeReply(Data, bHeld, bHeld ? FString()
+        : !bPieActive ? FString(TEXT("Play-in-Editor is not running; start it with start_play_in_editor"))
+        : FString::Printf(TEXT("the play world reads back %s after the request"), bPaused ? TEXT("paused") : TEXT("running")));
 }
 
-// MCP:pause_play_in_editor - Pause the running Play-in-Editor session, as the editor's Pause button does: every play world stops ticking from its next frame, so actor state can be read at a fixed frame (get_actor_properties_by_class, capture_pie_state, execute_python). Answers paused (read back from the play world), was_paused, and pie_active false with nothing changed when no session runs; a repeated call changes nothing. Advance it with step_play_in_editor_frame, continue it with resume_play_in_editor, and check it with is_play_in_editor_active (is_paused). Pausing a session another MCP session (or a human) started needs force=true.
+// MCP:pause_play_in_editor - Pause the running Play-in-Editor session, as the editor's Pause button does: every play world stops ticking from its next frame, so actor state can be read at a fixed frame (get_actor_properties_by_class, capture_pie_state, execute_python). Answers paused (read back from the play world) and was_paused; the call fails when paused does not read back true, and when no session runs (pie_active false, nothing changed). A repeated call changes nothing. Advance it with step_play_in_editor_frame, continue it with resume_play_in_editor, and check it with is_play_in_editor_active (is_paused). Pausing a session another MCP session (or a human) started needs force=true.
 //   @pack play
 //   @param force [bool] - Optional bool (default false). Override the PIE-ownership guard: pause a session another session (or a human) started. Read by the server before the tool runs.
 //   @returns { paused, was_paused, pie_active, note? }
@@ -1310,7 +1323,7 @@ TSharedPtr<FJsonObject> HandlePausePlayInEditor(const TSharedPtr<FJsonObject>& P
 {
     if (!GEditor || !GEditor->PlayWorld || !GEditor->IsPlayingSessionInEditor())
     {
-        return MakePauseReply(false, false);
+        return MakePauseReply(false, false, true);
     }
     const bool bWasPaused = UEAgentLevelCommandsImpl::IsPlayWorldPaused();
     UEAgentLevelCommandsImpl::CancelPieFrameSteps();
@@ -1319,10 +1332,10 @@ TSharedPtr<FJsonObject> HandlePausePlayInEditor(const TSharedPtr<FJsonObject>& P
     {
         GEditor->PlaySessionPaused();
     }
-    return MakePauseReply(true, bWasPaused);
+    return MakePauseReply(true, bWasPaused, true);
 }
 
-// MCP:resume_play_in_editor - Resume a Play-in-Editor session that pause_play_in_editor (or the editor's Pause button) paused: every play world ticks again from the next frame, and frames step_play_in_editor_frame has not advanced yet are dropped. Answers paused (read back), was_paused, and pie_active false with nothing changed when no session runs; a repeated call changes nothing. Resuming a session another MCP session (or a human) started needs force=true.
+// MCP:resume_play_in_editor - Resume a Play-in-Editor session that pause_play_in_editor (or the editor's Pause button) paused: every play world ticks again from the next frame, and frames step_play_in_editor_frame has not advanced yet are dropped. Answers paused (read back) and was_paused; the call fails when paused does not read back false, and when no session runs (pie_active false, nothing changed). A repeated call changes nothing. Resuming a session another MCP session (or a human) started needs force=true.
 //   @pack play
 //   @param force [bool] - Optional bool (default false). Override the PIE-ownership guard: resume a session another session (or a human) started. Read by the server before the tool runs.
 //   @returns { paused, was_paused, pie_active, note? }
@@ -1331,7 +1344,7 @@ TSharedPtr<FJsonObject> HandleResumePlayInEditor(const TSharedPtr<FJsonObject>& 
 {
     if (!GEditor || !GEditor->PlayWorld || !GEditor->IsPlayingSessionInEditor())
     {
-        return MakePauseReply(false, false);
+        return MakePauseReply(false, false, false);
     }
     const bool bWasPaused = UEAgentLevelCommandsImpl::IsPlayWorldPaused();
     UEAgentLevelCommandsImpl::CancelPieFrameSteps();
@@ -1340,14 +1353,14 @@ TSharedPtr<FJsonObject> HandleResumePlayInEditor(const TSharedPtr<FJsonObject>& 
     {
         GEditor->PlaySessionResumed();
     }
-    return MakePauseReply(true, bWasPaused);
+    return MakePauseReply(true, bWasPaused, false);
 }
 
-// MCP:step_play_in_editor_frame - Advance a Play-in-Editor session by a number of frames and leave it paused, as the editor's Advance Frame button does; a running session is paused first. The frames are played after this reply, one per engine tick: confirm with is_play_in_editor_active, where frames_pending reaches 0 and is_paused is true, then read the state you want at that frame. Each call steps again, so it is not idempotent. Fails when no session runs. Stepping a session another MCP session (or a human) started needs force=true.
+// MCP:step_play_in_editor_frame - Advance a Play-in-Editor session by a number of frames and leave it paused, as the editor's Advance Frame button does; a running session is paused first. The frames are played after this reply, one per engine tick; the reply reads back that the play world holds the first step and frames_pending the rest (paused is true while it is stepping or paused). Confirm with is_play_in_editor_active, where frames_pending reaches 0 and is_paused is true, then read the state you want at that frame. Each call steps again, so it is not idempotent. Fails when no session runs. Stepping a session another MCP session (or a human) started needs force=true.
 //   @pack play
 //   @param frames - Optional int (default 1, clamped 1-1000): how many frames to advance.
 //   @param force [bool] - Optional bool (default false). Override the PIE-ownership guard: step a session another session (or a human) started. Read by the server before the tool runs.
-//   @returns { frames_requested, paused, was_paused, frame_counter_before, pie_active }
+//   @returns { frames_requested, paused, was_paused, frame_counter_before, frames_pending, pie_active }
 //   @hints not-idempotent
 TSharedPtr<FJsonObject> HandleStepPlayInEditorFrame(const TSharedPtr<FJsonObject>& Params)
 {
@@ -1370,13 +1383,21 @@ TSharedPtr<FJsonObject> HandleStepPlayInEditorFrame(const TSharedPtr<FJsonObject
     }
     UEAgentLevelCommandsImpl::StartPieFrameSteps(Frames);
 
+    // Read back: the play world holds the first frame step (it ticks once and pauses itself again) and the
+    // remaining frames are pending. The frames themselves play after this reply.
+    const bool bStepGiven = GEditor->PlayWorld->bDebugFrameStepExecution
+        && UEAgentLevelCommandsImpl::GPieFramesPending == Frames;
+
     TSharedPtr<FJsonObject> Data = MakeShared<FJsonObject>();
     Data->SetNumberField(TEXT("frames_requested"), Frames);
-    Data->SetBoolField(TEXT("paused"), true);
+    Data->SetBoolField(TEXT("paused"), GEditor->PlayWorld->bDebugFrameStepExecution || UEAgentLevelCommandsImpl::IsPlayWorldPaused());
     Data->SetBoolField(TEXT("was_paused"), bWasPaused);
     Data->SetNumberField(TEXT("frame_counter_before"), static_cast<double>(FrameCounterBefore));
+    Data->SetNumberField(TEXT("frames_pending"), UEAgentLevelCommandsImpl::GPieFramesPending);
     Data->SetBoolField(TEXT("pie_active"), true);
-    return mcp_common::MakeOkReply(Data);
+    return mcp_common::MakeOutcomeReply(Data, bStepGiven, bStepGiven ? FString() : FString::Printf(
+        TEXT("step_play_in_editor_frame: the play world does not hold the frame step (%d of %d frame(s) pending)"),
+        UEAgentLevelCommandsImpl::GPieFramesPending, Frames));
 }
 
 // MCP:wait_for_pie_completion - Block until the human closes Play-in-Editor (or the timeout fires), pumping the game thread while it polls, and report elapsed_seconds + whether it completed or timed out. Use it to hand the session to a human for a piloted run and get control back when they hit Stop; use is_play_in_editor_active for an instant, non-blocking check. Returns immediately with started_in_pie:false when PIE was not running. Do not call it while run_automation_test or run_functional_test_in_pie has a test running: it blocks the ticks the test needs to finish.
@@ -1917,7 +1938,7 @@ TSharedPtr<FJsonObject> HandleInjectMouseButton(const TSharedPtr<FJsonObject>& P
     return MakeInjectionReply(R, true, TEXT("inject_mouse_button"), FString());
 }
 
-// MCP:possess_pawn - Make the first PlayerController of a running PIE session possess a pawn of that PIE world (AController::Possess), so input and camera go to it; the pawn it controlled before is unpossessed and stays in the world. Requires PIE: start it with start_play_in_editor; with no PIE session for pie_client_index, or a name that is not a pawn in that world, it is an error and nothing changes. Then drive it with inject_key_input or inject_analog_input, or aim it with set_control_rotation. Runtime only: nothing is saved and there is no undo. A pawn the controller already has is a success with already_possessed=true and no call. The engine's authority gate silently skips the possession on a pure client's PlayerController (Standalone and ListenServer have authority): then possessed=false, had_authority=false and a note, still a success, so always read possessed.
+// MCP:possess_pawn - Make the first PlayerController of a running PIE session possess a pawn of that PIE world (AController::Possess), so input and camera go to it; the pawn it controlled before is unpossessed and stays in the world. Requires PIE: start it with start_play_in_editor; with no PIE session for pie_client_index, or a name that is not a pawn in that world, it is an error and nothing changes. Then drive it with inject_key_input or inject_analog_input, or aim it with set_control_rotation. Runtime only: nothing is saved and there is no undo. A pawn the controller already has is a success with already_possessed=true and no call. The engine's authority gate silently skips the possession on a pure client's PlayerController (Standalone and ListenServer have authority): then possessed=false, had_authority=false and a note. possessed is read back off the controller, and the call fails when it is false.
 //   @param pawn_actor_name - Name or label of the pawn actor in the PIE world, e.g. "BP_Vehicle_C_0" or "Truck"; find_actors_by_name or get_actors_in_level with world="pie" list them.
 //   @param pie_client_index - Which PIE instance, a whole number from 0 (default 0: the first, the server in a ListenServer session); 1, 2... for further clients.
 //   @returns { possessed: bool, already_possessed: bool, had_authority: bool, pawn_actor_name: string, pie_client_index: int, note?: string }
@@ -1960,7 +1981,9 @@ TSharedPtr<FJsonObject> HandlePossessPawn(const TSharedPtr<FJsonObject>& Params)
     {
         R->SetStringField(TEXT("note"), TEXT("Possess() is a silent no-op without authority (engine gate); this PlayerController is not authoritative (likely a pure Client net_mode)"));
     }
-    return mcp_common::MakeOkReply(R);
+    return mcp_common::MakeOutcomeReply(R, bPossessedNow, bPossessedNow ? FString() : FString::Printf(
+        TEXT("possess_pawn: the PlayerController of PIE client %d does not control '%s' after Possess%s"), PieClientIndex, *PawnActorName,
+        bHadAuthority ? TEXT("") : TEXT(" (it has no authority, so the engine skipped the possession)")));
 }
 
 // Posing the PIE view without a bespoke camera actor: aim the control rotation and/or make any actor
@@ -2038,11 +2061,11 @@ TSharedPtr<FJsonObject> HandleSetControlRotation(const TSharedPtr<FJsonObject>& 
         *TargetController->GetName(), *Effective.ToString(), *NewRot.ToString()));
 }
 
-// MCP:set_view_target - Point the active PIE session's PlayerController camera at an actor (APlayerController::SetViewTargetWithBlend). blend_time=0 cuts instantly; >0 blends linearly. PIE-gated: clean error if no PIE session. Frames captures without spawning a camera by hand.
+// MCP:set_view_target - Point the active PIE session's PlayerController camera at an actor (APlayerController::SetViewTargetWithBlend). blend_time=0 cuts instantly; >0 blends linearly. The view target is read back: applied when the camera views it now, blending_to_target when a blend toward it runs; the call fails when neither holds. PIE-gated: clean error if no PIE session. Frames captures without spawning a camera by hand.
 //   @param target_actor_name - Required. Name/label of the actor to view through (its camera/eyes) in the PIE world.
 //   @param blend_time - Optional number (default 0). Seconds to blend from the current view target.
 //   @param pie_client_index - Optional int (default 0).
-//   @returns { applied: bool, view_target: string, blend_time: float, pie_client_index: int, note?: string }
+//   @returns { applied: bool, blending_to_target: bool, view_target: string, blend_time: float, pie_client_index: int, note?: string }
 TSharedPtr<FJsonObject> HandleSetViewTarget(const TSharedPtr<FJsonObject>& Params)
 {
     FString TargetActorName;
@@ -2071,17 +2094,24 @@ TSharedPtr<FJsonObject> HandleSetViewTarget(const TSharedPtr<FJsonObject>& Param
     PC->SetViewTargetWithBlend(Target, static_cast<float>(BlendTimeD));
     AActor* Effective = PC->GetViewTarget();
 
-    TSharedPtr<FJsonObject> R = MakeShared<FJsonObject>();
+    // Read back: the camera views the target now, or (during a blend) blends toward it as its pending view target.
     const bool bApplied = (Effective == Target);
+    const bool bBlendingTo = !bApplied && PC->PlayerCameraManager && PC->PlayerCameraManager->PendingViewTarget.Target == Target;
+
+    TSharedPtr<FJsonObject> R = MakeShared<FJsonObject>();
     R->SetBoolField(TEXT("applied"), bApplied);
+    R->SetBoolField(TEXT("blending_to_target"), bBlendingTo);
     R->SetStringField(TEXT("view_target"), Effective ? Effective->GetName() : FString());
     R->SetNumberField(TEXT("blend_time"), BlendTimeD);
     R->SetNumberField(TEXT("pie_client_index"), PieClientIndex);
-    if (!bApplied && BlendTimeD > 0.0)
+    if (bBlendingTo)
     {
         R->SetStringField(TEXT("note"), TEXT("Blend in progress; view_target reflects the current (outgoing) target for this frame while the camera transitions."));
     }
-    return mcp_common::MakeOkReply(R);
+    const bool bTaken = bApplied || bBlendingTo;
+    return mcp_common::MakeOutcomeReply(R, bTaken, bTaken ? FString() : FString::Printf(
+        TEXT("set_view_target: the camera of PIE client %d views '%s' and is not blending to '%s' after SetViewTargetWithBlend"),
+        PieClientIndex, Effective ? *Effective->GetName() : TEXT("nothing"), *TargetActorName));
 }
 
 // ============================================================================

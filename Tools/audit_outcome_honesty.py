@@ -33,7 +33,8 @@ Flags that are cited (they do not change the class, they explain it):
                         the input returned as if it were a read).
   literal-true:<fields> `SetBoolField(TEXT("applied"), true)` and family: the claim
                         that the effect happened, written by hand.
-  mixed-success-paths   an honest path coexists with a bare `MakeOkReply`.
+  mixed-success-paths   an honest path coexists with a bare `MakeOkReply`. A read-backed
+                        no-op answers `MakeNoChangeReply` instead, which names its read.
   outcome-literal-true  calls `MakeOutcomeReply(..., true, ...)`: uses the honest
                         helper but passes it a constant. Downgrades to hardcoded.
 
@@ -45,6 +46,10 @@ same-file helper count as part of the handler, one level deep: the one a signal-
 handler forwards to (`return Helper(...)`, flagged `via-helper:`), and the ones that
 build the object it replies with (`Fill(Data, ...)`, `Data = Build(...)`, flagged
 `via-reply-helper:`), whose honest and declared evidence is added to the handler's.
+A handler that forwards to an optional module's backend interface
+(`IUEAgentXBackend* Backend = ...; return Backend->Do(Params)`) is classified by the
+method of the class that implements that interface, wherever it lives under Source/
+(flagged `via-backend:`).
 
 WHAT THIS DOES NOT COVER
 ------------------------
@@ -66,10 +71,12 @@ Usage:
     python Tools/audit_outcome_honesty.py --check          # CI gate against the baseline
     python Tools/audit_outcome_honesty.py --write-baseline # regenerate the baseline
 
-The gate (`--check`) compares the hardcoded_success commands with
-`Tools/outcome_honesty_baseline.json` and fails when a command not listed there is
-hardcoded_success, or when the count rises. The debt may only go down: a command that
-leaves the class passes, and `--write-baseline` then records the smaller set.
+The gate (`--check`) audits the mutating AND the ambiguous commands against
+`Tools/outcome_honesty_baseline.json`, which lists the commands that carry each debt:
+hardcoded_success, no_outcome_signal, mixed_success_paths and literal_true_claims (see
+DEBTS). It fails when a command carries a debt it is not listed under. Debt may only go
+down: a command that pays one off passes, and `--write-baseline` then records the smaller
+lists.
 """
 from __future__ import annotations
 
@@ -128,6 +135,8 @@ HONEST_PATTERNS = [
     ("saved-response", re.compile(r"\bMakeSavedReply\s*\(")),
     ("verified-response", re.compile(r"\bMakeVerifiedReply\s*\(")),
     ("verification-evidence", re.compile(r"\bAddVerificationEvidence\s*\(")),
+    # A no-op reached after the read that found the state already as requested; the helper records that read.
+    ("no-change-response", re.compile(r"\bMakeNoChangeReply\s*\(")),
     # A `*verified` field published with a COMPUTED boolean (not the literal false,
     # which is the honest admission and falls under DECLARED).
     ("verified-field",
@@ -136,6 +145,11 @@ HONEST_PATTERNS = [
     # one into a failure, so it is the measured outcome, as MakeOutcomeReply's flag is.
     ("success-field-computed",
      re.compile(r'SetBoolField\s*\(\s*TEXT\("success"\)\s*,(?!\s*(?:true|false)\s*\))\s*[^;\s]')),
+    # The guarded failure of a flat reply: `if (!bOk) { R->SetBoolField(TEXT("success"), false); ... }` with no
+    # `return` in the block, so the reply falls through to its one return carrying bOk (computed_success_on).
+    ("success-false-guarded",
+     re.compile(r'\bif\s*\(\s*!\s*[A-Za-z_][\w.]*\s*\)\s*\{(?:(?!\breturn\b)[^{}])*'
+                r'->\s*SetBoolField\s*\(\s*TEXT\("success"\)\s*,\s*false\s*\)(?:(?!\breturn\b)[^{}])*\}')),
 ]
 # Calling the honest helper with a constant is NOT honesty: it is detected separately
 # and downgrades the class to hardcoded_success.
@@ -174,13 +188,18 @@ LAMBDA_OPEN_RE = re.compile(
     r"(?:->\s*[\w:<>\s]+?)?\{")
 
 
-def blank_lambdas(body: str) -> str:
+def blank_lambdas(body: str, declaring: str | None = None) -> str:
     """The body with each lambda's body blanked (same length, newlines kept), so a
-    `return X;` inside a lambda that builds a step's params is not the handler's reply."""
+    `return X;` inside a lambda that builds a step's params is not the handler's reply.
+    With `declaring`, only the lambdas that declare their own payload of that name are
+    blanked: their `return name;` returns the shadowing local, not the handler's payload."""
     out = list(body)
     for m in LAMBDA_OPEN_RE.finditer(body):
         brace = m.end() - 1
         inner = _brace_body(body, brace)
+        if declaring is not None and not re.search(
+                r'TSharedPtr\s*<\s*FJsonObject\s*>\s*' + re.escape(declaring) + r'\s*=', inner):
+            continue
         for j in range(brace + 1, brace + len(inner) - 1):
             if out[j] != "\n":
                 out[j] = " "
@@ -189,9 +208,28 @@ def blank_lambdas(body: str) -> str:
 
 def computed_success_on(body: str, name: str) -> bool:
     """True when `name` gets its `success` from a computed boolean: returning it is then
-    the measured outcome, not the bridge's unconditional status:success."""
-    return re.search(re.escape(name) + r'\s*->\s*SetBoolField\s*\(\s*TEXT\("success"\)\s*,'
-                     r'(?!\s*(?:true|false)\s*\))', body) is not None
+    the measured outcome, not the bridge's unconditional status:success.
+
+    Two shapes count: `name->SetBoolField(TEXT("success"), bOk)`, and the guarded failure
+    `if (!bOk) { ...name->SetBoolField(TEXT("success"), false)... }` with no `return` in the
+    block, so the reply falls through to the same `return name;` either way and its
+    outcome is bOk. A block that returns is an early exit, not the final verdict."""
+    n = re.escape(name)
+    if re.search(n + r'\s*->\s*SetBoolField\s*\(\s*TEXT\("success"\)\s*,'
+                 r'(?!\s*(?:true|false)\s*\))', body):
+        return True
+    for m in re.finditer(r'\bif\s*\(\s*!\s*[A-Za-z_][\w.]*\s*\)\s*\{([^{}]*)\}', body):
+        block = m.group(1)
+        if re.search(r'\breturn\b', block):
+            continue
+        if re.search(n + r'\s*->\s*SetBoolField\s*\(\s*TEXT\("success"\)\s*,\s*false\s*\)', block):
+            return True
+    return False
+
+
+# A payload initialised with an error reply (`X = mcp_common::MakeErrorReply(...)`) answers
+# success:false whatever fields are added to it before `return X;`.
+ERROR_REPLY_INIT_RE = re.compile(r'\s*(?:mcp_common::)?MakeErrorReply\s*\(')
 
 
 def find_raw_payload_return(body: str, start_line: int):
@@ -209,15 +247,15 @@ def find_raw_payload_return(body: str, start_line: int):
         if not re.search(r'\bif\s*\(\s*(?:const\s+)?$', body[max(0, m.start() - 24):m.start()]):
             decls.append(m.groups())
     for name, init in dict.fromkeys(decls):
-        m = re.search(r'\breturn\s+' + re.escape(name) + r'\s*;', body)
+        m = re.search(r'\breturn\s+' + re.escape(name) + r'\s*;', blank_lambdas(body, declaring=name))
         if not m:
             continue
         line = start_line + body[:m.start()].count("\n")
         if DELEGATE_RE.search(init):
             return ({"label": "delegated-payload", "line": line,
                      "match": f"return {name};  (payload from another command)"}, True)
-        if computed_success_on(body, name):
-            continue
+        if computed_success_on(body, name) or ERROR_REPLY_INIT_RE.match(init):
+            continue          # its success is computed, or it is an error reply with fields added
         return ({"label": "raw-payload-return", "line": line,
                  "match": f"return {name};  (the bridge wraps it in status:success)"}, False)
     return None, False
@@ -260,6 +298,9 @@ def _brace_body(text: str, brace: int) -> str:
     return text[brace:limit]
 
 
+_QUALIFIERS_RE = re.compile(r'(?:(?:const|override|final|noexcept)\b\s*)+')
+
+
 def find_helper_body(text: str, name: str):
     """(body, start_line) of the DEFINITION of `name` in `text`, or None.
 
@@ -279,6 +320,9 @@ def find_helper_body(text: str, name: str):
         k = j + 1
         while k < len(text) and text[k] in " \t\r\n":
             k += 1
+        q = _QUALIFIERS_RE.match(text, k)    # `) const override {` is a definition too
+        if q:
+            k = q.end()
         if k < len(text) and text[k] == "{":
             return _brace_body(text, k), text[:k].count("\n") + 1
     return None
@@ -376,6 +420,44 @@ def follow_forwarders(text: str, body: str, klass: str, ev: list, flags: list,
     return klass, ev, flags
 
 
+# A handler that hands its call to an optional module's backend interface:
+# `IUEAgentXBackend* Backend = IUEAgentXBackend::Get(); return Backend ? Backend->Do(Params) : Off();`
+BACKEND_DECL_RE = re.compile(r'\b(IUEAgent\w*Backend)\s*\*\s*(\w+)\s*=')
+SOURCE_DIR = PROJECT / "Source"
+
+
+def follow_backend(body: str, klass: str, ev: list, flags: list, param_names: set[str],
+                   impl_cache: dict[str, tuple[str, str] | None]):
+    """Re-classify a handler that forwards to an optional module's backend interface.
+
+    The module (e.g. Source/UEAgentGameFeatures) implements `IUEAgentXBackend` in a
+    class of its own; the method it overrides is the handler's real body. Only called
+    when the handler's own body emitted no outcome signal. Marked
+    `via-backend:<file>::<method>`; the evidence lines are in that file.
+    """
+    for interface, var in BACKEND_DECL_RE.findall(body):
+        if interface not in impl_cache:
+            impl_cache[interface] = None
+            pattern = re.compile(r'\bpublic\s+' + re.escape(interface) + r'\b')
+            for path in sorted(SOURCE_DIR.rglob("*.cpp")):
+                text = path.read_text(encoding="utf-8", errors="replace")
+                if pattern.search(text):
+                    impl_cache[interface] = (path.relative_to(PROJECT).as_posix(), text)
+                    break
+        impl = impl_cache[interface]
+        if impl is None:
+            continue
+        rel, text = impl
+        for method in dict.fromkeys(re.findall(r'\b' + re.escape(var) + r'\s*->\s*(\w+)\s*\(', body)):
+            found = find_helper_body(text, method)
+            if not found:
+                continue
+            k2, ev2, flags2 = classify(*found, param_names)
+            if k2 != "no_outcome_signal":
+                return k2, ev2, flags + [f"via-backend:{rel}::{method}"] + [f for f in flags2 if f not in flags]
+    return klass, ev, flags
+
+
 # The object a handler replies with: the first argument of a reply maker.
 REPLY_ARG_RE = re.compile(r'\bMake(?:Ok|Saved|Outcome|Verified)Reply\s*\(\s*(\w+)\s*[,)]')
 
@@ -425,6 +507,17 @@ def load_catalog_params() -> tuple[dict[str, str], dict[str, set[str]]]:
     return cmd2domain, cmd2params
 
 
+def load_catalog_read_only() -> set[str]:
+    """The commands whose catalog entry declares readOnlyHint (their `@hints read-only`).
+
+    A command that declares it changes nothing has no effect to verify, whatever its verb
+    says (`select_mesh_triangles`, `create_asset_documentation`): it is audited as read-only.
+    """
+    data = json.loads(arm.CATALOG.read_text(encoding="utf-8"))
+    return {cmd["name"] for dom in data.get("domains", []) for cmd in dom.get("commands", [])
+            if cmd.get("annotations", {}).get("readOnlyHint")}
+
+
 def helper_usage_counts() -> dict[str, int]:
     """Raw occurrences of each response helper across Private/ (context).
 
@@ -447,9 +540,11 @@ def helper_usage_counts() -> dict[str, int]:
 def run_audit():
     """Reusable core. Returns (records, counts, buckets, unmapped)."""
     cmd2domain, cmd2params = load_catalog_params()
+    read_only = load_catalog_read_only()
     records: dict[str, dict] = {}
     seen: set[str] = set()
     text_of: dict[pathlib.Path, str] = {}
+    backend_impls: dict[str, tuple[str, str] | None] = {}
     for path in sorted(CMDS_DIR.rglob("*.cpp")):
         bodies, dispatch = arm.parse_file(path)
         # Raw file text (comments included: honest prose counts as a signal), needed
@@ -460,7 +555,7 @@ def run_audit():
             if cmd in seen:
                 continue          # dispatch collision: audit_runtime_mode.py reports it
             seen.add(cmd)
-            bucket = verb_bucket(cmd)
+            bucket = "readonly" if cmd in read_only else verb_bucket(cmd)
             entry = bodies.get(fn)
             if entry is None:
                 records[cmd] = {
@@ -473,6 +568,9 @@ def run_audit():
             if klass == "no_outcome_signal":
                 klass, ev, flags = follow_forwarders(
                     text_of[path], body, klass, ev, flags, cmd2params.get(cmd, set()))
+            if klass == "no_outcome_signal":
+                klass, ev, flags = follow_backend(
+                    body, klass, ev, flags, cmd2params.get(cmd, set()), backend_impls)
             klass, ev, flags = follow_reply_helpers(
                 text_of[path], body, klass, ev, flags, cmd2params.get(cmd, set()))
             records[cmd] = {
@@ -585,23 +683,51 @@ def build_markdown(records, counts, buckets, unmapped, domain_filter):
     return "\n".join(out)
 
 
-def hardcoded_commands(records) -> list[str]:
-    """The debt the audit counts: mutating commands only, as in --summary."""
-    return sorted(r["cmd"] for r in records.values()
-                  if r["bucket"] == "mutating" and r["klass"] == "hardcoded_success")
+# The gate audits every command that may change something: the mutating verbs and the ambiguous ones
+# (run/play/stop/undo/execute...), whose effects are just as real. Read-only commands have no effect to measure.
+GATED_BUCKETS = ("mutating", "ambiguous")
+
+# The debts the gate tracks. Each baseline list may only shrink, and all four are empty: a new command that
+# carries any of them fails CI.
+#   hardcoded_success    the reply's success is a constant;
+#   no_outcome_signal    no outcome is emitted that the audit can attribute;
+#   mixed_success_paths  verified, but another return path still answers a bare success (a read-backed no-op
+#                        answers MakeNoChangeReply, naming its read);
+#   literal_true_claims  verified, but a field such as applied/created is written as a literal true (write the
+#                        bool the check produced).
+DEBTS = {
+    "hardcoded_success": lambda r: r["klass"] == "hardcoded_success",
+    "no_outcome_signal": lambda r: r["klass"] == "no_outcome_signal",
+    "mixed_success_paths": lambda r: "mixed-success-paths" in r["flags"],
+    "literal_true_claims": lambda r: any(f.startswith("literal-true:") for f in r["flags"]),
+}
+DEBT_ADVICE = {
+    "hardcoded_success": "derive the outcome from a measurement (MakeOutcomeReply/MakeVerifiedReply/"
+                         "AddVerificationEvidence) or declare it unverifiable",
+    "no_outcome_signal": "emit an outcome the audit can attribute (a measured success, or a declared limit)",
+    "mixed_success_paths": "give every success path the verdict of what it read; a no-op whose state was "
+                           "read and found as requested answers MakeNoChangeReply, naming that read",
+    "literal_true_claims": "write the measured bool instead of true, or drop the claim when it repeats success",
+}
+
+
+def debt_commands(records) -> dict[str, list[str]]:
+    """Debt name -> the sorted commands of the gated buckets that carry it."""
+    gated = [r for r in records.values() if r["bucket"] in GATED_BUCKETS]
+    return {name: sorted(r["cmd"] for r in gated if carries(r)) for name, carries in DEBTS.items()}
 
 
 def write_baseline(records) -> None:
-    cmds = hardcoded_commands(records)
+    debts = debt_commands(records)
     payload = {
-        "note": "Commands audit_outcome_honesty.py classifies as hardcoded_success. "
-                "The CI gate (--check) fails on a command not listed here or a higher count; "
-                "regenerate with --write-baseline after paying debt off.",
-        "hardcoded_success_total": len(cmds),
-        "hardcoded_success": cmds,
+        "note": "Commands of the mutating and ambiguous buckets that carry each debt of "
+                "audit_outcome_honesty.py. The CI gate (--check) fails on a command that is not listed under a debt "
+                "it carries; regenerate with --write-baseline after paying debt off.",
+        **debts,
     }
     BASELINE.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8", newline="\n")
-    print(f"Baseline written to {BASELINE.relative_to(ROOT).as_posix()}: {len(cmds)} hardcoded_success")
+    counts = ", ".join(f"{len(cmds)} {name}" for name, cmds in debts.items())
+    print(f"Baseline written to {BASELINE.relative_to(ROOT).as_posix()}: {counts}")
 
 
 def check_baseline(records) -> int:
@@ -609,29 +735,25 @@ def check_baseline(records) -> int:
         print(f"ERROR: no baseline at {BASELINE}; create it with --write-baseline", file=sys.stderr)
         return 1
     baseline = json.loads(BASELINE.read_text(encoding="utf-8"))
-    allowed = set(baseline.get("hardcoded_success", []))
-    limit = int(baseline.get("hardcoded_success_total", len(allowed)))
-    current = hardcoded_commands(records)
-    new = [c for c in current if c not in allowed]
     failed = False
-    if new:
-        failed = True
-        print(f"FAIL: {len(new)} command(s) newly hardcoded_success (their success:true is a constant):")
-        for c in new:
-            r = records[c]
-            print(f"  - {c}  ({r['file']}::{r['fn']}; evidence {ev_str(r['evidence'])})")
-        print("Derive the outcome from a measurement (MakeOutcomeReply/MakeVerifiedReply/"
-              "AddVerificationEvidence) or declare it unverifiable.")
-    if len(current) > limit:
-        failed = True
-        print(f"FAIL: hardcoded_success rose from {limit} to {len(current)}.")
+    paid_total = 0
+    for name, current in debt_commands(records).items():
+        allowed = set(baseline.get(name, []))
+        new = [c for c in current if c not in allowed]
+        if new:
+            failed = True
+            print(f"FAIL: {len(new)} command(s) newly carry {name}:")
+            for c in new:
+                r = records[c]
+                print(f"  - {c}  ({r['file']}::{r['fn']}; evidence {ev_str(r['evidence'])}; flags {r['flags']})")
+            print(f"  Fix: {DEBT_ADVICE[name]}.")
+        else:
+            print(f"OK: {len(current)} {name} (baseline {len(allowed)}).")
+        paid_total += len(allowed - set(current))
     if failed:
         return 1
-    paid = sorted(allowed - set(current))
-    print(f"OK: {len(current)} hardcoded_success (baseline {limit}).")
-    if paid:
-        print(f"{len(paid)} baseline command(s) are no longer hardcoded_success: "
-              "run --write-baseline to lock the gain in.")
+    if paid_total:
+        print(f"{paid_total} baseline entr(y/ies) no longer carry their debt: run --write-baseline to lock the gain in.")
     return 0
 
 
@@ -645,9 +767,9 @@ def main(argv=None):
     ap.add_argument("--summary", action="store_true", help="counters only")
     gate = ap.add_mutually_exclusive_group()
     gate.add_argument("--check", action="store_true",
-                      help="fail when hardcoded_success grows past the baseline (CI gate)")
+                      help="fail when a command joins a debt of the baseline (CI gate)")
     gate.add_argument("--write-baseline", action="store_true",
-                      help="record the current hardcoded_success commands as the baseline")
+                      help="record the current debts as the baseline")
     args = ap.parse_args(argv)
 
     if not arm.CATALOG.exists():
@@ -680,6 +802,13 @@ def main(argv=None):
         for k in ("verified", "declared_unverifiable", "hardcoded_success",
                   "delegated", "no_outcome_signal"):
             print(f"  {k:<22}: {counts.get(k, 0)}")
+        ambiguous = Counter(r["klass"] for r in records.values() if r["bucket"] == "ambiguous")
+        print(f"ambiguous audited       : {sum(ambiguous.values())}")
+        for k in ("verified", "declared_unverifiable", "hardcoded_success",
+                  "delegated", "no_outcome_signal"):
+            print(f"  {k:<22}: {ambiguous.get(k, 0)}")
+        for name, cmds in debt_commands(records).items():
+            print(f"debt {name:<19}: {len(cmds)}")
         if unmapped:
             print(f"no locatable dispatch   : {len(unmapped)}")
         return

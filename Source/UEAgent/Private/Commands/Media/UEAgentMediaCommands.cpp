@@ -97,13 +97,13 @@ namespace UEAgentMediaImpl
 // UMediaTexture ("<name>_T") and links it via UMediaTexture::SetDefaultMediaPlayer.
 // PlayOnOpen / Loop are configurable; Loop is set via the public SetLooping().
 // ---------------------------------------------------------------------------
-// MCP:create_media_player - Create a UMediaPlayer asset at package_path/name with PlayOnOpen and looping set, optionally with a linked UMediaTexture named "<name>_T" beside it, and save both. An existing player is returned unchanged (flags not applied). Returns asset_path, play_on_open, loop, media_texture_path, saved and texture_saved.
+// MCP:create_media_player - Create a UMediaPlayer asset at package_path/name with PlayOnOpen and looping set, optionally with a linked UMediaTexture named "<name>_T" beside it, and save both. An existing player is returned unchanged (flags not applied). Returns asset_path, play_on_open, loop, media_texture_path, saved and texture_saved. The call fails when the player is not saved, PlayOnOpen does not read back as asked, or a requested new texture is not created, linked (texture_linked, its saved player property re-read) and saved; an output texture already at that path is kept as it is.
 //   @param name - Name of the media player asset to create.
 //   @param package_path - Target content package path where the asset is created (default /Game/Media)
 //   @param create_output_texture - Also create a UMediaTexture "<name>_T" next to the player and link it (default true).
 //   @param play_on_open - Set the player's PlayOnOpen flag (default true)
 //   @param loop - Set the player to loop via SetLooping (default false)
-//   @returns { media_player_name, asset_path, created, already_exists, play_on_open, loop, texture_created, media_texture_path, saved, texture_saved, save_error, texture_save_error }
+//   @returns { media_player_name, asset_path, created, already_exists, play_on_open, loop, texture_created, texture_linked?, media_texture_path, saved, texture_saved, save_error, texture_save_error }
 TSharedPtr<FJsonObject> HandleCreateMediaPlayer(const TSharedPtr<FJsonObject>& Params)
 {
     UEAgentMediaImpl::FMediaAssetTarget Target;
@@ -138,7 +138,8 @@ TSharedPtr<FJsonObject> HandleCreateMediaPlayer(const TSharedPtr<FJsonObject>& P
         {
             Data->SetStringField(TEXT("media_texture_path"), TexObjectPath);
         }
-        return mcp_common::MakeOkReply(Data);
+        Data->SetBoolField(TEXT("saved"), false);
+        return mcp_common::MakeNoChangeReply(Data, TEXT("mcp_common::ResolveAsset found a UMediaPlayer at that path"));
     }
 
     FString CreateError;
@@ -164,6 +165,10 @@ TSharedPtr<FJsonObject> HandleCreateMediaPlayer(const TSharedPtr<FJsonObject>& P
     // Optionally create + link a media texture so the player has a render sink.
     bool bTextureCreated = false;
     bool bTextureSaved = false;
+    bool bNewTexture = false;
+    bool bTextureLinked = false;
+    // No texture asked for, or one already there, is what was asked; a new one must be linked and saved.
+    bool bTextureOk = !bCreateOutputTexture;
     FString TexSaveError;
     if (bCreateOutputTexture)
     {
@@ -193,14 +198,21 @@ TSharedPtr<FJsonObject> HandleCreateMediaPlayer(const TSharedPtr<FJsonObject>& P
                         Tex->SetDefaultMediaPlayer(NewPlayer);
                         Tex->UpdateResource();
                     }
+                    // The link read back off the texture's saved MediaPlayer property.
+                    const FObjectPropertyBase* StoredProperty = UEAgentMediaImpl::StoredPlayerProperty();
+                    bTextureLinked = StoredProperty != nullptr && StoredProperty->GetObjectPropertyValue_InContainer(Tex) == NewPlayer;
                     bTextureSaved = UEAgentMediaImpl::RegisterAndSave(TexPackage, Tex, TexSaveError);
                     bTextureCreated = true;
+                    bNewTexture = true;
+                    bTextureOk = bTextureLinked && bTextureSaved;
                 }
             }
         }
         else
         {
-            bTextureCreated = true; // already exists
+            // ResolveAsset found a media texture at that path: it is kept as it is.
+            bTextureCreated = true;
+            bTextureOk = true;
         }
     }
 
@@ -213,11 +225,20 @@ TSharedPtr<FJsonObject> HandleCreateMediaPlayer(const TSharedPtr<FJsonObject>& P
         Data->SetStringField(TEXT("media_texture_path"), TexObjectPath);
         Data->SetBoolField(TEXT("texture_saved"), bTextureSaved);
     }
+    if (bNewTexture)
+    {
+        Data->SetBoolField(TEXT("texture_linked"), bTextureLinked);
+    }
     if (bCreateOutputTexture && bTextureCreated && !bTextureSaved && !TexSaveError.IsEmpty())
     {
         Data->SetStringField(TEXT("texture_save_error"), TexSaveError);
     }
-    return mcp_common::MakeSavedReply(Data, bSaved, TEXT("create_media_player"), SaveError);
+    mcp_common::AddSaveOutcome(Data, bSaved, SaveError);
+    const bool bPlayOnOpenHolds = NewPlayer->PlayOnOpen == bPlayOnOpen;
+    const bool bOk = bSaved && bPlayOnOpenHolds && bTextureOk;
+    return mcp_common::MakeOutcomeReply(Data, bOk, bOk ? FString() : FString::Printf(
+        TEXT("create_media_player: saved=%s, play_on_open as asked=%s, output texture created, linked and saved=%s; the payload holds what was read (save_error, texture_save_error)."),
+        bSaved ? TEXT("true") : TEXT("false"), bPlayOnOpenHolds ? TEXT("true") : TEXT("false"), bTextureOk ? TEXT("true") : TEXT("false")));
 }
 
 // ---------------------------------------------------------------------------
@@ -243,7 +264,8 @@ TSharedPtr<FJsonObject> HandleCreateFileMediaSource(const TSharedPtr<FJsonObject
     {
         TSharedPtr<FJsonObject> Data = UEAgentMediaImpl::NewAssetPayload(TEXT("media_source_name"), Existing, Target.ObjectPath, false);
         Data->SetStringField(TEXT("file_path"), Existing->GetFilePath());
-        return mcp_common::MakeOkReply(Data);
+        Data->SetBoolField(TEXT("saved"), false);
+        return mcp_common::MakeNoChangeReply(Data, TEXT("mcp_common::ResolveAsset found a UFileMediaSource at that path"));
     }
 
     FString CreateError;
@@ -284,7 +306,7 @@ TSharedPtr<FJsonObject> HandleCreateMediaTexture(const TSharedPtr<FJsonObject>& 
     UEAgentMediaImpl::FMediaAssetTarget Target;
     if (TSharedPtr<FJsonObject> Missing = UEAgentMediaImpl::ReadAssetTarget(Params, Target)) { return Missing; }
 
-    // Idempotent.
+    // Idempotent: a media texture that resolves at that path is returned as it is.
     if (UMediaTexture* Existing = mcp_common::ResolveAsset<UMediaTexture>(Target.ObjectPath))
     {
         UMediaPlayer* LinkedPlayer = Existing->GetMediaPlayer();
@@ -295,7 +317,8 @@ TSharedPtr<FJsonObject> HandleCreateMediaTexture(const TSharedPtr<FJsonObject>& 
         {
             Data->SetStringField(TEXT("media_player_path"), LinkedPlayer->GetPathName());
         }
-        return mcp_common::MakeOkReply(Data);
+        Data->SetBoolField(TEXT("saved"), false);
+        return mcp_common::MakeNoChangeReply(Data, TEXT("mcp_common::ResolveAsset found a UMediaTexture at that path"));
     }
 
     FString CreateError;
@@ -317,7 +340,7 @@ TSharedPtr<FJsonObject> HandleCreateMediaTexture(const TSharedPtr<FJsonObject>& 
     const bool bSaved = UEAgentMediaImpl::RegisterAndSave(NewTex->GetPackage(), NewTex, SaveError);
 
     TSharedPtr<FJsonObject> Data = UEAgentMediaImpl::NewAssetPayload(TEXT("media_texture_name"), NewTex, Target.ObjectPath, true);
-    Data->SetBoolField(TEXT("has_media_player"), false);
+    Data->SetBoolField(TEXT("has_media_player"), NewTex->GetMediaPlayer() != nullptr);
     return mcp_common::MakeSavedReply(Data, bSaved, TEXT("create_media_texture"), SaveError);
 }
 

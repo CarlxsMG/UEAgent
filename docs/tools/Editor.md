@@ -95,20 +95,20 @@ Duplicate an asset into a timestamped /Game/MCP_Backups/ folder.  Call this befo
 
 *Destructive.*
 
-Open one undoable transaction so a whole batch of edits collapses into a SINGLE undo entry: every Modify() between this and end_transaction joins it, and cancel_transaction rolls the lot back without leaving anything on the stack. Use it to make a multi-step edit atomically reversible; the returned transaction_index is what end_transaction / cancel_transaction need. already_open:true means one was already running -- transactions do not nest here.
+Open one undoable transaction so a whole batch of edits collapses into a SINGLE undo entry: every Modify() between this and end_transaction joins it, and cancel_transaction rolls the lot back without leaving anything on the stack. Use it to make a multi-step edit atomically reversible; the returned transaction_index is what end_transaction / cancel_transaction need. already_open:true means one was already running -- transactions do not nest here; one the undo history reset purged is replaced by a new one. The transactor is read back: no open transaction after Begin makes success false.
 
 | Parameter | Type | Required | Description |
 |---|---|---|---|
 | `description` | string | no | Label shown in the editor's undo history (e.g. 'MCP: retag turrets'). Make it recognisable; it is what get_transaction_history and next_undo report. |
 | `primary_object_path` | string | no | Optional object path recorded as the transaction's PrimaryObject, so the undo entry is attributable to one asset/actor. |
 
-**Returns:** `{ description: string, transaction_index: int, already_open: bool, undo_count: int }`
+**Returns:** `{ description: string, transaction_index: int, already_open: bool, undo_count: int, primary_object?: string, success?: bool, error?: string }`
 
 ## `cancel_automation_test`
 
 *Destructive, idempotent.*
 
-Stop the test that run_automation_test or run_functional_test_in_pie left running: an automation test is stopped with its entries so far (get_automation_test_results answers verdict canceled), a functional test is finished as Failed and its session ended when the run requested it (get_functional_test_status answers verdict canceled). With nothing running it changes nothing and answers was_running false, so a repeated call is safe.
+Stop the test that run_automation_test or run_functional_test_in_pie left running: an automation test is stopped with its entries so far (get_automation_test_results answers verdict canceled), a functional test is finished as Failed and its session ended when the run requested it (get_functional_test_status answers verdict canceled). With nothing running it changes nothing and answers was_running false, so a repeated call is safe; a test the framework runs that neither tool started (Session Frontend) cannot be stopped here and fails the call with its test_name. canceled is read back (the framework no longer runs the test, or the functional test actor stopped running); a test still running makes success false.
 
 No parameters.
 
@@ -118,11 +118,11 @@ No parameters.
 
 *Destructive.*
 
-Abort the transaction opened by begin_transaction: the edits made inside it are rolled back (rolled_back true) and NO entry is written to the undo stack (undo_count is unchanged). The escape hatch when a multi-step edit goes wrong halfway -- cleaner than committing with end_transaction and then calling undo, which leaves history behind. Only what the transaction recorded rolls back: a change the editor does not record for undo (one to a Play-in-Editor object, for instance) stays, and rolled_back is false when nothing was recorded. A transaction that recorded an asset made inside it is not rolled back at all (rolled_back false, with a note): rolling back the making of an asset leaves it broken in memory.
+Abort the transaction opened by begin_transaction: the edits made inside it are rolled back (rolled_back true) and NO entry is written to the undo stack (undo_count is unchanged). The escape hatch when a multi-step edit goes wrong halfway -- cleaner than committing with end_transaction and then calling undo, which leaves history behind. Only what the transaction recorded rolls back: a change the editor does not record for undo (one to a Play-in-Editor object, for instance) stays, and rolled_back is false when nothing was recorded. A transaction that recorded an asset made inside it is not rolled back at all (rolled_back false, with a note): rolling back the making of an asset leaves it broken in memory. success is read back: a transaction still open afterwards makes it false; rolled_back is the undo's verdict with the entry gone from the buffer.
 
 No parameters.
 
-**Returns:** `{ success: bool, transaction_index: int (the one that was cancelled), rolled_back: bool (whether recorded edits were reverted), undo_count: int (unchanged -- nothing was recorded), note?: string }`
+**Returns:** `{ success: bool, transaction_index: int (the one that was cancelled), rolled_back: bool (whether recorded edits were reverted), undo_count: int (unchanged -- nothing was recorded), note?: string, error?: string }`
 
 ## `capture_high_res_screenshot`
 
@@ -198,7 +198,7 @@ Close every editor open on one asset (asset_path), or every asset editor (close_
 
 *Destructive.*
 
-Redirect every reference to the source assets onto the target with UEditorAssetSubsystem::ConsolidateAssets, which DELETES the sources (leaving redirectors) and saves what it changed. Only class-compatible sources are used; others are listed in skipped_incompatible and unloadable ones are dropped silently. dry_run=true only reports.
+Redirect every reference to the source assets onto the target with UEditorAssetSubsystem::ConsolidateAssets, which DELETES the sources (leaving redirectors) and saves what it changed. Only class-compatible sources are used; others are listed in skipped_incompatible and unloadable ones are dropped silently. dry_run=true only reports, writes nothing and marks its verification not_attempted.
 
 | Parameter | Type | Required | Description |
 |---|---|---|---|
@@ -292,7 +292,7 @@ Create a Blueprint subclass of AFunctionalTest (an actor placed in a test map th
 
 *Additive.*
 
-Create a UMediaPlayer asset at package_path/name with PlayOnOpen and looping set, optionally with a linked UMediaTexture named "&lt;name>_T" beside it, and save both. An existing player is returned unchanged (flags not applied). Returns asset_path, play_on_open, loop, media_texture_path, saved and texture_saved.
+Create a UMediaPlayer asset at package_path/name with PlayOnOpen and looping set, optionally with a linked UMediaTexture named "&lt;name>_T" beside it, and save both. An existing player is returned unchanged (flags not applied). Returns asset_path, play_on_open, loop, media_texture_path, saved and texture_saved. The call fails when the player is not saved, PlayOnOpen does not read back as asked, or a requested new texture is not created, linked (texture_linked, its saved player property re-read) and saved; an output texture already at that path is kept as it is.
 
 | Parameter | Type | Required | Description |
 |---|---|---|---|
@@ -302,7 +302,7 @@ Create a UMediaPlayer asset at package_path/name with PlayOnOpen and looping set
 | `play_on_open` | boolean | no | Set the player's PlayOnOpen flag (default true) |
 | `loop` | boolean | no | Set the player to loop via SetLooping (default false) |
 
-**Returns:** `{ media_player_name, asset_path, created, already_exists, play_on_open, loop, texture_created, media_texture_path, saved, texture_saved, save_error, texture_save_error }`
+**Returns:** `{ media_player_name, asset_path, created, already_exists, play_on_open, loop, texture_created, texture_linked?, media_texture_path, saved, texture_saved, save_error, texture_save_error }`
 
 ## `create_media_texture`
 
@@ -429,29 +429,29 @@ Copy one editor-world actor in place through the editor's duplicate path, keepin
 |---|---|---|---|
 | `actor_name` | string | yes | Actor's internal name (GetName), case-insensitive whole-string. Editor labels are NOT accepted; resolve one with find_actors_by_name first. |
 
-**Returns:** `{ duplicated_actor: actor JSON (its auto-assigned name lives here), original_actor: actor JSON }`
+**Returns:** `{ duplicated_actor: actor JSON (its auto-assigned name lives here), original_actor: actor JSON, success: bool (the copy reads back as a live actor of the source's class in the current level), error?: string }`
 
 ## `end_transaction`
 
 *Destructive.*
 
-Close the transaction opened by begin_transaction and COMMIT it, so everything done inside becomes one entry on the editor's undo stack (undo_count grows by one). Pair it with every begin_transaction -- leaving one open makes later edits silently join it. Use cancel_transaction instead when you want the batch thrown away rather than kept. A transaction that holds objects of the running Play-in-Editor session (a widget made with create_widget) is closed without an undo entry, recorded false: the edits stay, and keeping it would close the editor when PIE stops. So is one that recorded an asset made inside it, because undoing the making of an asset leaves it broken in memory.
+Close the transaction opened by begin_transaction and COMMIT it, so everything done inside becomes one entry on the editor's undo stack (undo_count grows by one). Pair it with every begin_transaction -- leaving one open makes later edits silently join it. Use cancel_transaction instead when you want the batch thrown away rather than kept. A transaction that holds objects of the running Play-in-Editor session (a widget made with create_widget) is closed without an undo entry, recorded false: the edits stay, and keeping it would close the editor when PIE stops. So is one that recorded an asset made inside it, because undoing the making of an asset leaves it broken in memory, and one that recorded no change. success is read back: a transaction still open afterwards (one opened inside it never closed) makes it false, unless begin_transaction opened it inside one that was already open (outer_transaction says so).
 
 No parameters.
 
-**Returns:** `{ success: bool, transaction_index: int (the one that was closed), recorded: bool (false: no undo entry, see note), undo_count: int after the commit, note?: string }`
+**Returns:** `{ success: bool, transaction_index: int (the one that was closed), recorded: bool (false: no undo entry, see note), undo_count: int after the commit, outer_transaction?: string, note?: string, error?: string }`
 
 ## `execute_console_command`
 
 *Destructive.*
 
-Run a console command through the EDITOR (GEditor->Exec against the editor world): cvars, `stat` overlays, `r.*` toggles, engine commands. WARNING: it does NOT reach a running PIE session's PlayerController, so player cheats like `BugItGo` come back handled:false -- to move or cheat a PIE pawn use execute_python against the anchored PIE world. `handled` is the engine's own "some Exec claimed this string", not proof of an effect: verify with the state (get_cvar, a property read), never with this bool.
+Run a console command through the EDITOR (GEditor->Exec against the editor world): cvars, `stat` overlays, `r.*` toggles, engine commands. WARNING: it does NOT reach a running PIE session's PlayerController, so player cheats like `BugItGo` come back handled:false -- to move or cheat a PIE pawn use execute_python against the anchored PIE world. `handled` is the engine's own "some Exec claimed this string", not proof of an effect: verify with the state (get_cvar, a property read), never with this bool. An unclaimed command (handled false) fails the call; a claimed one succeeds with its effect declared not verifiable.
 
 | Parameter | Type | Required | Description |
 |---|---|---|---|
 | `command` | string | yes | Console command line, e.g. 'stat fps', 'r.ScreenPercentage 50', 'ShowFlag.Grid 0'. Editor-side only. |
 
-**Returns:** `{ command: string, handled: bool (an Exec handler claimed the string -- not evidence the effect happened) }`
+**Returns:** `{ command: string, handled: bool (an Exec handler claimed the string -- not evidence the effect happened), success: bool (= handled), error: string?, verification: object, verification_checks: [object] }`
 
 ## `execute_python`
 
@@ -479,7 +479,7 @@ Prefer a tool over an actor loop: get_actors_by_class, get_actor_properties_by_c
 | `engine_log_level` | string | no | Minimum severity of ENGINE log to return in `engine_log`: Error, Warning (default), Display, Log/All. |
 | `engine_log_max` | string | no | Max lines in `engine_log` (default 50, 0 disables, hard cap 4096). |
 
-**Returns:** `{ command, python_success, execution_mode, command_result, output, log_output, log_line_count, engine_log, engine_log_count, engine_log_truncated, log_cursor_before, pie_refused?, hint? }`
+**Returns:** `{ command, python_success, execution_mode, command_result, output, log_output, log_line_count, engine_log, engine_log_count, engine_log_truncated, log_cursor_before, pie_refused?, hint?, verification?: { status: "not_verifiable", ... } } -- verification is on a run that succeeded: the script's effects are not read back`
 
 ## `execute_python_file`
 
@@ -493,7 +493,7 @@ Execute a Python (.py) file inside the running Unreal Editor, for what no tool d
 | `engine_log_level` | string | no | Minimum severity of ENGINE log to return in `engine_log`: Error, Warning (default), Display, Log/All. |
 | `engine_log_max` | string | no | Max lines in `engine_log` (default 50, 0 disables, hard cap 4096). |
 
-**Returns:** `{ file_path, python_success, command_result, output, log_output, log_line_count, engine_log, engine_log_count, engine_log_truncated, log_cursor_before, pie_refused?, hint? }`
+**Returns:** `{ file_path, python_success, command_result, output, log_output, log_line_count, engine_log, engine_log_count, engine_log_truncated, log_cursor_before, pie_refused?, hint?, verification?: { status: "not_verifiable", ... } } -- verification is on a run that succeeded: the script's effects are not read back`
 
 ## `export_assets`
 
@@ -946,7 +946,7 @@ Copy assets, and their dependencies unless ignore_dependencies, into another pro
 
 *Destructive, idempotent.*
 
-Relocate existing editor-world actors into another sub-level (persistent or a loaded streaming level) -- it rescues actors that got spawned into the wrong level, which set_current_level only prevents going forward. Idempotent: actors already there come back in already_in_level instead of being touched. WARNING: it is clipboard-backed, so the editor SELECTION is mutated as a side effect, and the destination must be loaded AND unlocked. Both levels' packages get dirty: save_level after.
+Relocate existing editor-world actors into another sub-level (persistent or a loaded streaming level) -- it rescues actors that got spawned into the wrong level, which set_current_level only prevents going forward. Idempotent: actors already there come back in already_in_level instead of being touched. WARNING: it is clipboard-backed, so the editor SELECTION is mutated as a side effect, and the destination must be loaded AND unlocked. Both levels' packages get dirty: save_level after. Each actor is read back: one still in its own level makes success false, listed in not_moved (the others stay moved unless move_all_or_fail).
 
 | Parameter | Type | Required | Description |
 |---|---|---|---|
@@ -954,7 +954,7 @@ Relocate existing editor-world actors into another sub-level (persistent or a lo
 | `target_level` | string | yes | "persistent" or the short name of a loaded streaming sub-level |
 | `move_all_or_fail` | boolean | no | When true, fail the whole move if any actor cannot be moved; defaults to false |
 
-**Returns:** `{ requested: int, moved_count: int, already_in_level: [string], target_level: string, success: bool, note: string }`
+**Returns:** `{ requested: int, moved_count: int, already_in_level: [string], target_level: string, success: bool, note: string, not_moved?: [string], error?: string }`
 
 ## `open_asset_editor`
 
@@ -973,13 +973,13 @@ Open the editor for an asset (Blueprint, material, data table...) the way a doub
 
 *Additive, idempotent.*
 
-Open or focus the editor Message Log window on one listing (PIE by default), creating the listing empty when it does not exist yet and enabling message log display; no message is changed. opened only says the request was made: without an editor UI nothing shows. module_available says whether the MessageLog module loaded. To read the messages use get_message_log_entries rather than the window; add or empty them with add_message_log_entry and clear_message_log.
+Open or focus the editor Message Log window on one listing (PIE by default), creating the listing empty when it does not exist yet and enabling message log display; no message is changed. opened only says the request was made: without an editor UI nothing shows, and the window is declared not verifiable. module_available says whether the MessageLog module loaded and listing_exists whether the listing reads back as registered; either false fails the call. To read the messages use get_message_log_entries rather than the window; add or empty them with add_message_log_entry and clear_message_log.
 
 | Parameter | Type | Required | Description |
 |---|---|---|---|
 | `log_name` | string | no | Listing to surface (default "PIE"). |
 
-**Returns:** `{ opened: bool, log_name: string, module_available: bool }`
+**Returns:** `{ opened: bool, log_name: string, module_available: bool, listing_exists: bool, verification: object, verification_checks: [object] }`
 
 ## `paste_actors`
 
@@ -1010,13 +1010,13 @@ Write one line to the editor Output Log under the LogTemp category, at Log, Warn
 
 *Destructive.*
 
-Re-apply the transaction that undo just reverted, or `count` of them, and report what remains, including next_redo. WARNING: `success` is ALWAYS true even with an empty redo stack -- read `applied` instead, and with a count compare actually_redone against requested. Note the redo stack is discarded as soon as any NEW edit is made after an undo, so a redo that answers applied:false usually means something was changed in between, not that the command failed.
+Re-apply the transaction that undo just reverted, or `count` of them, and report what remains, including next_redo. actually_redone is read from the editor's undo counter, and `success` is true only when it equals requested: an empty redo stack, or one that runs out before count, makes success false (the steps that ran stay redone). Note the redo stack is discarded as soon as any NEW edit is made after an undo, so a redo that answers applied:false usually means something was changed in between, not that the command failed.
 
 | Parameter | Type | Required | Description |
 |---|---|---|---|
 | `count` | integer | no | Optional. How many transactions to redo, at least 1 (default 1); stops early when the redo stack runs out. Below 1 is refused. |
 
-**Returns:** `{ applied: bool (THE oracle), requested: int, actually_redone: int (compare against requested), undo_count: int, can_redo: bool, next_redo: string (label of the next redoable entry) }`
+**Returns:** `{ applied: bool, requested: int, actually_redone: int, undo_count: int, can_redo: bool, next_redo: string (label of the next redoable entry), success: bool (actually_redone equals requested), error?: string }`
 
 ## `reload_asset_package`
 
@@ -1178,11 +1178,11 @@ A spawned actor is removed when the test ends; keep_actor=true places it in the 
 
 *Destructive.*
 
-Runs every registered automation test with the smoke filter, synchronously in the editor, and returns only the aggregate: ran, all_passed and a note. Under a commandlet the engine skips them, so ran and all_passed come back false. Refused while run_automation_test or run_functional_test_in_pie has a test running. For one test with its log entries use run_automation_test.
+Runs every registered automation test with the smoke filter, synchronously in the editor, and returns only the aggregate: ran, all_passed and a note. The engine skips them on a platform that requires cooked data, during a slow task, while a Play-in-Editor world is current, in a program build and under a commandlet: then ran and all_passed come back false, note gives the reason and success is false. Which tests ran, and how many, is not exposed (verification not_verifiable); with none registered all_passed is true. Refused while run_automation_test or run_functional_test_in_pie has a test running. For one test with its log entries use run_automation_test.
 
 No parameters.
 
-**Returns:** `{ ran, all_passed, note }`
+**Returns:** `{ ran, all_passed, note, verification?: object, verification_checks?: [object] } -- note says why the engine skipped the tests when ran is false`
 
 ## `save_asset`
 
@@ -1291,7 +1291,7 @@ Set several console variables of the running editor in one call, from a JSON obj
 
 *Destructive, idempotent.*
 
-Write one key into the GConfig copy of an INI (Engine by default), flush it to the saved config under Saved/Config/&lt;Platform>/, and verify by reading it back (applied). It does not edit Config/Default*.ini, and objects that already loaded their config are not reloaded. The value may be text, a bool or a number; with plugin_name it writes a plugin's setting, the section defaulting to the plugin's /Script/&lt;Plugin>.&lt;Plugin>.
+Write one key into the GConfig copy of an INI (Engine by default), flush it to the saved config under Saved/Config/&lt;Platform>/, and verify by reading it back from GConfig (applied; a value that does not read back makes success false). It does not edit Config/Default*.ini, and objects that already loaded their config are not reloaded. The value may be text, a bool or a number; with plugin_name it writes a plugin's setting, the section defaulting to the plugin's /Script/&lt;Plugin>.&lt;Plugin>.
 
 | Parameter | Type | Required | Description |
 |---|---|---|---|
@@ -1320,14 +1320,14 @@ Turn the "Bitflags" metadata of a Blueprint Enum (UUserDefinedEnum) on or off, a
 
 *Destructive, idempotent.*
 
-Turn a plugin on (or off, with enabled=false) in the .uproject and save the project file to disk. WARNING: `enabled` echoes the requested state once the .uproject write succeeded, and the plugin's MODULES are not loaded or unloaded by this call -- the editor has to be restarted before an enabled plugin's classes, assets or MCP tools actually exist, and a disabled plugin's classes keep working until then. So do not treat a following "class not found", or a still-working feature, as a failure of this command; check project_saved and then restart. A plugin the .uproject already has in that state is a no-op: project_saved=false and nothing saved; a .uproject that cannot be saved makes success false. A name this editor has not discovered as a plugin is an error, and nothing is written to the .uproject. WARNING: disabling a plugin whose assets are referenced leaves those references broken on the next start; check get_plugin_status and the referencers first. Use get_plugin_status to read the current state.
+Turn a plugin on (or off, with enabled=false) in the .uproject and save the project file to disk. WARNING: `enabled` echoes the requested state once the .uproject write succeeded, and the plugin's MODULES are not loaded or unloaded by this call -- the editor has to be restarted before an enabled plugin's classes, assets or MCP tools actually exist, and a disabled plugin's classes keep working until then. So do not treat a following "class not found", or a still-working feature, as a failure of this command; check project_saved and then restart. A plugin the .uproject already has in that state is a no-op: project_saved=false and nothing saved; a .uproject that cannot be saved makes success false, and so does a project descriptor that does not read the plugin back in the requested state (project_state_matches). A name this editor has not discovered as a plugin is an error, and nothing is written to the .uproject. WARNING: disabling a plugin whose assets are referenced leaves those references broken on the next start; check get_plugin_status and the referencers first. Use get_plugin_status to read the current state.
 
 | Parameter | Type | Required | Description |
 |---|---|---|---|
 | `plugin_name` | string | yes | Plugin name exactly as in its .uplugin file (e.g. 'PythonScriptPlugin'), not a path. |
 | `enabled` | boolean | no | Optional bool (default true): true enables the plugin, false disables it. |
 
-**Returns:** `{ plugin_name: string (the plugin's own spelling), enabled: bool (the requested state, set when the .uproject write succeeded), project_saved: bool, note: string about the required restart, or that nothing changed }`
+**Returns:** `{ plugin_name: string (the plugin's own spelling), enabled: bool (the requested state, set when the .uproject write succeeded), project_state_matches: bool (the project descriptor reads that state back), project_saved: bool, success: bool, error: string?, note: string about the required restart, or that nothing changed }`
 
 ## `set_scalability_quality`
 
@@ -1440,7 +1440,7 @@ Ground an actor on the landscape by sampling the heightmap at its XY (no line tr
 
 **Pack `actors`:** `enable_toolset` adds it to a client's list ([tool lists](../clients.md#tool-lists)).
 
-Place an actor of ANY placeable class -- a built-in short name (StaticMeshActor, PointLight, SpotLight, DirectionalLight, RectLight, SkyLight, CameraActor, Character), another engine or plugin class by name or path (SkyAtmosphere, ExponentialHeightFog, VolumetricCloud, SceneCapture2D, TextRenderActor, NiagaraActor, /Script/Engine.DecalActor...) or a Blueprint asset path -- into the editor level or a live PIE world, at an optional location/rotation/scale, and set its properties in the same call: properties={"Prop": v} on the actor, {"Component.Prop": v} on a component named so or of a class only one component has (e.g. {"ExponentialHeightFogComponent.FogDensity": 0.05}), written as set_properties writes them. A volume needs a brush: spawn_box_volume places one; an abstract or non-placeable class is refused. Refuses a name an actor already has (omit name to let the engine pick a unique one); the spawn is undoable. A property that cannot be written makes the call fail with properties_failed while the actor stays, so fix it with set_properties or remove it with delete_actor. It creates the actor in MEMORY only -- save_level (with the .umap writable) puts it on disk. WARNING: with 2+ PIE clients world='pie' can land in the CLIENT world, producing an actor the authority never sees -- ask for world='server' instead, and check has_authority and world_package in the reply.
+Place an actor of ANY placeable class -- a built-in short name (StaticMeshActor, PointLight, SpotLight, DirectionalLight, RectLight, SkyLight, CameraActor, Character), another engine or plugin class by name or path (SkyAtmosphere, ExponentialHeightFog, VolumetricCloud, SceneCapture2D, TextRenderActor, NiagaraActor, /Script/Engine.DecalActor...) or a Blueprint asset path -- into the editor level or a live PIE world, at an optional location/rotation/scale, and set its properties in the same call: properties={"Prop": v} on the actor, {"Component.Prop": v} on a component named so or of a class only one component has (e.g. {"ExponentialHeightFogComponent.FogDensity": 0.05}), written as set_properties writes them. A volume needs a brush: spawn_box_volume places one; an abstract or non-placeable class is refused. Refuses a name an actor already has (omit name to let the engine pick a unique one); the spawn is undoable. A property that cannot be written makes the call fail with properties_failed while the actor stays, so fix it with set_properties or remove it with delete_actor; so does a scale, name, mesh or light value that does not read back (spawn_mismatches). It creates the actor in MEMORY only -- save_level (with the .umap writable) puts it on disk. WARNING: with 2+ PIE clients world='pie' can land in the CLIENT world, producing an actor the authority never sees -- ask for world='server' instead, and check has_authority and world_package in the reply.
 
 | Parameter | Type | Required | Description |
 |---|---|---|---|
@@ -1449,13 +1449,13 @@ Place an actor of ANY placeable class -- a built-in short name (StaticMeshActor,
 | `location` | array | no | Optional world location, ARRAY form only: [x, y, z]; the origin when omitted. Any other value (an object, another length) is an error and nothing is spawned. |
 | `rotation` | array | no | Optional world rotation as the array [pitch, yaw, roll] -- note index 2 is ROLL, not yaw -- or, unambiguously, the object {"pitch":..,"yaw":..,"roll":..}, which is the recommended form. Defaults to zero. Directional, spot and rect lights shine along its forward axis. |
 | `scale` | array | no | Optional world scale, ARRAY form only: [x, y, z]. Defaults to 1,1,1; any other value (an object, another length) is an error and nothing is spawned. |
-| `static_mesh` | string | no | Optional UStaticMesh asset path, only honoured for type=StaticMeshActor (e.g. /Engine/BasicShapes/Cube). |
+| `static_mesh` | string | no | Optional UStaticMesh asset path, only honoured for type=StaticMeshActor (e.g. /Engine/BasicShapes/Cube). A path that loads no static mesh is an error, and nothing is spawned. |
 | `intensity` | number | no | Optional, light types only: the light component's Intensity in the light's units (Directional: lux; Sky: a multiplier); engine default when omitted. Sent for a non-light type it is refused and nothing is spawned. |
 | `color` | array | no | Optional, light types only: [r, g, b] linear color, usually 0..1; engine default (white) when omitted. Sent for a non-light type it is refused and nothing is spawned. |
 | `properties` | object | no | Optional {"Prop": value, "Component.Prop": value} written after the spawn with set_properties' writer: engine property names, a struct as a JSON object of the fields to change. |
 | `world` | string | no | Optional world selector for WHERE the actor is spawned: absent/'editor' (default) \| 'pie' (ambiguous: PlayWorld, else the first PIE context) \| 'game' (alias of 'pie') \| 'server' (the PIE world with authority -- what you want for anything replicated) \| 'client' \| 'pie:N'. Case-insensitive; an unrecognised value is a clean error listing the worlds present, never a silent spawn into the editor world. |
 
-**Returns:** `{ actor JSON via DescribeActorObject: name, class, location, rotation, scale, plus world: string (the normalized selector that resolved), world_name: string, world_package: string (the UEDPIE_N prefix lives HERE), world_type: string, net_mode: string, pie_instance: int, has_authority: bool, local_role: string, light_intensity?: number (light types: the intensity now on the component), light_color?: [r, g, b] (light types: the color now on the component), properties_set?: [string], properties_failed?: [{property, error}] (with properties) }`
+**Returns:** `{ actor JSON via DescribeActorObject: name, class, location, rotation, scale, plus world: string (the normalized selector that resolved), world_name: string, world_package: string (the UEDPIE_N prefix lives HERE), world_type: string, net_mode: string, pie_instance: int, has_authority: bool, local_role: string, light_intensity?: number (light types: the intensity now on the component), light_color?: [r, g, b] (light types: the color now on the component), properties_set?: [string], properties_failed?: [{property, error}] (with properties), spawn_mismatches?: [string], success: bool, error?: string }`
 
 ## `sync_content_browser_to_assets`
 
@@ -1481,13 +1481,13 @@ Step the editor's undo stack back by one transaction, or by `count` of them, as 
 
 Use it to revert an edit made in the editor, by a tool or by a person: the stack is shared, so read get_undo_state first to see the label you are about to revert. One tool call that changed something is usually one transaction; begin_transaction and end_transaction make several edits one. Undo reverts objects in memory, not files: an edit already saved stays on disk until the next save.
 
-Example: {"count": 3} undoes the last three transactions. It stops early at the bottom of the stack or at an undo barrier (set_undo_barrier), and actually_undone then falls short of requested. `success` is true even with nothing to undo: read `applied`, and re-read what you changed to confirm it.
+Example: {"count": 3} undoes the last three transactions. It stops early at the bottom of the stack or at an undo barrier (set_undo_barrier), and actually_undone then falls short of requested. actually_undone is read from the editor's undo counter, and `success` is true only when it equals requested: nothing to undo, or an early stop, makes success false (the steps that ran stay undone). Re-read what you changed to confirm the objects.
 
 | Parameter | Type | Required | Description |
 |---|---|---|---|
 | `count` | integer | no | Optional. How many transactions to undo, at least 1 (default 1); stops early when the stack runs out or reaches an undo barrier. Below 1 is refused. |
 
-**Returns:** `{ applied: bool, requested: int, actually_undone: int, undo_count: int, can_undo: bool, next_undo: string }`
+**Returns:** `{ applied: bool, requested: int, actually_undone: int, undo_count: int, can_undo: bool, next_undo: string, success: bool, error?: string }`
 
 ## `wait_for_asset_compilation`
 

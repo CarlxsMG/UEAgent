@@ -23,11 +23,11 @@ Mark new files for add in revision control, so the next submit includes them. Th
 
 *Destructive, idempotent.*
 
-Ask the provider to cancel the submit that start_source_control_submit started, if it is still running and the provider can cancel it (Git cannot; a submit that already reached the server may complete anyway). Idempotent: with no submit running nothing happens. canceled true means the cancel was requested; confirm with get_source_control_submit_status.
+Ask the provider to cancel the submit that start_source_control_submit started, if it is still running and the provider can cancel it (Git cannot; a submit that already reached the server may complete anyway). Idempotent: with no submit running nothing happens. canceled true means the cancel was requested (its effect is declared not verifiable); confirm with get_source_control_submit_status. A provider that cannot cancel the running submit makes success false.
 
 No parameters.
 
-**Returns:** `{ canceled: bool, was_running: bool, note?: string }`
+**Returns:** `{ canceled: bool, was_running: bool, note?: string, verification, verification_checks }`
 
 ## `checkout_files`
 
@@ -121,7 +121,7 @@ Revert files in revision control: local changes are discarded and the file goes 
 
 *Destructive, open world.*
 
-Start submitting files to revision control with a description (a Perforce submit, a Git commit), asynchronously: the call returns once the provider has the job; poll get_source_control_submit_status for the outcome. Files must be saved: it refuses when any of them has unsaved changes in the editor, naming them, and never saves for you. New files must be added first with add_files_to_source_control. One submit at a time: while one runs, a second answers already_running true and starts nothing. Refuses while revision control is disabled, and refuses paths under a Read Only Content Root.
+Start submitting files to revision control with a description (a Perforce submit, a Git commit), asynchronously: the call returns once the provider has the job; poll get_source_control_submit_status for the outcome. Files must be saved: it refuses when any of them has unsaved changes in the editor, naming them, and never saves for you. New files must be added first with add_files_to_source_control. One submit at a time: while one runs, a second answers already_running true, starts nothing and fails. Refuses while revision control is disabled, and refuses paths under a Read Only Content Root.
 
 | Parameter | Type | Required | Description |
 |---|---|---|---|

@@ -182,7 +182,10 @@ namespace
         ResultObj->SetBoolField(TEXT("saved"), bSaved);
         StringTable_AddSaveFailure(ResultObj, bSaved, TEXT("Entry set"), SaveError);
 
-        return mcp_common::MakeOkReply(ResultObj);
+        // The verdict is the read-back; the save is reported in saved/message and, by contract, does not fail the call.
+        return mcp_common::MakeOutcomeReply(ResultObj, bMatches, bMatches ? FString() : bReadOk
+            ? FString::Printf(TEXT("set_string_table_entry: key '%s' reads back \"%s\" after writing the source string."), *Key, *ReadValue)
+            : FString::Printf(TEXT("set_string_table_entry: key '%s' is not in the table after writing it."), *Key));
     }
 
     // Resolve a ULocalizationTarget by name across the engine/game target sets (or a
@@ -229,7 +232,7 @@ namespace
 // --------------------------------------------------------------------------- //
 // create_string_table
 // --------------------------------------------------------------------------- //
-// MCP:create_string_table - Creates a UStringTable asset at package_path/name with the given namespace and no entries, then saves it. A string table already there is returned unchanged (namespace not applied, already_exists true, saved false) and nothing is saved; an asset of another class there is an error naming that class. A failed save makes success false with saved=false and save_error, the new table staying in memory. Returns asset_path, string_table_id, namespace, entry_count, created, saved. Add entries with set_string_table_entry; list them with get_string_table_entries.
+// MCP:create_string_table - Creates a UStringTable asset at package_path/name with the given namespace and no entries, then saves it. A string table already there is returned unchanged (namespace not applied, already_exists true, saved false) and nothing is saved; an asset of another class there is an error naming that class. A failed save makes success false with saved=false and save_error, the new table staying in memory; so does a namespace that does not read back as set, or a path that does not load the new table (created false). Returns asset_path, string_table_id, namespace, entry_count, created, saved. Add entries with set_string_table_entry; list them with get_string_table_entries.
 //   @param name - Name of the new StringTable asset
 //   @param package_path - Target content path, defaults to /Game/StringTables
 //   @param namespace - Optional namespace for all entries, defaults to asset name
@@ -265,7 +268,7 @@ TSharedPtr<FJsonObject> HandleCreateStringTable(const TSharedPtr<FJsonObject>& P
         {
             TSharedPtr<FJsonObject> ExistObj = StringTable_CreatedReply(Name, PackagePath, Existing);
             DataAuthoringUtils::AddAlreadyExistsFlags(ExistObj, TEXT("StringTable"));
-            return mcp_common::MakeOkReply(ExistObj);
+            return mcp_common::MakeNoChangeReply(ExistObj, TEXT("StaticLoadObject loaded a UStringTable at that path"));
         }
         return DataAuthoringUtils::OtherClassAtPathReply(FullPath, Existing, UStringTable::StaticClass());
     }
@@ -285,12 +288,25 @@ TSharedPtr<FJsonObject> HandleCreateStringTable(const TSharedPtr<FJsonObject>& P
     FString SaveError;
     const bool bSaved = mcp_common::SaveAssetPackage(NewTable->GetOutermost(), NewTable, SaveError);
 
+    // created: the path loads the new table. Its namespace is read back from it.
+    const bool bCreated = LoadStringTableAt(FullPath) == NewTable;
     TSharedPtr<FJsonObject> ResultObj = StringTable_CreatedReply(Name, PackagePath, NewTable);
-    ResultObj->SetBoolField(TEXT("created"), true);
+    ResultObj->SetBoolField(TEXT("created"), bCreated);
     ResultObj->SetBoolField(TEXT("already_exists"), false);
     ResultObj->SetStringField(TEXT("message"), bSaved
         ? TEXT("StringTable created and saved to disk")
         : FString::Printf(TEXT("StringTable created but save failed: %s"), *SaveError));
+    const FString ReadNamespace = NewTable->GetStringTable()->GetNamespace();
+    const FString ReadBackError = !bCreated
+        ? FString::Printf(TEXT("create_string_table: '%s' does not load as the new table."), *FullPath)
+        : ReadNamespace != Namespace
+        ? FString::Printf(TEXT("create_string_table: the new table reads namespace '%s' after setting '%s'."), *ReadNamespace, *Namespace)
+        : FString();
+    if (!ReadBackError.IsEmpty())
+    {
+        mcp_common::AddSaveOutcome(ResultObj, bSaved, SaveError);
+        return mcp_common::MakeOutcomeReply(ResultObj, false, ReadBackError);
+    }
 
     return mcp_common::MakeSavedReply(ResultObj, bSaved, TEXT("create_string_table"), SaveError);
 }
@@ -298,7 +314,7 @@ TSharedPtr<FJsonObject> HandleCreateStringTable(const TSharedPtr<FJsonObject>& P
 // --------------------------------------------------------------------------- //
 // set_string_table_entry  (upsert)
 // --------------------------------------------------------------------------- //
-// MCP:set_string_table_entry - Set the source string of key in a UStringTable asset loaded by path, adding the entry when the key is new (created=true) or overwriting its source string when it exists (updated=true, its metadata kept), in one undo step, then save the asset. Every call writes and saves, even with the same string; entry_set and verified both mean the read-back matched. The key must not be empty: an empty one, which the engine asserts on, is refused before anything changes. A missing table is an error. A failed save, as during PIE, still answers success, with saved=false and a message, and the entry set in memory only. Create the table with create_string_table; list entries with get_string_table_entries; take one out with remove_string_table_entry; per-entry metadata: set_string_table_metadata.
+// MCP:set_string_table_entry - Set the source string of key in a UStringTable asset loaded by path, adding the entry when the key is new (created=true) or overwriting its source string when it exists (updated=true, its metadata kept), in one undo step, then save the asset. Every call writes and saves, even with the same string; entry_set and verified both mean the read-back matched, and a read-back that does not match makes success false. The key must not be empty: an empty one, which the engine asserts on, is refused before anything changes. A missing table is an error. A failed save, as during PIE, still answers success, with saved=false and a message, and the entry set in memory only. Create the table with create_string_table; list entries with get_string_table_entries; take one out with remove_string_table_entry; per-entry metadata: set_string_table_metadata.
 //   @param string_table_path - Asset path of the UStringTable, e.g. "/Game/StringTables/ST_UI".
 //   @param key - Entry key, unique within the table and never empty, e.g. "Menu_Play"; an existing key gets the new source string.
 //   @param source_string - Source text for the key, e.g. "Play"; an empty string is accepted.
@@ -311,7 +327,7 @@ TSharedPtr<FJsonObject> HandleSetStringTableEntry(const TSharedPtr<FJsonObject>&
 // --------------------------------------------------------------------------- //
 // remove_string_table_entry
 // --------------------------------------------------------------------------- //
-// MCP:remove_string_table_entry - Remove the entry key, with all its metadata, from a UStringTable asset inside an undo transaction, then mark the asset dirty and save it. Idempotent: a key that is not in the table is already the state asked for, so the call succeeds with removed false and already_absent true and changes and saves nothing. A missing table is an error, and so is a failed save, which keeps the removal in memory. Use remove_string_table_metadata to drop only metadata, set_string_table_entry to add or change an entry, get_string_table_entries to list them.
+// MCP:remove_string_table_entry - Remove the entry key, with all its metadata, from a UStringTable asset inside an undo transaction, then mark the asset dirty and save it. Idempotent: a key that is not in the table is already the state asked for, so the call succeeds with removed false and already_absent true and changes and saves nothing. A missing table is an error, and so is a failed save, which keeps the removal in memory, or a key still there when read back. Use remove_string_table_metadata to drop only metadata, set_string_table_entry to add or change an entry, get_string_table_entries to list them.
 //   @param string_table_path - Full asset path to the UStringTable
 //   @param key - Entry key to remove
 //   @returns { string_table_path: string, key: string, removed: bool, existed: bool, already_absent: bool, verified: bool, namespace: string, entry_count: int, saved: bool }
@@ -339,11 +355,11 @@ TSharedPtr<FJsonObject> HandleRemoveStringTableEntry(const TSharedPtr<FJsonObjec
         ResultObj->SetBoolField(TEXT("removed"), false);
         ResultObj->SetBoolField(TEXT("existed"), false);
         ResultObj->SetBoolField(TEXT("already_absent"), true);
-        ResultObj->SetBoolField(TEXT("verified"), true);
+        ResultObj->SetBoolField(TEXT("verified"), !bExistedBefore);
         ResultObj->SetStringField(TEXT("namespace"), Table->GetStringTable()->GetNamespace());
         ResultObj->SetNumberField(TEXT("entry_count"), CountSourceStrings(Table));
         ResultObj->SetBoolField(TEXT("saved"), false);
-        return mcp_common::MakeOkReply(ResultObj);
+        return mcp_common::MakeNoChangeReply(ResultObj, TEXT("FStringTable::GetSourceString found no entry for the key"));
     }
 
     FScopedTransaction Transaction(NSLOCTEXT("UEAgent", "RemoveStringTableEntry", "Remove String Table Entry"));
@@ -369,6 +385,12 @@ TSharedPtr<FJsonObject> HandleRemoveStringTableEntry(const TSharedPtr<FJsonObjec
     ResultObj->SetStringField(TEXT("namespace"), Table->GetStringTable()->GetNamespace());
     ResultObj->SetNumberField(TEXT("entry_count"), CountSourceStrings(Table));
     StringTable_AddSaveFailure(ResultObj, bSaved, TEXT("Entry removed"), SaveError);
+    if (!bRemoved)
+    {
+        mcp_common::AddSaveOutcome(ResultObj, bSaved, SaveError);
+        return mcp_common::MakeOutcomeReply(ResultObj, false, FString::Printf(
+            TEXT("remove_string_table_entry: key '%s' is still in %s after RemoveSourceString."), *Key, *TablePath));
+    }
 
     return mcp_common::MakeSavedReply(ResultObj, bSaved, TEXT("remove_string_table_entry"), SaveError);
 }

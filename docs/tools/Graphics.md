@@ -22,7 +22,7 @@ Read the decal settings of one ADecalActor in the editor world (not PIE), found 
 
 *Destructive, idempotent.*
 
-Spawn a DecalActor labelled actor_label in the editor world with its DecalSize half-extent and optional material in one call; spawn_actor has no decal type. Idempotent by label: an existing one is REUSED, moved to location/rotation (origin/zero when omitted) and DecalSize reset (default 128,256,256). decal_size must be [x, y, z]; a material_path that does not load is an error and nothing is spawned or moved. No undo; not saved (save_level).
+Spawn a DecalActor labelled actor_label in the editor world with its DecalSize half-extent and optional material in one call; spawn_actor has no decal type. Idempotent by label: an existing one is REUSED, moved to location/rotation (origin/zero when omitted) and DecalSize reset (default 128,256,256). decal_size must be [x, y, z]; a material_path that does not load is an error and nothing is spawned or moved. No undo; not saved (save_level). The actor is read back: the call fails when it is not in the editor world under actor_label, or its location, rotation, DecalSize or material differ from the request.
 
 | Parameter | Type | Required | Description |
 |---|---|---|---|
@@ -32,4 +32,4 @@ Spawn a DecalActor labelled actor_label in the editor world with its DecalSize h
 | `decal_size` | string | no | Optional [x, y, z] half-extent for DecalSize (default 128,256,256). |
 | `material_path` | string | no | Optional content path of a UMaterialInterface to assign to the decal; a path that does not load is an error and nothing is spawned or changed. |
 
-**Returns:** `{ actor_label: string, actor_name: string, reused: bool, decal_size_x: float, decal_size_y: float, decal_size_z: float, decal_material: string }`
+**Returns:** `{ actor_label: string, actor_name: string, reused: bool, decal_size_x: float, decal_size_y: float, decal_size_z: float, decal_material: string } -- all read back off the actor`

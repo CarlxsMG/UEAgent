@@ -320,11 +320,11 @@ TSharedPtr<FJsonObject> HandleConfigureAnimationEvents(const TSharedPtr<FJsonObj
     return Report;
 }
 
-// MCP:set_animation_speed - Set the play rate of a skeletal mesh component, found by object name in the editor world (or the world the world param selects), and switch its component tick on. Only a component in Use Animation Asset (single node) mode takes it: in Animation Blueprint mode nothing changes and actual_speed reads 0, so check speed_set_successfully. Transient: nothing is saved or undoable. A speed outside 0-10 or no such component is an error. For montages use play_animation with play_rate, or set_properties (rate_scale) on the asset.
+// MCP:set_animation_speed - Set the play rate of a skeletal mesh component, found by object name in the editor world (or the world the world param selects), and switch its component tick on. Only a component in Use Animation Asset (single node) mode takes it: in Animation Blueprint mode nothing changes and actual_speed reads 0. speed_set_successfully is read back (the component's play rate is the requested one and its tick is on); false makes success false. Transient: nothing is saved or undoable. A speed outside 0-10 or no such component is an error. For montages use play_animation with play_rate, or set_properties (rate_scale) on the asset.
 //   @param component_name - Object name of the USkeletalMeshComponent, e.g. "CharacterMesh0", case-insensitive; the first actor in the world that has one with that name wins
 //   @param speed - Playback speed multiplier; must be between 0.0 and 10.0
 //   @param world - Optional world selector: absent/'editor' (default) | 'pie' (ambiguous: PlayWorld, else the first PIE context) | 'server' (the PIE world with authority) | 'client' | 'pie:N' | 'game' (alias of 'pie').
-//   @returns { component_name: string, requested_speed: number, previous_speed: number, actual_speed: number, speed_set_successfully: bool, previous_tick_enabled: bool, current_tick_enabled: bool, component_valid: bool, component_class: string, anim_instance_class: string?, has_anim_instance: bool, anim_instance_valid: bool?, warning: string?, world: string, world_name: string|null, world_package: string|null, world_type: string|null, net_mode: string|null, pie_instance: number }
+//   @returns { component_name: string, requested_speed: number, previous_speed: number, actual_speed: number, speed_set_successfully: bool, success: bool, error?: string, previous_tick_enabled: bool, current_tick_enabled: bool, component_valid: bool, component_class: string, anim_instance_class: string?, has_anim_instance: bool, anim_instance_valid: bool?, warning: string?, world: string, world_name: string|null, world_package: string|null, world_type: string|null, net_mode: string|null, pie_instance: number }
 
 TSharedPtr<FJsonObject> HandleSetAnimationSpeed(const TSharedPtr<FJsonObject>& Params)
 {
@@ -356,16 +356,24 @@ TSharedPtr<FJsonObject> HandleSetAnimationSpeed(const TSharedPtr<FJsonObject>& P
     Mesh->SetPlayRate(AppliedRate);
     Mesh->SetComponentTickEnabled(true);
     const float RateAfter = Mesh->GetPlayRate();
+    const bool bTickIsOn = Mesh->IsComponentTickEnabled();
     const bool bRateMatches = FMath::IsNearlyEqual(RateAfter, AppliedRate, 0.001f);
+    const bool bSpeedSet = bRateMatches && bTickIsOn;
 
     TSharedPtr<FJsonObject> Report = MakeShared<FJsonObject>();
     Report->SetStringField(TEXT("component_name"), TargetName);
     Report->SetNumberField(TEXT("requested_speed"), RequestedRate);
     Report->SetNumberField(TEXT("previous_speed"), RateBefore);
     Report->SetNumberField(TEXT("actual_speed"), RateAfter);
-    Report->SetBoolField(TEXT("speed_set_successfully"), bRateMatches);
+    Report->SetBoolField(TEXT("speed_set_successfully"), bSpeedSet);
+    Report->SetBoolField(TEXT("success"), bSpeedSet);
+    if (!bSpeedSet)
+    {
+        Report->SetStringField(TEXT("error"),
+            mcp_common::MeasuredOutcomeError(TEXT("set_animation_speed"), TEXT("speed_set_successfully")));
+    }
     Report->SetBoolField(TEXT("previous_tick_enabled"), bTickWasOn);
-    Report->SetBoolField(TEXT("current_tick_enabled"), Mesh->IsComponentTickEnabled());
+    Report->SetBoolField(TEXT("current_tick_enabled"), bTickIsOn);
     UEAgentAnimationImpl::AddMeshFacts(Report, Mesh, /*bWithInstanceValidity=*/true);
     if (!bRateMatches)
     {

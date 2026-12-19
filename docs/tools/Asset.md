@@ -10,7 +10,7 @@ Back to the [index](README.md).
 
 *Additive.*
 
-Add one asset, by object path, to an existing static Content Browser collection of the project and read the membership back. The collection is looked up by collection_name within share_type (default Local; an unrecognised value also means Local), which must be the share type it was created with: a name not found there is an error. The asset itself is not loaded or checked. An asset that is already a member makes the collection manager refuse the add, which comes back as an error with its reason. The manager writes the collection file itself, outside the undo history. verified confirms membership and object_count counts the direct members. Create the collection with create_collection; the inverse is remove_asset_from_collection; list members with get_collection_assets and collections with get_collections.
+Add one asset, by object path, to an existing static Content Browser collection of the project and read the membership back. The collection is looked up by collection_name within share_type (default Local; an unrecognised value also means Local), which must be the share type it was created with: a name not found there is an error. The asset itself is not loaded or checked. An asset that is already a member makes the collection manager refuse the add, which comes back as an error with its reason. The manager writes the collection file itself, outside the undo history. verified confirms membership (false makes success false) and object_count counts the direct members. Create the collection with create_collection; the inverse is remove_asset_from_collection; list members with get_collection_assets and collections with get_collections.
 
 | Parameter | Type | Required | Description |
 |---|---|---|---|
@@ -54,7 +54,7 @@ Fill a whole UTextureRenderTarget2D with one solid color via ClearRenderTarget2D
 
 *Additive, idempotent.*
 
-Create a static Content Browser collection named collection_name in the project's collection container, under share_type (default Local; Private or Shared otherwise, and an unrecognised value falls back to Local). Idempotent: when that name already exists under that share type nothing is created and the call succeeds with created false and already_existed true; the check looks at that share type only. The collection manager writes the collection file itself, outside the undo history, and a creation it refuses is an error carrying its reason. exists is read back afterwards. Fill it with add_asset_to_collection, list collections with get_collections and members with get_collection_assets; the inverse is delete_collection. A Material Parameter Collection is a different asset: create_material_parameter_collection.
+Create a static Content Browser collection named collection_name in the project's collection container, under share_type (default Local; Private or Shared otherwise, and an unrecognised value falls back to Local). Idempotent: when that name already exists under that share type nothing is created and the call succeeds with created false and already_existed true; the check looks at that share type only. The collection manager writes the collection file itself, outside the undo history, and a creation it refuses is an error carrying its reason. exists is read back afterwards, and the call fails when it is false. Fill it with add_asset_to_collection, list collections with get_collections and members with get_collection_assets; the inverse is delete_collection. A Material Parameter Collection is a different asset: create_material_parameter_collection.
 
 | Parameter | Type | Required | Description |
 |---|---|---|---|
@@ -67,7 +67,7 @@ Create a static Content Browser collection named collection_name in the project'
 
 *Additive.*
 
-Create a UTextureRenderTarget2D asset at package_path/name with the given size and format, black clear color, and save it. An existing one there is returned as is: width, height and format are then ignored (already_exists:true). Returns asset_path, width, height, format and pixel_format.
+Create a UTextureRenderTarget2D asset at package_path/name with the given size and format, black clear color, and save it. An existing one there is returned as is: width, height and format are then ignored (already_exists:true). Returns asset_path, width, height, format and pixel_format read back; a new one that does not hold the size and format asked for fails the call (created:false).
 
 | Parameter | Type | Required | Description |
 |---|---|---|---|
@@ -83,7 +83,7 @@ Create a UTextureRenderTarget2D asset at package_path/name with the given size a
 
 *Destructive.*
 
-Creates a persisted UTextureRenderTarget2DArray.  Wraps UTextureRenderTarget2DArray::Init(SizeX, SizeY, Slices, Format) and saves the asset to disk. An asset already at package_path/name, of any class, is refused with success=false, its existing_class named, and nothing is deleted or created; to rebuild one, delete it first with delete_asset or pick a new name.  format accepts one of "B8G8R8A8"/"BGRA8" (default), "FloatRGBA"/"RGBA16F", "RGBA32F", "R16F".
+Creates a persisted UTextureRenderTarget2DArray.  Wraps UTextureRenderTarget2DArray::Init(SizeX, SizeY, Slices, Format) and saves the asset to disk; created is the size, slices and format read back as asked, and the call fails when they are not. An asset already at package_path/name, of any class, is refused with success=false, its existing_class named, and nothing is deleted or created; to rebuild one, delete it first with delete_asset or pick a new name.  format accepts one of "B8G8R8A8"/"BGRA8" (default), "FloatRGBA"/"RGBA16F", "RGBA32F", "R16F".
 
 | Parameter | Type | Required | Description |
 |---|---|---|---|
@@ -99,7 +99,7 @@ Creates a persisted UTextureRenderTarget2DArray.  Wraps UTextureRenderTarget2DAr
 
 *Destructive.*
 
-Creates a persisted UTextureRenderTargetCube (6-face cube render target).  Wraps UTextureRenderTargetCube::Init(SizeX, Format) when a format is given, or InitAutoFormat(SizeX) otherwise, and saves the asset to disk. An asset already at package_path/name, of any class, is refused with success=false, its existing_class named, and nothing is deleted or created; to rebuild one, delete it first with delete_asset or pick a new name.  format accepts one of "B8G8R8A8"/"BGRA8", "FloatRGBA"/"RGBA16F", "RGBA32F". When omitted the format is auto-derived (InitAutoFormat).
+Creates a persisted UTextureRenderTargetCube (6-face cube render target).  Wraps UTextureRenderTargetCube::Init(SizeX, Format) when a format is given, or InitAutoFormat(SizeX) otherwise, and saves the asset to disk; created is the size (and a given format) read back as asked, and the call fails when it is not. An asset already at package_path/name, of any class, is refused with success=false, its existing_class named, and nothing is deleted or created; to rebuild one, delete it first with delete_asset or pick a new name.  format accepts one of "B8G8R8A8"/"BGRA8", "FloatRGBA"/"RGBA16F", "RGBA32F". When omitted the format is auto-derived (InitAutoFormat).
 
 | Parameter | Type | Required | Description |
 |---|---|---|---|
@@ -114,7 +114,7 @@ Creates a persisted UTextureRenderTargetCube (6-face cube render target).  Wraps
 
 *Destructive.*
 
-Bakes a UTexture2D from an existing UTextureRenderTarget2D (editor only).  Wraps UKismetRenderingLibrary::RenderTargetCreateStaticTexture2DEditorOnly and saves the resulting static texture to disk. An asset already at package_path/name, of any class, is refused with success=false, its existing_class named, and nothing is deleted or created; to rebuild one, delete it first with delete_asset or pick a new name.  render_target_path accepts either short "/Game/MyGame/RT_Example" or fully-qualified "...RT_Example.RT_Example" asset paths.
+Bakes a UTexture2D from an existing UTextureRenderTarget2D (editor only).  Wraps UKismetRenderingLibrary::RenderTargetCreateStaticTexture2DEditorOnly and saves the resulting static texture to disk; created is the texture read back at package_path/name with a source of the render target's size, and the call fails when it is not. An asset already at package_path/name, of any class, is refused with success=false, its existing_class named, and nothing is deleted or created; to rebuild one, delete it first with delete_asset or pick a new name.  render_target_path accepts either short "/Game/MyGame/RT_Example" or fully-qualified "...RT_Example.RT_Example" asset paths.
 
 | Parameter | Type | Required | Description |
 |---|---|---|---|
@@ -128,7 +128,7 @@ Bakes a UTexture2D from an existing UTextureRenderTarget2D (editor only).  Wraps
 
 *Destructive.*
 
-Creates a persisted UTexture2DArray from slices (no external file import).  If ``source_texture_paths`` is given, those UTexture2D assets are loaded into the array's SourceTextures; otherwise ``slice_count`` small solid-color slices of ``size`` x ``size`` are generated. The array Source is then built via UTexture2DArray::UpdateSourceFromSourceTextures(true) and the asset is saved. An asset already at package_path/name, of any class, is refused with success=false, its existing_class named, and nothing is deleted or created; to rebuild one, delete it first with delete_asset or pick a new name.  source_texture_paths is an optional array of UTexture2D asset paths used as the array's slices. Each must have a valid editor source. If omitted, slices are generated.  size is the per-slice pixel size (clamped 1..2048).
+Creates a persisted UTexture2DArray from slices (no external file import).  If ``source_texture_paths`` is given, those UTexture2D assets are loaded into the array's SourceTextures; otherwise ``slice_count`` small solid-color slices of ``size`` x ``size`` are generated. The array Source is then built via UTexture2DArray::UpdateSourceFromSourceTextures(true) and the asset is saved; created is that source read back with one slice per texture at the first slice's size, and the call fails when it is not. An asset already at package_path/name, of any class, is refused with success=false, its existing_class named, and nothing is deleted or created; to rebuild one, delete it first with delete_asset or pick a new name.  source_texture_paths is an optional array of UTexture2D asset paths used as the array's slices. Each must have a valid editor source. If omitted, slices are generated.  size is the per-slice pixel size (clamped 1..2048).
 
 | Parameter | Type | Required | Description |
 |---|---|---|---|
@@ -144,7 +144,7 @@ Creates a persisted UTexture2DArray from slices (no external file import).  If `
 
 *Destructive.*
 
-Create a UTexture2D asset filled with one solid color, with no source file: it allocates a BGRA8 editor source of width x height, fills every pixel with fill_color, sets sRGB with default compression, builds the resource and saves the asset to disk; no undo step. Use it for placeholder or mask textures; to bring in an image file use import_texture_file, to bake a render target create_static_texture_from_render_target, to change compression or sRGB afterwards set_properties, and get_texture_info to read it back. It only creates: an asset already at package_path/name, of any class, is refused with success=false, its existing_class named, and nothing is deleted or created; to rebuild a texture, delete it first with delete_asset or pick a new name. An invalid package path is an error. A failed save (always while PIE runs) makes success false, with saved=false and save_error, the texture kept in memory.
+Create a UTexture2D asset filled with one solid color, with no source file: it allocates a BGRA8 editor source of width x height, fills every pixel with fill_color, sets sRGB with default compression, builds the resource and saves the asset to disk; no undo step. Use it for placeholder or mask textures; to bring in an image file use import_texture_file, to bake a render target create_static_texture_from_render_target, to change compression or sRGB afterwards set_properties, and get_texture_info to read it back. It only creates: an asset already at package_path/name, of any class, is refused with success=false, its existing_class named, and nothing is deleted or created; to rebuild a texture, delete it first with delete_asset or pick a new name. An invalid package path is an error. created is the editor source read back at width x height; a failed save (always while PIE runs) makes success false, with saved=false and save_error, the texture kept in memory.
 
 | Parameter | Type | Required | Description |
 |---|---|---|---|
@@ -160,7 +160,7 @@ Create a UTexture2D asset filled with one solid color, with no source file: it a
 
 *Destructive, idempotent.*
 
-Deletes a Content Browser collection of the project, looked up by name within share_type; only the collection goes, the assets it lists are not touched. The collection manager writes the change to its collection file itself, outside the undo history, so it cannot be undone. Idempotent: a name not found in that share type succeeds with already_absent true and nothing changes, so pass the share type the collection was created with (a wrong one reads as absent); get_collections lists names and share types. A collection that exists but that the manager fails to delete is an error. Inverse of create_collection; to take single assets out instead, use remove_asset_from_collection, and get_collection_assets to see the members first.
+Deletes a Content Browser collection of the project, looked up by name within share_type; only the collection goes, the assets it lists are not touched. The collection manager writes the change to its collection file itself, outside the undo history, so it cannot be undone. Idempotent: a name not found in that share type succeeds with already_absent true and nothing changes, so pass the share type the collection was created with (a wrong one reads as absent); get_collections lists names and share types. A collection that exists but that the manager fails to delete is an error, and so is one that exists when read back afterwards. Inverse of create_collection; to take single assets out instead, use remove_asset_from_collection, and get_collection_assets to see the members first.
 
 | Parameter | Type | Required | Description |
 |---|---|---|---|
@@ -313,14 +313,14 @@ Examples: {"search_pattern": "Grass"} finds every name that contains Grass, in a
 
 *Additive.*
 
-Render and cache an asset's thumbnail (or report the existing cached one), and write it to a PNG under &lt;Project>/Saved/MCP/Thumbnails/.  When the editor can render (FApp::CanEverRender() and the RHI is initialized), this generates a fresh thumbnail via ThumbnailTools and caches it into the package's thumbnail map. When rendering is unavailable, or the object type has no thumbnail renderer, it honestly reports the existing cached thumbnail state. file_path is set only when there is a thumbnail to write.
+Render and cache an asset's thumbnail (or report the existing cached one), and write it to a PNG under &lt;Project>/Saved/MCP/Thumbnails/.  When the editor can render (FApp::CanEverRender() and the RHI is initialized), this generates a fresh thumbnail via ThumbnailTools and caches it into the package's thumbnail map. When rendering is unavailable, or the object type has no thumbnail renderer, it honestly reports the existing cached thumbnail state (verification not_attempted). file_path is set only when there is a thumbnail to write. Fails when a rendered thumbnail is missing from the package's thumbnail map when read back (cached), or when a thumbnail's PNG cannot be written.
 
 | Parameter | Type | Required | Description |
 |---|---|---|---|
 | `asset_path` | string | yes | Object path or package path of the asset. |
 | `return_image` | boolean | no | Also return the thumbnail as an MCP image block next to this JSON (default true). |
 
-**Returns:** `{ asset_path: string, object_path: string, asset_class: string, rendered: bool, has_thumbnail: bool, width: int, height: int, compressed_bytes: int, message: string, file_path?: string, image_returned?: bool, image_width?: int, image_height?: int, image_note?: string }`
+**Returns:** `{ asset_path: string, object_path: string, asset_class: string, rendered: bool, cached?: bool, has_thumbnail: bool, width: int, height: int, compressed_bytes: int, message: string, file_path?: string, image_returned?: bool, image_width?: int, image_height?: int, image_note?: string, verification?: { status: "not_attempted", ... } (when nothing was rendered) }`
 
 ## `get_asset_by_name`
 
@@ -548,7 +548,7 @@ Reads the metadata of a UTexture2D or UTexture2DArray asset without changing it;
 
 *Destructive.*
 
-Import an external WAV file into a USoundWave asset.  Uses the legacy USoundFactory (AudioEditor module) path, no Interchange. The new sound wave is saved to disk and verified by loading it back; the response reports the resulting asset_path, duration (seconds) and num_channels.
+Import an external WAV file into a USoundWave asset.  Uses the legacy USoundFactory (AudioEditor module) path, no Interchange. The new sound wave is saved to disk and verified by loading it back; the response reports the resulting asset_path, duration (seconds) and num_channels. saved is read back (package clean and on disk): a save that did not reach disk fails the call, the sound staying in memory only.
 
 | Parameter | Type | Required | Description |
 |---|---|---|---|
@@ -557,13 +557,13 @@ Import an external WAV file into a USoundWave asset.  Uses the legacy USoundFact
 | `asset_name` | string | no | Optional destination asset name (default = source file stem). |
 | `replace_existing` | boolean | no | Optional bool, default true: overwrite an asset already at the destination. false refuses with an error when the destination already holds an asset. |
 
-**Returns:** `{ file_path: string, package_path: string, asset_path: string, asset_name: string, duration: float, num_channels: int, imported: bool }`
+**Returns:** `{ file_path: string, package_path: string, asset_path: string, asset_name: string, duration: float, num_channels: int, imported: bool, saved: bool, save_error?: string }`
 
 ## `import_texture_file`
 
 *Destructive.*
 
-Import an external image file into a UTexture2D asset.  Uses the legacy UTextureFactory path inline (no Interchange, no IAssetTools::ImportAssets, which asserts when re-entered from the engine tick). Images only -- png/jpg/jpeg/bmp/tga/dds/exr/hdr/tif/tiff/psd/pcx: any other extension is refused before anything is touched (import_sound_file for .wav, import_landscape_heightmap for terrain, import_interchange_asset for FBX/glTF meshes). The new texture is saved to disk and verified by loading it back; the response reports the resulting asset_path, width and height.
+Import an external image file into a UTexture2D asset.  Uses the legacy UTextureFactory path inline (no Interchange, no IAssetTools::ImportAssets, which asserts when re-entered from the engine tick). Images only -- png/jpg/jpeg/bmp/tga/dds/exr/hdr/tif/tiff/psd/pcx: any other extension is refused before anything is touched (import_sound_file for .wav, import_landscape_heightmap for terrain, import_interchange_asset for FBX/glTF meshes). The new texture is saved to disk and verified by loading it back; the response reports the resulting asset_path, width and height. saved is read back (package clean and on disk): a save that did not reach disk fails the call, the texture staying in memory only.
 
 | Parameter | Type | Required | Description |
 |---|---|---|---|
@@ -572,13 +572,13 @@ Import an external image file into a UTexture2D asset.  Uses the legacy UTexture
 | `asset_name` | string | no | Optional destination asset name (default = source file stem). |
 | `replace_existing` | boolean | no | Optional bool, default true: overwrite an asset already at the destination. false refuses with an error when the destination already holds an asset. |
 
-**Returns:** `{ file_path: string, package_path: string, asset_path: string, asset_name: string, width: int, height: int, imported: bool }`
+**Returns:** `{ file_path: string, package_path: string, asset_path: string, asset_name: string, width: int, height: int, imported: bool, saved: bool, save_error?: string }`
 
 ## `ingest_external_uassets`
 
 *Destructive.*
 
-Copy .uasset/.uexp/.ubulk/.umap from an EXTERNAL Content tree into THIS project, preserving each file's path relative to its Content root, then register the new packages with IAssetRegistry::ScanPathsSynchronous(bForceRescan) and sweep object redirectors under the destination. Fills the gap that migrate_assets only EXPORTS and import_texture_file is image-only. HEAVY: touches project Content on disk + mutates the registry -- run with confirmation.
+Copy .uasset/.uexp/.ubulk/.umap from an EXTERNAL Content tree into THIS project, preserving each file's path relative to its Content root, then register the new packages with IAssetRegistry::ScanPathsSynchronous(bForceRescan) and sweep object redirectors under the destination. Fills the gap that migrate_assets only EXPORTS and import_texture_file is image-only. Each copied .uasset/.umap is read back from the registry after the rescan: a failed copy (files_failed) or a copied package the registry does not know (unregistered_packages) makes success false, the other files staying copied; the redirector fixup is not verifiable (redirectors_fixed counts the redirectors handed to it). HEAVY: touches project Content on disk + mutates the registry -- run with confirmation.
 
 | Parameter | Type | Required | Description |
 |---|---|---|---|
@@ -588,7 +588,7 @@ Copy .uasset/.uexp/.ubulk/.umap from an EXTERNAL Content tree into THIS project,
 | `overwrite` | boolean | no | Optional bool (default false). When false, destination files that already exist are skipped. |
 | `fixup_redirectors` | boolean | no | Optional bool (default true). Resolve + leave-fixed object redirectors under dest_root after the copy. |
 
-**Returns:** `{ source_dir: string, content_root: string, dest_root: string, dest_dir: string, files_copied: int, files_skipped: int, files_failed: int, scanned_paths: [string], redirectors_fixed: int, copied: [{src, dest, package_path}], message: string }`
+**Returns:** `{ source_dir: string, content_root: string, dest_root: string, dest_dir: string, files_copied: int, files_skipped: int, files_failed: int, scanned_paths: [string], redirectors_fixed: int, copied: [{src, dest, package_path}], packages_copied: int, packages_registered: int, unregistered_packages: [string], message: string, verification: object }`
 
 ## `list_assets_modified_since`
 
@@ -620,7 +620,7 @@ Reimport an asset from the source file it was imported from (texture, sound, mes
 
 *Destructive, idempotent.*
 
-Removes an asset from a collection and reads back its object count (idempotent; inverse of add_asset_to_collection).  If the asset is already absent from the collection a stable payload is returned (already_absent=True).          must match the share type the collection was created with.
+Removes an asset from a collection and reads back its object count (idempotent; inverse of add_asset_to_collection).  If the asset is already absent from the collection a stable payload is returned (already_absent=True). verified re-reads that the asset is not a member; false makes success false. share_type must match the share type the collection was created with.
 
 | Parameter | Type | Required | Description |
 |---|---|---|---|
@@ -641,7 +641,7 @@ Remove one string metadata tag (UMetaData) from an asset and save it (UEditorAss
 | `asset_path` | string | yes | /Game path to the asset (e.g. "/Game/MyGame/M_Example"). |
 | `key` | string | yes | Metadata tag name (FName) to remove, e.g. "Author". |
 
-**Returns:** `{ asset_path: string, key: string, removed: bool, still_present: bool, tag_count: int, saved: bool }`
+**Returns:** `{ asset_path: string, key: string, removed: bool, still_present: bool, tag_count: int, changed?: bool, saved: bool }`
 
 ## `remove_static_mesh_socket`
 

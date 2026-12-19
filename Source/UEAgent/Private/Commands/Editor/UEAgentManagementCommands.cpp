@@ -609,7 +609,7 @@ namespace UEAgentManagementCommandsImpl
 
 // Asset file operations
 
-// MCP:duplicate_asset - Duplicates an asset to a new name, in the same directory or in destination_path, then PERSISTS the copy to disk immediately (unless Play-In-Editor is active -- see the "saved"/"save_error" note on the save step below; a duplicate is very often used AS a safety net before a risky edit, so leaving it memory-only defeats the point). A target name already taken, in memory or on disk, is refused with nothing touched, unless if_exists='return' hands back an existing asset of the source's class with created=false; a destination outside the project's writable content (engine content, a read-only root, no mounted root) is refused, and so is a source that is not of expected_class when one is given. By default (remap_internal_refs absent/false) this is otherwise a plain copy: like EditorAssetLibrary.duplicate_asset, any internal references the copy holds still point at the ORIGINAL (not remapped). Set remap_internal_refs=true to run the SAME 2nd-pass reference remap that duplicate_directory uses (FArchiveReplaceObjectRef mapping original->copy) so the copy's own self-references point at the copy, before that save. repoint_parents_within additionally re-applies a MaterialInstance parent via SetParentEditorOnly when the parent maps into the copied set (for a single asset this only fires if the copy's parent is the original itself).
+// MCP:duplicate_asset - Duplicates an asset to a new name, in the same directory or in destination_path, then PERSISTS the copy to disk immediately (unless Play-In-Editor is active, when saved is false with save_error); the call fails unless the copy resolves in the registry and, outside PIE, reached disk. A target name already taken, in memory or on disk, is refused with nothing touched, unless if_exists='return' hands back an existing asset of the source's class with created=false; a destination outside the project's writable content (engine content, a read-only root, no mounted root) is refused, and so is a source that is not of expected_class when one is given. By default (remap_internal_refs absent/false) this is otherwise a plain copy: like EditorAssetLibrary.duplicate_asset, any internal references the copy holds still point at the ORIGINAL (not remapped). Set remap_internal_refs=true to run the SAME 2nd-pass reference remap that duplicate_directory uses (FArchiveReplaceObjectRef mapping original->copy) so the copy's own self-references point at the copy, before that save. repoint_parents_within additionally re-applies a MaterialInstance parent via SetParentEditorOnly when the parent maps into the copied set (for a single asset this only fires if the copy's parent is the original itself).
 //   @pack assets
 //   @param asset_path - Full asset path to duplicate (e.g. /Game/Assets/MyAsset); engine content such as /Engine/BasicShapes/Cube can be copied into the project with destination_path
 //   @param new_asset_name - Name for the duplicated asset
@@ -618,7 +618,7 @@ namespace UEAgentManagementCommandsImpl
 //   @param expected_class [string|array] - Optional class the SOURCE asset must be, or a list of classes it may be any one of, short names ("SkeletalMesh") or /Script/ paths; a Blueprint also passes when its generated class derives from one. Any other source is refused and nothing is duplicated; a name that resolves to no class is an error.
 //   @param remap_internal_refs - Optional bool (default false). When true, remap the copy's internal refs (original->copy) before the save; adds { new_path, refs_remapped } to the result.
 //   @param repoint_parents_within - Optional bool (default false). When true (and remap_internal_refs true), also re-apply MaterialInstanceConstant parents that map into the copied set via SetParentEditorOnly.
-//   @returns { original_asset_path: string, new_asset_name: string, new_asset_path: string, destination_path: string, created: bool, duplication_success: bool, duplication_message: string, new_asset_class: string, new_package_name: string, asset_verified: bool, new_file_size_bytes: number?, new_file_size_mb: number?, original_asset_class: string, original_package_name: string, new_path: string?, refs_remapped: int?, saved: bool?, save_error: string? }
+//   @returns { success: bool (the copy exists, resolves in the registry and, outside PIE, was saved), error: string?, original_asset_path: string, new_asset_name: string, new_asset_path: string, destination_path: string, created: bool, duplication_success: bool, duplication_message: string, new_asset_class: string, new_package_name: string, asset_verified: bool, new_file_size_bytes: number?, new_file_size_mb: number?, original_asset_class: string, original_package_name: string, new_path: string?, refs_remapped: int?, saved: bool?, save_error: string?, changed: bool? (false when if_exists='return' returned an existing asset), verification: object? }
 
 TSharedPtr<FJsonObject> HandleDuplicateAsset(const TSharedPtr<FJsonObject>& Params)
 {
@@ -717,7 +717,15 @@ TSharedPtr<FJsonObject> HandleDuplicateAsset(const TSharedPtr<FJsonObject>& Para
             TEXT("An asset of the source's class already exists at the target; returned untouched (if_exists='return')"));
         Kept->SetStringField(TEXT("new_asset_class"), Existing->GetClass()->GetPathName());
         Kept->SetStringField(TEXT("new_package_name"), Existing->GetPackage()->GetName());
-        Kept->SetBoolField(TEXT("asset_verified"), true);
+        // A read-backed no-op: Existing was found or loaded at the target and is of the source's class (checked above).
+        // The reply stays flat like the duplication's own, so success is the read and the evidence names it.
+        const bool bKeptVerified = Existing->IsA(Original->GetClass());
+        Kept->SetBoolField(TEXT("asset_verified"), bKeptVerified);
+        Kept->SetBoolField(TEXT("changed"), false);
+        Kept->SetBoolField(TEXT("success"), bKeptVerified);
+        mcp_common::AddVerificationEvidence(Kept, mcp_common::EMcpVerification::Verified,
+            TEXT("FindObject or the asset registry found the target, and UObject::IsA matched the source's class"),
+            TEXT("An asset of the source's class already held the target path; nothing was duplicated or saved"));
         UEAgentManagementCommandsImpl::AddOriginalAssetInfo(Kept, Source);
         return Kept;
     }
@@ -742,6 +750,7 @@ TSharedPtr<FJsonObject> HandleDuplicateAsset(const TSharedPtr<FJsonObject>& Para
     // Whether the registry resolves the copy at its new path (always false after a failure).
     Report->SetBoolField(TEXT("asset_verified"), Landed.IsValid());
 
+    bool bSaveFailed = false;
     if (Copy != nullptr)
     {
         // Optional second pass that rewrites the copy's own references original->copy (the
@@ -777,6 +786,7 @@ TSharedPtr<FJsonObject> HandleDuplicateAsset(const TSharedPtr<FJsonObject>& Para
         // itself), so the dispatcher does not stop it: this is the only guard it sees.
         if (mcp_common::IsPieActive())
         {
+            // A declared skip, not a failure: the copy exists and resolves, and save_error says it is memory-only.
             mcp_common::AddSaveOutcome(Report, /*bSaved=*/false, FString::Printf(
                 TEXT("Play-In-Editor is active; duplicate_asset left '%s' in memory only (unsaved) rather than ")
                 TEXT("stopping a live PIE session to save it. Call save_asset on it explicitly once PIE has stopped."),
@@ -785,19 +795,31 @@ TSharedPtr<FJsonObject> HandleDuplicateAsset(const TSharedPtr<FJsonObject>& Para
         else
         {
             FString SaveError;
-            const bool bSaved = mcp_common::SaveAssetPackage(Copy->GetPackage(), Copy, SaveError);
-            mcp_common::AddSaveOutcome(Report, bSaved, SaveError);
+            bSaveFailed = !mcp_common::SaveAssetPackage(Copy->GetPackage(), Copy, SaveError);
+            mcp_common::AddSaveOutcome(Report, !bSaveFailed, SaveError);
         }
+    }
+
+    // Flat verdict: the copy was created, the registry resolves it at its new path, and (outside PIE) it reached disk.
+    const bool bDuplicated = Copy != nullptr && Landed.IsValid() && !bSaveFailed;
+    Report->SetBoolField(TEXT("success"), bDuplicated);
+    if (!bDuplicated)
+    {
+        Report->SetStringField(TEXT("error"), Copy == nullptr
+            ? FString::Printf(TEXT("duplicate_asset: the engine created no copy of '%s' at '%s'."), *SourcePath, *CopyObjectPath)
+            : !Landed.IsValid()
+                ? FString::Printf(TEXT("duplicate_asset: a copy was created but the asset registry does not resolve '%s' (asset_verified false)."), *CopyObjectPath)
+                : FString::Printf(TEXT("duplicate_asset: '%s' was created in memory but NOT saved to disk; see save_error, then save_asset."), *CopyObjectPath));
     }
 
     UEAgentManagementCommandsImpl::AddOriginalAssetInfo(Report, Source);
     return Report;
 }
 
-// MCP:duplicate_directory - Recursively copy a content folder to a new path, REMAPPING references among the copied assets so the new subtree points at its own copies (true graph isolation) while references to assets OUTSIDE the set stay shared with the originals (the "copy what you modify, share the rest" policy). Unlike EditorAssetLibrary.DuplicateDirectory / duplicate_asset (which copy without remapping, so copies keep pointing at the originals), this duplicates every asset then runs a second reference-replacement pass with the full old->new map, and saves the copies. Intended for material/instance/texture/data-asset libraries; Blueprints may need a recompile and maps (UWorld) are not handled specially.
+// MCP:duplicate_directory - Recursively copy a content folder to a new path, REMAPPING references among the copied assets so the new subtree points at its own copies (true graph isolation) while references to assets OUTSIDE the set stay shared with the originals (the "copy what you modify, share the rest" policy). Unlike EditorAssetLibrary.DuplicateDirectory / duplicate_asset (which copy without remapping, so copies keep pointing at the originals), this duplicates every asset then runs a second reference-replacement pass with the full old->new map, and saves the copies. The call fails when an asset was not duplicated (not_duplicated lists it) or a copy is still unsaved afterwards (saved false, save_error); the copies made are kept either way. Intended for material/instance/texture/data-asset libraries; Blueprints may need a recompile and maps (UWorld) are not handled specially.
 //   @param source_path - Source content folder, e.g. /Game/VendorPack/Environment/AutoLandscape
 //   @param dest_path - Destination content folder, e.g. /Game/MyGame/Environment/AutoLandscape
-//   @returns { source_path: string, dest_path: string, source_asset_count: int, duplicated_count: int, remapped: bool, new_asset_paths: [string] }
+//   @returns { source_path: string, dest_path: string, source_asset_count: int, duplicated_count: int, remapped: bool, refs_remapped: int, new_asset_paths: [string], not_duplicated?: [string], saved: bool, save_error?: string, success: bool, error?: string }
 TSharedPtr<FJsonObject> HandleDuplicateDirectory(const TSharedPtr<FJsonObject>& Params)
 {
     FString SourcePath;
@@ -849,12 +871,16 @@ TSharedPtr<FJsonObject> HandleDuplicateDirectory(const TSharedPtr<FJsonObject>& 
     // Pass 1: duplicate each asset into the mirrored dest folder; record old -> new.
     TMap<UObject*, UObject*> ReplacementMap;
     TArray<UObject*> NewObjects;
+    TArray<FString> NotDuplicated;
     for (const FAssetData& AD : SourceAssets)
     {
         UObject* SrcObj = AD.GetAsset();
-        if (!SrcObj) { continue; }
         const FString SrcPkg = AD.PackageName.ToString();       // /Game/VendorPack/Foo/Bar/A
-        if (!SrcPkg.StartsWith(SourcePath)) { continue; }
+        if (!SrcObj || !SrcPkg.StartsWith(SourcePath))
+        {
+            NotDuplicated.Add(AD.GetObjectPathString());
+            continue;
+        }
         const FString RelPkg = SrcPkg.Mid(SourcePath.Len());    // /Bar/A
         const FString DestPkg = DestPath + RelPkg;              // /Game/MyGame/Foo/Bar/A
         const FString DestFolder = FPaths::GetPath(DestPkg);    // /Game/MyGame/Foo/Bar
@@ -865,22 +891,35 @@ TSharedPtr<FJsonObject> HandleDuplicateDirectory(const TSharedPtr<FJsonObject>& 
             ReplacementMap.Add(SrcObj, Dup);
             NewObjects.Add(Dup);
         }
+        else
+        {
+            NotDuplicated.Add(AD.GetObjectPathString());
+        }
     }
 
     // Pass 2: remap references AMONG the copied set so copies point at copies. Refs to
     // assets OUTSIDE the set are left untouched -> shared read-only with the originals.
     // (Shared with duplicate_asset via RemapReferencesAmongCopies; the archive pass already
     // catches MaterialInstance Parent pointers, so no explicit parent repoint is needed here.)
-    RemapReferencesAmongCopies(ReplacementMap, NewObjects, /*bRepointMaterialInstanceParents=*/false);
+    const int32 RefsRemapped = RemapReferencesAmongCopies(ReplacementMap, NewObjects, /*bRepointMaterialInstanceParents=*/false);
 
-    // Persist the copies (DuplicateAsset leaves them in-memory unless source control forces a save).
-    UEditorAssetLibrary::SaveLoadedAssets(NewObjects, /*bOnlyIfIsDirty=*/false);
+    // Persist the copies (DuplicateAsset leaves them in-memory unless source control forces a save), then read every
+    // copy's package back: a save that did not happen leaves it dirty.
+    const bool bSaveReported = UEditorAssetLibrary::SaveLoadedAssets(NewObjects, /*bOnlyIfIsDirty=*/false);
 
     TArray<TSharedPtr<FJsonValue>> NewPaths;
+    TArray<FString> Unsaved;
     for (UObject* Dup : NewObjects)
     {
         NewPaths.Add(MakeShared<FJsonValueString>(Dup->GetPathName()));
+        if (Dup->GetPackage()->IsDirty())
+        {
+            Unsaved.Add(Dup->GetPathName());
+        }
     }
+    const bool bSaved = bSaveReported && Unsaved.Num() == 0;
+    const bool bAllDuplicated = NotDuplicated.Num() == 0;
+    const bool bOk = bAllDuplicated && bSaved;
 
     TSharedPtr<FJsonObject> ResultObj = MakeShared<FJsonObject>();
     ResultObj->SetStringField(TEXT("source_path"), SourcePath);
@@ -888,16 +927,32 @@ TSharedPtr<FJsonObject> HandleDuplicateDirectory(const TSharedPtr<FJsonObject>& 
     ResultObj->SetNumberField(TEXT("source_asset_count"), SourceAssets.Num());
     ResultObj->SetNumberField(TEXT("duplicated_count"), NewObjects.Num());
     ResultObj->SetBoolField(TEXT("remapped"), true);
+    ResultObj->SetNumberField(TEXT("refs_remapped"), RefsRemapped);
     ResultObj->SetArrayField(TEXT("new_asset_paths"), NewPaths);
+    if (!bAllDuplicated)
+    {
+        ResultObj->SetArrayField(TEXT("not_duplicated"), mcp_common::StringsToJson(NotDuplicated));
+    }
+    mcp_common::AddSaveOutcome(ResultObj, bSaved, Unsaved.Num() > 0
+        ? FString::Printf(TEXT("%d copied package(s) are still dirty after SaveLoadedAssets: %s"), Unsaved.Num(), *FString::Join(Unsaved, TEXT(", ")))
+        : FString(TEXT("UEditorAssetLibrary::SaveLoadedAssets reported a failure")));
+    ResultObj->SetBoolField(TEXT("success"), bOk);
+    if (!bOk)
+    {
+        ResultObj->SetStringField(TEXT("error"), !bAllDuplicated
+            ? FString::Printf(TEXT("duplicate_directory: %d of the %d assets under %s were not duplicated (see not_duplicated); the copies made are kept."),
+                NotDuplicated.Num(), SourceAssets.Num(), *SourcePath)
+            : FString::Printf(TEXT("duplicate_directory: every asset was copied to %s but not every copy was saved; read save_error."), *DestPath));
+    }
     return ResultObj;
 }
 
-// MCP:rename_asset - Renames an asset to a new name in its current directory. GUARDED (both guards are shared with move_asset, and both come from the AssetRenameManager source -- see the comment block on AnyNativeCdoHardReferences): (1) refuses to touch anything under a read-only root (readonly_roots, default: the project's Read Only Content Roots -- the upstream tree is never mutated in place); (2) refuses BEFORE calling the engine when a native class' CDO hard-references the asset, because FAssetRenameManager would open an FMessageDialog there and block the game thread (which kills the MCP session). And it does not trust IAssetTools::RenameAssets' return value: the result is READ BACK (new object resolves + new package on disk + redirector left at the original path), because the engine silently drops packages that failed to save unless UE source control is connected (with plain git it never is).
+// MCP:rename_asset - Renames an asset to a new name in its current directory. GUARDED (both guards are shared with move_asset, and both come from the AssetRenameManager source -- see the comment block on AnyNativeCdoHardReferences): (1) refuses to touch anything under a read-only root (readonly_roots, default: the project's Read Only Content Roots -- the upstream tree is never mutated in place); (2) refuses BEFORE calling the engine when a native class' CDO hard-references the asset, because FAssetRenameManager would open an FMessageDialog there and block the game thread (which kills the MCP session). And it does not trust IAssetTools::RenameAssets' return value: the result is READ BACK (new object resolves + new package on disk + redirector left at the original path), because the engine silently drops packages that failed to save unless UE source control is connected (with plain git it never is). success is true only when the engine reported the rename AND that readback confirms it; a refusal fails the call.
 //   @param asset_path - Full asset path to rename
 //   @param new_asset_name - New name for the asset
 //   @param readonly_roots [array] - Optional array of content roots that must never be written. Absent => the project's Read Only Content Roots. An EXPLICIT [] disables the guard. (Read through mcp_common::ParseReadonlyRoots, so the type hint is what puts it in the catalog.)
 //   @param check_cdo_references - Optional bool (default true). Scan native CDOs for a hard reference to the asset and refuse instead of letting the engine open a modal. Set false to skip the scan (faster, but a modal can then hang the editor).
-//   @returns { original_asset_path: string, new_asset_name: string, new_asset_path: string, rename_success: bool, rename_message: string, new_asset_class: string, new_package_name: string, asset_verified: bool, new_file_size_bytes: number?, new_file_size_mb: number?, original_file_exists: bool?, original_asset_class: string, original_package_name: string, new_object_resolves: bool?, new_file_on_disk: bool?, new_file_path: string?, redirector_left: bool?, verification: object?, verification_checks: [object]?, would_block_on_modal: bool?, cdo_referencing_class: string?, cdo_soft_reference_check: string? }
+//   @returns { success: bool (renamed and read back; false on a refusal), error: string?, original_asset_path: string, new_asset_name: string, new_asset_path: string, rename_success: bool, rename_message: string, new_asset_class: string, new_package_name: string, asset_verified: bool, new_file_size_bytes: number?, new_file_size_mb: number?, original_file_exists: bool?, original_asset_class: string, original_package_name: string, new_object_resolves: bool?, new_file_on_disk: bool?, new_file_path: string?, redirector_left: bool?, verification: object?, verification_checks: [object]?, would_block_on_modal: bool?, cdo_referencing_class: string?, cdo_soft_reference_check: string? }
 
 TSharedPtr<FJsonObject> HandleRenameAsset(const TSharedPtr<FJsonObject>& Params)
 {
@@ -943,17 +998,19 @@ TSharedPtr<FJsonObject> HandleRenameAsset(const TSharedPtr<FJsonObject>& Params)
         FString ReferencingClass;
         if (AnyNativeCdoHardReferences(Original, ReferencingClass))
         {
-            TSharedPtr<FJsonObject> Refused = MakeShared<FJsonObject>();
+            const FString RefusalMessage = FString::Printf(
+                TEXT("Refused without renaming: the CDO of '%s' hard-references this asset, so ")
+                TEXT("FAssetRenameManager would open a modal dialog and block the editor's game thread. ")
+                TEXT("Clear that reference first, or pass check_cdo_references:false to accept the risk."),
+                *ReferencingClass);
+            // An error reply (success false, error) that keeps the refusal's diagnostics beside it.
+            TSharedPtr<FJsonObject> Refused = mcp_common::MakeErrorReply(TEXT("rename_asset: ") + RefusalMessage);
             Refused->SetStringField(TEXT("original_asset_path"), SourcePath);
             Refused->SetStringField(TEXT("new_asset_name"), NewName);
             Refused->SetBoolField(TEXT("rename_success"), false);
             Refused->SetBoolField(TEXT("would_block_on_modal"), true);
             Refused->SetStringField(TEXT("cdo_referencing_class"), ReferencingClass);
-            Refused->SetStringField(TEXT("rename_message"), FString::Printf(
-                TEXT("Refused without renaming: the CDO of '%s' hard-references this asset, so ")
-                TEXT("FAssetRenameManager would open a modal dialog and block the editor's game thread. ")
-                TEXT("Clear that reference first, or pass check_cdo_references:false to accept the risk."),
-                *ReferencingClass));
+            Refused->SetStringField(TEXT("rename_message"), RefusalMessage);
             mcp_common::AddVerificationEvidence(Refused, mcp_common::EMcpVerification::Verified,
                 TEXT("native CDO hard-reference scan (pre-flight, nothing was renamed)"),
                 FString::Printf(TEXT("first referencing class: %s"), *ReferencingClass));
@@ -999,6 +1056,13 @@ TSharedPtr<FJsonObject> HandleRenameAsset(const TSharedPtr<FJsonObject>& Params)
     {
         AppendUnverifiedWarning(Report, TEXT("rename_message"));
     }
+    // Flat verdict: the engine's bool AND the readback (new object resolves, new package on disk).
+    Report->SetBoolField(TEXT("success"), bRenamed && bVerified);
+    if (!bRenamed || !bVerified)
+    {
+        Report->SetStringField(TEXT("error"), FString::Printf(TEXT("rename_asset: '%s' was not renamed to '%s'%s; see verification_checks."),
+            *SourcePath, *NewObjectPath, bRenamed ? TEXT(" (the engine reported success but the readback did not confirm it)") : TEXT("")));
+    }
     if (bCheckCdoReferences)
     {
         // Say which half of the engine's modal condition was NOT checked, instead of implying
@@ -1012,12 +1076,12 @@ TSharedPtr<FJsonObject> HandleRenameAsset(const TSharedPtr<FJsonObject>& Params)
     return Report;
 }
 
-// MCP:move_asset - Moves an asset to a new folder while keeping its name. GUARDED exactly like rename_asset (it reaches the same FAssetRenameManager through UEditorAssetLibrary::RenameAsset): (1) read-only roots are refused -- and here BOTH ends are checked, source and destination, since a move can also drop an asset INTO the upstream tree; (2) a native CDO hard-reference makes it refuse before the engine can open its blocking modal; (3) the outcome is read back from memory+disk instead of trusting the returned bool, which stays true even when the new package failed to save (the engine only reacts to that when UE source control is connected).
+// MCP:move_asset - Moves an asset to a new folder while keeping its name. GUARDED exactly like rename_asset (it reaches the same FAssetRenameManager through UEditorAssetLibrary::RenameAsset): (1) read-only roots are refused -- and here BOTH ends are checked, source and destination, since a move can also drop an asset INTO the upstream tree; (2) a native CDO hard-reference makes it refuse before the engine can open its blocking modal; (3) the outcome is read back from memory+disk instead of trusting the returned bool, which stays true even when the new package failed to save (the engine only reacts to that when UE source control is connected). success needs both the bool and that readback; a refusal fails the call.
 //   @param asset_path - Full asset path to move
 //   @param new_folder_path - Destination folder path (e.g. /Game/NewFolder)
 //   @param readonly_roots [array] - Optional array of content roots that must never be written (checked on source AND destination). Absent => the project's Read Only Content Roots. An EXPLICIT [] disables the guard. (Read through mcp_common::ParseReadonlyRoots, so the type hint is what puts it in the catalog.)
 //   @param check_cdo_references - Optional bool (default true). Scan native CDOs for a hard reference to the asset and refuse instead of letting the engine open a modal.
-//   @returns { original_asset_path: string, new_folder_path: string, new_asset_path: string, move_success: bool, move_message: string, new_asset_class: string, new_package_name: string, asset_verified: bool, new_file_size_bytes: number?, new_file_size_mb: number?, original_file_exists: bool?, original_asset_class: string, original_package_name: string, new_object_resolves: bool?, new_file_on_disk: bool?, new_file_path: string?, redirector_left: bool?, verification: object?, verification_checks: [object]?, would_block_on_modal: bool?, cdo_referencing_class: string?, cdo_soft_reference_check: string? }
+//   @returns { success: bool (moved and read back; false on a refusal), error: string?, original_asset_path: string, new_folder_path: string, new_asset_path: string, move_success: bool, move_message: string, new_asset_class: string, new_package_name: string, asset_verified: bool, new_file_size_bytes: number?, new_file_size_mb: number?, original_file_exists: bool?, original_asset_class: string, original_package_name: string, new_object_resolves: bool?, new_file_on_disk: bool?, new_file_path: string?, redirector_left: bool?, verification: object?, verification_checks: [object]?, would_block_on_modal: bool?, cdo_referencing_class: string?, cdo_soft_reference_check: string? }
 
 TSharedPtr<FJsonObject> HandleMoveAsset(const TSharedPtr<FJsonObject>& Params)
 {
@@ -1080,17 +1144,19 @@ TSharedPtr<FJsonObject> HandleMoveAsset(const TSharedPtr<FJsonObject>& Params)
         FString ReferencingClass;
         if (AnyNativeCdoHardReferences(Original, ReferencingClass))
         {
-            TSharedPtr<FJsonObject> Refused = MakeShared<FJsonObject>();
+            const FString RefusalMessage = FString::Printf(
+                TEXT("Refused without moving: the CDO of '%s' hard-references this asset, so ")
+                TEXT("FAssetRenameManager would open a modal dialog and block the editor's game thread. ")
+                TEXT("Clear that reference first, or pass check_cdo_references:false to accept the risk."),
+                *ReferencingClass);
+            // An error reply (success false, error) that keeps the refusal's diagnostics beside it.
+            TSharedPtr<FJsonObject> Refused = mcp_common::MakeErrorReply(TEXT("move_asset: ") + RefusalMessage);
             Refused->SetStringField(TEXT("original_asset_path"), SourcePath);
             Refused->SetStringField(TEXT("new_folder_path"), TargetFolder);
             Refused->SetBoolField(TEXT("move_success"), false);
             Refused->SetBoolField(TEXT("would_block_on_modal"), true);
             Refused->SetStringField(TEXT("cdo_referencing_class"), ReferencingClass);
-            Refused->SetStringField(TEXT("move_message"), FString::Printf(
-                TEXT("Refused without moving: the CDO of '%s' hard-references this asset, so ")
-                TEXT("FAssetRenameManager would open a modal dialog and block the editor's game thread. ")
-                TEXT("Clear that reference first, or pass check_cdo_references:false to accept the risk."),
-                *ReferencingClass));
+            Refused->SetStringField(TEXT("move_message"), RefusalMessage);
             mcp_common::AddVerificationEvidence(Refused, mcp_common::EMcpVerification::Verified,
                 TEXT("native CDO hard-reference scan (pre-flight, nothing was moved)"),
                 FString::Printf(TEXT("first referencing class: %s"), *ReferencingClass));
@@ -1128,6 +1194,13 @@ TSharedPtr<FJsonObject> HandleMoveAsset(const TSharedPtr<FJsonObject>& Params)
     if (bMoved && !bVerified)
     {
         AppendUnverifiedWarning(Report, TEXT("move_message"));
+    }
+    // Flat verdict: the engine's bool AND the readback (new object resolves, new package on disk).
+    Report->SetBoolField(TEXT("success"), bMoved && bVerified);
+    if (!bMoved || !bVerified)
+    {
+        Report->SetStringField(TEXT("error"), FString::Printf(TEXT("move_asset: '%s' was not moved to '%s'%s; see verification_checks."),
+            *SourcePath, *NewObjectPath, bMoved ? TEXT(" (the engine reported success but the readback did not confirm it)") : TEXT("")));
     }
     if (bCheckCdoReferences)
     {
@@ -1200,7 +1273,8 @@ TSharedPtr<FJsonObject> HandleDeleteAsset(const TSharedPtr<FJsonObject>& Params)
                 Nothing->SetBoolField(TEXT("deleted"), false);
                 Nothing->SetBoolField(TEXT("already_existed"), false);
                 Nothing->SetStringField(TEXT("note"), TEXT("no asset at asset_path; nothing to delete"));
-                return mcp_common::MakeOkReply(Nothing);
+                return mcp_common::MakeNoChangeReply(Nothing,
+                    TEXT("StaticFindObject found no object and FPackageName::DoesPackageExist found no package"));
             }
             return AssetCommandHelpers::AssetNotFoundError(AssetPath);
         }
@@ -1486,7 +1560,7 @@ TSharedPtr<FJsonObject> HandleListPlugins(const TSharedPtr<FJsonObject>& Params)
 // Cross-project / fork-lineage tools.
 // ==========================================================================
 
-// MCP:run_external_project_script - Spawn a SEPARATE headless UnrealEditor-Cmd.exe to run a python script against an EXTERNAL project and capture its stdout. Needed because another project's /Game packages collide with the live project's (they cannot be loaded side by side), so reading data from content outside this project needs an isolated editor. Give it an existing .uproject OR a module_dir (a minimal engine-only .uproject is cloned in place, with any 'disable_plugins' turned off, then deleted); it launches `<uproject> -run=pythonscript -script=<script> -unattended -nullrhi -NoLiveCoding -stdout`, blocks until exit or timeout, and returns stdout. HEAVY: spawns a full editor process (tens of seconds) and BLOCKS the editor for the duration -- run with confirmation. The engine binary is resolved from THIS editor's install (FPaths::EngineDir); no path is assumed.
+// MCP:run_external_project_script - Spawn a SEPARATE headless UnrealEditor-Cmd.exe to run a python script against an EXTERNAL project and capture its stdout. Needed because another project's /Game packages collide with the live project's (they cannot be loaded side by side), so reading data from content outside this project needs an isolated editor. Give it an existing .uproject OR a module_dir (a minimal engine-only .uproject is cloned in place, with any 'disable_plugins' turned off, then deleted); it launches `<uproject> -run=pythonscript -script=<script> -unattended -nullrhi -NoLiveCoding -stdout`, blocks until exit or timeout, and returns stdout. The call fails on a timeout or a non-zero exit code (stdout is still returned). HEAVY: spawns a full editor process (tens of seconds) and BLOCKS the editor for the duration -- run with confirmation. The engine binary is resolved from THIS editor's install (FPaths::EngineDir); no path is assumed.
 //   @param script - Absolute path to the .py file to run (the -script argument).
 //   @param uproject - Path to an existing external .uproject to run against (optional; provide this OR module_dir).
 //   @param module_dir - Directory of a content folder or project whose Content to load; a temporary engine-only .uproject is cloned here and cleaned up (optional; provide this OR uproject).
@@ -1681,7 +1755,10 @@ TSharedPtr<FJsonObject> HandleRunExternalProjectScript(const TSharedPtr<FJsonObj
     Result->SetStringField(TEXT("message"), bTimedOut
         ? FString::Printf(TEXT("Terminated after %d s timeout."), TimeoutSeconds)
         : FString::Printf(TEXT("Exited with code %d after %.1f s."), ReturnCode, Duration));
-    return mcp_common::MakeOkReply(Result);
+    // The call's verdict is the child's measured outcome: a timeout or a non-zero exit code fails it.
+    return mcp_common::MakeOutcomeReply(Result, bSuccess, bTimedOut
+        ? FString::Printf(TEXT("run_external_project_script: the child editor was terminated after the %d s timeout; see stdout / stdout_file."), TimeoutSeconds)
+        : FString::Printf(TEXT("run_external_project_script: the child editor exited with code %d; see stdout / stdout_file."), ReturnCode));
 }
 
 // MCP:audit_fork_refs - Audit a fork subtree for references that still point at the SOURCE tree it was copied from (duplicate_asset / duplicate_directory by script do NOT remap internal refs, so a copy keeps pointing at the original -- e.g. a MaterialInstance Parent still under /Game/VendorPack). Reports, per fork asset, the source dependencies (authoritative, from the AssetRegistry) and, best-effort, the exact PROPERTY holding each source object ref. With fix=true it FArchiveReplaceObjectRefs each source object to a same-named counterpart found inside the fork and saves the asset.

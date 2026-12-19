@@ -174,6 +174,28 @@ namespace
 		return nullptr;
 	}
 
+	/**
+	 * The reply of a CreateMeshSection call that wrote NumVertices vertices and NumIndices triangle indices into
+	 * SectionIndex: the section is read back, and success needs it to hold exactly those counts with the requested
+	 * collision flag. vertex_count and triangle_count are the section's own.
+	 */
+	TSharedPtr<FJsonObject> ProceduralMesh_SectionWrittenReply(UProceduralMeshComponent* PMC, const TCHAR* Command,
+		const TSharedPtr<FJsonObject>& Data, int32 SectionIndex, int32 NumVertices, int32 NumIndices, bool bCreateCollision)
+	{
+		const FProcMeshSection* Written = PMC->GetProcMeshSection(SectionIndex);
+		const int32 ReadVertices = Written != nullptr ? Written->ProcVertexBuffer.Num() : 0;
+		const int32 ReadIndices = Written != nullptr ? Written->ProcIndexBuffer.Num() : 0;
+		const bool bWritten = Written != nullptr && ReadVertices == NumVertices && ReadIndices == NumIndices
+			&& Written->bEnableCollision == bCreateCollision;
+		Data->SetNumberField(TEXT("vertex_count"), ReadVertices);
+		Data->SetNumberField(TEXT("triangle_count"), ReadIndices / 3);
+		Data->SetNumberField(TEXT("total_sections"), PMC->GetNumSections());
+		return mcp_common::MakeOutcomeReply(Data, bWritten, bWritten ? FString() : FString::Printf(
+			TEXT("%s: section %d reads %s%d vertices and %d triangle indices after writing %d and %d with collision %s"),
+			Command, SectionIndex, Written != nullptr ? TEXT("") : TEXT("missing, "), ReadVertices, ReadIndices,
+			NumVertices, NumIndices, bCreateCollision ? TEXT("on") : TEXT("off")));
+	}
+
 	/** A reply payload that starts with actor_label and section_index. */
 	TSharedPtr<FJsonObject> ProceduralMesh_NewSectionData(const FString& ActorLabel, int32 SectionIndex)
 	{
@@ -190,7 +212,7 @@ namespace
 //   (a bare AActor has no root, and an actor without one drops its spawn location), as an instance
 //   component in one undo step. Returns the component index (0) the next commands address.
 // ---------------------------------------------------------------------------
-// MCP:create_procedural_mesh_component - Spawn a bare AActor labelled actor_label in the editor world with a new UProceduralMeshComponent as its root, the target the procedural-mesh tools find by label; spawn_actor has no bare actor, and add_component_to_actor adds a PMC to an existing one. The new actor stands at location (the origin when omitted; a location that is not 3 numbers is refused) and the PMC is an instance component, so save_level keeps both; one undo step, the level marked dirty, not saved. Idempotent: an actor already labelled actor_label that has a PMC is returned with reused:true and is not moved (location in the reply is where it stands). A label held by an actor WITHOUT a PMC is an error, since the procedural-mesh tools would find that actor first, and so is a label that is "None" or blank; nothing is spawned then.
+// MCP:create_procedural_mesh_component - Spawn a bare AActor labelled actor_label in the editor world with a new UProceduralMeshComponent as its root, the target the procedural-mesh tools find by label; spawn_actor has no bare actor, and add_component_to_actor adds a PMC to an existing one. The new actor stands at location (the origin when omitted; a location that is not 3 numbers is refused) and the PMC is an instance component, so save_level keeps both; one undo step, the level marked dirty, not saved. Idempotent: an actor already labelled actor_label that has a PMC is returned with reused:true and is not moved (location in the reply is where it stands). A label held by an actor WITHOUT a PMC is an error, since the procedural-mesh tools would find that actor first, and so is a label that is "None" or blank; nothing is spawned then. The result is read back: the call fails when actor_label does not lead those tools to this registered component, or a new actor does not stand at location.
 //   @param actor_label - Editor label for the new actor; the procedural-mesh tools find the actor by it. An actor that already carries it is reused when it has a PMC and refused when it has none (those tools would find it first); a label that is not a valid actor label ("None", blank) is refused. Nothing is spawned on a refusal.
 //   @param location - Optional [x, y, z] world location of a new actor; defaults to (0,0,0). A reused actor is not moved.
 //   @returns { actor_label: string, actor_name: string, component_name: string, component_index: int, section_count: int, reused: bool, location: [number, number, number] }
@@ -207,8 +229,10 @@ TSharedPtr<FJsonObject> HandleCreateProceduralMeshComponent(
 	// The dispatch refuses a location of another shape before this runs (it is a vector param).
 	const FVector Location = mcp_common::ReadJsonVector(Params, TEXT("location"));
 
-	// What the reply reports, read back from the actor.
-	auto MakeReply = [](AActor* Host, UProceduralMeshComponent* Mesh, bool bReused)
+	// What the reply reports, read back from the actor. Success is read back too: the label leads the procedural-mesh
+	// tools (the first PMC of the first actor with the label) to this component, registered with the world, and a new
+	// actor stands at ExpectedLocation (null for a reused actor, which is not moved).
+	auto MakeReply = [World, &ActorLabel](AActor* Host, UProceduralMeshComponent* Mesh, bool bReused, const FVector* ExpectedLocation)
 	{
 		TSharedPtr<FJsonObject> Data = MakeShared<FJsonObject>();
 		Data->SetStringField(TEXT("actor_label"), Host->GetActorLabel());
@@ -218,7 +242,20 @@ TSharedPtr<FJsonObject> HandleCreateProceduralMeshComponent(
 		Data->SetNumberField(TEXT("section_count"), Mesh->GetNumSections());
 		Data->SetBoolField(TEXT("reused"), bReused);
 		Data->SetArrayField(TEXT("location"), mcp_common::VectorToJsonArray(Host->GetActorLocation()));
-		return mcp_common::MakeOkReply(Data);
+		const bool bReachable = ResolvePMC(World, ActorLabel, 0) == Mesh && Mesh->IsRegistered();
+		const bool bPlaced = ExpectedLocation == nullptr || Host->GetActorLocation().Equals(*ExpectedLocation, 0.01);
+		FString Error;
+		if (!bReachable)
+		{
+			Error = FString::Printf(TEXT("create_procedural_mesh_component: actor_label '%s' does not lead to component %s of actor %s when read back (another actor has the label, the label was not stored, or the component is not registered)"),
+				*ActorLabel, *Mesh->GetName(), *Host->GetName());
+		}
+		else if (!bPlaced)
+		{
+			Error = FString::Printf(TEXT("create_procedural_mesh_component: actor %s stands at %s, not at the requested location %s"),
+				*Host->GetName(), *Host->GetActorLocation().ToString(), *ExpectedLocation->ToString());
+		}
+		return mcp_common::MakeOutcomeReply(Data, bReachable && bPlaced, Error);
 	};
 
 	// Idempotency: an actor with this label that already has a PMC is returned as it is, not moved. One WITHOUT a
@@ -234,7 +271,7 @@ TSharedPtr<FJsonObject> HandleCreateProceduralMeshComponent(
 				TEXT("actor_label '%s' is already the label of actor %s (%s), which has no procedural mesh component; the procedural-mesh tools find the first actor with a label, so pick another label. Nothing was spawned."),
 				*ActorLabel, *Existing->GetName(), *Existing->GetClass()->GetName()));
 		}
-		return MakeReply(Existing, ExistingPMCs[0], true);
+		return MakeReply(Existing, ExistingPMCs[0], true, nullptr);
 	}
 	// SetActorLabel only logs a label it rejects, which would leave an actor no procedural-mesh tool can find.
 	FText LabelError;
@@ -272,7 +309,7 @@ TSharedPtr<FJsonObject> HandleCreateProceduralMeshComponent(
 	Actor->AddInstanceComponent(PMC);
 	PMC->RegisterComponent();
 
-	return MakeReply(Actor, PMC, false);
+	return MakeReply(Actor, PMC, false, &Location);
 }
 
 // ---------------------------------------------------------------------------
@@ -281,7 +318,7 @@ TSharedPtr<FJsonObject> HandleCreateProceduralMeshComponent(
 //   Generates a box mesh with UKismetProceduralMeshLibrary::GenerateBoxMesh
 //   and pushes it into the procedural mesh component as one section.
 // ---------------------------------------------------------------------------
-// MCP:create_procedural_box_mesh - Generate a box mesh via UKismetProceduralMeshLibrary::GenerateBoxMesh and push it into a procedural mesh component as a single section: section_index replaces an existing section, or equals the section count to append a new one. A negative section_index, or one past the section count, is an error checked before anything changes.
+// MCP:create_procedural_box_mesh - Generate a box mesh via UKismetProceduralMeshLibrary::GenerateBoxMesh and push it into a procedural mesh component as a single section: section_index replaces an existing section, or equals the section count to append a new one. A negative section_index, or one past the section count, is an error checked before anything changes. The section is read back: vertex_count and triangle_count are its own, and the call fails when they, or its collision flag, differ from what was written.
 //   @param actor_label - Editor label of the actor carrying the PMC
 //   @param component_index - Optional 0-based PMC index on the actor; defaults to 0
 //   @param section_index - Optional target section index, 0 to the current section count (which appends a new section); defaults to 0
@@ -328,18 +365,15 @@ TSharedPtr<FJsonObject> HandleCreateProceduralBoxMesh(
 	PMC->CreateMeshSection_LinearColor(SectionIndex, Vertices, Triangles, Normals, UVs,
 		TArray<FLinearColor>(), Tangents, bCreateCollision);
 
-	TSharedPtr<FJsonObject> Data = ProceduralMesh_NewSectionData(ActorLabel, SectionIndex);
-	Data->SetNumberField(TEXT("vertex_count"), Vertices.Num());
-	Data->SetNumberField(TEXT("triangle_count"), Triangles.Num() / 3);
-	Data->SetNumberField(TEXT("total_sections"), PMC->GetNumSections());
-	return mcp_common::MakeOkReply(Data);
+	return ProceduralMesh_SectionWrittenReply(PMC, TEXT("create_procedural_box_mesh"),
+		ProceduralMesh_NewSectionData(ActorLabel, SectionIndex), SectionIndex, Vertices.Num(), Triangles.Num(), bCreateCollision);
 }
 
 // ---------------------------------------------------------------------------
 // create_procedural_grid_mesh {actor_label, component_index?, section_index?,
 //   num_x?=10, num_y?=10, grid_spacing?=16.0, create_collision?=false}
 // ---------------------------------------------------------------------------
-// MCP:create_procedural_grid_mesh - Build a flat welded grid of num_x by num_y vertices spaced grid_spacing apart, centred on the component origin in its XY plane with 0-1 UVs and +Z normals, and write it into section_index of a UProceduralMeshComponent on an editor-world actor found by label, replacing that section if it exists, or appending a new one when section_index equals the section count. A missing actor or component, or a section_index that is negative or past the section count, is an error checked before anything changes. num_x * num_y is capped at 1,000,000 vertices (1000 x 1000) because each grid vertex costs about 300 bytes across the generated arrays, the section copy and the render buffers, so one call stays near 300 MB with every index far inside int32; a larger grid, or a count outside int32, is an error too. Transient: nothing is marked dirty, saved or undoable. Add the component with create_procedural_mesh_component first; create_procedural_box_mesh builds a box.
+// MCP:create_procedural_grid_mesh - Build a flat welded grid of num_x by num_y vertices spaced grid_spacing apart, centred on the component origin in its XY plane with 0-1 UVs and +Z normals, and write it into section_index of a UProceduralMeshComponent on an editor-world actor found by label, replacing that section if it exists, or appending a new one when section_index equals the section count. A missing actor or component, or a section_index that is negative or past the section count, is an error checked before anything changes. num_x * num_y is capped at 1,000,000 vertices (1000 x 1000) because each grid vertex costs about 300 bytes across the generated arrays, the section copy and the render buffers, so one call stays near 300 MB with every index far inside int32; a larger grid, or a count outside int32, is an error too. Transient: nothing is marked dirty, saved or undoable. The section is read back: vertex_count and triangle_count are its own, and the call fails when they, or its collision flag, differ from what was written. Add the component with create_procedural_mesh_component first; create_procedural_box_mesh builds a box.
 //   @param actor_label - Editor label of the actor carrying the PMC
 //   @param component_index - Optional 0-based PMC index on the actor; defaults to 0
 //   @param section_index - Optional target section index, 0 to the current section count (which appends a new section); defaults to 0
@@ -390,11 +424,8 @@ TSharedPtr<FJsonObject> HandleCreateProceduralGridMesh(
 	PMC->CreateMeshSection_LinearColor(SectionIndex, Vertices, Triangles, Normals, UVs,
 		TArray<FLinearColor>(), Tangents, bCreateCollision);
 
-	TSharedPtr<FJsonObject> Data = ProceduralMesh_NewSectionData(ActorLabel, SectionIndex);
-	Data->SetNumberField(TEXT("vertex_count"), Vertices.Num());
-	Data->SetNumberField(TEXT("triangle_count"), Triangles.Num() / 3);
-	Data->SetNumberField(TEXT("total_sections"), PMC->GetNumSections());
-	return mcp_common::MakeOkReply(Data);
+	return ProceduralMesh_SectionWrittenReply(PMC, TEXT("create_procedural_grid_mesh"),
+		ProceduralMesh_NewSectionData(ActorLabel, SectionIndex), SectionIndex, Vertices.Num(), Triangles.Num(), bCreateCollision);
 }
 
 // ---------------------------------------------------------------------------
@@ -402,13 +433,13 @@ TSharedPtr<FJsonObject> HandleCreateProceduralGridMesh(
 //   section_index?, vertices?=[[x,y,z],...]}
 //   Updates an existing section in-place (same topology, new positions).
 // ---------------------------------------------------------------------------
-// MCP:set_procedural_mesh_section_vertices - Move the vertices of an existing section of a UProceduralMeshComponent on an editor-world actor found by label: vertices sets every position in order, while triangles, normals, UVs, colors and tangents stay as they were (normals are not recomputed). When the section has collision its collision vertices follow, and the component bounds are rebuilt. Sending the same positions again leaves the section as it was, so the call is idempotent. A missing actor or component, a negative or nonexistent section, an empty vertices array or a count different from the section's is an error before anything changes. Transient: nothing is marked dirty, saved or undoable. New geometry or topology: create_procedural_box_mesh, create_procedural_grid_mesh; read the section back: get_procedural_mesh_section_data; counts: get_procedural_mesh_info.
+// MCP:set_procedural_mesh_section_vertices - Move the vertices of an existing section of a UProceduralMeshComponent on an editor-world actor found by label: vertices sets every position in order, while triangles, normals, UVs, colors and tangents stay as they were (normals are not recomputed). When the section has collision its collision vertices follow, and the component bounds are rebuilt. Sending the same positions again leaves the section as it was, so the call is idempotent. The positions are read back: the call fails when any vertex is not where it was sent (mismatched_vertex_count). A missing actor or component, a negative or nonexistent section, an empty vertices array or a count different from the section's is an error before anything changes. Transient: nothing is marked dirty, saved or undoable. New geometry or topology: create_procedural_box_mesh, create_procedural_grid_mesh; read the section back: get_procedural_mesh_section_data; counts: get_procedural_mesh_info.
 //   @renamed-from update_procedural_mesh_section
 //   @param actor_label - Editor label of the actor carrying the PMC
 //   @param component_index - Optional 0-based PMC index on the actor; defaults to 0
 //   @param section_index - Optional target section index (>= 0); defaults to 0
 //   @param vertices - Required [[x, y, z], ...] array in component space with the same vertex count as the existing section; an entry that is not a 3-element array is skipped before the count is compared
-//   @returns { actor_label: string, section_index: int, vertex_count: int }
+//   @returns { actor_label: string, section_index: int, vertex_count: int, mismatched_vertex_count: int }
 
 TSharedPtr<FJsonObject> HandleUpdateProceduralMeshSection(
 	const TSharedPtr<FJsonObject>& Params)
@@ -457,16 +488,32 @@ TSharedPtr<FJsonObject> HandleUpdateProceduralMeshSection(
 	PMC->UpdateMeshSection_LinearColor(SectionIndex, Vertices, Normals, UVs,
 		TArray<FLinearColor>(), TArray<FProcMeshTangent>(), false);
 
+	// Read the section back: every vertex stands where it was sent.
+	const FProcMeshSection* Updated = PMC->GetProcMeshSection(SectionIndex);
+	int32 Mismatched = Vertices.Num();
+	if (Updated != nullptr && Updated->ProcVertexBuffer.Num() == Vertices.Num())
+	{
+		Mismatched = 0;
+		for (int32 VertexIndex = 0; VertexIndex < Vertices.Num(); ++VertexIndex)
+		{
+			Mismatched += Updated->ProcVertexBuffer[VertexIndex].Position.Equals(Vertices[VertexIndex], 1e-3) ? 0 : 1;
+		}
+	}
+	const bool bUpdated = Mismatched == 0;
+
 	TSharedPtr<FJsonObject> Data = ProceduralMesh_NewSectionData(ActorLabel, SectionIndex);
-	Data->SetNumberField(TEXT("vertex_count"), Vertices.Num());
-	return mcp_common::MakeOkReply(Data);
+	Data->SetNumberField(TEXT("vertex_count"), Updated != nullptr ? Updated->ProcVertexBuffer.Num() : 0);
+	Data->SetNumberField(TEXT("mismatched_vertex_count"), Mismatched);
+	return mcp_common::MakeOutcomeReply(Data, bUpdated, bUpdated ? FString() : FString::Printf(
+		TEXT("set_procedural_mesh_section_vertices: %d of the %d vertices of section %d on actor '%s' read back away from the positions sent"),
+		Mismatched, Vertices.Num(), SectionIndex, *ActorLabel));
 }
 
 // ---------------------------------------------------------------------------
 // clear_procedural_mesh {actor_label, component_index?, section_index?=ALL}
 //   If section_index is supplied, clear that section; otherwise clear all.
 // ---------------------------------------------------------------------------
-// MCP:clear_procedural_mesh - Empty the geometry of one section, or drop every section, of a UProceduralMeshComponent on an editor-world actor found by label, then rebuild its bounds and collision. A single cleared section keeps its slot (remaining_sections unchanged); with section_index omitted or -1 all sections go. Transient: nothing is marked dirty, saved or undoable. A missing actor or component_index is an error, and so is a section_index past the end or below -1. remove_procedural_mesh_component deletes the component itself.
+// MCP:clear_procedural_mesh - Empty the geometry of one section, or drop every section, of a UProceduralMeshComponent on an editor-world actor found by label, then rebuild its bounds and collision. A single cleared section keeps its slot (remaining_sections unchanged); with section_index omitted or -1 all sections go. The component is read back: the call fails when the section still holds geometry, or any section is left after clearing all. Transient: nothing is marked dirty, saved or undoable. A missing actor or component_index is an error, and so is a section_index past the end or below -1. remove_procedural_mesh_component deletes the component itself.
 //   @param actor_label - Editor label of the actor carrying the PMC
 //   @param component_index - Optional 0-based PMC index on the actor; defaults to 0
 //   @param section_index - Optional 0-based section to empty; omit it, or pass -1, to drop all sections
@@ -508,11 +555,27 @@ TSharedPtr<FJsonObject> HandleClearProceduralMesh(
 		PMC->ClearMeshSection(SectionIndex);
 	}
 
+	// Read back: no section is left, or the cleared one holds no vertex or index.
+	bool bCleared = false;
+	if (SectionIndex == INDEX_NONE)
+	{
+		bCleared = PMC->GetNumSections() == 0;
+	}
+	else
+	{
+		const FProcMeshSection* Cleared = PMC->GetProcMeshSection(SectionIndex);
+		bCleared = Cleared != nullptr && Cleared->ProcVertexBuffer.Num() == 0 && Cleared->ProcIndexBuffer.Num() == 0;
+	}
+
 	TSharedPtr<FJsonObject> Data = MakeShared<FJsonObject>();
 	Data->SetStringField(TEXT("actor_label"), ActorLabel);
 	Data->SetNumberField(TEXT("section_cleared"), SectionIndex);
 	Data->SetNumberField(TEXT("remaining_sections"), PMC->GetNumSections());
-	return mcp_common::MakeOkReply(Data);
+	const FString Leftover = SectionIndex == INDEX_NONE
+		? FString::Printf(TEXT("%d section(s) are still there"), PMC->GetNumSections())
+		: FString::Printf(TEXT("section %d still holds geometry"), SectionIndex);
+	return mcp_common::MakeOutcomeReply(Data, bCleared, bCleared ? FString() : FString::Printf(
+		TEXT("clear_procedural_mesh: %s on actor '%s' after the clear"), *Leftover, *ActorLabel));
 }
 
 // ---------------------------------------------------------------------------
@@ -561,7 +624,7 @@ TSharedPtr<FJsonObject> HandleGetProceduralMeshInfo(
 // Section visibility, raw section readback, slice.
 // ---------------------------------------------------------------------------
 
-// MCP:set_procedural_mesh_section_visible - Toggle the visibility of a single section on a procedural mesh component. Idempotent: sets the section's bSectionVisible flag directly.
+// MCP:set_procedural_mesh_section_visible - Toggle the visibility of a single section on a procedural mesh component. Idempotent: sets the section's bSectionVisible flag directly. visible is read back from the section; the call fails when it differs from the request.
 //   @param actor_label - Editor label of the actor carrying the PMC
 //   @param component_index - Optional 0-based PMC index on the actor; defaults to 0
 //   @param section_index - Target section index; defaults to 0
@@ -596,11 +659,15 @@ TSharedPtr<FJsonObject> HandleSetProceduralMeshSectionVisible(
 	}
 
 	PMC->SetMeshSectionVisible(SectionIndex, bVisible);
+	const bool bReadVisible = PMC->IsMeshSectionVisible(SectionIndex);
+	const bool bApplied = bReadVisible == bVisible;
 
 	TSharedPtr<FJsonObject> Data = ProceduralMesh_NewSectionData(ActorLabel, SectionIndex);
-	Data->SetBoolField(TEXT("visible"), PMC->IsMeshSectionVisible(SectionIndex));
+	Data->SetBoolField(TEXT("visible"), bReadVisible);
 	Data->SetNumberField(TEXT("total_sections"), PMC->GetNumSections());
-	return mcp_common::MakeOkReply(Data);
+	return mcp_common::MakeOutcomeReply(Data, bApplied, bApplied ? FString() : FString::Printf(
+		TEXT("set_procedural_mesh_section_visible: section %d on actor '%s' reads visible=%s after asking for %s"),
+		SectionIndex, *ActorLabel, bReadVisible ? TEXT("true") : TEXT("false"), bVisible ? TEXT("true") : TEXT("false")));
 }
 
 // MCP:get_procedural_mesh_section_data - Read back the raw geometry (vertices, triangles, normals, UV0, tangents, colors) of a single procedural mesh section. A negative or missing section is an error.
@@ -680,7 +747,7 @@ TSharedPtr<FJsonObject> HandleGetProceduralMeshSectionData(
 	return mcp_common::MakeOkReply(Data);
 }
 
-// MCP:slice_procedural_mesh - Slice a procedural mesh in place with a plane, optionally spawning the other half as a new PMC on the same actor. NOT idempotent: mutates the mesh destructively; re-running slices the already-sliced result.
+// MCP:slice_procedural_mesh - Slice a procedural mesh in place with a plane, optionally spawning the other half as a new PMC on the same actor. NOT idempotent: mutates the mesh destructively; re-running slices the already-sliced result. The result is read back against the plane the engine cuts with (in component space): sliced is true when every vertex left lies on the kept side or on the plane, and every vertex of the other half on the far side or on it; the call fails otherwise (misplaced_vertex_count). A plane that misses the mesh leaves it as it was, which is still sliced true.
 //   @param actor_label - Editor label of the actor carrying the PMC
 //   @param component_index - Optional 0-based PMC index on the actor; defaults to 0
 //   @param plane_position - [x,y,z] world-space point on the slice plane
@@ -688,7 +755,7 @@ TSharedPtr<FJsonObject> HandleGetProceduralMeshSectionData(
 //   @param create_other_half - Optional bool; if true, the sliced-off half is spawned as a new PMC on the same actor
 //   @param cap_option - Optional "NoCap" | "CreateNewSectionForCap" | "UseLastSectionForCap"; defaults to "NoCap"
 //   @param cap_material_path - Optional /Game path to a UMaterialInterface for the cap
-//   @returns { actor_label, sliced, total_sections, other_half_created, other_half_component_name?, other_half_sections? }
+//   @returns { actor_label, sliced, misplaced_vertex_count, total_sections, other_half_created, other_half_component_name?, other_half_sections? }
 
 TSharedPtr<FJsonObject> HandleSliceProceduralMesh(
 	const TSharedPtr<FJsonObject>& Params)
@@ -749,13 +816,44 @@ TSharedPtr<FJsonObject> HandleSliceProceduralMesh(
 		}
 	}
 
+	// The plane SliceProceduralMesh cuts with, in the component's space: the world plane through the inverse component
+	// transform, its normal transformed without scale and normalized.
+	const FTransform ComponentToWorld = PMC->GetComponentTransform();
+	const FPlane LocalPlane(ComponentToWorld.InverseTransformPosition(PlanePosition),
+		ComponentToWorld.InverseTransformVectorNoScale(PlaneNormal).GetSafeNormal());
+
 	UProceduralMeshComponent* OtherHalf = nullptr;
 	UKismetProceduralMeshLibrary::SliceProceduralMesh(PMC, PlanePosition, PlaneNormal,
 		bCreateOtherHalf, OtherHalf, CapOption, CapMaterial);
 
+	// Read back: the vertices of every section with triangles lie on the side of the plane Side says (+1 kept, -1 the
+	// other half), or on it within float precision (the cut and cap vertices). Sections without triangles are skipped,
+	// as the engine skips them.
+	auto CountMisplaced = [&LocalPlane](UProceduralMeshComponent* Mesh, double Side)
+	{
+		int32 Count = 0;
+		for (int32 Index = 0; Index < Mesh->GetNumSections(); ++Index)
+		{
+			const FProcMeshSection* Section = Mesh->GetProcMeshSection(Index);
+			if (Section == nullptr || Section->ProcIndexBuffer.Num() == 0)
+			{
+				continue;
+			}
+			for (const FProcMeshVertex& Vertex : Section->ProcVertexBuffer)
+			{
+				const double Tolerance = 1e-2 + 1e-5 * Vertex.Position.GetAbsMax();
+				Count += (Side * LocalPlane.PlaneDot(Vertex.Position) < -Tolerance) ? 1 : 0;
+			}
+		}
+		return Count;
+	};
+	const int32 Misplaced = CountMisplaced(PMC, 1.0) + (OtherHalf != nullptr ? CountMisplaced(OtherHalf, -1.0) : 0);
+	const bool bSliced = Misplaced == 0;
+
 	TSharedPtr<FJsonObject> Data = MakeShared<FJsonObject>();
 	Data->SetStringField(TEXT("actor_label"), ActorLabel);
-	Data->SetBoolField(TEXT("sliced"), true);
+	Data->SetBoolField(TEXT("sliced"), bSliced);
+	Data->SetNumberField(TEXT("misplaced_vertex_count"), Misplaced);
 	Data->SetNumberField(TEXT("total_sections"), PMC->GetNumSections());
 	Data->SetBoolField(TEXT("other_half_created"), OtherHalf != nullptr);
 	if (OtherHalf)
@@ -763,16 +861,18 @@ TSharedPtr<FJsonObject> HandleSliceProceduralMesh(
 		Data->SetStringField(TEXT("other_half_component_name"), OtherHalf->GetName());
 		Data->SetNumberField(TEXT("other_half_sections"), OtherHalf->GetNumSections());
 	}
-	return mcp_common::MakeOkReply(Data);
+	return mcp_common::MakeOutcomeReply(Data, bSliced, bSliced ? FString() : FString::Printf(
+		TEXT("slice_procedural_mesh: %d vertices of actor '%s' read back on the wrong side of the slice plane after the slice"),
+		Misplaced, *ActorLabel));
 }
 
 // ---------------------------------------------------------------------------
 // Typed component removal + material assignment.
 // ---------------------------------------------------------------------------
 
-// MCP:remove_procedural_mesh_component - Destroy the UProceduralMeshComponent on a named actor in the editor world (inverse of create_procedural_mesh_component). It removes only the FIRST such component it finds, so an actor carrying several needs one call each; the response says whether one was found at all, and whether it was the actor's root.
+// MCP:remove_procedural_mesh_component - Destroy the UProceduralMeshComponent on a named actor in the editor world (inverse of create_procedural_mesh_component). It removes only the FIRST such component it finds, so an actor carrying several needs one call each; the response says whether one was found at all, and whether it was the actor's root. An actor without one succeeds with removed false and a note. removed is read back from the actor after DestroyComponent (off its component list and being destroyed), and the call fails when it is false.
 //   @param actor_label - Editor label of the actor carrying the component
-//   @returns { actor_label, removed, component_name?, was_root? }
+//   @returns { actor_name, removed, component_name?, was_root?, note? }
 
 TSharedPtr<FJsonObject> HandleRemoveProceduralMeshComponent(const TSharedPtr<FJsonObject>& Params)
 {
@@ -787,35 +887,41 @@ TSharedPtr<FJsonObject> HandleRemoveProceduralMeshComponent(const TSharedPtr<FJs
 			FString::Printf(TEXT("Actor not found: %s"), *ActorLabel));
 	}
 	UProceduralMeshComponent* PMC = Actor->FindComponentByClass<UProceduralMeshComponent>();
-	if (!PMC)
-	{
-		TSharedPtr<FJsonObject> Resp = MakeShared<FJsonObject>();
-		Resp->SetStringField(TEXT("actor_name"), Actor->GetName());
-		Resp->SetBoolField(TEXT("removed"), false);
-		Resp->SetStringField(TEXT("note"), TEXT("Actor has no UProceduralMeshComponent"));
-		return mcp_common::MakeOkReply(Resp);
-	}
-	const bool bWasRoot = (Actor->GetRootComponent() == PMC);
-	const FString ComponentName = PMC->GetName();
-	PMC->DestroyComponent();
 	TSharedPtr<FJsonObject> Resp = MakeShared<FJsonObject>();
 	Resp->SetStringField(TEXT("actor_name"), Actor->GetName());
-	Resp->SetBoolField(TEXT("removed"), true);
-	Resp->SetStringField(TEXT("component_name"), ComponentName);
-	Resp->SetBoolField(TEXT("was_root"), bWasRoot);
-	if (bWasRoot)
+	bool bRemoved = false;
+	if (PMC)
 	{
-		Resp->SetStringField(TEXT("note"),
-			TEXT("Component was the actor's root; the actor is left without a transform until another root is assigned"));
+		const bool bWasRoot = (Actor->GetRootComponent() == PMC);
+		Resp->SetStringField(TEXT("component_name"), PMC->GetName());
+		Resp->SetBoolField(TEXT("was_root"), bWasRoot);
+		// DestroyComponent returns void, so the outcome is read back from the actor: the component must be off its
+		// component list and marked for destruction.
+		PMC->DestroyComponent();
+		const TInlineComponentArray<UProceduralMeshComponent*> Remaining(Actor);
+		bRemoved = !Remaining.Contains(PMC) && PMC->IsBeingDestroyed();
+		if (bRemoved && bWasRoot)
+		{
+			Resp->SetStringField(TEXT("note"),
+				TEXT("Component was the actor's root; the actor is left without a transform until another root is assigned"));
+		}
 	}
-	return mcp_common::MakeOkReply(Resp);
+	else
+	{
+		Resp->SetStringField(TEXT("note"), TEXT("Actor has no UProceduralMeshComponent"));
+	}
+	Resp->SetBoolField(TEXT("removed"), bRemoved);
+	// The actor read with no component to remove already is as requested; one that had it must have lost it.
+	const bool bGone = PMC == nullptr || bRemoved;
+	return mcp_common::MakeOutcomeReply(Resp, bGone, bGone ? FString()
+		: mcp_common::MeasuredOutcomeError(TEXT("remove_procedural_mesh_component"), TEXT("removed")));
 }
 
 // MCP:set_procedural_mesh_material - Assign a material to one slot of the first UProceduralMeshComponent on an editor-world actor (found by label or object name) with SetMaterial, marking the actor package dirty without saving. Returns the loaded material_path, element_index and previous_material_path when the slot had a material. element_index may name a slot the component has (one per section, or an existing override) or the next one past them; a negative one, or one further past, is an error checked before anything changes. A slot that already holds the material succeeds with material_set false and a note, touching nothing; otherwise material_set is read back from the slot and the call fails when it is false.
 //   @param actor_label - Editor label or object name of the actor; the first actor matching either is used
 //   @param material_path - Material or material instance asset path, e.g. "/Game/Materials/M_Rock"
 //   @param element_index - Material slot index, usually the section index; default 0; from 0 up to the larger of the section count and the override count
-//   @returns { actor_label, material_path, element_index, material_set, previous_material_path?, note? }
+//   @returns { actor_label, material_path, element_index, material_set, previous_material_path?, note?, changed?: bool }
 
 TSharedPtr<FJsonObject> HandleSetProceduralMeshMaterial(const TSharedPtr<FJsonObject>& Params)
 {
@@ -879,7 +985,7 @@ TSharedPtr<FJsonObject> HandleSetProceduralMeshMaterial(const TSharedPtr<FJsonOb
 		Resp->SetBoolField(TEXT("material_set"), false);
 		Resp->SetStringField(TEXT("note"), FString::Printf(
 			TEXT("Slot %d already has this material; nothing was changed"), ElementIndex));
-		return mcp_common::MakeOkReply(Resp);
+		return mcp_common::MakeNoChangeReply(Resp, TEXT("UProceduralMeshComponent::GetMaterial of the slot is the material"));
 	}
 
 	// Modify first, then dirty the owning package; material_set is read back from the slot.

@@ -160,9 +160,9 @@ namespace
 // ---------------------------------------------------------------------------
 // set_game_mode_override  (AWorldSettings::DefaultGameMode)
 // ---------------------------------------------------------------------------
-// MCP:set_game_mode_override - Set -- or, with game_mode_class "" or "None", clear -- the GameMode override in the World Settings of the current editor world (AWorldSettings::DefaultGameMode), the GameMode this level uses instead of the project default; a cleared override falls back to the engine's URL/INI DefaultGameMode on the next world load. game_mode_class can be a native class name, a /Script/ path or a Blueprint GameMode asset path, and must derive from AGameModeBase (AGameMode too; is_multiplayer says which). The World Settings actor is modified as part of the call's undo step and the level is marked dirty but not saved: persist it with save_level. Repeating the call leaves the same state (idempotent). An unknown or non-GameMode class, or no editor world, is an error. Read it back with get_game_mode_info; the GameMode's own class slots are set with set_game_mode_classes, and a GameMode Blueprint is made with create_blueprint (parent_class "GameModeBase").
+// MCP:set_game_mode_override - Set -- or, with game_mode_class "" or "None", clear -- the GameMode override in the World Settings of the current editor world (AWorldSettings::DefaultGameMode), the GameMode this level uses instead of the project default; a cleared override falls back to the engine's URL/INI DefaultGameMode on the next world load. game_mode_class can be a native class name, a /Script/ path or a Blueprint GameMode asset path, and must derive from AGameModeBase (AGameMode too; is_multiplayer says which). The World Settings actor is modified as part of the call's undo step and the level is marked dirty but not saved: persist it with save_level. Repeating the call leaves the same state (idempotent). An unknown or non-GameMode class, or no editor world, is an error. default_game_mode is re-read off World Settings: when it differs from the request, applied is false and the call fails. Read it back with get_game_mode_info; the GameMode's own class slots are set with set_game_mode_classes, and a GameMode Blueprint is made with create_blueprint (parent_class "GameModeBase").
 //   @param game_mode_class - AGameModeBase-derivative class: a native short name (e.g. "GameModeBase"), a /Script/ path, or a Blueprint GameMode asset path (e.g. "/Game/Core/BP_MyGameMode"). An empty string or "None" clears the override.
-//   @returns { world_settings_path: string, world_name: string, default_game_mode: string, previous_default_game_mode: string, reset: bool, is_multiplayer?: bool } -- default_game_mode is "" and reset true when the override was cleared; previous_default_game_mode is the path of the override before the call ("" when there was none); is_multiplayer only when a class was set.
+//   @returns { world_settings_path: string, world_name: string, default_game_mode: string, previous_default_game_mode: string, reset: bool, applied: bool, is_multiplayer?: bool } -- default_game_mode is "" and reset true when the override was cleared; previous_default_game_mode is the path of the override before the call ("" when there was none); is_multiplayer only when a class was set.
 
 TSharedPtr<FJsonObject> HandleSetGameModeOverride(
 	const TSharedPtr<FJsonObject>& Params)
@@ -192,23 +192,31 @@ TSharedPtr<FJsonObject> HandleSetGameModeOverride(
 	WS->DefaultGameMode = Cls;
 	WS->MarkPackageDirty();
 
+	// Re-read the override off World Settings, not the class that was asked for.
+	const UClass* ReadBack = WS->DefaultGameMode.Get();
+	const bool bApplied = ReadBack == Cls;
+	const FString ReadBackPath = ReadBack ? ReadBack->GetPathName() : FString();
+
 	TSharedPtr<FJsonObject> Data = MakeShared<FJsonObject>();
 	Data->SetStringField(TEXT("world_settings_path"), WS->GetPathName());
 	Data->SetStringField(TEXT("world_name"), WS->GetWorld() ? WS->GetWorld()->GetName() : FString());
-	Data->SetStringField(TEXT("default_game_mode"), Cls ? Cls->GetPathName() : FString());
+	Data->SetStringField(TEXT("default_game_mode"), ReadBackPath);
 	Data->SetStringField(TEXT("previous_default_game_mode"), Previous);
-	Data->SetBoolField(TEXT("reset"), bClear);
+	Data->SetBoolField(TEXT("reset"), bClear && ReadBack == nullptr);
+	Data->SetBoolField(TEXT("applied"), bApplied);
 	if (Cls)
 	{
 		Data->SetBoolField(TEXT("is_multiplayer"), Cls->IsChildOf(AGameMode::StaticClass()));
 	}
-	return mcp_common::MakeOkReply(Data);
+	return mcp_common::MakeOutcomeReply(Data, bApplied, bApplied ? FString() : FString::Printf(
+		TEXT("set_game_mode_override: World Settings re-read DefaultGameMode '%s' after asking for '%s'."),
+		*ReadBackPath, Cls ? *Cls->GetPathName() : TEXT("None")));
 }
 
 // ---------------------------------------------------------------------------
 // set_game_mode_classes  (AGameModeBase CDO class slots)
 // ---------------------------------------------------------------------------
-// MCP:set_game_mode_classes - Write one or more class slots -- DefaultPawnClass, HUDClass, PlayerStateClass, GameStateClass, SpectatorClass, PlayerControllerClass -- on the class default object (CDO) of an AGameModeBase subclass, picked by game_mode_class_path or else game_mode_class (one is required). Pass at least one slot param; each must resolve to a class deriving from that slot's base, and every one is checked before anything is written, so a bad one writes nothing. A slot that already holds the class is left alone (idempotent). GameModes spawned later (the next PIE) use the new classes. A Blueprint GameMode's CDO is modified and its package marked dirty but not saved: persist it with save_asset (persistable true). A native GameMode class has no savable package, so its values last only until the editor closes (persistable false). Each slot written is read back from the CDO. Read every slot with get_game_mode_info; set_game_mode_override picks the GameMode of the level.
+// MCP:set_game_mode_classes - Write one or more class slots -- DefaultPawnClass, HUDClass, PlayerStateClass, GameStateClass, SpectatorClass, PlayerControllerClass -- on the class default object (CDO) of an AGameModeBase subclass, picked by game_mode_class_path or else game_mode_class (one is required). Pass at least one slot param; each must resolve to a class deriving from that slot's base, and every one is checked before anything is written, so a bad one writes nothing. A slot that already holds the class is left alone (idempotent). GameModes spawned later (the next PIE) use the new classes. A Blueprint GameMode's CDO is modified and its package marked dirty but not saved: persist it with save_asset (persistable true). A native GameMode class has no savable package, so its values last only until the editor closes (persistable false). Each slot written is read back from the CDO: a slot that does not hold the requested class afterwards is listed in slots_not_held and the call fails. Read every slot with get_game_mode_info; set_game_mode_override picks the GameMode of the level.
 //   @param game_mode_class - Optional AGameModeBase class name (short or /Script/ path)
 //   @param game_mode_class_path - Optional long /Script/Engine.GameModeBase path (takes precedence)
 //   @param pawn_class - Optional APawn-derivative class for DefaultPawnClass
@@ -217,7 +225,7 @@ TSharedPtr<FJsonObject> HandleSetGameModeOverride(
 //   @param game_state_class - Optional AGameStateBase-derivative class for GameStateClass
 //   @param spectator_class - Optional ASpectatorPawn-derivative class for SpectatorClass
 //   @param player_controller_class - Optional APlayerController-derivative class for PlayerControllerClass
-//   @returns { game_mode_class: string, persistable: bool, default_pawn_class?: string, hud_class?: string, player_state_class?: string, game_state_class?: string, spectator_class?: string, player_controller_class?: string, already_set: bool, slots_written: [string] } -- one read-back field per slot that was passed; already_set is true when every requested slot already held its class (nothing written), and slots_written names the reply fields of the slots that changed.
+//   @returns { game_mode_class: string, persistable: bool, default_pawn_class?: string, hud_class?: string, player_state_class?: string, game_state_class?: string, spectator_class?: string, player_controller_class?: string, already_set: bool, slots_written: [string], slots_not_held?: [string] } -- one read-back field per slot that was passed; already_set is true when every requested slot already held its class (nothing written), and slots_written names the reply fields of the slots that changed.
 
 TSharedPtr<FJsonObject> HandleSetGameModeClasses(
 	const TSharedPtr<FJsonObject>& Params)
@@ -266,6 +274,7 @@ TSharedPtr<FJsonObject> HandleSetGameModeClasses(
 	TSharedPtr<FJsonObject> Data = MakeShared<FJsonObject>();
 	Data->SetStringField(TEXT("game_mode_class"), Chosen);
 	TArray<TSharedPtr<FJsonValue>> Written;
+	TArray<FString> NotHeld;
 	for (const FSlotWrite& Write : Writes)
 	{
 		// Idempotency: a slot that already holds this class is not written again.
@@ -280,12 +289,23 @@ TSharedPtr<FJsonObject> HandleSetGameModeClasses(
 		}
 		const UObject* ReadBack = ReadClassPropertyOnCDO(CDO, Write.Slot.Member);
 		Data->SetStringField(Write.Slot.Field, ReadBack ? ReadBack->GetPathName() : FString());
+		if (ReadBack != Write.Value)
+		{
+			NotHeld.Add(Write.Slot.Field);
+		}
 	}
 	UE_LOG(LogTemp, Verbose, TEXT("[set_game_mode_classes] gm=%s slots=%d written=%d"), *Chosen, Writes.Num(), Written.Num());
 	Data->SetBoolField(TEXT("already_set"), Written.Num() == 0);
 	Data->SetArrayField(TEXT("slots_written"), Written);
 	Data->SetBoolField(TEXT("persistable"), IsCDOPackageSavable(CDO));
-	return mcp_common::MakeOkReply(Data);
+	const bool bHeld = NotHeld.Num() == 0;
+	if (!bHeld)
+	{
+		Data->SetArrayField(TEXT("slots_not_held"), mcp_common::StringsToJson(NotHeld));
+	}
+	return mcp_common::MakeOutcomeReply(Data, bHeld, bHeld ? FString() : FString::Printf(
+		TEXT("set_game_mode_classes: the CDO of %s does not hold the requested class in %s when read back; the payload carries what each slot holds."),
+		*Chosen, *FString::Join(NotHeld, TEXT(", "))));
 }
 
 // ---------------------------------------------------------------------------
@@ -504,7 +524,7 @@ TSharedPtr<FJsonObject> HandlePlacePlayerStart(
 // MCP:register_spawn_point - Mark an existing actor as a registered spawn point for the project (sets PlayerStartTag + ensures it's a APlayerStart). Useful for tagging generic actors as respawn anchors in lieu of placing APlayerStarts.
 //   @param actor_name - Name or label of the actor to mark as a spawn point.
 //   @param player_start_tag - Optional FName tag (e.g. "Red"/"Blue" for team filtering; "Respawn" for general spawn anchors).
-//   @returns { actor_name, was_player_start, promoted_to_player_start: bool, player_start_tag }
+//   @returns { actor_name, was_player_start, promoted_to_player_start: bool, player_start_tag, tag_applied: bool } -- player_start_tag is re-read off the actor; tag_applied false (the tag does not read back) makes success false
 TSharedPtr<FJsonObject> HandleRegisterSpawnPoint(
     const TSharedPtr<FJsonObject>& Params)
 {
@@ -538,12 +558,18 @@ TSharedPtr<FJsonObject> HandleRegisterSpawnPoint(
     }
     PS->MarkPackageDirty();
 
+    // Re-read the tag off the actor: with no tag requested, nothing is written and the actor is checked as it is.
+    const bool bTagApplied = TagStr.IsEmpty() || PS->PlayerStartTag == FName(*TagStr);
+
     TSharedPtr<FJsonObject> Data = MakeShared<FJsonObject>();
     Data->SetStringField(TEXT("actor_name"), PS->GetName());
     Data->SetBoolField(TEXT("was_player_start"), true);
     Data->SetBoolField(TEXT("promoted_to_player_start"), bPromoted);
     Data->SetStringField(TEXT("player_start_tag"), PS->PlayerStartTag.ToString());
-    return mcp_common::MakeOkReply(Data);
+    Data->SetBoolField(TEXT("tag_applied"), bTagApplied);
+    return mcp_common::MakeOutcomeReply(Data, bTagApplied, bTagApplied ? FString() : FString::Printf(
+        TEXT("register_spawn_point: '%s' re-reads PlayerStartTag '%s' after asking for '%s'."),
+        *PS->GetName(), *PS->PlayerStartTag.ToString(), *TagStr));
 }
 
 const McpCommandFamilies::FRegistrar Registration =

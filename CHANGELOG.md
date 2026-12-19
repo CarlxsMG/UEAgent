@@ -4,6 +4,146 @@ Notable changes to UEAgent, newest first. Versions follow [Semantic Versioning](
 
 ## Unreleased
 
+No mutating tool answers a constant `success: true` any more: the remaining 194 on the outcome-honesty baseline now
+take it from a re-read, an engine return value or a counter, or declare what they cannot observe. The gate now also
+covers the tools named after an ambiguous verb (`run_`, `play_`, `stop_`, `undo`, `execute_`...), and tracks two more
+debts: a bare success on one path of a tool that measures on another, and a "done" field written as a literal `true`.
+After a second pass over about 500 tools the 38 ambiguous-verb tools with a constant success measure it, and a third
+pass over the remaining 292 clears both new debts (312 and 246 at the start) to zero: every no-op names the read that
+found the state already as requested, and every "done" field is the bool its check produced. The tools that declare
+an effect unverifiable went from 78 to 25 among the mutating tools and from 20 to 12 among the ambiguous ones: the
+rest now read an engine getter. All four baseline lists are empty, so a new tool carrying any debt fails CI.
+
+### Added
+
+- **Outcome gate over four debts.** `Tools/audit_outcome_honesty.py --check` audits the mutating and the
+  ambiguous-verb tools and fails when a tool newly carries any of `hardcoded_success`, `no_outcome_signal`,
+  `mixed_success_paths` or `literal_true_claims` (`Tools/outcome_honesty_baseline.json` lists each). It follows a
+  handler into an optional module's backend interface (the game feature tools), accepts a definition with
+  `const`/`override` after its parameters, and no longer counts a reply built with `MakeErrorReply` as a success.
+- **`mcp_common::MakeNoChangeReply`** for a write that finds its target already as requested: it names the read
+  that found the state, sets `changed` false and records that read as verified evidence, where such paths answered
+  a bare success the audit could not tell from an unchecked claim.
+
+### Changed
+
+- **Second pass: success comes from what was read back.** Animation Blueprints, montages, sequences, curves, notifies
+  and pose assets; pose search, skeletons and skeletal meshes; assets and collections; audio, submixes, modulation,
+  MetaSound, subtitles and sound cues; Blueprints, editor utilities, cameras, curve tables, collision settings;
+  Landscape, game features, actor state, behavior trees, blackboards and Chooser tables; Control Rig, IK Rig, Mass,
+  Smart Objects, StateTree, GAS, the dedicated server; data assets and tables, data registries, string tables, data
+  layers, transactions and undo, automation, plugins, Niagara; water, Geometry Script, HLOD, lights, textures and
+  render targets, delegate subscriptions, Enhanced Input, Interchange, play-in-editor and level instances; PCG,
+  World Partition, streaming, materials and Substrate, media, Movie Render Queue and Sequencer; timelines,
+  procedural meshes and UVs, navigation, EQS, packaging, traces, Chaos and physics assets; physics authoring, source
+  control, MVVM and Common UI, widgets and USD. Each reads the effect back and fails, with what it read, when it
+  did not land; a no-op reads the state first and says so.
+- **Third pass: no bare success and no literal "done" left.** Read-backed no-ops (already present, already absent,
+  already set) answer `MakeNoChangeReply` across animation authoring and Animation Blueprints, StateTree, behavior
+  trees, Smart Objects, Niagara, MetaSound, Sequencer, Chooser, IK Rig, pose search, physics assets, PCG, cameras,
+  widgets, USD, curve and string tables, data assets and registries, materials, audio and more; the file-local
+  no-change helpers forward to it. Fields such as `applied`, `changed`, `created`, `added`, `removed`, `set` and
+  `connected` carry the read-back. `execute_python`, `execute_python_file`, `set_control_bus_value` and
+  `compile_material` declare their effect `not_verifiable`; the dry runs of `consolidate_assets`, `rename_assets`,
+  `reparent_blueprint` and `set_named_slot_content` report `not_attempted`.
+- **Third pass: calls that now fail where they reported success.** The Sequencer section and key setters, the Niagara
+  emitter, renderer, stage and data-interface setters, `set_component_property`, `set_blueprint_variable_default`
+  (new `stored`), `attach_actor` (new `attach_parent`), `remove_field_node`, `remove_geometry_collection_source` and
+  `set_data_table_rows_from_json` when what they wrote does not read back; the create tools for world partition maps,
+  string tables, material instances and functions, widget Blueprints, sound cues, soundfield submixes, physics assets,
+  PCG graphs and landscape grass types when the new asset does not load back; IK Rig writes the engine refused
+  (`create_ik_rig` mesh, out-of-range `set_ik_solver_enabled`, fully refused bone or chain values, an unmapped
+  `set_retargeter_chain_mapping` target, an unknown `rename_ik_retarget_chain` chain), and
+  `set_retargeter_op_settings` given nothing to set; `rename_curve_table_row` without `row_name` or onto a taken name;
+  `remove_metasound_graph_input`/`output` when the names cannot be read.
+- **Calls that now fail where they reported success.** `execute_batch` when any item fails; `compile_anim_blueprint`
+  on compile errors; `create_locomotion_anim_blueprint` when a state or transition is missing (`not_built`);
+  `start_package_build` and `start_source_control_submit` while one is running, and `launch_dedicated_server`
+  while a server runs; `set_recast_navmesh_settings` without a RecastNavMesh; `activate_ability` and
+  `trigger_behavior_on_actor` when refused; `stop_sound` when the sound still plays; `pause_play_in_editor` and
+  `resume_play_in_editor` without a session; `possess_pawn` when the pawn is not possessed afterwards;
+  `play_widget_animation` without a live widget; `render_widget_preview` when headless or no file was written;
+  `focus_viewport` with no viewport; `build_lighting` when the build call fails; `undo`/`redo` when fewer steps
+  were undone than asked; `move_actors_to_level` on a partial move; `run_external_project_script` on a non-zero
+  exit; `execute_console_command` when nothing handled the command; `set_plugin_enabled` when the project file
+  does not read back the state; `set_data_layer_runtime_state` outside PIE; `set_light_properties` when the engine
+  clamps a value; the collision channel and profile tools when `DefaultEngine.ini` is not written;
+  `set_metasound_node_property` when the stored field does not match (a struct given in another JSON shape than
+  the converter writes can fail although it landed). Asynchronous work (game feature transitions, PCG generation,
+  package builds, trace stop, render cancel, server stop) succeeds as started and reports `not_verifiable` until it
+  can be read.
+- **`set_ai_sight_radius`** asks the perception system to re-read the listener's senses
+  (`RequestStimuliListenerUpdate`) after writing the radii.
+- **`call_function`** no longer writes `data.success`; without `transact` its effect is reported `not_verifiable`.
+
+- **The last hardcoded successes read back what they changed.** GAS authoring and gameplay tags, gameplay runtime
+  (abilities, attributes, Mass, Smart Objects, AI, game mode), decals, reflection and scene captures, lights,
+  sky/fog/cloud/post-process, cameras and widgets, physics, PCG, runtime virtual textures, replication, HLOD,
+  Geometry Script and procedural meshes, navigation and EQS, StateTree, triggers, water, imports, collections,
+  render jobs, Interchange and the Blueprint debugger tools. A value the engine clamps or ignores, an asset that does
+  not load back, a save that fails or an effect that did not land now fails the call, with what was read in the
+  payload (`mismatched_fields`, `not_applied`, `saved`/`save_error` and similar).
+- **Effects with no getter say so.** The gameplay debugger's category list, a sky light recapture, the reflection
+  capture cubemaps and a runtime virtual texture volume's fitted transform are reported as `not_verifiable`.
+- **`set_state_tree_component_parameter_override` with `clear_overrides`** clears every override flag the re-bind
+  leaves set, instead of relying on the re-bind to drop them.
+- **`unassign_runtime_virtual_texture_from_landscape`** also clears the slot on the landscape's streaming proxies,
+  which `assign_runtime_virtual_texture_to_landscape` writes.
+- **`rebuild_reflection_captures`** fails where nothing can render (`-nullrhi`) and there are captures to redo.
+- **The generated `set_sky_atmosphere_properties`, `set_exponential_height_fog_properties`,
+  `set_volumetric_cloud_properties` and `set_sky_light_properties`** compare each supplied field with the component
+  (`Tools/codegen_property_handlers.py`).
+
+### Fixed
+
+- **`create_runtime_virtual_texture`** writes the material type: it was looked up as a byte property, which an
+  `enum class` UPROPERTY is not, so the requested type was never set.
+- **`clear_usd_payloads`** answered success, with no error, whenever USD logged a message; an unresolved prim fails.
+- **`restore_actor_state`** compares a restored property with the converter that wrote it, so a gameplay tag
+  container is not reported as mismatched.
+- **`register_smart_object_actor`** accepts a component that reads back a parameterized variation of the definition.
+- **`register_gameplay_tag_event`** decides on this listener's handle; it used to accept any bound listener.
+- **`add_widget_property_binding`** with `save=false` validates against the skeleton class, which already holds a
+  function added since the last compile.
+- **`set_light_properties`** expects the engine's clamp of `barn_door_angle` and `barn_door_length` (the setter's
+  result on a transient component) and notes the clamp, where an out-of-range request failed a correct write.
+- **Reply shape:** `compile_material`, `set_component_property`, `set_static_mesh_properties` and `attach_actor` now
+  answer the standard envelope, with their fields under `data` (they returned a flat object before).
+- **`create_anim_blueprint`** fails when the Blueprint already exists for another skeleton than the `skeleton_path`
+  given; **`rename_niagara_emitter_handle`** reports a failed check, not a verified no-op, when the engine keeps a name
+  that differs from `new_name` in its trailing number; **`set_keyframe_interpolation`** reads the key back through a
+  fresh lookup; **`delete_chooser_table`**, **`create_widget_blueprint`** and **`create_sound_cue`** read existence
+  without `DoesAssetExist`, which answers false during Play-in-Editor.
+- **`spawn_actor`** refuses a `static_mesh` that loads nothing before spawning, where it left a meshless actor behind
+  a failed call; **`end_transaction`** and **`cancel_transaction`** no longer fail when the agent's transaction was
+  opened inside one already open (new `outer_transaction` note); StateTree node property setters read back through
+  the shared `PropertyHoldsJson`; **`remove_widget_property_binding`** matches a binding by widget and property, as
+  `add_widget_property_binding` does.
+- **`run_smoke_tests`** reports the engine's silent skip on cooked-data platforms, during Play-in-Editor, in program
+  builds and in commandlets as not run, where it answered `all_passed` true with nothing run.
+- **`set_metasound_node_property`** accepts an enum field given as its integer: the read-back holds the entry name.
+- **`set_component_property`** and **`restore_actor_state`** compare through one shared `mcp_common::PropertyHoldsJson`
+  with deep comparison, and a subobject given as a JSON object is compared field by field against the one held, so a
+  correct write no longer fails because each conversion builds a new subobject.
+- **`add_bus_to_mix`** answers `added` false for a bus already in the mix; **`remove_geometry_collection_source`** no
+  longer dirties the asset or leaves an undo step when the source is already absent;
+  **`create_locomotion_anim_blueprint`** answers an error, not null, when a step gives no reply;
+  **`bind_widget_to_viewmodel`** on a Blueprint without MVVM support carries its error message.
+- **`duplicate_actor`** accepts a copy placed in its source's level (a sublevel) as well as the current one.
+- **`add_blueprint_function`** reports, for an event override that already exists on another ubergraph page or in a collapsed graph, the graph that holds it, so the read-back no longer fails on it; `interchange_reset_actors` names its verification enum with its namespace (a compile error).
+- **`Tools/smoke_test.py`** expects the calls that now fail on purpose (`add_impulse_to_actor` in the editor world,
+  `execute_batch` with a refused item, `pause_play_in_editor` without PIE) and reads their data under `result`.
+- **`Tools/audit_outcome_honesty.py`** no longer reads a builder lambda's own payload of the same name
+  (`return Data;` inside the lambda) as the handler returning its payload raw.
+- **`Tools/audit_outcome_honesty.py`** counts a flat reply's guarded `success = false` that falls through to its one
+  return as a measured outcome, and audits a tool whose catalog entry declares `readOnlyHint` as read-only whatever
+  its verb (`select_mesh_triangles`, `create_asset_documentation`, `create_project_overview`).
+- **`add_gameplay_tag_redirect`** no longer claims a `RefreshTagRedirects` call the code never made, nor that the
+  redirect is live in the editor at once: `needs_restart` is true whenever the call added a pair, in the editor too.
+  `remove_gameplay_tag_redirect` says the same of a removal.
+- **The `set_attribute_meta_on_set_class` description** says that its validation call writes the AttributeSet
+  CDO's values in memory for the session; it claimed the CDO was never written.
+
 ## 2.13.0 - 2026-11-27
 
 About 230 tools now take their `success` from a re-read of what they changed, where it used to be a constant. A

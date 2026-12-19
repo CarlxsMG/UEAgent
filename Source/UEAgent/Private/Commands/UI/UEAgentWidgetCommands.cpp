@@ -1597,6 +1597,32 @@ bool SaveWidgetBlueprint(UWidgetBlueprint* WidgetBP, FString& OutError, bool bSa
     return mcp_common::SaveAssetPackage(WidgetBP->GetOutermost(), WidgetBP, OutError);
 }
 
+namespace
+{
+    /**
+     * The reply of a Widget Blueprint write checked by reading it back: success needs the measured bApplied and, when
+     * the call asked to save (bSave), the save. save=false leaves the save out of the verdict; saved=false and
+     * save_error (SaveWidgetBlueprint's skip note) still say the asset is only modified in memory. Measured names the
+     * payload field that carries bApplied, for the error.
+     */
+    TSharedPtr<FJsonObject> CheckedWriteReply_Widget(const TSharedPtr<FJsonObject>& Resp, bool bApplied, const TCHAR* Measured,
+        bool bSave, bool bSaved, const FString& SaveErr, const TCHAR* Command)
+    {
+        mcp_common::AddSaveOutcome(Resp, bSaved, SaveErr);
+        const bool bOk = bApplied && (!bSave || bSaved);
+        FString Failure;
+        if (!bApplied)
+        {
+            Failure = mcp_common::MeasuredOutcomeError(Command, Measured);
+        }
+        else if (!bOk)
+        {
+            Failure = mcp_common::SavedOutcomeError(Command);
+        }
+        return mcp_common::MakeOutcomeReply(Resp, bOk, Failure);
+    }
+}
+
 // ---------------------------------------------------------------------------
 // THE ENGINE TRAP BEHIND mcp_common::ApplyJsonPathToObject
 //
@@ -1831,7 +1857,7 @@ TSharedPtr<FJsonObject> WidgetToTreeJson(UWidget* Widget, const FTreeDumpOptions
 // ---------------------------------------------------------------------------
 // create_widget_blueprint
 // ---------------------------------------------------------------------------
-// MCP:create_widget_blueprint - Create a UWidgetBlueprint at package_path/name with the editor Widget Blueprint factory, parented to parent_class (a class path such as /Game/UI/WBP_Base.WBP_Base_C, or a short class name), give it a CanvasPanel root named RootCanvas when the factory made no root, then compile and save it. Idempotent by path: a Widget Blueprint already there is returned untouched (created=false, already_existed=true, saved=false), nothing compiled or saved; that reply gives the parent_class it really has, with a note when it is not the requested one. A parent that is not a UUserWidget subclass, an invalid path, or another kind of asset at that path is an error. A failed save makes success false with save_error and keeps the new asset in memory. Refused during PIE unless force=true. Then add widgets with add_widget_to_blueprint and read the tree with get_widget_blueprint_tree; an Editor Utility Widget is create_editor_utility_widget_blueprint.
+// MCP:create_widget_blueprint - Create a UWidgetBlueprint at package_path/name with the editor Widget Blueprint factory, parented to parent_class (a class path such as /Game/UI/WBP_Base.WBP_Base_C, or a short class name), give it a CanvasPanel root named RootCanvas when the factory made no root, then compile and save it. Idempotent by path: a Widget Blueprint already there is returned untouched (created=false, already_existed=true, saved=false), nothing compiled or saved; that reply gives the parent_class it really has, with a note when it is not the requested one. A parent that is not a UUserWidget subclass, an invalid path, or another kind of asset at that path is an error. The new asset is read back: created is whether the asset registry finds it at the path; created false, a parent class other than the requested one or a missing root widget makes success false with an error. A failed save makes success false with save_error and keeps the new asset in memory. Refused during PIE unless force=true. Then add widgets with add_widget_to_blueprint and read the tree with get_widget_blueprint_tree; an Editor Utility Widget is create_editor_utility_widget_blueprint.
 //   @param package_path - /Game folder to create the asset in (e.g. /Game/UI)
 //   @param name - Asset name (no extension), e.g. "WBP_MainMenu"; with package_path it gives the asset path.
 //   @param parent_class - Parent UUserWidget subclass (default "UUserWidget").
@@ -1902,7 +1928,7 @@ TSharedPtr<FJsonObject> HandleCreateWidgetBlueprint(const TSharedPtr<FJsonObject
                 TEXT("the existing Widget Blueprint has parent %s, not the requested %s; it was left unchanged"),
                 *ExistingParent, *ParentClass->GetName()));
         }
-        return mcp_common::MakeOkReply(Resp);
+        return mcp_common::MakeNoChangeReply(Resp, TEXT("UEditorAssetLibrary::DoesAssetExist and LoadWidgetBlueprint found a Widget Blueprint at the path"));
     }
 
     // Create via the real editor factory so the generated class + widget tree are
@@ -1949,25 +1975,31 @@ TSharedPtr<FJsonObject> HandleCreateWidgetBlueprint(const TSharedPtr<FJsonObject
     const bool bSaved = SaveWidgetBlueprint(WidgetBP, SaveErr);
 
     const UWidget* RootWidget = WidgetBP->WidgetTree->RootWidget;
+    // Measured on the new asset: the asset registry knows it at the path, the factory gave it the requested parent,
+    // and its tree has a root widget. The registry is read directly: DoesAssetExist answers false during PIE.
+    const bool bCreated = mcp_common::FindAssetDataByPath(WidgetBP->GetPathName()).IsValid();
+    const UClass* ReadParent = WidgetBP->ParentClass.Get();
+    const bool bShaped = bCreated && ReadParent == ParentClass && RootWidget != nullptr;
 
     TSharedPtr<FJsonObject> Resp = MakeShared<FJsonObject>();
     Resp->SetStringField(TEXT("name"), Name);
     Resp->SetStringField(TEXT("package_path"), PackagePath);
     Resp->SetStringField(TEXT("asset_path"), WidgetBP->GetPathName());
-    Resp->SetStringField(TEXT("parent_class"), ParentClass->GetName());
-    Resp->SetBoolField(TEXT("created"), true);
+    Resp->SetStringField(TEXT("parent_class"), ReadParent ? ReadParent->GetName() : FString());
+    Resp->SetBoolField(TEXT("created"), bCreated);
     Resp->SetBoolField(TEXT("already_existed"), false);
     Resp->SetBoolField(TEXT("root_created"), bCreatedRoot);
     Resp->SetStringField(TEXT("root_widget"), RootWidget ? RootWidget->GetName() : TEXT(""));
     Resp->SetStringField(TEXT("root_widget_class"),
         RootWidget ? RootWidget->GetClass()->GetName() : TEXT(""));
-    return mcp_common::MakeSavedReply(Resp, bSaved, TEXT("create_widget_blueprint"), SaveErr);
+    return CheckedWriteReply_Widget(Resp, bShaped, TEXT("created, parent_class, root_widget"), /*bSave=*/ true, bSaved, SaveErr,
+        TEXT("create_widget_blueprint"));
 }
 
 // ---------------------------------------------------------------------------
 // add_widget_to_blueprint
 // ---------------------------------------------------------------------------
-// MCP:add_widget_to_blueprint - Add a widget to the tree of a Widget Blueprint asset as the last child of the panel parent_name (default the root, which must then be a panel), register it as a variable, then compile and save the blueprint; no undo step. widget_type takes the curated palette of list_widget_types (TextBlock, Button, ProgressBar, Slider, ScrollBox...), any native widget class path, or a Widget Blueprint to nest, which must not contain this one. Idempotent by name: a widget already called widget_name with the same class is returned as is (already_existed true), and the blueprint is compiled and saved only when it has unsaved changes (otherwise saved=false, nothing saved); another class under that name, an unknown widget_type or a bad parent is an error. Refused while PIE runs unless force=true; a failed save is an error. Inspect: get_widget_blueprint_tree; inverse: remove_widget_from_blueprint (remove_widget is the runtime tool).
+// MCP:add_widget_to_blueprint - Add a widget to the tree of a Widget Blueprint asset as the last child of the panel parent_name (default the root, which must then be a panel), register it as a variable, then compile and save the blueprint; no undo step. widget_type takes the curated palette of list_widget_types (TextBlock, Button, ProgressBar, Slider, ScrollBox...), any native widget class path, or a Widget Blueprint to nest, which must not contain this one. Idempotent by name: a widget already called widget_name with the same class is returned as is (already_existed true), and the blueprint is compiled and saved only when it has unsaved changes (otherwise saved=false, nothing saved); another class under that name, an unknown widget_type or a bad parent is an error. A new widget is read back from the tree: not found under parent_name makes success false (added false). Refused while PIE runs unless force=true; a failed save is an error. Inspect: get_widget_blueprint_tree; inverse: remove_widget_from_blueprint (remove_widget is the runtime tool).
 //   @param widget_bp_path - /Game path of the Widget Blueprint asset
 //   @param widget_type - one of TextBlock, Button, Image, VerticalBox, CanvasPanel, ProgressBar, Slider, CheckBox, ComboBoxString, ScrollBox, Border, Overlay, SizeBox, WidgetSwitcher, HorizontalBox, EditableTextBox, Spacer, GridPanel, RichTextBlock, EditableText, MultiLineEditableText, ComboBox, SpinBox, ScaleBox, SafeZone, UniformGridPanel, WrapBox, MenuAnchor (the curated names; see list_widget_types), OR any other native widget class path (e.g. /Script/UMG.Throbber, /Script/UMG.ListView), OR a UserWidget-derived Widget Blueprint to embed as a nested instance, by its /Game asset path (e.g. /Game/UI/WBP_HealthBar) or generated-class path (/Game/UI/WBP_HealthBar.WBP_HealthBar_C)
 //   @param widget_name - unique name for the new widget
@@ -2022,9 +2054,10 @@ TSharedPtr<FJsonObject> HandleAddWidgetToBlueprint(const TSharedPtr<FJsonObject>
         Resp->SetBoolField(TEXT("already_existed"), true);
         if (!WidgetBP->GetPackage()->IsDirty())
         {
+            // An honest no-op: the tree holds the widget with that class and the package has nothing unsaved.
             Resp->SetBoolField(TEXT("saved"), false);
             Resp->SetStringField(TEXT("note"), TEXT("the widget already exists and the Widget Blueprint has no unsaved changes; nothing saved"));
-            return mcp_common::MakeOkReply(Resp);
+            return mcp_common::MakeNoChangeReply(Resp, TEXT("the WidgetTree has a widget of that name and class, and UPackage::IsDirty read false"));
         }
         FString SaveErr;
         const bool bSaved = SaveWidgetBlueprint(WidgetBP, SaveErr);
@@ -2036,10 +2069,10 @@ TSharedPtr<FJsonObject> HandleAddWidgetToBlueprint(const TSharedPtr<FJsonObject>
     FString SaveErr;
     const bool bSaved = SaveWidgetBlueprint(WidgetBP, SaveErr);
 
-    // Verify the widget is now findable in the tree.
-    UWidget* Verify = WidgetTree->FindWidget(FName(*WidgetName));
-    return mcp_common::MakeSavedReply(AddedWidgetJson_Widget(WidgetBPPath, WidgetType, Added, Verify != nullptr),
-                                      bSaved, TEXT("add_widget_to_blueprint"), SaveErr);
+    // Verify the widget is now findable in the tree, under the parent it was added to.
+    const bool bInTree = WidgetTree->FindWidget(FName(*WidgetName)) == Added.Widget && Added.Widget->GetParent() == Added.Parent;
+    return CheckedWriteReply_Widget(AddedWidgetJson_Widget(WidgetBPPath, WidgetType, Added, bInTree), bInTree, TEXT("added"),
+        /*bSave=*/ true, bSaved, SaveErr, TEXT("add_widget_to_blueprint"));
 }
 
 // ---------------------------------------------------------------------------
@@ -2184,7 +2217,7 @@ TSharedPtr<FJsonObject> HandleRemoveWidgetFromBlueprint(const TSharedPtr<FJsonOb
 // ---------------------------------------------------------------------------
 // set_widget_property
 // ---------------------------------------------------------------------------
-// MCP:set_widget_property - Set ONE or MANY reflected properties on a widget of a Widget Blueprint, addressing NESTED STYLE FIELDS by dotted path ("WidgetStyle.Normal.TintColor", "Items[0].Label") and reporting FIELD BY FIELD what landed, then compile and save it (save=false defers). Use it instead of set_properties for widgets: it finds the widget by name in the tree, writes leaf fields inside structs, takes color/margin/brush shorthands and compiles; set_properties takes only top-level names and compiles nothing. Two calling shapes over one write path: property_name+value, or a properties map under ONE Modify + ONE compile + ONE save (a FButtonStyle is ~30 leaf fields -- one call, not 30 recompiles). WARNING: the oracle is applied[]/ignored[]/errors[], NOT success: a key matching no reflected field lands in ignored[] and all_applied goes false. Refused while PIE runs unless force=true. Read back with get_widget_blueprint_tree(property_paths=[...]); slot layout: set_slot_properties.
+// MCP:set_widget_property - Set ONE or MANY reflected properties on a widget of a Widget Blueprint, addressing NESTED STYLE FIELDS by dotted path ("WidgetStyle.Normal.TintColor", "Items[0].Label") and reporting FIELD BY FIELD what landed, then compile and save it (save=false defers). Use it instead of set_properties for widgets: it finds the widget by name in the tree, writes leaf fields inside structs, takes color/margin/brush shorthands and compiles; set_properties takes only top-level names and compiles nothing. Two calling shapes over one write path: property_name+value, or a properties map under ONE Modify + ONE compile + ONE save (a FButtonStyle is ~30 leaf fields -- one call, not 30 recompiles). WARNING: applied[]/ignored[]/errors[] say field by field what landed, and success is all_applied (plus the save when save=true): a key matching no reflected field lands in ignored[], all_applied goes false and the call fails even though the other paths were written. Refused while PIE runs unless force=true. Read back with get_widget_blueprint_tree(property_paths=[...]); slot layout: set_slot_properties.
 //   @param widget_bp_path - /Game path of the Widget Blueprint asset
 //   @param widget_name - name of the widget in the tree (get_widget_blueprint_tree lists them)
 //   @param property_name - Single reflected property name ("Text") OR a dotted path into nested structs ("WidgetStyle.Normal.TintColor"); array indices are supported ("Items[0].Label"). Requires `value`. Omit when using `properties`.
@@ -2261,8 +2294,9 @@ TSharedPtr<FJsonObject> HandleSetWidgetProperty(const TSharedPtr<FJsonObject>& P
     const bool bSaved = SaveWidgetBlueprint(WidgetBP, SaveErr, bSave,
         TEXT("save=false: the Widget Blueprint is modified IN MEMORY and left dirty on purpose; "
              "call again with save=true (or save_asset) or the change dies with the editor."));
-    mcp_common::AddSaveOutcome(Resp, bSaved, SaveErr);
-    return mcp_common::MakeOkReply(Resp);
+    // all_applied, as FillPathWriteJson_Widget reports it: every requested path written, nothing ignored or refused.
+    const bool bAllApplied = Outcome.FailedPaths.Num() == 0 && !Outcome.Report.HasFailures();
+    return CheckedWriteReply_Widget(Resp, bAllApplied, TEXT("all_applied"), bSave, bSaved, SaveErr, TEXT("set_widget_property"));
 }
 
 // ---------------------------------------------------------------------------
@@ -2575,7 +2609,7 @@ TSharedPtr<FJsonObject> HandleGetWidgetBlueprintTree(const TSharedPtr<FJsonObjec
 // UWidgetBlueprint::Animations and UWidgetAnimation::MovieScene are both
 // WITH_EDITORONLY_DATA but accessible to editor-module code.
 // ---------------------------------------------------------------------------
-// MCP:add_widget_animation - Add a UWidgetAnimation called animation_name to a Widget Blueprint loaded by asset path, as the editor's New Animation button does: an inner UMovieScene at 20 fps with a 0 to 5 s playback range, the display label set to animation_name and the animation registered as a Blueprint variable, then compile and save the Blueprint. object_name can differ from animation_name when a stale object already holds that name. Idempotent: an animation whose object name or display label equals animation_name (ignoring case) is returned with added=false, already_existed=true and saved=false, nothing compiled or saved. A missing Blueprint is an error; a failed save makes success false with save_error, the animation kept in memory. Refused during PIE unless force=true. Animate it with add_widget_animation_track and add_widget_animation_keyframe; list: get_widget_animations; inverse: remove_widget_animation.
+// MCP:add_widget_animation - Add a UWidgetAnimation called animation_name to a Widget Blueprint loaded by asset path, as the editor's New Animation button does: an inner UMovieScene at 20 fps with a 0 to 5 s playback range, the display label set to animation_name and the animation registered as a Blueprint variable, then compile and save the Blueprint. object_name can differ from animation_name when a stale object already holds that name. Idempotent: an animation whose object name or display label equals animation_name (ignoring case) is returned with added=false, already_existed=true and saved=false, nothing compiled or saved. added is read back: the animation must be found by name with its MovieScene, else success is false. A missing Blueprint is an error; a failed save makes success false with save_error, the animation kept in memory. Refused during PIE unless force=true. Animate it with add_widget_animation_track and add_widget_animation_keyframe; list: get_widget_animations; inverse: remove_widget_animation.
 //   @param widget_bp_path - /Game path of the Widget Blueprint asset
 //   @param animation_name - name/display label for the new animation
 //   @returns { widget_bp_path: string, animation_name: string, object_name: string, display_name: string, added: bool, already_existed: bool, has_movie_scene: bool, animation_count: int, saved: bool, save_error?: string }
@@ -2647,6 +2681,8 @@ TSharedPtr<FJsonObject> HandleAddWidgetAnimation(const TSharedPtr<FJsonObject>& 
     // the WidgetVariableNameToGuidMap), then mark structurally modified + save.
     WidgetBP->OnVariableAdded(NewAnimation->GetFName());
     FBlueprintEditorUtils::MarkBlueprintAsStructurallyModified(WidgetBP);
+    // Measured: the Blueprint's animation list finds the new animation by animation_name, with its movie scene.
+    const bool bAdded = FindWidgetAnimationByName(WidgetBP, AnimationName) == NewAnimation && NewAnimation->MovieScene != nullptr;
 
     FString SaveErr;
     const bool bSaved = SaveWidgetBlueprint(WidgetBP, SaveErr);
@@ -2654,11 +2690,11 @@ TSharedPtr<FJsonObject> HandleAddWidgetAnimation(const TSharedPtr<FJsonObject>& 
     TSharedPtr<FJsonObject> Resp = StartReply_Widget(WidgetBPPath, TEXT("animation_name"), AnimationName);
     Resp->SetStringField(TEXT("object_name"), NewAnimation->GetName());
     Resp->SetStringField(TEXT("display_name"), NewAnimation->GetDisplayLabel());
-    Resp->SetBoolField(TEXT("added"), true);
+    Resp->SetBoolField(TEXT("added"), bAdded);
     Resp->SetBoolField(TEXT("already_existed"), false);
     Resp->SetBoolField(TEXT("has_movie_scene"), NewAnimation->MovieScene != nullptr);
     Resp->SetNumberField(TEXT("animation_count"), WidgetBP->Animations.Num());
-    return mcp_common::MakeSavedReply(Resp, bSaved, TEXT("add_widget_animation"), SaveErr);
+    return CheckedWriteReply_Widget(Resp, bAdded, TEXT("added"), /*bSave=*/ true, bSaved, SaveErr, TEXT("add_widget_animation"));
 }
 
 // ---------------------------------------------------------------------------
@@ -2707,7 +2743,7 @@ TSharedPtr<FJsonObject> HandleGetWidgetAnimations(const TSharedPtr<FJsonObject>&
 // marks the blueprint structurally modified and saves. Match is dual: object
 // FName OR designer display label. Absent animation = honest no-op (no save).
 // ---------------------------------------------------------------------------
-// MCP:remove_widget_animation - Remove a UWidgetAnimation from a Widget Blueprint.  Inverse of add_widget_animation: finds the animation by object name or display label, removes it from WidgetBP->Animations, unregisters it as a blueprint variable (OnVariableRemoved), then compiles and saves. If no such animation exists it is an honest no-op (removed:false, already_existed:false, no save).
+// MCP:remove_widget_animation - Remove a UWidgetAnimation from a Widget Blueprint.  Inverse of add_widget_animation: finds the animation by object name or display label, removes it from WidgetBP->Animations, unregisters it as a blueprint variable (OnVariableRemoved), then compiles and saves. removed is read back: the animation still in the list makes success false. If no such animation exists it is an honest no-op (removed:false, already_existed:false, no save).
 //   @param widget_bp_path - /Game path of the Widget Blueprint asset
 //   @param animation_name - object name OR display label of the animation to remove
 //   @returns { widget_bp_path: string, animation_name: string, object_name: string, removed: bool, already_existed: bool, animation_count: int, saved: bool, save_error: string }
@@ -2742,16 +2778,18 @@ TSharedPtr<FJsonObject> HandleRemoveWidgetAnimation(const TSharedPtr<FJsonObject
     // then mark structurally modified + save.
     WidgetBP->OnVariableRemoved(ObjectName);
     FBlueprintEditorUtils::MarkBlueprintAsStructurallyModified(WidgetBP);
+    // Measured: the Blueprint's animation list no longer holds the animation.
+    const bool bRemoved = !WidgetBP->Animations.Contains(Target);
 
     FString SaveErr;
     const bool bSaved = SaveWidgetBlueprint(WidgetBP, SaveErr);
 
     TSharedPtr<FJsonObject> Resp = StartReply_Widget(WidgetBPPath, TEXT("animation_name"), AnimationName);
     Resp->SetStringField(TEXT("object_name"), ObjectName.ToString());
-    Resp->SetBoolField(TEXT("removed"), true);
+    Resp->SetBoolField(TEXT("removed"), bRemoved);
     Resp->SetBoolField(TEXT("already_existed"), true);
     Resp->SetNumberField(TEXT("animation_count"), WidgetBP->Animations.Num());
-    return mcp_common::MakeSavedReply(Resp, bSaved, TEXT("remove_widget_animation"), SaveErr);
+    return CheckedWriteReply_Widget(Resp, bRemoved, TEXT("removed"), /*bSave=*/ true, bSaved, SaveErr, TEXT("remove_widget_animation"));
 }
 
 // ---------------------------------------------------------------------------
@@ -2766,7 +2804,7 @@ TSharedPtr<FJsonObject> HandleRemoveWidgetAnimation(const TSharedPtr<FJsonObject
 // instance's UMovieSceneSequencePlayer, so this re-resolves the SAME animation (by name, which the
 // compiler preserves) on the LIVE instance's generated class before calling PlayAnimation.
 // ---------------------------------------------------------------------------
-// MCP:play_widget_animation - Plays an animation of a Widget Blueprint on a live instance of that widget in a running Play-In-Editor session (UUserWidget::PlayAnimation): the first on-screen instance of the Blueprint's class in the PIE world that world selects. Without a PIE session, or without such an instance, nothing plays and the call still succeeds with played false, headless true, requires_pie true and a note: start PIE with start_play_in_editor and get the widget on screen first. A world selector that names no running PIE world while a session runs is an error naming the worlds there. It changes only the running widget, never the asset (saved is always false), and played true means PlayAnimation was called, not read back; a repeat call starts the animation again. An animation name the Blueprint does not have, a world that is not a PIE selector, a num_loops that is not a whole number of 0 or more, and an unknown play_mode are errors, refused before anything plays. Names come from get_widget_animations; stop playback with stop_widget_animation; list_pie_widgets shows which widgets are on screen.
+// MCP:play_widget_animation - Plays an animation of a Widget Blueprint on a live instance of that widget in a running Play-In-Editor session (UUserWidget::PlayAnimation): the first on-screen instance of the Blueprint's class in the PIE world that world selects. Without a PIE session, or without such an instance, nothing plays and the call fails (success false) with played false, headless true, requires_pie true and an error: start PIE with start_play_in_editor and get the widget on screen first. A world selector that names no running PIE world while a session runs is an error naming the worlds there. It changes only the running widget, never the asset (saved is always false), and played is read back with IsAnimationPlaying after PlayAnimation: false makes success false; a repeat call starts the animation again. An animation name the Blueprint does not have, a world that is not a PIE selector, a num_loops that is not a whole number of 0 or more, and an unknown play_mode are errors, refused before anything plays. Names come from get_widget_animations; stop playback with stop_widget_animation; list_pie_widgets shows which widgets are on screen.
 //   @param widget_bp_path - Asset path of the Widget Blueprint (e.g. "/Game/UI/WBP_HUD"); it must exist.
 //   @param animation_name - Object name or display label of the animation, as get_widget_animations lists it (case-insensitive).
 //   @param start_at_time - Optional time in seconds into the animation to start from (default 0).
@@ -2848,8 +2886,10 @@ TSharedPtr<FJsonObject> HandlePlayWidgetAnimation(const TSharedPtr<FJsonObject>&
     {
         Live.Instance->PlayAnimation(Live.Animation, static_cast<float>(StartAtTime),
             NumLoops, PlayMode, static_cast<float>(PlaybackSpeed), bRestoreState);
+        // Measured: the live instance reads the animation as playing right after the call.
+        const bool bPlaying = Live.Instance->IsAnimationPlaying(Live.Animation);
 
-        Resp->SetBoolField(TEXT("played"), true);
+        Resp->SetBoolField(TEXT("played"), bPlaying);
         Resp->SetBoolField(TEXT("headless"), false);
         Resp->SetBoolField(TEXT("requires_pie"), false);
         Resp->SetNumberField(TEXT("num_loops"), NumLoops);
@@ -2857,24 +2897,28 @@ TSharedPtr<FJsonObject> HandlePlayWidgetAnimation(const TSharedPtr<FJsonObject>&
             : PlayMode == EUMGSequencePlayMode::PingPong ? TEXT("PingPong") : TEXT("Forward"));
         Resp->SetStringField(TEXT("live_widget_name"), Live.Instance->GetName());
         Resp->SetStringField(TEXT("live_animation_name"), Live.Animation->GetName());
-        Resp->SetStringField(TEXT("note"), TEXT("Played on a live PIE instance via UUserWidget::PlayAnimation."));
+        Resp->SetStringField(TEXT("note"), bPlaying
+            ? TEXT("Playing on a live PIE instance via UUserWidget::PlayAnimation (IsAnimationPlaying read back).")
+            : TEXT("UUserWidget::PlayAnimation was called, but the live instance does not read the animation as playing."));
         Resp->SetBoolField(TEXT("saved"), false);
-        return mcp_common::MakeOkReply(Resp);
+        return mcp_common::MakeOutcomeReply(Resp, bPlaying, bPlaying ? FString() : FString::Printf(
+            TEXT("play_widget_animation: '%s' is not playing on %s after UUserWidget::PlayAnimation."),
+            *Live.Animation->GetName(), *Live.Instance->GetName()));
     }
 
-    // Fallback: honest headless gate (no PIE session, or no live instance of this WidgetBP found).
+    // No PIE session, or no live instance of this WidgetBP: nothing could play, so the call fails and says why.
     Resp->SetBoolField(TEXT("played"), false);
     Resp->SetBoolField(TEXT("headless"), true);
     Resp->SetBoolField(TEXT("requires_pie"), true);
-    Resp->SetStringField(TEXT("note"),
-        Live.PieWorld
-            ? TEXT("A PIE session is running, but no active viewport UUserWidget of this Widget Blueprint's "
-                   "generated class was found (it may not be constructed/added to viewport yet).")
-            : TEXT("PlayAnimation requires a live UUserWidget instance (runtime/PIE); no PIE session is "
-                   "running. Wire autoplay via an Event Construct -> Play Animation node, or call this in a "
-                   "PIE session."));
+    const TCHAR* const NotPlayedReason = Live.PieWorld
+        ? TEXT("A PIE session is running, but no active viewport UUserWidget of this Widget Blueprint's "
+               "generated class was found (it may not be constructed/added to viewport yet).")
+        : TEXT("PlayAnimation requires a live UUserWidget instance (runtime/PIE); no PIE session is "
+               "running. Wire autoplay via an Event Construct -> Play Animation node, or call this in a "
+               "PIE session.");
+    Resp->SetStringField(TEXT("note"), NotPlayedReason);
     Resp->SetBoolField(TEXT("saved"), false);
-    return mcp_common::MakeOkReply(Resp);
+    return mcp_common::MakeOutcomeReply(Resp, false, FString::Printf(TEXT("play_widget_animation: nothing was played. %s"), NotPlayedReason));
 }
 
 // ---------------------------------------------------------------------------
@@ -2923,14 +2967,14 @@ TSharedPtr<FJsonObject> HandleStopWidgetAnimation(const TSharedPtr<FJsonObject>&
             ? TEXT("Stopped on a live PIE instance via UUserWidget::StopAnimation.")
             : TEXT("The animation was not playing on the live PIE instance; StopAnimation was still called, which resets a paused one."));
         Resp->SetBoolField(TEXT("saved"), false);
-        if (bStillPlaying)
-        {
-            return mcp_common::MakeOutcomeReply(Resp, false,
-                TEXT("stop_widget_animation: the animation is still playing after UUserWidget::StopAnimation."));
-        }
-        return mcp_common::MakeOkReply(Resp);
+        // The verdict is the state read after the call: not playing, whether it stopped now or was not playing to
+        // begin with (a paused one is still reset by StopAnimation, so that path is a write too).
+        const bool bNotPlaying = !bStillPlaying;
+        return mcp_common::MakeOutcomeReply(Resp, bNotPlaying, bNotPlaying ? FString()
+            : FString(TEXT("stop_widget_animation: the animation is still playing after UUserWidget::StopAnimation.")));
     }
 
+    // An honest no-op: the search found no live instance of this Widget Blueprint, so nothing of it is playing.
     Resp->SetBoolField(TEXT("stopped"), false);
     Resp->SetBoolField(TEXT("headless"), true);
     Resp->SetBoolField(TEXT("requires_pie"), true);
@@ -2941,7 +2985,7 @@ TSharedPtr<FJsonObject> HandleStopWidgetAnimation(const TSharedPtr<FJsonObject>&
             : TEXT("StopAnimation requires a live UUserWidget with an active animation player (runtime/PIE); "
                    "no PIE session is running."));
     Resp->SetBoolField(TEXT("saved"), false);
-    return mcp_common::MakeOkReply(Resp);
+    return mcp_common::MakeNoChangeReply(Resp, TEXT("FindLiveWidgetAnimation_Widget found no live viewport UUserWidget of this Widget Blueprint"));
 }
 
 // ---------------------------------------------------------------------------
@@ -3356,13 +3400,13 @@ TSharedPtr<FJsonObject> HandleReadPieWidgets(const TSharedPtr<FJsonObject>& Para
 // widget laid out / hit-testable this frame and a focused viewport); the delegate broadcast
 // above is the reliable default.
 // ---------------------------------------------------------------------------
-// MCP:click_pie_widget - Fire a LIVE UMG widget's event in the running PIE session (game thread): resolve a UWidget by name among the active viewport UserWidgets (reusing the list_pie_widgets walk) and BROADCAST its named BlueprintAssignable multicast delegate (default OnClicked). Unlike list_pie_widgets (read-only) this MUTATES runtime state -- it runs the exact bound handlers a real click would, including the client->server RPC path, so equip/inventory/craft UI flows can be driven headless instead of by a human (driving them via call_function bypasses that RPC path and yields false negatives). Errors clearly if no Play-In-Editor session is running or the widget/event is not found.
+// MCP:click_pie_widget - Fire a LIVE UMG widget's event in the running PIE session (game thread): resolve a UWidget by name among the active viewport UserWidgets (reusing the list_pie_widgets walk) and BROADCAST its named BlueprintAssignable multicast delegate (default OnClicked). Unlike list_pie_widgets (read-only) this MUTATES runtime state -- it runs the exact bound handlers a real click would, including the client->server RPC path, so equip/inventory/craft UI flows can be driven headless instead of by a human (driving them via call_function bypasses that RPC path and yields false negatives). Errors clearly if no Play-In-Editor session is running or the widget/event is not found. Measured: the delegate was broadcast (fired) and whether a handler is bound; what the handlers do is not read back (verification not_verifiable).
 //   @param widget_name - Required. Name of the target UWidget in the live tree (as reported by list_pie_widgets), e.g. "ConfirmButton". Matches a widget inside an active viewport UserWidget's WidgetTree, or a top-level UserWidget by its own name.
 //   @param event - Optional (default "OnClicked"): BlueprintAssignable multicast delegate to fire (e.g. "OnClicked", "OnPressed", "OnReleased").
 //   @param child_name - Optional: after resolving widget_name, drill into a descendant widget with this name (the resolved widget's own WidgetTree if it is a UserWidget, else a named child in its subtree) and fire the event on THAT widget instead.
 //   @param player_index - Optional (default 0): when set, only consider viewport UserWidgets owned by the local player with this index (single-player PIE resolves globally).
 //   @param world - Optional world selector: absent/'pie' (default: PlayWorld, else the first PIE context) | 'server' (the PIE world with authority) | 'client' | 'pie:N' | 'game' (alias of 'pie'). In a 2-player PIE session EVERY client has its OWN widgets, so the default may well read the other player's HUD.
-//   @returns { success: bool, widget_name, resolved_widget, resolved_class, event, is_bound: bool, fired: bool, player_index, child_name?, world: string, world_name: string|null, world_package: string|null, world_type: string|null, net_mode: string|null, pie_instance: number } -- is_bound is false when the delegate exists but has no bound handlers (broadcast is still a safe no-op).
+//   @returns { success: bool, widget_name, resolved_widget, resolved_class, event, is_bound: bool, fired: bool, player_index, child_name?, world: string, world_name: string|null, world_package: string|null, world_type: string|null, net_mode: string|null, pie_instance: number } -- is_bound is false when the delegate exists but has no bound handlers (broadcast is still a safe no-op); fired false (nothing to broadcast) makes success false. Also verification, verification_checks.
 TSharedPtr<FJsonObject> HandleClickPieWidget(const TSharedPtr<FJsonObject>& Params)
 {
     FString WidgetName;
@@ -3443,7 +3487,8 @@ TSharedPtr<FJsonObject> HandleClickPieWidget(const TSharedPtr<FJsonObject>& Para
     Resp->SetStringField(TEXT("resolved_class"), Target->GetClass()->GetName());
     Resp->SetStringField(TEXT("event"), EventName);
     Resp->SetBoolField(TEXT("is_bound"), bIsBound);
-    Resp->SetBoolField(TEXT("fired"), ScriptDelegate != nullptr);
+    const bool bFired = ScriptDelegate != nullptr;
+    Resp->SetBoolField(TEXT("fired"), bFired);
     Resp->SetNumberField(TEXT("player_index"), PlayerIndex);
     // WHICH client's widget was clicked -- with 2 players this is the whole question.
     Resp->SetStringField(TEXT("world"), WorldSelector);
@@ -3452,7 +3497,17 @@ TSharedPtr<FJsonObject> HandleClickPieWidget(const TSharedPtr<FJsonObject>& Para
     {
         Resp->SetStringField(TEXT("child_name"), ChildName);
     }
-    return mcp_common::MakeOkReply(Resp);
+    // What is measured: that the delegate was found on the live widget and broadcast, and whether any handler was bound.
+    // What the handlers then do (UI state, RPCs, gameplay) is game-specific and not read back here.
+    return mcp_common::MakeVerifiedReply(Resp, bFired,
+        bFired ? mcp_common::EMcpVerification::NotVerifiable : mcp_common::EMcpVerification::Failed,
+        TEXT("FMulticastDelegateProperty::GetMulticastDelegate + FMulticastScriptDelegate::IsBound on the live widget"),
+        bIsBound
+            ? TEXT("The bound handlers ran; their effects are not read back -- read the state they change afterwards (list_pie_widgets, get_actor_properties).")
+            : TEXT("No handler is bound to the delegate, so the broadcast ran nothing."),
+        bFired ? FString() : FString::Printf(
+            TEXT("click_pie_widget: the delegate '%s' on '%s' has no invocation list to broadcast (a sparse delegate with nothing bound); nothing ran"),
+            *EventName, *Target->GetName()));
 }
 
 // ---------------------------------------------------------------------------
@@ -3472,9 +3527,9 @@ TSharedPtr<FJsonObject> HandleClickPieWidget(const TSharedPtr<FJsonObject>& Para
 // from the SLATE-level user-interaction callback, e.g. SlateOnCheckStateChangedCallback) -- for
 // those, fire_event genuinely gates a manual broadcast this command performs afterward.
 // UProgressBar::SetPercent has no BlueprintAssignable change event on UProgressBar at all
-// (no DECLARE_DYNAMIC_MULTICAST_DELEGATE in Components/ProgressBar.h) -- always set:true, no event.
+// (no DECLARE_DYNAMIC_MULTICAST_DELEGATE in Components/ProgressBar.h) -- set is read back, no event.
 // ---------------------------------------------------------------------------
-// MCP:set_pie_widget_value - Set a LIVE PIE input widget's REAL value (companion to click_pie_widget, which only broadcasts a delegate with zero-init params and never touches Slider/CheckBox/EditableTextBox/ComboBoxString state first). Resolves the widget exactly like click_pie_widget (same widget_name/child_name/player_index rules), then calls the widget's real setter: USlider::SetValue, UCheckBox::SetIsChecked, UEditableTextBox::SetText/UEditableText::SetText, UComboBoxString::SetSelectedOption, or UProgressBar::SetPercent. fire_event genuinely gates a manual OnCheckStateChanged/OnTextChanged(+OnTextCommitted) broadcast for CheckBox/EditableText(Box); Slider/ComboBoxString auto-broadcast on the engine side whenever the value actually changes (fire_event cannot suppress that -- see event_fired_note); ProgressBar has no change event at all. Errors clearly if no PIE session is running, the widget is not found, or its class is not one of the supported input types.
+// MCP:set_pie_widget_value - Set a LIVE PIE input widget's REAL value (companion to click_pie_widget, which only broadcasts a delegate with zero-init params and never touches Slider/CheckBox/EditableTextBox/ComboBoxString state first). Resolves the widget exactly like click_pie_widget (same widget_name/child_name/player_index rules), then calls the widget's real setter: USlider::SetValue, UCheckBox::SetIsChecked, UEditableTextBox::SetText/UEditableText::SetText, UComboBoxString::SetSelectedOption, or UProgressBar::SetPercent. value and set are read back off the widget afterwards: success is false when it does not hold the requested value. fire_event genuinely gates a manual OnCheckStateChanged/OnTextChanged(+OnTextCommitted) broadcast for CheckBox/EditableText(Box); Slider/ComboBoxString auto-broadcast on the engine side whenever the value actually changes (fire_event cannot suppress that -- see event_fired_note); ProgressBar has no change event at all. Errors clearly if no PIE session is running, the widget is not found, or its class is not one of the supported input types.
 //   @param widget_name - Required. Name of the target UWidget in the live tree (as reported by list_pie_widgets).
 //   @param child_name - Optional: drill into a descendant widget with this name after resolving widget_name.
 //   @param player_index - Optional (default 0): filter to viewport UserWidgets owned by this local player index.
@@ -3546,8 +3601,11 @@ TSharedPtr<FJsonObject> HandleSetPieWidgetValue(const TSharedPtr<FJsonObject>& P
         Resp->SetStringField(TEXT("child_name"), ChildName);
     }
 
+    // bSet is read back off the widget after its setter ran; ReadBackText and RequestedText describe a mismatch.
     bool bSet = false;
     bool bEventFired = false;
+    FString ReadBackText;
+    FString RequestedText;
 
     // UEditableTextBox and UEditableText take the same steps. SetText does NOT auto-broadcast OnTextChanged
     // (Slate-callback-only), so fire_event gates a manual OnTextChanged broadcast, plus OnTextCommitted when
@@ -3566,7 +3624,9 @@ TSharedPtr<FJsonObject> HandleSetPieWidgetValue(const TSharedPtr<FJsonObject>& P
         }
         const FText NewText = FText::FromString(StrVal);
         TextWidget->SetText(NewText);
-        bSet = true;
+        ReadBackText = TextWidget->GetText().ToString();
+        RequestedText = StrVal;
+        bSet = ReadBackText.Equals(StrVal, ESearchCase::CaseSensitive);
         if (bFireEvent)
         {
             TextWidget->OnTextChanged.Broadcast(NewText);
@@ -3579,7 +3639,7 @@ TSharedPtr<FJsonObject> HandleSetPieWidgetValue(const TSharedPtr<FJsonObject>& P
                 TextWidget->OnTextCommitted.Broadcast(NewText, CommitType);
             }
         }
-        Resp->SetStringField(TEXT("value"), StrVal);
+        Resp->SetStringField(TEXT("value"), ReadBackText);
         return FString();
     };
 
@@ -3597,7 +3657,10 @@ TSharedPtr<FJsonObject> HandleSetPieWidgetValue(const TSharedPtr<FJsonObject>& P
         }
         const float OldValue = Slider->GetValue();
         Slider->SetValue(static_cast<float>(NumVal));
-        bSet = true;
+        // A value outside the slider's range reads back clamped: that is reported, not hidden.
+        bSet = FMath::IsNearlyEqual(Slider->GetValue(), static_cast<float>(NumVal), 1e-4f);
+        ReadBackText = FString::SanitizeFloat(Slider->GetValue());
+        RequestedText = FString::SanitizeFloat(NumVal);
         bEventFired = (Slider->GetValue() != OldValue); // USlider::SetValue auto-broadcasts on change (engine behavior)
         Resp->SetNumberField(TEXT("value"), Slider->GetValue());
         if (!bFireEvent)
@@ -3619,13 +3682,16 @@ TSharedPtr<FJsonObject> HandleSetPieWidgetValue(const TSharedPtr<FJsonObject>& P
             return mcp_common::MakeErrorReply(TEXT("set_pie_widget_value: value.value (bool) is required for type 'bool'"));
         }
         CheckBox->SetIsChecked(BoolVal); // does NOT auto-broadcast OnCheckStateChanged (Slate-callback-only)
-        bSet = true;
+        const bool bCheckedNow = CheckBox->IsChecked();
+        bSet = bCheckedNow == BoolVal;
+        ReadBackText = bCheckedNow ? TEXT("true") : TEXT("false");
+        RequestedText = BoolVal ? TEXT("true") : TEXT("false");
         if (bFireEvent)
         {
             CheckBox->OnCheckStateChanged.Broadcast(BoolVal);
             bEventFired = true;
         }
-        Resp->SetBoolField(TEXT("value"), BoolVal);
+        Resp->SetBoolField(TEXT("value"), bCheckedNow);
     }
     else if (UEditableTextBox* EditableTextBox = Cast<UEditableTextBox>(Target))
     {
@@ -3657,7 +3723,10 @@ TSharedPtr<FJsonObject> HandleSetPieWidgetValue(const TSharedPtr<FJsonObject>& P
         }
         const FString OldOption = Combo->GetSelectedOption();
         Combo->SetSelectedOption(StrVal);
-        bSet = true;
+        // An option the combo box does not list leaves the selection where it was.
+        ReadBackText = Combo->GetSelectedOption();
+        RequestedText = StrVal;
+        bSet = ReadBackText == StrVal;
         bEventFired = (Combo->GetSelectedOption() != OldOption); // auto-broadcasts on change (engine behavior)
         Resp->SetStringField(TEXT("value"), Combo->GetSelectedOption());
         if (!bFireEvent)
@@ -3679,10 +3748,12 @@ TSharedPtr<FJsonObject> HandleSetPieWidgetValue(const TSharedPtr<FJsonObject>& P
             return mcp_common::MakeErrorReply(TEXT("set_pie_widget_value: value.value (number) is required for type 'float'"));
         }
         Bar->SetPercent(static_cast<float>(NumVal));
-        bSet = true;
+        bSet = FMath::IsNearlyEqual(Bar->GetPercent(), static_cast<float>(NumVal), 1e-4f);
+        ReadBackText = FString::SanitizeFloat(Bar->GetPercent());
+        RequestedText = FString::SanitizeFloat(NumVal);
         bEventFired = false; // UProgressBar has no BlueprintAssignable change event
         Resp->SetNumberField(TEXT("value"), Bar->GetPercent());
-        Resp->SetStringField(TEXT("event_fired_note"), TEXT("UProgressBar has no change event; set:true only."));
+        Resp->SetStringField(TEXT("event_fired_note"), TEXT("UProgressBar has no change event; set is read back only."));
     }
     else
     {
@@ -3693,7 +3764,9 @@ TSharedPtr<FJsonObject> HandleSetPieWidgetValue(const TSharedPtr<FJsonObject>& P
 
     Resp->SetBoolField(TEXT("set"), bSet);
     Resp->SetBoolField(TEXT("event_fired"), bEventFired);
-    return mcp_common::MakeOkReply(Resp);
+    return mcp_common::MakeOutcomeReply(Resp, bSet, bSet ? FString() : FString::Printf(
+        TEXT("set_pie_widget_value: '%s' (%s) reads back '%s' after asking for '%s' (a slider clamps to its range, a combo box keeps its selection for an option it does not list)"),
+        *Target->GetName(), *Target->GetClass()->GetName(), *ReadBackText, *RequestedText));
 }
 
 #if UE_VERSION_OLDER_THAN(5, 8, 0)
@@ -4278,7 +4351,7 @@ TSharedPtr<FJsonObject> HandleRenameWidget(const TSharedPtr<FJsonObject>& Params
         Resp->SetBoolField(TEXT("renamed"), false);
         Resp->SetBoolField(TEXT("saved"), false);
         Resp->SetStringField(TEXT("note"), TEXT("new_name is the current name: nothing was renamed or saved"));
-        return mcp_common::MakeOkReply(Resp);
+        return mcp_common::MakeNoChangeReply(Resp, TEXT("UWidget::GetName equals new_name, case included"));
     }
 
     // The engine's rename dereferences the parent class, which a Blueprint whose parent failed to load lacks.
@@ -4320,7 +4393,8 @@ TSharedPtr<FJsonObject> HandleRenameWidget(const TSharedPtr<FJsonObject>& Params
     TSharedPtr<FJsonObject> Resp = StartReply_Widget(WidgetBPPath, TEXT("old_name"), OldName);
     Resp->SetStringField(TEXT("new_name"), NewName);
     Resp->SetStringField(TEXT("resolved_name"), ResolvedName);
-    Resp->SetBoolField(TEXT("renamed"), true);
+    // Backed by RenameWidget's return above; resolved_name is the name read back from the widget.
+    Resp->SetBoolField(TEXT("renamed"), bRenamed);
     if (!ResolvedName.Equals(NewName, ESearchCase::CaseSensitive))
     {
         Resp->SetStringField(TEXT("note"), FString::Printf(
@@ -5427,7 +5501,9 @@ TSharedPtr<FJsonObject> HandleRemoveWidgetAnimationTrack(const TSharedPtr<FJsonO
         Resp->SetStringField(TEXT("note"), BindingGuid.IsValid()
             ? TEXT("the widget's binding has no track for this property; nothing changed (get_widget_animation_tracks lists the tracks)")
             : TEXT("the animation binds no widget of that name; nothing changed (get_widget_animation_tracks lists the bindings)"));
-        return mcp_common::MakeOkReply(Resp);
+        return mcp_common::MakeNoChangeReply(Resp, BindingGuid.IsValid()
+            ? TEXT("the widget's FMovieSceneBinding has no property track for property_path")
+            : TEXT("UWidgetAnimation::AnimationBindings has no binding for widget_name"));
     }
 
     UMovieScene* MovieScene = Animation->MovieScene;
@@ -5462,7 +5538,8 @@ TSharedPtr<FJsonObject> HandleRemoveWidgetAnimationTrack(const TSharedPtr<FJsonO
     FString SaveErr;
     const bool bSaved = SaveWidgetBlueprint(WidgetBP, SaveErr);
 
-    Resp->SetBoolField(TEXT("removed"), true);
+    // Only reached once the re-read above found no track for the property on the binding.
+    Resp->SetBoolField(TEXT("removed"), bGone);
     Resp->SetStringField(TEXT("track_class"), TrackClass);
     Resp->SetBoolField(TEXT("binding_removed"), bBindingRemoved);
     Resp->SetNumberField(TEXT("tracks_left_on_binding"), TracksLeft);
@@ -5631,7 +5708,7 @@ TSharedPtr<FJsonObject> HandleRemoveWidgetAnimationKeyframe(const TSharedPtr<FJs
 // (canvas anchors, box alignment, grid row/column) and they also normalise formats that pure
 // reflection does not guess ([L,T,R,B] to FMargin, "Fill" to ESlateSizeRule).
 // ---------------------------------------------------------------------------
-// MCP:set_slot_properties - Set ANY property of a widget's UPanelSlot BY REFLECTION, whatever the concrete slot class is -- including the 9 of UMG's 17 slot types that no shortcut covers (UButtonSlot, which is every widget inside a Button; UUniformGridSlot, UWrapBoxSlot, UStackBoxSlot, UWidgetSwitcherSlot, USafeZoneSlot, UScaleBoxSlot, UBackgroundBlurSlot, UWindowTitleBarAreaSlot) and any slot type a future engine version adds. Accepts dotted paths into nested slot structs ("Padding.Left", "Size.SizeRule") and reports field by field what landed, same honest contract as set_widget_property: the oracle is applied[]/ignored[]/errors[], not success. It covers the common slots too, with the engine's names and formats: a CanvasPanel slot's LayoutData {Anchors, Offsets {Left, Top, Right, Bottom}}, ZOrder and bAutoSize; a box, overlay, border, size-box or scroll-box slot's HorizontalAlignment/VerticalAlignment (HAlign_Center, VAlign_Fill...), Padding {Left, Top, Right, Bottom} and Size {SizeRule, Value}; a grid slot's Row, Column, RowSpan, ColumnSpan, Layer and Nudge {X, Y}.
+// MCP:set_slot_properties - Set ANY property of a widget's UPanelSlot BY REFLECTION, whatever the concrete slot class is -- including the 9 of UMG's 17 slot types that no shortcut covers (UButtonSlot, which is every widget inside a Button; UUniformGridSlot, UWrapBoxSlot, UStackBoxSlot, UWidgetSwitcherSlot, USafeZoneSlot, UScaleBoxSlot, UBackgroundBlurSlot, UWindowTitleBarAreaSlot) and any slot type a future engine version adds. Accepts dotted paths into nested slot structs ("Padding.Left", "Size.SizeRule") and reports field by field what landed, same honest contract as set_widget_property: applied[]/ignored[]/errors[] report field by field, and success is all_applied (plus the save when save=true). It covers the common slots too, with the engine's names and formats: a CanvasPanel slot's LayoutData {Anchors, Offsets {Left, Top, Right, Bottom}}, ZOrder and bAutoSize; a box, overlay, border, size-box or scroll-box slot's HorizontalAlignment/VerticalAlignment (HAlign_Center, VAlign_Fill...), Padding {Left, Top, Right, Bottom} and Size {SizeRule, Value}; a grid slot's Row, Column, RowSpan, ColumnSpan, Layer and Nudge {X, Y}.
 //   @param widget_bp_path - /Game path of the Widget Blueprint asset
 //   @param widget_name - name of the widget whose slot to edit (its PARENT panel decides the slot class; read it from get_widget_blueprint_tree include_slot=true)
 //   @param properties [object] - {"<property or dotted path>": <value>, ...} written onto the slot object, e.g. {"Padding":[8,4,8,4],"HorizontalAlignment":"HAlign_Center"}. Enums accept the short name; FMargin accepts a scalar, [h,v] or [l,t,r,b].
@@ -5690,8 +5767,8 @@ TSharedPtr<FJsonObject> HandleSetSlotProperties(const TSharedPtr<FJsonObject>& P
     FString SaveErr;
     const bool bSaved = SaveWidgetBlueprint(WidgetBP, SaveErr, bSave,
         TEXT("save=false: the Widget Blueprint is modified IN MEMORY and left dirty on purpose."));
-    mcp_common::AddSaveOutcome(Resp, bSaved, SaveErr);
-    return mcp_common::MakeOkReply(Resp);
+    const bool bAllApplied = Outcome.FailedPaths.Num() == 0 && !Outcome.Report.HasFailures();
+    return CheckedWriteReply_Widget(Resp, bAllApplied, TEXT("all_applied"), bSave, bSaved, SaveErr, TEXT("set_slot_properties"));
 }
 
 // ---------------------------------------------------------------------------
@@ -5707,7 +5784,7 @@ TSharedPtr<FJsonObject> HandleSetSlotProperties(const TSharedPtr<FJsonObject>& P
 // content folder and rewriting ITS style. That is exactly "apply a block to everything that
 // matches", repeated in every child WBP.
 // ---------------------------------------------------------------------------
-// MCP:apply_widget_style_preset - Apply ONE block of style properties to EVERY widget of a Widget Blueprint that matches a filter, in a single pass with ONE compile + ONE save -- the multi-widget companion to set_widget_property's multi-path form. Selection is target_widgets (explicit names, wins over everything) OR target_class (matched with IsA, so subclasses count) AND/OR name_pattern (wildcard). At least one selector is required: to hit every widget in the tree say so explicitly with name_pattern="*". Every value goes through the same honest applier, so the per-widget report distinguishes what landed from what was ignored; dry_run=true resolves the match and reports it WITHOUT writing, which is the cheap way to check a filter before it touches 40 widgets.
+// MCP:apply_widget_style_preset - Apply ONE block of style properties to EVERY widget of a Widget Blueprint that matches a filter, in a single pass with ONE compile + ONE save -- the multi-widget companion to set_widget_property's multi-path form. Selection is target_widgets (explicit names, wins over everything) OR target_class (matched with IsA, so subclasses count) AND/OR name_pattern (wildcard). At least one selector is required: to hit every widget in the tree say so explicitly with name_pattern="*". Every value goes through the same honest applier, so the per-widget report distinguishes what landed from what was ignored; dry_run=true resolves the match and reports it WITHOUT writing, which is the cheap way to check a filter before it touches 40 widgets. success is all_applied: false when any matched widget has a failure or a target_widgets name is not in the tree (and, when something was written with save=true, when the save fails); a filter that matches nothing is a success with matched_count 0.
 //   @param widget_bp_path - /Game path of the Widget Blueprint asset
 //   @param preset [object] - Dict of {"<property or dotted path>": <value>} applied to each matched widget, e.g. {"WidgetStyle.Normal.TintColor":"#1B1B1BFF"}. Optional when the source_* params are used; when both are given the inline values WIN, so you can say "the theme, but this one in red". A path that does not exist on a given matched widget lands in that widget's ignored[] instead of failing the whole call.
 //   @param source_bp_path - THEME MODE: /Game path of a Widget Blueprint holding a REFERENCE widget to copy the style from, instead of writing the values inline. This is what makes one widget the single source of truth rather than scattering the same colour across 40 calls.
@@ -5718,7 +5795,7 @@ TSharedPtr<FJsonObject> HandleSetSlotProperties(const TSharedPtr<FJsonObject>& P
 //   @param target_widgets [array] - Explicit widget names. When present, target_class and name_pattern are IGNORED and only these are touched (reported in selector_used).
 //   @param dry_run [bool] - Resolve the match and report it without writing anything (default false).
 //   @param save [bool] - Compile + save the Widget Blueprint when done (default true; a dry run never saves).
-//   @returns { widget_bp_path: string, selector_used: string, matched: [string], matched_count: int, dry_run: bool, results: [{widget_name, widget_class, applied, ignored, errors, failed_paths, applied_count, all_applied}], widgets_fully_applied: int, widgets_with_failures: int, saved: bool, save_error: string }
+//   @returns { widget_bp_path: string, selector_used: string, matched: [string], matched_count: int, dry_run: bool, results: [{widget_name, widget_class, applied, ignored, errors, failed_paths, applied_count, all_applied}], widgets_fully_applied: int, widgets_with_failures: int, unknown_widget_names?: [string], all_applied: bool, saved: bool, save_error: string }
 
 TSharedPtr<FJsonObject> HandleApplyWidgetStylePreset(const TSharedPtr<FJsonObject>& Params)
 {
@@ -5967,8 +6044,12 @@ TSharedPtr<FJsonObject> HandleApplyWidgetStylePreset(const TSharedPtr<FJsonObjec
         bSaved = SaveWidgetBlueprint(WidgetBP, SaveErr, bSave,
             TEXT("save=false: the Widget Blueprint is modified IN MEMORY and left dirty on purpose."));
     }
-    mcp_common::AddSaveOutcome(Resp, bSaved, SaveErr);
-    return mcp_common::MakeOkReply(Resp);
+    // Counted from the per-widget write reports: every matched widget took the whole preset, and every name in
+    // target_widgets exists. The save only counts when something was written and save=true.
+    const bool bAllApplied = WithFailures == 0 && UnknownNames.Num() == 0;
+    const bool bSaveCounts = bSave && !bDryRun && Matched.Num() > 0;
+    Resp->SetBoolField(TEXT("all_applied"), bAllApplied);
+    return CheckedWriteReply_Widget(Resp, bAllApplied, TEXT("all_applied"), bSaveCounts, bSaved, SaveErr, TEXT("apply_widget_style_preset"));
 }
 
 // ---------------------------------------------------------------------------
@@ -5990,7 +6071,7 @@ TSharedPtr<FJsonObject> HandleApplyWidgetStylePreset(const TSharedPtr<FJsonObjec
 // when FApp::CanEverRender() is false (editor with -nullrhi / headless without RHI). That is NOT
 // disguised as an empty image: the answer is rendered:false with the reason.
 // ---------------------------------------------------------------------------
-// MCP:render_widget_preview - Render a Widget Blueprint to a PNG on disk WITHOUT running the game: builds the widget with the editor's own designer flags, draws it through FWidgetRenderer into a render target and writes the file. This is what turns "does this style look right?" from a PIE session someone has to watch into a static read plus one image to LOOK at. HONEST SCOPE: it is a DESIGN preview, the same thing the UMG Designer shows -- not the live HUD. Anything that only exists while the game runs (text filled in NativeConstruct, property bindings, ViewModel data, anything behind an IsDesignTime() guard) renders at its default/empty value. Use list_pie_widgets or capture_pie_screenshot for the running session. Returns rendered:false with a reason (never a blank image) when the editor has no RHI (-nullrhi/headless), because FWidgetRenderer cannot draw there.
+// MCP:render_widget_preview - Render a Widget Blueprint to a PNG on disk WITHOUT running the game: builds the widget with the editor's own designer flags, draws it through FWidgetRenderer into a render target and writes the file. This is what turns "does this style look right?" from a PIE session someone has to watch into a static read plus one image to LOOK at. HONEST SCOPE: it is a DESIGN preview, the same thing the UMG Designer shows -- not the live HUD. Anything that only exists while the game runs (text filled in NativeConstruct, property bindings, ViewModel data, anything behind an IsDesignTime() guard) renders at its default/empty value. Use list_pie_widgets or capture_pie_screenshot for the running session. Fails with rendered:false and the reason (never a blank image) when the editor has no RHI (-nullrhi/headless), because FWidgetRenderer cannot draw there, or when the PNG is not found on disk with a size above 0 after the write.
 //   @param widget_bp_path [string!] - /Game path of the Widget Blueprint asset to render
 //   @param output_path - Optional output file. A bare name lands under <ProjectSaved>/MCP/WidgetPreviews/, an absolute path is used verbatim, and .png is appended when missing. Defaults to the asset's name.
 //   @param width [int] - Optional render width in pixels. Omit BOTH width and height to render at the widget's own desired size (a Slate prepass measures it).
@@ -6038,7 +6119,7 @@ TSharedPtr<FJsonObject> HandleRenderWidgetPreview(const TSharedPtr<FJsonObject>&
             TEXT("this editor cannot render (FApp::CanEverRender() is false -- started with -nullrhi ")
             TEXT("or otherwise headless). FWidgetRenderer needs a real RHI; there is no headless ")
             TEXT("fallback that would produce an honest image."));
-        return mcp_common::MakeOkReply(Resp);
+        return mcp_common::MakeOutcomeReply(Resp, false, Resp->GetStringField(TEXT("error")));
     }
 
     UUserWidget* Preview = CreateWidget<UUserWidget>(World, GeneratedClass);
@@ -6113,7 +6194,7 @@ TSharedPtr<FJsonObject> HandleRenderWidgetPreview(const TSharedPtr<FJsonObject>&
         Resp->SetStringField(TEXT("error"),
             TEXT("FWidgetRenderer::DrawWidget returned no render target. This is the engine's own ")
             TEXT("CanEverRender gate firing late; the widget itself was built fine."));
-        return mcp_common::MakeOkReply(Resp);
+        return mcp_common::MakeOutcomeReply(Resp, false, Resp->GetStringField(TEXT("error")));
     }
 
     FImage RawImage;
@@ -6124,7 +6205,7 @@ TSharedPtr<FJsonObject> HandleRenderWidgetPreview(const TSharedPtr<FJsonObject>&
         Resp->SetStringField(TEXT("error"),
             TEXT("the widget rendered but its render target could not be read back "
                  "(FImageUtils::GetRenderTargetImage failed)."));
-        return mcp_common::MakeOkReply(Resp);
+        return mcp_common::MakeOutcomeReply(Resp, false, Resp->GetStringField(TEXT("error")));
     }
 
     // WARNING: the readback can NOT be assumed to be BGRA8. FWidgetRenderer::CreateTargetFor asks
@@ -6169,7 +6250,10 @@ TSharedPtr<FJsonObject> HandleRenderWidgetPreview(const TSharedPtr<FJsonObject>&
     IPlatformFile& PlatformFile = FPlatformFileManager::Get().GetPlatformFile();
     PlatformFile.CreateDirectoryTree(*FPaths::GetPath(OutputPath));
 
-    const bool bWritten = FImageUtils::SaveImageByExtension(*OutputPath, Image);
+    // rendered is the file read back: SaveImageByExtension returned true AND the PNG is on disk with a size above 0.
+    const bool bSaveReturned = FImageUtils::SaveImageByExtension(*OutputPath, Image);
+    const int64 WrittenBytes = bSaveReturned ? IFileManager::Get().FileSize(*OutputPath) : 0;
+    const bool bWritten = bSaveReturned && WrittenBytes > 0;
 
     Preview->ReleaseSlateResources(/*bReleaseChildren=*/ true);
 
@@ -6179,7 +6263,7 @@ TSharedPtr<FJsonObject> HandleRenderWidgetPreview(const TSharedPtr<FJsonObject>&
     Resp->SetNumberField(TEXT("height"), Image.SizeY);
     Resp->SetNumberField(TEXT("scale"), DrawScale);
     Resp->SetBoolField(TEXT("drew_at_desired_size"), bDrewAtDesiredSize);
-    Resp->SetNumberField(TEXT("byte_size"), bWritten ? IFileManager::Get().FileSize(*OutputPath) : 0);
+    Resp->SetNumberField(TEXT("byte_size"), FMath::Max<int64>(WrittenBytes, 0));
     Resp->SetStringField(TEXT("designer_flags"), DesignerFlagsUsed);
     Resp->SetStringField(TEXT("preview_note"),
         TEXT("design-time preview (what the UMG Designer shows), NOT the live HUD: runtime "
@@ -6195,10 +6279,10 @@ TSharedPtr<FJsonObject> HandleRenderWidgetPreview(const TSharedPtr<FJsonObject>&
     if (!bWritten)
     {
         Resp->SetStringField(TEXT("error"), FString::Printf(
-            TEXT("the widget rendered but the PNG could not be written to '%s' (check the path and "
+            TEXT("the widget rendered but no PNG was found on disk at '%s' after the write (check the path and "
                  "that the file is not locked)."), *OutputPath));
     }
-    return mcp_common::MakeOkReply(Resp);
+    return mcp_common::MakeOutcomeReply(Resp, bWritten, bWritten ? FString() : Resp->GetStringField(TEXT("error")));
 }
 
 // ---------------------------------------------------------------------------
@@ -6351,7 +6435,7 @@ TSharedPtr<FJsonObject> HandleListWidgetPropertyBindings(const TSharedPtr<FJsonO
     return mcp_common::MakeOkReply(Resp);
 }
 
-// MCP:add_widget_property_binding - Bind a widget PROPERTY to a function of the Widget Blueprint -- the Designer's "Bind" dropdown, headless. The property then recomputes every frame from that function instead of holding a fixed value (a health bar's Percent, a label's Text, a panel's Visibility). TWO RULES, both enforced by the ENGINE'S OWN validator (FDelegateEditorBinding::IsBindingValid, the same code the UMG compiler runs -- this tool does not second-guess it): the property is bindable only if its widget declares a companion delegate named "<Property>Delegate" (Text -> TextDelegate), and the function must have a COMPATIBLE SIGNATURE (same return type, NO parameters) and be PURE (BlueprintPure or const), because it is called while painting. A refusal names which of the two failed and, when the property is not bindable at all, lists the ones that are. Create the function first with add_blueprint_function + set its return type; one property can hold only ONE binding, so re-binding the same property REPLACES it (reported in replaced_existing).
+// MCP:add_widget_property_binding - Bind a widget PROPERTY to a function of the Widget Blueprint -- the Designer's "Bind" dropdown, headless. The property then recomputes every frame from that function instead of holding a fixed value (a health bar's Percent, a label's Text, a panel's Visibility). TWO RULES, both enforced by the ENGINE'S OWN validator (FDelegateEditorBinding::IsBindingValid, the same code the UMG compiler runs -- this tool does not second-guess it): the property is bindable only if its widget declares a companion delegate named "<Property>Delegate" (Text -> TextDelegate), and the function must have a COMPATIBLE SIGNATURE (same return type, NO parameters) and be PURE (BlueprintPure or const), because it is called while painting. A refusal names which of the two failed and, when the property is not bindable at all, lists the ones that are. Create the function first with add_blueprint_function + set its return type; one property can hold only ONE binding, so re-binding the same property REPLACES it (reported in replaced_existing). bound and valid are read back after the compile (with save=false nothing is compiled and valid is checked against the skeleton class): success needs both (and the save when save=true); an invalid binding stays authored, with validation_messages saying why.
 //   @param widget_bp_path - /Game path of the Widget Blueprint asset
 //   @param widget_name - Name of the widget in the tree whose property gets bound (must be a direct variable of the UserWidget)
 //   @param property_name - Property to bind, e.g. "Text" on a TextBlock, "Percent" on a ProgressBar, "Visibility" on any widget. Must have a companion "<property_name>Delegate" on the widget's class.
@@ -6388,12 +6472,14 @@ TSharedPtr<FJsonObject> HandleAddWidgetPropertyBinding(const TSharedPtr<FJsonObj
         Resp->SetBoolField(TEXT("valid"), false);
 
         Resp->SetArrayField(TEXT("bindable_properties"), mcp_common::StringsToJson(ListBindableProperties_Widget(Widget)));
-        Resp->SetStringField(TEXT("error"), FString::Printf(
+        const FString NotBindable = FString::Printf(
             TEXT("'%s' is not bindable on %s (%s): UMG requires a companion delegate named '%s', ")
             TEXT("and that class does not declare one. bindable_properties lists what this widget ")
             TEXT("does accept."),
-            *PropertyName, *WidgetName, *Widget->GetClass()->GetName(), *CompanionDelegate.ToString()));
-        return mcp_common::MakeOkReply(Resp);
+            *PropertyName, *WidgetName, *Widget->GetClass()->GetName(), *CompanionDelegate.ToString());
+        Resp->SetStringField(TEXT("error"), NotBindable);
+        // Nothing was bound: the refusal is the outcome, carried with its payload.
+        return mcp_common::MakeOutcomeReply(Resp, false, FString::Printf(TEXT("add_widget_property_binding: %s"), *NotBindable));
     }
 
     // The function is looked up on the SKELETON class: it is the one that is up to date right after
@@ -6439,15 +6525,6 @@ TSharedPtr<FJsonObject> HandleAddWidgetPropertyBinding(const TSharedPtr<FJsonObj
     const bool bReplaced = WidgetBP->Bindings.Remove(NewBinding) > 0;
     WidgetBP->Bindings.Add(NewBinding);
 
-    bool bValid = false;
-    TArray<TSharedPtr<FJsonValue>> Messages;
-    if (GeneratedClass)
-    {
-        FCompilerResultsLog Log;
-        bValid = NewBinding.IsBindingValid(GeneratedClass, WidgetBP, Log);
-        Messages = CompilerLogToJson_Widget(Log);
-    }
-
     FBlueprintEditorUtils::MarkBlueprintAsStructurallyModified(WidgetBP);
 
     bool bSave = true;
@@ -6456,24 +6533,50 @@ TSharedPtr<FJsonObject> HandleAddWidgetPropertyBinding(const TSharedPtr<FJsonObj
     const bool bSaved = SaveWidgetBlueprint(WidgetBP, SaveErr, bSave,
         TEXT("save=false: the binding is authored IN MEMORY but not compiled, so it is not live yet."));
 
+    // Read back: the Blueprint holds the binding for widget_name + property_name, pointing at function_name, and the
+    // engine's validator accepts it against the class as it now stands. With save, that is the class the save just
+    // compiled; with save=false nothing was compiled, so it is the skeleton class MarkBlueprintAsStructurallyModified
+    // regenerated (the generated class may predate a function added since the last compile).
+    const FDelegateEditorBinding* Stored = WidgetBP->Bindings.FindByPredicate([&NewBinding](const FDelegateEditorBinding& Binding)
+    {
+        return Binding.ObjectName == NewBinding.ObjectName && Binding.PropertyName == NewBinding.PropertyName;
+    });
+    const bool bBound = Stored != nullptr && Stored->FunctionName == NewBinding.FunctionName
+        && Stored->Kind == EBindingKind::Function;
+    bool bValid = false;
+    TArray<TSharedPtr<FJsonValue>> Messages;
+    UClass* ValidationClass = bSave ? WidgetBP->GeneratedClass
+        : (WidgetBP->SkeletonGeneratedClass ? WidgetBP->SkeletonGeneratedClass : WidgetBP->GeneratedClass);
+    if (ValidationClass)
+    {
+        FCompilerResultsLog Log;
+        bValid = NewBinding.IsBindingValid(ValidationClass, WidgetBP, Log);
+        Messages = CompilerLogToJson_Widget(Log);
+    }
+    else
+    {
+        Messages.Add(MakeShared<FJsonValueString>(
+            TEXT("the Widget Blueprint has no compiled class: validation was skipped, not passed")));
+    }
+
     TSharedPtr<FJsonObject> Resp = StartReply_Widget(WidgetBPPath, TEXT("widget_name"), WidgetName);
     Resp->SetStringField(TEXT("property_name"), PropertyName);
     Resp->SetStringField(TEXT("function_name"), FunctionName);
-    Resp->SetBoolField(TEXT("bound"), true);
+    Resp->SetBoolField(TEXT("bound"), bBound);
     Resp->SetBoolField(TEXT("valid"), bValid);
     Resp->SetBoolField(TEXT("replaced_existing"), bReplaced);
     Resp->SetStringField(TEXT("member_guid"), NewBinding.MemberGuid.ToString());
     Resp->SetArrayField(TEXT("validation_messages"), Messages);
-    mcp_common::AddSaveOutcome(Resp, bSaved, SaveErr);
-    return mcp_common::MakeOkReply(Resp);
+    return CheckedWriteReply_Widget(Resp, bBound && bValid, bBound ? TEXT("valid") : TEXT("bound"),
+        bSave, bSaved, SaveErr, TEXT("add_widget_property_binding"));
 }
 
-// MCP:remove_widget_property_binding - Remove a UMG property binding (the Designer's "Bind" dropdown set back to none), so the property goes back to holding its authored fixed value. Inverse of add_widget_property_binding and idempotent: a property that was not bound is an honest success with removed:false, never an error.
+// MCP:remove_widget_property_binding - Remove a UMG property binding (the Designer's "Bind" dropdown set back to none), so the property goes back to holding its authored fixed value. Inverse of add_widget_property_binding and idempotent: a property that was not bound is an honest success with removed:false, never an error. binding_absent is read back after the removal; success is false when a binding for the property is still there (or a save asked for fails).
 //   @param widget_bp_path - /Game path of the Widget Blueprint asset
 //   @param widget_name - Name of the widget whose binding to drop
 //   @param property_name - The bound property, e.g. "Text". Matching is on widget_name + property_name, which is exactly how UMG identifies a binding (one binding per property, max).
 //   @param save [bool] - Compile + save the Widget Blueprint when done (default true).
-//   @returns { widget_bp_path: string, widget_name: string, property_name: string, removed: bool, already_absent: bool, remaining_binding_count: int, saved: bool, save_error: string }
+//   @returns { widget_bp_path: string, widget_name: string, property_name: string, removed: bool, already_absent: bool, binding_absent: bool, remaining_binding_count: int, saved: bool, save_error: string }
 
 TSharedPtr<FJsonObject> HandleRemoveWidgetPropertyBinding(const TSharedPtr<FJsonObject>& Params)
 {
@@ -6514,13 +6617,21 @@ TSharedPtr<FJsonObject> HandleRemoveWidgetPropertyBinding(const TSharedPtr<FJson
         SaveErr = TEXT("nothing was bound on that property: no change, so nothing was saved.");
     }
 
+    // Read back: no binding for widget_name + property_name is left in the Blueprint.
+    const bool bAbsent = !WidgetBP->Bindings.ContainsByPredicate([&Probe](const FDelegateEditorBinding& Binding)
+    {
+        return Binding.ObjectName == Probe.ObjectName && Binding.PropertyName == Probe.PropertyName;
+    });
+
     TSharedPtr<FJsonObject> Resp = StartReply_Widget(WidgetBPPath, TEXT("widget_name"), WidgetName);
     Resp->SetStringField(TEXT("property_name"), PropertyName);
-    Resp->SetBoolField(TEXT("removed"), bRemoved);
+    Resp->SetBoolField(TEXT("removed"), bRemoved && bAbsent);
     Resp->SetBoolField(TEXT("already_absent"), !bRemoved);
+    Resp->SetBoolField(TEXT("binding_absent"), bAbsent);
     Resp->SetNumberField(TEXT("remaining_binding_count"), WidgetBP->Bindings.Num());
-    mcp_common::AddSaveOutcome(Resp, bSaved, SaveErr);
-    return mcp_common::MakeOkReply(Resp);
+    // The save counts only when something was removed and save=true: a no-op writes nothing.
+    return CheckedWriteReply_Widget(Resp, bAbsent, TEXT("binding_absent"), bSave && bRemoved, bSaved, SaveErr,
+        TEXT("remove_widget_property_binding"));
 }
 
 // ---------------------------------------------------------------------------
@@ -6543,13 +6654,13 @@ TSharedPtr<FJsonObject> HandleRemoveWidgetPropertyBinding(const TSharedPtr<FJson
 //     asset's diff forever. It is replicated here.
 // ---------------------------------------------------------------------------
 
-// MCP:set_widget_navigation - Author a widget's GAMEPAD/KEYBOARD navigation rules -- what gets focus when the player pushes up, down, left, right, Tab or Shift+Tab off this widget. Without this a menu cannot be driven with a pad, and it is NOT reachable through set_widget_property: UWidget::Navigation is an Instanced SUBOBJECT that starts null, so there is no asset path a reflection setter could point at and a dotted path fails on a null segment. Follows the editor's own flow, including the two details that matter: the subobject is created RF_Transactional with template flags propagated, and if all six directions end up on Escape the subobject is DISCARDED (that is what tells "no navigation authored" apart from "navigation authored that happens to be the default", and it is what the Designer does). Read the result back with get_widget_blueprint_tree include_navigation=true.
+// MCP:set_widget_navigation - Author a widget's GAMEPAD/KEYBOARD navigation rules -- what gets focus when the player pushes up, down, left, right, Tab or Shift+Tab off this widget. Without this a menu cannot be driven with a pad, and it is NOT reachable through set_widget_property: UWidget::Navigation is an Instanced SUBOBJECT that starts null, so there is no asset path a reflection setter could point at and a dotted path fails on a null segment. Follows the editor's own flow, including the two details that matter: the subobject is created RF_Transactional with template flags propagated, and if all six directions end up on Escape the subobject is DISCARDED (that is what tells "no navigation authored" apart from "navigation authored that happens to be the default", and it is what the Designer does). Each written direction is read back off the widget (navigation_held); success is false when one does not hold or a save asked for fails. Read the result back with get_widget_blueprint_tree include_navigation=true.
 //   @param widget_bp_path [string!] - /Game path of the Widget Blueprint asset
 //   @param widget_name [string!] - Name of the widget in the tree whose navigation to author
 //   @param rules [object] - Dict of {direction: rule}. Direction is Up|Down|Left|Right|Next|Previous (Next/Previous are Tab/Shift+Tab). The value is either a rule name string ("Wrap", "Stop", "Escape") or an object {"rule":"Explicit","widget_to_focus":"Btn_Confirm"} when the rule needs a target. Rules: Escape (default -- let the search continue outward), Stop (movement dies here), Wrap (cycle inside the container), Explicit (jump to widget_to_focus).
 //   @param all_directions - Optional rule name applied to ALL SIX directions before `rules` is processed, so you can say "Stop everywhere, except Down" in one call. Explicit is refused here: it would need six different targets.
 //   @param save [bool] - Compile + save the Widget Blueprint when done (default true).
-//   @returns { widget_bp_path, widget_name, applied: [{direction, rule, widget_to_focus}], current_navigation: {Up:{rule,widget_to_focus}, ...}, navigation_discarded: bool, saved, save_error } -- navigation_discarded:true means every direction ended on Escape so the subobject was dropped, exactly as the Designer does; current_navigation is then all-Escape.
+//   @returns { widget_bp_path, widget_name, applied: [{direction, rule, widget_to_focus}], current_navigation: {Up:{rule,widget_to_focus}, ...}, navigation_discarded: bool, navigation_held: bool, not_held_directions?: [string], saved, save_error } -- navigation_discarded:true means every direction ended on Escape so the subobject was dropped, exactly as the Designer does; current_navigation is then all-Escape.
 
 TSharedPtr<FJsonObject> HandleSetWidgetNavigation(const TSharedPtr<FJsonObject>& Params)
 {
@@ -6679,12 +6790,44 @@ TSharedPtr<FJsonObject> HandleSetWidgetNavigation(const TSharedPtr<FJsonObject>&
     FString SaveErr;
     const bool bSaved = SaveWidgetBlueprint(WidgetBP, SaveErr, bSave, TEXT("save=false: authored IN MEMORY only."));
 
+    // Read back each written direction off the widget as it now stands: the last write for a direction wins, a
+    // discarded subobject reads as Escape everywhere, and the target only matters for an Explicit rule.
+    TArray<FString> NotHeld;
+    UWidgetNavigation* ReadNav = Widget->Navigation;
+    for (EUINavigation Direction : AllNavDirections_Widget)
+    {
+        const FNavWrite_Widget* LastWrite = nullptr;
+        for (const FNavWrite_Widget& Write : Writes)
+        {
+            if (Write.Direction == Direction)
+            {
+                LastWrite = &Write;
+            }
+        }
+        if (LastWrite == nullptr)
+        {
+            continue;
+        }
+        const EUINavigationRule ReadRule = ReadNav ? ReadNav->GetNavigationData(Direction).Rule : EUINavigationRule::Escape;
+        const FName ReadFocus = ReadNav ? ReadNav->GetNavigationData(Direction).WidgetToFocus : FName(NAME_None);
+        if (ReadRule != LastWrite->Rule || (LastWrite->Rule == EUINavigationRule::Explicit && ReadFocus != LastWrite->Focus))
+        {
+            NotHeld.Add(NavDirectionToString_Widget(Direction));
+        }
+    }
+    const bool bNavigationHeld = NotHeld.Num() == 0;
+
     TSharedPtr<FJsonObject> Resp = StartReply_Widget(WidgetBPPath, TEXT("widget_name"), WidgetName);
     Resp->SetArrayField(TEXT("applied"), AppliedArr);
     Resp->SetBoolField(TEXT("navigation_discarded"), bDiscarded);
     Resp->SetObjectField(TEXT("current_navigation"), WidgetNavigationToJson_Widget(Widget));
-    mcp_common::AddSaveOutcome(Resp, bSaved, SaveErr);
-    return mcp_common::MakeOkReply(Resp);
+    Resp->SetBoolField(TEXT("navigation_held"), bNavigationHeld);
+    if (!bNavigationHeld)
+    {
+        Resp->SetArrayField(TEXT("not_held_directions"), mcp_common::StringsToJson(NotHeld));
+    }
+    return CheckedWriteReply_Widget(Resp, bNavigationHeld, TEXT("navigation_held"), bSave, bSaved, SaveErr,
+        TEXT("set_widget_navigation"));
 }
 
 // ---------------------------------------------------------------------------
@@ -6794,7 +6937,7 @@ TSharedPtr<FJsonObject> HandleGetPieFocusedWidget(const TSharedPtr<FJsonObject>&
 //   @param child_name - Optional: after resolving widget_name, drill into this descendant by name (nested Widget Blueprints included).
 //   @param player_index - Optional local player index whose viewport widgets are searched (default 0).
 //   @param world - Optional world selector, same rules as list_pie_widgets: absent/'pie' | 'server' | 'client' | 'pie:N'.
-//   @returns { focused: bool, widget_name: string, widget_class: string, has_keyboard_focus: bool } -- has_keyboard_focus is RE-READ off the widget after the call, so it is evidence and not an echo: false means Slate refused the focus, and the usual cause is that the widget is not focusable (check IsFocusable and its Visibility -- a HitTestInvisible widget cannot take focus).
+//   @returns { focused: bool, widget_name: string, widget_class: string, has_keyboard_focus: bool } -- has_keyboard_focus is RE-READ off the widget after the call, so it is evidence and not an echo: false (and success false) means Slate refused the focus, and the usual cause is that the widget is not focusable (check IsFocusable and its Visibility -- a HitTestInvisible widget cannot take focus).
 TSharedPtr<FJsonObject> HandleSetPieWidgetFocus(const TSharedPtr<FJsonObject>& Params)
 {
     FString WidgetName;
@@ -6822,13 +6965,17 @@ TSharedPtr<FJsonObject> HandleSetPieWidgetFocus(const TSharedPtr<FJsonObject>& P
     }
 
     Target->SetKeyboardFocus();
+    // Re-read off the widget: Slate may refuse the focus.
+    const bool bHasFocus = Target->HasKeyboardFocus();
 
     TSharedPtr<FJsonObject> Resp = MakeShared<FJsonObject>();
-    Resp->SetBoolField(TEXT("focused"), true);
+    Resp->SetBoolField(TEXT("focused"), bHasFocus);
     Resp->SetStringField(TEXT("widget_name"), Target->GetName());
     Resp->SetStringField(TEXT("widget_class"), Target->GetClass()->GetName());
-    Resp->SetBoolField(TEXT("has_keyboard_focus"), Target->HasKeyboardFocus());
-    return mcp_common::MakeOkReply(Resp);
+    Resp->SetBoolField(TEXT("has_keyboard_focus"), bHasFocus);
+    return mcp_common::MakeOutcomeReply(Resp, bHasFocus, bHasFocus ? FString() : FString::Printf(
+        TEXT("set_pie_widget_focus: '%s' does not have keyboard focus after SetKeyboardFocus (not focusable, or a visibility that refuses focus such as HitTestInvisible)"),
+        *Target->GetName()));
 }
 
 // ---------------------------------------------------------------------------
@@ -6847,7 +6994,7 @@ TSharedPtr<FJsonObject> HandleSetPieWidgetFocus(const TSharedPtr<FJsonObject>& P
 //  - The content has to live in the WidgetTree of the OUTER WBP (the editor creates it there:
 //    SHierarchyViewItem.cpp). A widget from another tree would be accepted and left dangling.
 // ---------------------------------------------------------------------------
-// MCP:set_named_slot_content - Put a widget into a NAMED SLOT of a NESTED Widget Blueprint instance -- the "template screen with holes" pattern. reparent_widget already fills a UNamedSlot that belongs to your own tree (it is a UContentWidget, so it is just a panel), but the slot of an embedded instance is not a panel in your tree at all: it is an entry in that instance's NamedSlotBindings, and no other tool writes it. WARNING: the engine's SetContentForSlot returns nothing and SILENTLY DROPS the binding when the slot name does not exist, so this re-reads it with GetContentForSlot afterwards and reports the RE-READ, never the call. List what a given instance offers with available_slots in the response, or pass no slot_name at all to just enumerate them.
+// MCP:set_named_slot_content - Put a widget into a NAMED SLOT of a NESTED Widget Blueprint instance -- the "template screen with holes" pattern. reparent_widget already fills a UNamedSlot that belongs to your own tree (it is a UContentWidget, so it is just a panel), but the slot of an embedded instance is not a panel in your tree at all: it is an entry in that instance's NamedSlotBindings, and no other tool writes it. WARNING: the engine's SetContentForSlot returns nothing and SILENTLY DROPS the binding when the slot name does not exist, so this re-reads it with GetContentForSlot afterwards and reports the RE-READ, never the call. filled false (the re-read found other content or none) or a failed save makes success false. List what a given instance offers with available_slots in the response, or pass no slot_name at all to just enumerate them.
 //   @param widget_bp_path [string!] - /Game path of the OUTER Widget Blueprint (the one that owns both the nested instance and the content).
 //   @param host_widget_name [string!] - Name of the nested Widget Blueprint instance in the outer tree -- the widget that OWNS the slot.
 //   @param slot_name - Name of the named slot to fill. Omit to only enumerate what the host offers (nothing is written, available_slots is still returned).
@@ -6896,7 +7043,7 @@ TSharedPtr<FJsonObject> HandleSetNamedSlotContent(const TSharedPtr<FJsonObject>&
         Resp->SetBoolField(TEXT("filled"), false);
         Resp->SetStringField(TEXT("note"),
             TEXT("no slot_name given: nothing was written, this is the list of slots the host offers."));
-        return mcp_common::MakeOkReply(Resp);
+        return mcp_common::MakeVerifiedReply(Resp, true, mcp_common::EMcpVerification::NotAttempted, TEXT("dry_run"), TEXT("nothing was written"));
     }
 
     const FName SlotFName(*SlotName);
@@ -6965,7 +7112,12 @@ TSharedPtr<FJsonObject> HandleSetNamedSlotContent(const TSharedPtr<FJsonObject>&
                  "slot is not really available on this instance."));
     }
     mcp_common::AddSaveOutcome(Resp, bSaved, SaveErr);
-    return mcp_common::MakeOkReply(Resp);
+    // The re-read is the verdict; with save=true the change must also reach disk.
+    const bool bOk = bFilled && (bSaved || !bSave);
+    return mcp_common::MakeOutcomeReply(Resp, bOk, bOk ? FString()
+        : bFilled ? mcp_common::SavedOutcomeError(TEXT("set_named_slot_content"))
+        : FString::Printf(TEXT("set_named_slot_content: slot '%s' of '%s' reads back '%s' after the write; see note."),
+            *SlotName, *HostName, Verified ? *Verified->GetName() : TEXT("empty")));
 }
 
 // ---------------------------------------------------------------------------

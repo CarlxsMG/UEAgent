@@ -92,12 +92,12 @@ namespace
 // Uses CreateSourcePresetBuilder or CreatePatchPresetBuilder to create a
 // transient preset builder, then BuildToAsset to persist it as a new asset.
 // ---------------------------------------------------------------------------
-// MCP:create_metasound_preset - Creates a MetaSound preset from an existing source or patch asset.  Uses UMetaSoundBuilderSubsystem::CreateSourcePresetBuilder (or CreatePatchPresetBuilder) to create a transient preset builder referencing the source, then BuildToAsset to persist it as a new /Game asset. A preset of that type already at the path is returned unchanged with already_exists=true, saved=false and preset_type read from its class, nothing saved; an asset of another class there (a MetaSound of the other type included) is an error and nothing is created.
+// MCP:create_metasound_preset - Creates a MetaSound preset from an existing source or patch asset.  Uses UMetaSoundBuilderSubsystem::CreateSourcePresetBuilder (or CreatePatchPresetBuilder) to create a transient preset builder referencing the source, then BuildToAsset to persist it as a new /Game asset. A preset of that type already at the path is returned unchanged with already_exists=true, saved=false and preset_type read from its class, nothing saved; an asset of another class there (a MetaSound of the other type included) is an error and nothing is created. A built asset that is not of the requested class makes success false.
 //   @param preset_name - Name of the new MetaSound preset asset.
 //   @param package_path - Destination /Game folder (default /Game/MetaSounds).
 //   @param source_asset_path - Content path of the existing MetaSound source/patch to use as the preset's template.
 //   @param preset_type - "source" (default) or "patch".
-//   @returns { preset_path: string, preset_type: string, success: bool, saved: bool, already_exists: bool, message: string? }
+//   @returns { preset_path: string, preset_type: string, success: bool, saved: bool, already_exists: bool, message: string?, changed?: bool }
 
 TSharedPtr<FJsonObject> HandleCreateMetasoundPreset(
     const TSharedPtr<FJsonObject>& Params)
@@ -133,18 +133,20 @@ TSharedPtr<FJsonObject> HandleCreateMetasoundPreset(
     if (UEditorAssetLibrary::DoesAssetExist(PresetFullPath))
     {
         UObject* Existing = UEditorAssetLibrary::LoadAsset(PresetFullPath);
-        if (Existing)
+        // AssetNameConflict above refused another class: an asset that loads as the requested class is the preset.
+        if (Existing && Existing->IsA(PresetClass))
         {
             TSharedPtr<FJsonObject> ResultObj = MakeShared<FJsonObject>();
             ResultObj->SetStringField(TEXT("preset_path"), Existing->GetPathName());
             // The type read from the asset's class, not echoed from the request.
             ResultObj->SetStringField(TEXT("preset_type"), Existing->IsA<UMetaSoundPatch>() ? TEXT("patch") : TEXT("source"));
-            ResultObj->SetBoolField(TEXT("success"), true);
+            ResultObj->SetBoolField(TEXT("success"), Existing->IsA(PresetClass));
             ResultObj->SetBoolField(TEXT("already_exists"), true);
             // Returned unchanged: nothing was built or written, so nothing is saved.
             ResultObj->SetBoolField(TEXT("saved"), false);
             ResultObj->SetStringField(TEXT("message"), TEXT("the preset already exists; returned it unchanged, nothing saved"));
-            return mcp_common::MakeOkReply(ResultObj);
+            return mcp_common::MakeNoChangeReply(ResultObj,
+                TEXT("UEditorAssetLibrary::LoadAsset loads the path as the requested MetaSound class"));
         }
     }
 
@@ -225,6 +227,8 @@ TSharedPtr<FJsonObject> HandleCreateMetasoundPreset(
 
     UObject* PresetObj = PresetDoc.GetObject();
     const FString PresetPath = PresetObj->GetPathName();
+    // The build is read back: the built asset is of the requested MetaSound class.
+    const bool bBuilt = PresetObj->IsA(PresetClass);
 
     // Ensure the package is persisted.
     FString SaveError;
@@ -233,7 +237,13 @@ TSharedPtr<FJsonObject> HandleCreateMetasoundPreset(
     TSharedPtr<FJsonObject> ResultObj = MakeShared<FJsonObject>();
     ResultObj->SetStringField(TEXT("preset_path"), PresetPath);
     ResultObj->SetStringField(TEXT("preset_type"), PresetObj->IsA<UMetaSoundPatch>() ? TEXT("patch") : TEXT("source"));
-    ResultObj->SetBoolField(TEXT("success"), true);
+    ResultObj->SetBoolField(TEXT("success"), bBuilt);
+    if (!bBuilt)
+    {
+        mcp_common::AddSaveOutcome(ResultObj, bSaved, SaveError);
+        return mcp_common::MakeOutcomeReply(ResultObj, false, FString::Printf(
+            TEXT("create_metasound_preset: BuildToAsset made a %s, not a %s"), *PresetObj->GetClass()->GetName(), *PresetClass->GetName()));
+    }
     return mcp_common::MakeSavedReply(ResultObj, bSaved, TEXT("create_metasound_preset"), SaveError);
 }
 
@@ -242,7 +252,7 @@ TSharedPtr<FJsonObject> HandleCreateMetasoundPreset(
 // Sets sound class properties (volume, pitch, low_pass_frequency,
 // attenuation_distance_scale) on a USoundClass asset.
 // ---------------------------------------------------------------------------
-// MCP:set_sound_class_properties - Write the given FSoundClassProperties fields of a SoundClass asset (volume, pitch, filters, routing and loading flags) as flat named params, then save it. Use it over set_properties, which would need the nested Properties struct and leaves it unsaved; the parent link is set_sound_class_parent. Only fields you pass change; values are not range-checked and an unknown output_target or loading_behavior name is skipped (applied_<field> false). Returns every current value plus saved; get_sound_class_properties reads them.
+// MCP:set_sound_class_properties - Write the given FSoundClassProperties fields of a SoundClass asset (volume, pitch, filters, routing and loading flags) as flat named params, then save it. Use it over set_properties, which would need the nested Properties struct and leaves it unsaved; the parent link is set_sound_class_parent. Only fields you pass change; values are not range-checked and an unknown output_target or loading_behavior name is skipped (applied_<field> false). Every written field is read back from the asset: one that does not hold the requested value is listed in unmatched_fields and fails the call, as does a failed save. Returns every current value plus saved; get_sound_class_properties reads them.
 //   @retired set_properties - object_path=<sound class>, properties={"Properties":{"Volume":..,"Pitch":..,"bIsUISound":..}}, save=true
 //   @param sound_class_path - Content path of the USoundClass asset.
 //   @param volume - Volume multiplier for sounds of this class (Properties.Volume), e.g. 0.5 for half
@@ -263,7 +273,7 @@ TSharedPtr<FJsonObject> HandleCreateMetasoundPreset(
 //   @param reverb - Bool for Properties.bReverb (Send to Master Reverb Submix): send referencing sounds to the reverb submix
 //   @param output_target - Properties.OutputTarget enum name (Speaker|Controller|ControllerFallbackToSpeaker); case-insensitive, ignored if unrecognized.
 //   @param loading_behavior - Properties.LoadingBehavior enum name (Inherited|RetainOnLoad|PrimeOnLoad|LoadOnDemand|ForceInline); case-insensitive, ignored if unrecognized.
-//   @returns { sound_class_path: string, success: bool, volume: float, pitch: float, low_pass_frequency: float, attenuation_distance_scale: float, lfe_bleed: float, voice_center_channel_volume: float, radio_filter_volume: float, radio_filter_volume_threshold: float, default_2d_reverb_send_amount: float, apply_effects: bool, always_play: bool, is_ui_sound: bool, is_music: bool, center_channel_only: bool, apply_ambient_volumes: bool, reverb: bool, output_target: string, loading_behavior: string, applied_volume: bool, applied_pitch: bool, applied_low_pass_frequency: bool, applied_attenuation_distance_scale: bool, applied_lfe_bleed: bool, applied_voice_center_channel_volume: bool, applied_radio_filter_volume: bool, applied_radio_filter_volume_threshold: bool, applied_default_2d_reverb_send_amount: bool, applied_apply_effects: bool, applied_always_play: bool, applied_is_ui_sound: bool, applied_is_music: bool, applied_center_channel_only: bool, applied_apply_ambient_volumes: bool, applied_reverb: bool, applied_output_target: bool, applied_loading_behavior: bool, saved: bool }
+//   @returns { sound_class_path: string, success: bool, volume: float, pitch: float, low_pass_frequency: float, attenuation_distance_scale: float, lfe_bleed: float, voice_center_channel_volume: float, radio_filter_volume: float, radio_filter_volume_threshold: float, default_2d_reverb_send_amount: float, apply_effects: bool, always_play: bool, is_ui_sound: bool, is_music: bool, center_channel_only: bool, apply_ambient_volumes: bool, reverb: bool, output_target: string, loading_behavior: string, applied_volume: bool, applied_pitch: bool, applied_low_pass_frequency: bool, applied_attenuation_distance_scale: bool, applied_lfe_bleed: bool, applied_voice_center_channel_volume: bool, applied_radio_filter_volume: bool, applied_radio_filter_volume_threshold: bool, applied_default_2d_reverb_send_amount: bool, applied_apply_effects: bool, applied_always_play: bool, applied_is_ui_sound: bool, applied_is_music: bool, applied_center_channel_only: bool, applied_apply_ambient_volumes: bool, applied_reverb: bool, applied_output_target: bool, applied_loading_behavior: bool, unmatched_fields: [string], saved: bool, save_error?: string }
 
 TSharedPtr<FJsonObject> HandleSetSoundClassProperties(
     const TSharedPtr<FJsonObject>& Params)
@@ -409,33 +419,66 @@ TSharedPtr<FJsonObject> HandleSetSoundClassProperties(
     }
 
     FString OutputTargetStr;
+    int64 OutputTargetValue = INDEX_NONE;
     if (Params->TryGetStringField(TEXT("output_target"), OutputTargetStr) && !OutputTargetStr.IsEmpty())
     {
-        const int64 EnumVal = StaticEnum<EAudioOutputTarget::Type>()->GetValueByNameString(OutputTargetStr);
-        if (EnumVal != INDEX_NONE)
+        OutputTargetValue = StaticEnum<EAudioOutputTarget::Type>()->GetValueByNameString(OutputTargetStr);
+        if (OutputTargetValue != INDEX_NONE)
         {
-            SoundClass->Properties.OutputTarget = static_cast<EAudioOutputTarget::Type>(EnumVal);
+            SoundClass->Properties.OutputTarget = static_cast<EAudioOutputTarget::Type>(OutputTargetValue);
             bAppliedOutputTarget = true;
         }
     }
 
     FString LoadingBehaviorStr;
+    int64 LoadingBehaviorValue = INDEX_NONE;
     if (Params->TryGetStringField(TEXT("loading_behavior"), LoadingBehaviorStr) && !LoadingBehaviorStr.IsEmpty())
     {
-        const int64 EnumVal = StaticEnum<ESoundWaveLoadingBehavior>()->GetValueByNameString(LoadingBehaviorStr);
-        if (EnumVal != INDEX_NONE)
+        LoadingBehaviorValue = StaticEnum<ESoundWaveLoadingBehavior>()->GetValueByNameString(LoadingBehaviorStr);
+        if (LoadingBehaviorValue != INDEX_NONE)
         {
-            SoundClass->Properties.LoadingBehavior = static_cast<ESoundWaveLoadingBehavior>(EnumVal);
+            SoundClass->Properties.LoadingBehavior = static_cast<ESoundWaveLoadingBehavior>(LoadingBehaviorValue);
             bAppliedLoadingBehavior = true;
         }
     }
+
+    // Read every written field back from the asset: one that does not hold the requested value is unmatched.
+    const FSoundClassProperties& Held = SoundClass->Properties;
+    TArray<FString> Unmatched;
+    const auto Expect = [&Unmatched](bool bApplied, bool bHolds, const TCHAR* Field)
+    {
+        if (bApplied && !bHolds)
+        {
+            Unmatched.Add(Field);
+        }
+    };
+    Expect(bAppliedVolume, FMath::IsNearlyEqual(Held.Volume, static_cast<float>(VolumeD)), TEXT("volume"));
+    Expect(bAppliedPitch, FMath::IsNearlyEqual(Held.Pitch, static_cast<float>(PitchD)), TEXT("pitch"));
+    Expect(bAppliedLowPass, FMath::IsNearlyEqual(Held.LowPassFilterFrequency, static_cast<float>(LowPassD)), TEXT("low_pass_frequency"));
+    Expect(bAppliedAttenDist, FMath::IsNearlyEqual(Held.AttenuationDistanceScale, static_cast<float>(AttenDistD)), TEXT("attenuation_distance_scale"));
+    Expect(bAppliedLFEBleed, FMath::IsNearlyEqual(Held.LFEBleed, static_cast<float>(LFEBleedD)), TEXT("lfe_bleed"));
+    Expect(bAppliedVoiceCenter, FMath::IsNearlyEqual(Held.VoiceCenterChannelVolume, static_cast<float>(VoiceCenterD)), TEXT("voice_center_channel_volume"));
+    Expect(bAppliedRadioFilterVolume, FMath::IsNearlyEqual(Held.RadioFilterVolume, static_cast<float>(RadioFilterVolumeD)), TEXT("radio_filter_volume"));
+    Expect(bAppliedRadioFilterThreshold, FMath::IsNearlyEqual(Held.RadioFilterVolumeThreshold, static_cast<float>(RadioFilterThresholdD)), TEXT("radio_filter_volume_threshold"));
+    Expect(bAppliedDefault2DReverb, FMath::IsNearlyEqual(Held.Default2DReverbSendAmount, static_cast<float>(Default2DReverbD)), TEXT("default_2d_reverb_send_amount"));
+    Expect(bAppliedApplyEffects, (Held.bApplyEffects != 0) == bApplyEffectsB, TEXT("apply_effects"));
+    Expect(bAppliedAlwaysPlay, (Held.bAlwaysPlay != 0) == bAlwaysPlayB, TEXT("always_play"));
+    Expect(bAppliedIsUISound, (Held.bIsUISound != 0) == bIsUISoundB, TEXT("is_ui_sound"));
+    Expect(bAppliedIsMusic, (Held.bIsMusic != 0) == bIsMusicB, TEXT("is_music"));
+    Expect(bAppliedCenterChannelOnly, (Held.bCenterChannelOnly != 0) == bCenterChannelOnlyB, TEXT("center_channel_only"));
+    Expect(bAppliedApplyAmbientVolumes, (Held.bApplyAmbientVolumes != 0) == bApplyAmbientVolumesB, TEXT("apply_ambient_volumes"));
+    Expect(bAppliedReverb, (Held.bReverb != 0) == bReverbB, TEXT("reverb"));
+    Expect(bAppliedOutputTarget, static_cast<int64>(Held.OutputTarget.GetValue()) == OutputTargetValue, TEXT("output_target"));
+    Expect(bAppliedLoadingBehavior, static_cast<int64>(Held.LoadingBehavior) == LoadingBehaviorValue, TEXT("loading_behavior"));
+    const bool bAllHeld = Unmatched.IsEmpty();
 
     FString SaveError;
     const bool bSaved = mcp_common::SaveAssetPackage(SoundClass->GetOutermost(), SoundClass, SaveError);
 
     TSharedPtr<FJsonObject> ResultObj = MakeShared<FJsonObject>();
     ResultObj->SetStringField(TEXT("sound_class_path"), SoundClass->GetPathName());
-    ResultObj->SetBoolField(TEXT("success"), true);
+    ResultObj->SetBoolField(TEXT("success"), bAllHeld);
+    ResultObj->SetArrayField(TEXT("unmatched_fields"), mcp_common::StringsToJson(Unmatched));
     SoundAdvanced_WriteSoundClassProperties(ResultObj, *SoundClass);
     ResultObj->SetBoolField(TEXT("applied_volume"), bAppliedVolume);
     ResultObj->SetBoolField(TEXT("applied_pitch"), bAppliedPitch);
@@ -455,7 +498,11 @@ TSharedPtr<FJsonObject> HandleSetSoundClassProperties(
     ResultObj->SetBoolField(TEXT("applied_reverb"), bAppliedReverb);
     ResultObj->SetBoolField(TEXT("applied_output_target"), bAppliedOutputTarget);
     ResultObj->SetBoolField(TEXT("applied_loading_behavior"), bAppliedLoadingBehavior);
-    return mcp_common::MakeSavedReply(ResultObj, bSaved, TEXT("set_sound_class_properties"), SaveError);
+    mcp_common::AddSaveOutcome(ResultObj, bSaved, SaveError);
+    return mcp_common::MakeOutcomeReply(ResultObj, bAllHeld && bSaved, !bAllHeld
+        ? FString::Printf(TEXT("set_sound_class_properties: '%s' does not hold the requested %s after the write; the values in this payload are read from the asset."),
+            *SoundClass->GetName(), *FString::Join(Unmatched, TEXT(", ")))
+        : mcp_common::SavedOutcomeError(TEXT("set_sound_class_properties")));
 }
 
 // ---------------------------------------------------------------------------
@@ -516,13 +563,13 @@ TSharedPtr<FJsonObject> HandleGetSoundClassProperties(
 // Sets a sound class adjuster in a USoundMix. Loads the USoundMix and
 // USoundClass, adds or updates an FSoundClassAdjuster in SoundClassEffects.
 // ---------------------------------------------------------------------------
-// MCP:set_sound_mix_class_override - Sets a sound class adjuster override in a USoundMix.  Loads the USoundMix and USoundClass, adds or updates an FSoundClassAdjuster in the mix's SoundClassEffects array, then saves. Inverse: remove_sound_mix_class_override.
+// MCP:set_sound_mix_class_override - Sets a sound class adjuster override in a USoundMix.  Loads the USoundMix and USoundClass, adds or updates an FSoundClassAdjuster in the mix's SoundClassEffects array, then saves. The adjuster values are read back from the mix; the call fails when they differ from the request or the save fails. Inverse: remove_sound_mix_class_override.
 //   @param sound_mix_path - Content path of the USoundMix asset.
 //   @param sound_class_path - Content path of the USoundClass to adjust.
 //   @param volume_adjuster - Adjuster.VolumeAdjuster (default 1.0).
 //   @param pitch_adjuster - Adjuster.PitchAdjuster (default 1.0).
 //   @param apply_to_children - Adjuster.bApplyToChildren (default false).
-//   @returns { sound_mix_path: string, sound_class_path: string, success: bool, volume_adjuster: float, pitch_adjuster: float, apply_to_children: bool, total_adjusters: int, saved: bool }
+//   @returns { sound_mix_path: string, sound_class_path: string, success: bool, volume_adjuster?: float, pitch_adjuster?: float, apply_to_children?: bool, total_adjusters: int, saved: bool, save_error?: string }
 
 TSharedPtr<FJsonObject> HandleSetSoundMixClassOverride(
     const TSharedPtr<FJsonObject>& Params)
@@ -583,24 +630,39 @@ TSharedPtr<FJsonObject> HandleSetSoundMixClassOverride(
         SoundMix->SoundClassEffects.Add(NewAdjuster);
     }
 
+    // Read the mix back: the adjuster it now holds for the class is the verdict.
+    const FSoundClassAdjuster* Held = SoundMix->SoundClassEffects.FindByPredicate(
+        [SoundClass](const FSoundClassAdjuster& Adjuster) { return Adjuster.SoundClassObject == SoundClass; });
+    const bool bHeld = Held
+        && FMath::IsNearlyEqual(Held->VolumeAdjuster, static_cast<float>(VolumeAdjusterD))
+        && FMath::IsNearlyEqual(Held->PitchAdjuster, static_cast<float>(PitchAdjusterD))
+        && (Held->bApplyToChildren != 0) == bApplyToChildren;
+
     FString SaveError;
     const bool bSaved = mcp_common::SaveAssetPackage(SoundMix->GetOutermost(), SoundMix, SaveError);
 
     TSharedPtr<FJsonObject> ResultObj = MakeShared<FJsonObject>();
     ResultObj->SetStringField(TEXT("sound_mix_path"), SoundMix->GetPathName());
     ResultObj->SetStringField(TEXT("sound_class_path"), SoundClass->GetPathName());
-    ResultObj->SetBoolField(TEXT("success"), true);
-    ResultObj->SetNumberField(TEXT("volume_adjuster"), static_cast<float>(VolumeAdjusterD));
-    ResultObj->SetNumberField(TEXT("pitch_adjuster"), static_cast<float>(PitchAdjusterD));
-    ResultObj->SetBoolField(TEXT("apply_to_children"), bApplyToChildren);
+    ResultObj->SetBoolField(TEXT("success"), bHeld);
+    if (Held)
+    {
+        ResultObj->SetNumberField(TEXT("volume_adjuster"), Held->VolumeAdjuster);
+        ResultObj->SetNumberField(TEXT("pitch_adjuster"), Held->PitchAdjuster);
+        ResultObj->SetBoolField(TEXT("apply_to_children"), Held->bApplyToChildren != 0);
+    }
     ResultObj->SetNumberField(TEXT("total_adjusters"), SoundMix->SoundClassEffects.Num());
-    return mcp_common::MakeSavedReply(ResultObj, bSaved, TEXT("set_sound_mix_class_override"), SaveError);
+    mcp_common::AddSaveOutcome(ResultObj, bSaved, SaveError);
+    return mcp_common::MakeOutcomeReply(ResultObj, bHeld && bSaved, !bHeld
+        ? FString::Printf(TEXT("set_sound_mix_class_override: '%s' %s after the write; compare volume_adjuster, pitch_adjuster and apply_to_children with the request."),
+            *SoundMix->GetName(), Held ? TEXT("holds other adjuster values for the class") : TEXT("has no adjuster for the class"))
+        : mcp_common::SavedOutcomeError(TEXT("set_sound_mix_class_override")));
 }
 
 // MCP:remove_sound_mix_class_override - Remove the sound class adjuster for one sound class from a USoundMix, in one undo step, then save the mix. Inverse of set_sound_mix_class_override, which adds or updates that adjuster. A mix with no adjuster for the class is an honest no-op (removed=false, nothing saved); a mix or class that does not load is an error. The reply re-reads the mix's adjusters (remaining_classes). A failed save makes success false with save_error.
 //   @param sound_mix_path - Content path of the USoundMix asset.
 //   @param sound_class_path - Content path of the USoundClass whose adjuster to remove.
-//   @returns { sound_mix_path: string, sound_class_path: string, removed: bool, removed_count: int, total_adjusters: int, remaining_classes: [string], saved: bool, save_error?: string }
+//   @returns { sound_mix_path: string, sound_class_path: string, removed: bool, removed_count: int, total_adjusters: int, remaining_classes: [string], saved: bool, save_error?: string, changed?: bool }
 
 TSharedPtr<FJsonObject> HandleRemoveSoundMixClassOverride(const TSharedPtr<FJsonObject>& Params)
 {
@@ -631,12 +693,13 @@ TSharedPtr<FJsonObject> HandleRemoveSoundMixClassOverride(const TSharedPtr<FJson
         [SoundClass](const FSoundClassAdjuster& Adjuster) { return Adjuster.SoundClassObject == SoundClass; }).Num();
     if (Matching == 0)
     {
+        // Read from the mix: no adjuster targets the class, so there is nothing to remove.
         ResultObj->SetBoolField(TEXT("removed"), false);
         ResultObj->SetNumberField(TEXT("removed_count"), 0);
         ResultObj->SetNumberField(TEXT("total_adjusters"), SoundMix->SoundClassEffects.Num());
         ResultObj->SetArrayField(TEXT("remaining_classes"), mcp_common::StringsToJson(RemainingClasses()));
         ResultObj->SetBoolField(TEXT("saved"), false);
-        return mcp_common::MakeOkReply(ResultObj);
+        return mcp_common::MakeNoChangeReply(ResultObj, TEXT("USoundMix::SoundClassEffects has no adjuster for the class"));
     }
 
     FScopedTransaction Transaction(NSLOCTEXT("UEAgent", "RemoveSoundMixOverride", "Remove Sound Mix Class Override"));

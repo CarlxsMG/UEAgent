@@ -10,11 +10,11 @@ Back to the [index](README.md).
 
 *Destructive, idempotent.*
 
-Stop the package build that start_package_build launched in this editor session, if it is still running: the whole process tree is killed (UAT and the UnrealBuildTool and cooker processes it spawned), so its partial output stays as it is and the build has to be started again from the beginning. A build launched outside this editor session is not seen. Idempotent: with no build running, or none started this session, nothing happens and canceled and was_running are false. canceled true means the kill was requested; the processes end asynchronously, so confirm with get_package_build_status (canceled true, running false) before starting a new build with start_package_build.
+Stop the package build that start_package_build launched in this editor session, if it is still running: the whole process tree is killed (UAT and the UnrealBuildTool and cooker processes it spawned), so its partial output stays as it is and the build has to be started again from the beginning. A build launched outside this editor session is not seen. Idempotent: with no build running, or none started this session, nothing happens and canceled and was_running are false. canceled true means the kill was requested on a running build; cancel_confirmed is the job's own canceled flag read right after, usually still false because the processes end asynchronously. A build that ends on its own before the kill takes effect is an error with canceled false. Confirm with get_package_build_status (canceled true, running false) before starting a new build with start_package_build.
 
 No parameters.
 
-**Returns:** `{ canceled: bool, was_running: bool }`
+**Returns:** `{ canceled: bool, was_running: bool, cancel_confirmed?: bool }`
 
 ## `get_package_build_status`
 
@@ -30,7 +30,7 @@ No parameters.
 
 *Destructive.*
 
-Starts an asynchronous project package build (BuildCookRun) via UAT (FSerializedUATProcess), for the current .uproject. Runs RunUAT BuildCookRun -project=&lt;this project> -noP4 -utf8output -platform=&lt;platform> -clientconfig=&lt;configuration> -cook -allmaps -build -stage -pak -archive -archivedirectory=&lt;dir>. This is a real external process that can take minutes (it builds the target, then cooks); the call returns immediately once launched -- poll get_package_build_status for progress/outcome. Refuses to start a second build while one is already in flight (honest, not silently queued).
+Starts an asynchronous project package build (BuildCookRun) via UAT (FSerializedUATProcess), for the current .uproject. Runs RunUAT BuildCookRun -project=&lt;this project> -noP4 -utf8output -platform=&lt;platform> -clientconfig=&lt;configuration> -cook -allmaps -build -stage -pak -archive -archivedirectory=&lt;dir>. This is a real external process that can take minutes (it builds the target, then cooks); the call returns immediately once launched -- poll get_package_build_status for progress/outcome. build_started is read back from the launch (Launch's return and the job's launch-failed flag): a launch that fails is an error, while the build's own outcome is not verifiable here. Refuses to start a second build while one is already in flight: an error with already_running true, not silently queued.
 
 | Parameter | Type | Required | Description |
 |---|---|---|---|

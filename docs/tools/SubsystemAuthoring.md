@@ -16,7 +16,7 @@ Externally activate a Blueprint-authored USubsystem via FSubsystemCollectionBase
 |---|---|---|---|
 | `class_name` | string | yes | Short class name or /Script/ path of a Blueprint-derived USubsystem |
 
-**Returns:** `{ class_name: string, lifetime: string, instances_before: int, instances_after: int, activated: bool, already_active: bool } -- for a subsystem of another family than those five, activated is null with a note and no counts.`
+**Returns:** `{ class_name: string, lifetime: string, instances_before: int, instances_after: int, activated: bool, already_active: bool } -- for a subsystem of another family than those five, activated is null with a note, no counts and verification not_verifiable.`
 
 ## `deactivate_external_subsystem`
 
@@ -28,7 +28,7 @@ Tear down a Blueprint-authored subsystem (a non-native, non-abstract USubsystem 
 |---|---|---|---|
 | `class_name` | string | yes | Blueprint subsystem class, by its Blueprint asset path (e.g. "/Game/Systems/BP_ScoreSubsystem"), generated class path, or loaded generated class name (e.g. "BP_ScoreSubsystem_C"); a native /Script/ class resolves but is refused. |
 
-**Returns:** `{ class_name: string, lifetime: string, instances_before: int, instances_after: int, deactivated: bool, note? } -- for a subsystem of another family than those five, deactivated is null with a note and no counts.`
+**Returns:** `{ class_name: string, lifetime: string, instances_before: int, instances_after: int, deactivated: bool, note? } -- for a subsystem of another family than those five, deactivated is null with a note, no counts and verification not_verifiable.`
 
 ## `list_subsystem_instances`
 

@@ -194,27 +194,25 @@ namespace
 	}
 
 	// After a prim edit that changed nothing (bChanged false) and raised no USD error: when the stage StageName,
-	// or the prim at PrimPath in it, does not resolve, Result is marked failed with the reason and this returns
-	// true. It tells "stage/prim not found" apart from "the wrapper returned false".
-	bool UsdLayer_PrimEditFailed(bool bChanged, const FString& StageName, const FString& PrimPath,
+	// or the prim at PrimPath in it, does not resolve, Result is marked failed with the reason and returned; else
+	// null. It tells "stage/prim not found" apart from "the wrapper returned false".
+	TSharedPtr<FJsonObject> UsdLayer_PrimEditFailure(bool bChanged, const FString& StageName, const FString& PrimPath,
 		const TSharedPtr<FJsonObject>& Result)
 	{
 		if (bChanged || Result->HasField(TEXT("errors")))
 		{
-			return false;
+			return nullptr;
 		}
 		const UE::FUsdStage Stage = UsdLayer_FindStage(StageName);
 		if (!Stage)
 		{
-			UEAgent::UsdCommon::FailReply(Result, FString::Printf(TEXT("Stage '%s' could not be resolved"), *StageName));
-			return true;
+			return UEAgent::UsdCommon::FailReply(Result, FString::Printf(TEXT("Stage '%s' could not be resolved"), *StageName));
 		}
 		if (!Stage.GetPrimAtPath(UE::FSdfPath(*PrimPath)))
 		{
-			UEAgent::UsdCommon::FailReply(Result, FString::Printf(TEXT("Prim '%s' not found in stage '%s'"), *PrimPath, *StageName));
-			return true;
+			return UEAgent::UsdCommon::FailReply(Result, FString::Printf(TEXT("Prim '%s' not found in stage '%s'"), *PrimPath, *StageName));
 		}
-		return false;
+		return nullptr;
 	}
 
 	// The outcome of an add_* arc edit, written into Result: added is the wrapper's answer, has_arcs the prim re-read
@@ -413,7 +411,7 @@ TSharedPtr<FJsonObject> HandleInsertUsdSublayer(const TSharedPtr<FJsonObject>& P
 		// Nothing to do: the list already has the path, so nothing changed and nothing needed saving.
 		Result->SetBoolField(TEXT("saved"), false);
 		Result->SetStringField(TEXT("note"), TEXT("The sublayer path is already in the root layer's list; nothing changed, nothing saved."));
-		return mcp_common::MakeOkReply(Result);
+		return mcp_common::MakeNoChangeReply(Result, TEXT("FSdfLayer::GetSubLayerPaths of the root layer contains the path"));
 	}
 	if (!bInserted)
 	{
@@ -425,7 +423,7 @@ TSharedPtr<FJsonObject> HandleInsertUsdSublayer(const TSharedPtr<FJsonObject>& P
 		// An in-memory stage cannot be saved, and has nothing on disk to fall out of step with.
 		Result->SetBoolField(TEXT("saved"), false);
 		Result->SetStringField(TEXT("note"), TEXT("In-memory stage (anonymous root layer): the sublayer is inserted in memory; there is no file to save it to."));
-		return mcp_common::MakeOkReply(Result);
+		return mcp_common::MakeOutcomeReply(Result, bInserted);
 	}
 	return mcp_common::MakeSavedReply(Result, bSaved, TEXT("insert_usd_sublayer"));
 }
@@ -433,10 +431,10 @@ TSharedPtr<FJsonObject> HandleInsertUsdSublayer(const TSharedPtr<FJsonObject>& P
 // ---------------------------------------------------------------------------
 // remove_usd_sublayer
 // ---------------------------------------------------------------------------
-// MCP:remove_usd_sublayer - Remove a sublayer by index from the stage's root layer's composition stack.
+// MCP:remove_usd_sublayer - Remove a sublayer by index from the stage's root layer's composition stack, in memory (save_usd_stage writes it). removed is read back: the root layer's sublayer list must have lost that entry (one entry fewer, and one removed_path entry fewer), else success is false. An unregistered stage_name or an index outside the list is an error.
 //   @param stage_name [string!] - Name the stage was registered under.
 //   @param sublayer_index [integer!] - 0-based index into GetSubLayerPaths() of the root layer.
-//   @returns { stage_name: string, sublayer_index: int, removed: bool, new_count: int, errors: [string]? }
+//   @returns { stage_name: string, sublayer_index: int, removed: bool, removed_path: string, new_count: int, errors: [string]? }
 
 TSharedPtr<FJsonObject> HandleRemoveUsdSublayer(const TSharedPtr<FJsonObject>& Params)
 {
@@ -450,11 +448,13 @@ TSharedPtr<FJsonObject> HandleRemoveUsdSublayer(const TSharedPtr<FJsonObject>& P
 	Result->SetStringField(TEXT("stage_name"), StageName);
 	Result->SetNumberField(TEXT("sublayer_index"), SublayerIndex);
 
+	bool bAttempted = false;
 	bool bRemoved = false;
 	int32 NewCount = 0;
+	FString RemovedPath;
 
 	UEAgent::UsdCommon::CaptureUsdErrors(
-		[&StageName, SublayerIndex, &bRemoved, &NewCount]()
+		[&StageName, SublayerIndex, &bAttempted, &bRemoved, &NewCount, &RemovedPath]()
 		{
 			UE::FUsdStage Stage = UsdLayer_FindStage(StageName);
 			if (!Stage) { return; }
@@ -468,13 +468,26 @@ TSharedPtr<FJsonObject> HandleRemoveUsdSublayer(const TSharedPtr<FJsonObject>& P
 				return; // surfaced via the post-call branch below
 			}
 
+			RemovedPath = Current[SublayerIndex];
 			Root.RemoveSubLayerPath(SublayerIndex);
-			bRemoved = true;
-			NewCount = Root.GetSubLayerPaths().Num();
+			bAttempted = true;
+			// Read back: the list lost exactly one entry, and it was an entry with the removed path.
+			const TArray<FString> After = Root.GetSubLayerPaths();
+			NewCount = After.Num();
+			const auto CountOf = [&RemovedPath](const TArray<FString>& Paths)
+			{
+				int32 Count = 0;
+				for (const FString& Path : Paths)
+				{
+					Count += Path == RemovedPath ? 1 : 0;
+				}
+				return Count;
+			};
+			bRemoved = After.Num() == Current.Num() - 1 && CountOf(After) == CountOf(Current) - 1;
 		},
 		Result);
 
-	if (!bRemoved)
+	if (!bAttempted)
 	{
 		// Best-effort: report whether the stage was unresolved vs the index was OOR.
 		return UEAgent::UsdCommon::FailReply(Result, !UsdLayer_FindStage(StageName)
@@ -483,8 +496,11 @@ TSharedPtr<FJsonObject> HandleRemoveUsdSublayer(const TSharedPtr<FJsonObject>& P
 	}
 
 	Result->SetBoolField(TEXT("removed"), bRemoved);
+	Result->SetStringField(TEXT("removed_path"), RemovedPath);
 	Result->SetNumberField(TEXT("new_count"), NewCount);
-	return mcp_common::MakeOkReply(Result);
+	return mcp_common::MakeOutcomeReply(Result, bRemoved, bRemoved ? FString() : FString::Printf(
+		TEXT("remove_usd_sublayer: after removing '%s' at index %d the root layer still lists it (%d entries; see errors)."),
+		*RemovedPath, SublayerIndex, NewCount));
 }
 
 // ---------------------------------------------------------------------------
@@ -522,9 +538,9 @@ TSharedPtr<FJsonObject> HandleAddUsdReference(const TSharedPtr<FJsonObject>& Par
 		},
 		Result);
 
-	if (UsdLayer_PrimEditFailed(bAdded, Request.StageName, Request.PrimPath, Result))
+	if (TSharedPtr<FJsonObject> Failure = UsdLayer_PrimEditFailure(bAdded, Request.StageName, Request.PrimPath, Result))
 	{
-		return Result;
+		return Failure;
 	}
 
 	const UE::FUsdPrim ReadPrim = UsdLayer_FindPrim(Request.StageName, Request.PrimPath);
@@ -582,9 +598,9 @@ TSharedPtr<FJsonObject> HandleAddUsdInternalReference(const TSharedPtr<FJsonObje
 		},
 		Result);
 
-	if (UsdLayer_PrimEditFailed(bAdded, StageName, PrimPath, Result))
+	if (TSharedPtr<FJsonObject> Failure = UsdLayer_PrimEditFailure(bAdded, StageName, PrimPath, Result))
 	{
-		return Result;
+		return Failure;
 	}
 
 	const UE::FUsdPrim ReadPrim = UsdLayer_FindPrim(StageName, PrimPath);
@@ -626,9 +642,9 @@ TSharedPtr<FJsonObject> HandleClearUsdReferences(const TSharedPtr<FJsonObject>& 
 		},
 		Result);
 
-	if (UsdLayer_PrimEditFailed(bCleared, StageName, PrimPath, Result))
+	if (TSharedPtr<FJsonObject> Failure = UsdLayer_PrimEditFailure(bCleared, StageName, PrimPath, Result))
 	{
-		return Result;
+		return Failure;
 	}
 
 	Result->SetBoolField(TEXT("cleared"), bCleared);
@@ -673,9 +689,9 @@ TSharedPtr<FJsonObject> HandleAddUsdPayload(const TSharedPtr<FJsonObject>& Param
 		},
 		Result);
 
-	if (UsdLayer_PrimEditFailed(bAdded, Request.StageName, Request.PrimPath, Result))
+	if (TSharedPtr<FJsonObject> Failure = UsdLayer_PrimEditFailure(bAdded, Request.StageName, Request.PrimPath, Result))
 	{
-		return Result;
+		return Failure;
 	}
 
 	const UE::FUsdPrim ReadPrim = UsdLayer_FindPrim(Request.StageName, Request.PrimPath);
@@ -687,7 +703,7 @@ TSharedPtr<FJsonObject> HandleAddUsdPayload(const TSharedPtr<FJsonObject>& Param
 // ---------------------------------------------------------------------------
 // clear_usd_payloads
 // ---------------------------------------------------------------------------
-// MCP:clear_usd_payloads - Remove the payload arcs of a prim: every payload (UsdPayloads::ClearPayloads), or with asset_path the one payload to that layer and target prim (RemovePayload). Inverse of add_usd_payload, which clear_usd_references does not touch; the edit lands on the stage's current edit target layer, as the add did. Irreversible, like every USD composition edit here (no undo). had_payloads and has_payloads are the prim read before and after (UsdPrim::HasAuthoredPayloads). A stage or prim that does not resolve is an error; a prim with no payload is an honest no-op (cleared=false). Save the layer with save_usd_stage. A prim that had payloads and that the edit did not clear fails the call.
+// MCP:clear_usd_payloads - Remove the payload arcs of a prim: every payload (UsdPayloads::ClearPayloads), or with asset_path the one payload to that layer and target prim (RemovePayload). Inverse of add_usd_payload, which clear_usd_references does not touch; the edit lands on the stage's current edit target layer, as the add did. Irreversible, like every USD composition edit here (no undo). had_payloads and has_payloads are the prim read before and after (UsdPrim::HasAuthoredPayloads). A stage or prim that does not resolve is an error; a prim with no payload is an honest no-op (cleared=false). Save the layer with save_usd_stage. A prim that had payloads and that the edit did not clear fails the call; USD messages come back in errors and do not decide the outcome.
 //   @param stage_name [string!] - Name the stage was registered under.
 //   @param prim_path [string!] - Prim whose payloads should be removed.
 //   @param asset_path [string] - Optional identifier of the payload's layer: only the payload to that layer (and prim_path_for_target) goes.
@@ -743,13 +759,16 @@ TSharedPtr<FJsonObject> HandleClearUsdPayloads(const TSharedPtr<FJsonObject>& Pa
 
 	if (!bFound)
 	{
-		UsdLayer_PrimEditFailed(false, StageName, PrimPath, Result);
-		return Result;
+		// UsdLayer_PrimEditFailure names the stage or prim that does not resolve; it marks nothing when USD raised
+		// errors, so the call is failed here in every case: no prim was edited.
+		if (TSharedPtr<FJsonObject> Failure = UsdLayer_PrimEditFailure(false, StageName, PrimPath, Result))
+		{
+			return Failure;
+		}
+		return UEAgent::UsdCommon::FailReply(Result, FString::Printf(
+			TEXT("clear_usd_payloads: prim '%s' of stage '%s' could not be resolved (see errors); nothing was cleared"), *PrimPath, *StageName));
 	}
-	if (Result->HasField(TEXT("errors")))
-	{
-		return Result;
-	}
+	// USD messages captured during the edit stay in errors; the measured outcome below decides the call.
 	Result->SetBoolField(TEXT("had_payloads"), bHadPayloads);
 	Result->SetBoolField(TEXT("cleared"), bCleared && bHadPayloads);
 	Result->SetBoolField(TEXT("has_payloads"), bHasPayloads);

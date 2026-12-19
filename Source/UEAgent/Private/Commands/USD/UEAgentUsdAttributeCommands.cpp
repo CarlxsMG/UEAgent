@@ -134,6 +134,19 @@ namespace
 		return Time;
 	}
 
+	// Whether the composed attribute reads an authored opinion where a write or clear at Time lands: a time sample at
+	// Time (within 1e-6), or, without Time, any authored value (default or samples). Read from the stage, every layer.
+	bool UsdAttribute_HasAuthoredAt(UE::FUsdAttribute& Attr, const TOptional<double>& Time)
+	{
+		if (!Time.IsSet())
+		{
+			return Attr.HasAuthoredValue();
+		}
+		TArray<double> Times;
+		Attr.GetTimeSamples(Times);
+		return Times.ContainsByPredicate([&Time](const double T) { return FMath::IsNearlyEqual(T, Time.GetValue(), 1e-6); });
+	}
+
 	// {"type", "value"} of Value (UEAgent::UsdCommon::VtValueToJson); a type with no JSON form gets a null "value" and a
 	// "note" naming it, so the type name stays visible.
 	TSharedPtr<FJsonObject> UsdAttribute_VtValueToJson(const UE::FVtValue& Value)
@@ -387,7 +400,7 @@ TSharedPtr<FJsonObject> HandleGetUsdAttributeValue(const TSharedPtr<FJsonObject>
 // ---------------------------------------------------------------------------
 // set_usd_attribute_value
 // ---------------------------------------------------------------------------
-// MCP:set_usd_attribute_value - Author one attribute value on a prim of a registered USD stage, at the current edit target: a time sample at time, else the default; a missing attribute is created with type_name. The JSON value converts to the declared type: bool takes a boolean; integer types a whole number in range; half, float, double and timecode a number; string, token and asset a string; pathExpression the text of the expression; vectors, colors, points and texCoords an array of numbers; a quaternion [x, y, z, w]; a matrix an array of rows; an array type a JSON array of those. Another shape or range, a text that does not parse as a path expression (the error gives USD's parse message), opaque or group (valueless by design) or a new attribute without type_name fails, writing nothing. If USD refuses it, success is false and a created attribute is removed. In memory: save_usd_stage writes it; get_usd_attribute_value reads it back.
+// MCP:set_usd_attribute_value - Author one attribute value on a prim of a registered USD stage, at the current edit target: a time sample at time, else the default; a missing attribute is created with type_name. The JSON value converts to the declared type: bool takes a boolean; integer types a whole number in range; half, float, double and timecode a number; string, token and asset a string; pathExpression the text of the expression; vectors, colors, points and texCoords an array of numbers; a quaternion [x, y, z, w]; a matrix an array of rows; an array type a JSON array of those. Another shape or range, a text that does not parse as a path expression (the error gives USD's parse message), opaque or group (valueless by design) or a new attribute without type_name fails, writing nothing. If USD refuses it, success is false and a created attribute is removed. set is read back: an authored opinion (the time sample at time, or a value) must be found on the attribute afterwards, else success is false. In memory: save_usd_stage writes it; get_usd_attribute_value reads it back.
 //   @param stage_name [string!] - Name the stage was registered under by open_usd_stage (default the file basename) or create_usd_stage (default "Untitled").
 //   @param prim_path [string!] - Absolute SdfPath of an existing prim on that stage, e.g. "/World/Cube".
 //   @param attr_name [string!] - Attribute name to set, e.g. "size"
@@ -462,6 +475,8 @@ TSharedPtr<FJsonObject> HandleSetUsdAttributeValue(const TSharedPtr<FJsonObject>
 	}
 
 	const bool bSet = Attr.Set(Vt, TimeOpt);
+	// Read back from the stage: an authored opinion now sits where the value was written.
+	const bool bAuthored = bSet && UsdAttribute_HasAuthoredAt(Attr, TimeOpt);
 	const FString ActualTypeName = Attr.GetTypeName().ToString();
 
 	// Nothing is left half-written: an attribute created for a value USD then refused is taken out again.
@@ -474,7 +489,7 @@ TSharedPtr<FJsonObject> HandleSetUsdAttributeValue(const TSharedPtr<FJsonObject>
 	TSharedPtr<FJsonObject> Data = UsdAttribute_NewPayload(PrimPath, AttrName);
 	Data->SetStringField(TEXT("type_name"), ActualTypeName);
 	Data->SetStringField(TEXT("type"), ActualTypeName.ToLower());
-	Data->SetBoolField(TEXT("set"), bSet);
+	Data->SetBoolField(TEXT("set"), bAuthored);
 	Data->SetBoolField(TEXT("created"), bCreated && !bRemovedAgain);
 	if (TimeOpt.IsSet())
 	{
@@ -485,16 +500,23 @@ TSharedPtr<FJsonObject> HandleSetUsdAttributeValue(const TSharedPtr<FJsonObject>
 		Data->SetStringField(TEXT("note"), FString::Printf(
 			TEXT("type_name %s was not used: the attribute already exists as %s"), *TypeName, *ActualTypeName));
 	}
+	FString Failure;
 	if (!bSet)
 	{
-		return mcp_common::MakeOutcomeReply(Data, false, FString::Printf(
+		Failure = FString::Printf(
 			TEXT("set_usd_attribute_value: USD did not author the %s value on %s.%s (UsdAttribute::Set returned false; the ")
 			TEXT("edit target may not be editable)%s"), *ActualTypeName, *PrimPath, *AttrName,
 			bCreated ? (bRemovedAgain ? TEXT("; the attribute this call created was removed again")
 			                         : TEXT("; the attribute this call created could not be removed and stays, without a value"))
-			         : TEXT("")));
+			         : TEXT(""));
 	}
-	return mcp_common::MakeOkReply(Data);
+	else if (!bAuthored)
+	{
+		Failure = FString::Printf(
+			TEXT("set_usd_attribute_value: UsdAttribute::Set returned true, but %s.%s reads no authored %s afterwards"),
+			*PrimPath, *AttrName, TimeOpt.IsSet() ? TEXT("time sample at that time") : TEXT("value"));
+	}
+	return mcp_common::MakeOutcomeReply(Data, bAuthored, Failure);
 }
 
 // ---------------------------------------------------------------------------
@@ -554,12 +576,12 @@ TSharedPtr<FJsonObject> HandleGetUsdAttributeTimeSamples(const TSharedPtr<FJsonO
 // ---------------------------------------------------------------------------
 // clear_usd_attribute
 // ---------------------------------------------------------------------------
-// MCP:clear_usd_attribute - Clear authored values of a USD attribute on a prim of an open stage: with time, only the sample at that time code; without it, the default value and every time sample. Edits the stage in memory; save_usd_stage writes it. Returns present and cleared, present false when the attribute is missing.
+// MCP:clear_usd_attribute - Clear authored values of a USD attribute on a prim of an open stage: with time, only the sample at that time code; without it, the default value and every time sample. Edits the stage in memory; save_usd_stage writes it. Returns present and cleared, present false when the attribute is missing (a no-op). cleared is USD's return: false makes success false. still_authored is the composed attribute read again where the clear landed: true (another layer holds an opinion) gives verification not_verifiable.
 //   @param stage_name [string!] - Name the stage was registered under by open_usd_stage (default the file basename) or create_usd_stage (default "Untitled").
 //   @param prim_path [string!] - Absolute SdfPath of an existing prim on that stage, e.g. "/World/Cube".
 //   @param attr_name [string!] - Name of the attribute to clear, e.g. "size".
 //   @param time [number] - Time code of the single sample to clear (ClearAtTime); omit it to clear the default value and all samples (Clear).
-//   @returns { prim_path: string, attr_name: string, cleared: bool, present: bool, time: number? }
+//   @returns { prim_path: string, attr_name: string, cleared: bool, present: bool, still_authored?: bool, time: number?, note?: string, verification, verification_checks }
 
 TSharedPtr<FJsonObject> HandleClearUsdAttribute(const TSharedPtr<FJsonObject>& Params)
 {
@@ -582,37 +604,52 @@ TSharedPtr<FJsonObject> HandleClearUsdAttribute(const TSharedPtr<FJsonObject>& P
 	}
 
 	UE::FUsdAttribute Attr = Prim.GetAttribute(*AttrName);
-	if (!Attr)
-	{
-		TSharedPtr<FJsonObject> Data = UsdAttribute_NewPayload(PrimPath, AttrName);
-		Data->SetBoolField(TEXT("present"), false);
-		Data->SetBoolField(TEXT("cleared"), false);
-		return mcp_common::MakeOkReply(Data);
-	}
+	const bool bPresent = static_cast<bool>(Attr);
 
-	bool Cleared = false;
-	if (TimeOpt.IsSet())
+	// A missing attribute holds nothing to clear: an honest no-op, read above. Otherwise the clear's return is
+	// measured, then the composed attribute is read again where the clear landed.
+	bool bCleared = false;
+	bool bStillAuthored = false;
+	if (bPresent)
 	{
-		Cleared = Attr.ClearAtTime(TimeOpt.GetValue());
-	}
-	else
-	{
-		Cleared = Attr.Clear();
+		bCleared = TimeOpt.IsSet() ? Attr.ClearAtTime(TimeOpt.GetValue()) : Attr.Clear();
+		bStillAuthored = UsdAttribute_HasAuthoredAt(Attr, TimeOpt);
 	}
 
 	TSharedPtr<FJsonObject> Data = UsdAttribute_NewPayload(PrimPath, AttrName);
-	Data->SetBoolField(TEXT("present"), true);
-	Data->SetBoolField(TEXT("cleared"), Cleared);
+	Data->SetBoolField(TEXT("present"), bPresent);
+	Data->SetBoolField(TEXT("cleared"), bCleared);
+	if (bPresent)
+	{
+		Data->SetBoolField(TEXT("still_authored"), bStillAuthored);
+	}
 	if (TimeOpt.IsSet())
 	{
 		Data->SetNumberField(TEXT("time"), TimeOpt.GetValue());
 	}
-	else
+	else if (bPresent)
 	{
 		Data->SetStringField(TEXT("note"),
 			TEXT("no 'time' specified -- cleared ALL authored values (Attr.Clear)"));
 	}
-	return mcp_common::MakeOkReply(Data);
+
+	const bool bOk = !bPresent || bCleared;
+	mcp_common::EMcpVerification Verification = mcp_common::EMcpVerification::Verified;
+	if (!bOk)
+	{
+		Verification = mcp_common::EMcpVerification::Failed;
+	}
+	else if (bStillAuthored)
+	{
+		Verification = mcp_common::EMcpVerification::NotVerifiable;
+	}
+	return mcp_common::MakeVerifiedReply(Data, bOk, Verification,
+		TEXT("UsdAttribute::Clear/ClearAtTime's return, then HasAuthoredValue or GetTimeSamples on the composed attribute"),
+		!bPresent ? FString(TEXT("The prim has no such attribute: nothing to clear."))
+		: bStillAuthored ? FString(TEXT("The composed attribute still reads an authored opinion there: another layer of the stage holds one, so the clear of the edit target cannot be told apart from it."))
+		: FString(TEXT("The composed attribute reads no authored opinion there after the clear.")),
+		bOk ? FString() : FString::Printf(TEXT("clear_usd_attribute: USD did not clear %s.%s (UsdAttribute::%s returned false; the edit target may not be editable)"),
+			*PrimPath, *AttrName, TimeOpt.IsSet() ? TEXT("ClearAtTime") : TEXT("Clear")));
 }
 
 const McpCommandFamilies::FRegistrar Registration =

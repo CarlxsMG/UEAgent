@@ -1881,8 +1881,8 @@ static bool ReflectionPie_MarshalArguments(
 //   @param params [object] - Alias of parameters.
 //   @param world - Optional world selector (takes precedence over use_pie_world): absent/'editor' (default) | 'pie' (ambiguous: PlayWorld, else the first PIE context) | 'server' (the PIE world with authority) | 'client' | 'pie:N' | 'game' (alias of 'pie'). Anything other than absent/'editor' resolves object_path in that live world; an unrecognised value is an error naming the worlds that exist. Ignored with class_name.
 //   @param use_pie_world [bool] - Optional (default false). Resolve object_path in the running PIE world instead of the editor world. Equivalent to world='pie'; `world` wins when both are given.
-//   @param transact [bool] - Optional (default false). When true, wrap the invocation in an FScopedTransaction and Modify() the target (and, for a component, its owner) BEFORE calling, so whatever the function writes is undoable AND marks the owning package dirty. Without this, a CallInEditor-style function that fills state on a World Partition (OFPA) actor leaves the package clean and save_level reports success while writing nothing. REFUSED for pure/const functions and for PIE-world targets (both would only produce a false-positive dirty flag).
-//   @returns { object_path: string, function_name: string, success: bool, message: string, return_value: any (typed: bool/number/string natively, struct/map as object, array/set as array, object-ref as path string), out_params: object (same typed values), world: string, world_name: string|null, world_package: string|null, world_type: string|null, net_mode: string|null, pie_instance: number, class_name?: string, class_path?: string, actor?: string, component_class?: string, component_path?: string, transaction?: { requested, modified: [path], saved_to_transaction_buffer, is_package_external, package_name, package_file, package_file_exists, package_dirty_before, package_dirty_after }, verification?: object (only when transact=true) } -- object_path echoes the request (with class_name, the class default object's path); class_name/class_path with class_name; actor/component_class/component_path with component_class.
+//   @param transact [bool] - Optional (default false). When true, wrap the invocation in an FScopedTransaction and Modify() the target (and, for a component, its owner) BEFORE calling, so whatever the function writes is undoable AND marks the owning package dirty. Without this, a CallInEditor-style function that fills state on a World Partition (OFPA) actor leaves the package clean and save_level reports success while writing nothing. REFUSED for pure/const functions and for PIE-world targets (both would only produce a false-positive dirty flag). The call FAILS when the owning package is still clean afterwards.
+//   @returns { object_path: string, function_name: string, message: string, return_value: any (typed: bool/number/string natively, struct/map as object, array/set as array, object-ref as path string), out_params: object (same typed values), world: string, world_name: string|null, world_package: string|null, world_type: string|null, net_mode: string|null, pie_instance: number, class_name?: string, class_path?: string, actor?: string, component_class?: string, component_path?: string, transaction?: { requested, modified: [path], saved_to_transaction_buffer, is_package_external, package_name, package_file, package_file_exists, package_dirty_before, package_dirty_after }, verification: object (not_verifiable without transact: the function's effect is not measured; with transact=true, the package dirty re-read) } -- object_path echoes the request (with class_name, the class default object's path); class_name/class_path with class_name; actor/component_class/component_path with component_class.
 //   @hints code-exec
 
 TSharedPtr<FJsonObject> HandleCallFunction(const TSharedPtr<FJsonObject>& Params)
@@ -2080,8 +2080,7 @@ TSharedPtr<FJsonObject> HandleCallFunction(const TSharedPtr<FJsonObject>& Params
     // object_path echoes the request, as the caller wrote it; with class_name it is the class default object's path.
     Call->SetStringField(TEXT("object_path"), bHasPath ? TargetPath : Object->GetPathName());
     Call->SetStringField(TEXT("function_name"), RequestedFunction);
-    Call->SetBoolField(TEXT("success"), true);
-    Call->SetStringField(TEXT("message"), TEXT("Function called successfully"));
+    Call->SetStringField(TEXT("message"), TEXT("Function called through ProcessEvent"));
     for (const auto& Field : Identity->Values)
     {
         Call->SetField(Field.Key, Field.Value);
@@ -2094,14 +2093,22 @@ TSharedPtr<FJsonObject> HandleCallFunction(const TSharedPtr<FJsonObject>& Params
 
     if (!bTransact)
     {
-        return mcp_common::MakeOkReply(Call);
+        // ProcessEvent returns nothing and a UFUNCTION can change anything, so the call's effect has no generic
+        // read-back: only the frame is read (return_value, out_params).
+        return mcp_common::MakeVerifiedReply(Call, /*bSuccess=*/true, mcp_common::EMcpVerification::NotVerifiable,
+            TEXT("UObject::ProcessEvent (returns nothing)"),
+            TEXT("return_value and out_params are read from the call frame; what the function changes is not measured -- read back the state it should change."));
     }
 
+    // transact=true promises an undoable write that dirties the owning package: a package still clean afterwards
+    // breaks that promise, so the call fails.
     FString VerificationDetail;
     const mcp_common::EMcpVerification Verification = Transaction.Close(Object, Call, VerificationDetail);
+    const bool bTransacted = Verification != mcp_common::EMcpVerification::Failed;
     return mcp_common::MakeVerifiedReply(
-        Call, /*bSuccess=*/true, Verification,
-        TEXT("UPackage::IsDirty() re-read after FScopedTransaction + Modify()"), VerificationDetail);
+        Call, bTransacted, Verification,
+        TEXT("UPackage::IsDirty() re-read after FScopedTransaction + Modify()"), VerificationDetail,
+        bTransacted ? FString() : FString::Printf(TEXT("call_function: transact=true: %s"), *VerificationDetail));
 }
 
 // MCP:get_function_info - Inspect ONE UFUNCTION on a class and get its exact call contract: input parameters and RETURN/out values split into separate lists (get_class_functions lumps them together), plus is_blueprint_callable / is_public / is_static / is_blueprint_pure / is_call_in_editor, category and tooltip. Run it to learn the PARAMETER NAMES to put in call_function's `parameters` — that dict is keyed by name and an unknown key is a hard error.

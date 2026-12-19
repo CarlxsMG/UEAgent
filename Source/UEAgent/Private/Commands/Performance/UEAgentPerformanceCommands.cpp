@@ -33,6 +33,7 @@
 #include "Serialization/JsonSerializer.h"
 #include "Serialization/JsonWriter.h"
 #include "UObject/UObjectIterator.h"
+#include "UObject/EnumProperty.h"          // FEnumProperty (create_runtime_virtual_texture MaterialType)
 #include "UnrealClient.h"
 #include "Engine/Canvas.h"
 #include "Stats/StatsData.h"
@@ -461,17 +462,20 @@ TSharedPtr<FJsonObject> HandleFrameTiming(const TSharedPtr<FJsonObject>& Params)
     return mcp_common::MakeOkReply(Response);
 }
 
-// MCP:start_trace - Starts recording an Unreal Insights trace of this editor process to a new .utrace file, for profiling CPU, GPU and frame timing with the chosen channels. Idempotent: while any trace is active, including one started with -trace on the command line, it starts nothing and returns already_tracing true with the current destination; call stop_trace first for a new recording. The engine will not write over an existing file: an output_path that already exists makes the call fail with nothing started. Only the trace file is written; assets and levels are untouched. Flow: start_trace, reproduce the problem, mark moments with add_trace_bookmark, stop_trace to flush, list_traces to find the file; get_trace_status tells whether a trace is running. Of the marking tools only add_trace_bookmark writes into the trace: start_timing_region timers are kept in memory and never written to it. For a quick reading without a file use get_frame_timing or get_fps_info.
+// MCP:start_trace - Starts recording an Unreal Insights trace of this editor process to a new .utrace file, for profiling CPU, GPU and frame timing with the chosen channels. Idempotent: while any trace is active, including one started with -trace on the command line, it starts nothing and returns already_tracing true with the current destination; call stop_trace first for a new recording. The engine will not write over an existing file: an output_path that already exists makes the call fail with nothing started. tracing is read back from the trace system right after Start, and a trace that is not connected then fails the call; destination is the one the trace system reports. Only the trace file is written; assets and levels are untouched. Flow: start_trace, reproduce the problem, mark moments with add_trace_bookmark, stop_trace to flush, list_traces to find the file; get_trace_status tells whether a trace is running. Of the marking tools only add_trace_bookmark writes into the trace: start_timing_region timers are kept in memory and never written to it. For a quick reading without a file use get_frame_timing or get_fps_info.
 //   @hints additive
 //   @param channels - Comma-separated Insights channels to enable (default "cpu,frame,bookmark"; others: gpu, region, memtag, counters, log, screenshot), e.g. "cpu,gpu,frame,bookmark".
 //   @param output_path - Path of the .utrace file to create, absolute (e.g. "D:/Traces/run1.utrace") or relative to <ProjectDir>/Saved/Profiling; another extension is changed to .utrace and the folder is created. Default <ProjectDir>/Saved/Profiling/MCP_<YYYYMMDD_HHMMSS>.utrace.
-//   @returns { tracing: bool, already_tracing: bool, destination: string, channels?: string, started_at_s?: number, connection_type?: string, elapsed_s?: number, note: string } -- channels and started_at_s for a new trace; connection_type (file, server, custom_relay...) and elapsed_s when a trace was already active
+//   @returns { tracing: bool, already_tracing: bool, destination: string, requested_output_path?: string, channels?: string, started_at_s?: number, connection_type?: string, elapsed_s?: number, note: string } -- requested_output_path, channels and started_at_s for a new trace; connection_type (file, server, custom_relay...) and elapsed_s when a trace was already active
 TSharedPtr<FJsonObject> HandleStartTrace(const TSharedPtr<FJsonObject>& Params)
 {
     // Idempotency: if a trace is already running, surface that and don't try
     // to call Start again — FTraceAuxiliary::Start returns false silently if connected
     // (TraceAuxiliary.cpp), which would look like a real failure to the caller.
-    if (FTraceAuxiliary::IsConnected())
+    const bool bAlreadyTracing = FTraceAuxiliary::IsConnected();
+    TSharedPtr<FJsonObject> Resp = MakeShared<FJsonObject>();
+    Resp->SetBoolField(TEXT("already_tracing"), bAlreadyTracing);
+    if (bAlreadyTracing)
     {
         const FTraceAuxiliary::ETraceSystemStatus Status = FTraceAuxiliary::GetTraceSystemStatus();
         const FString StatusStr = (Status == FTraceAuxiliary::ETraceSystemStatus::TracingToFile) ? TEXT("file")
@@ -482,113 +486,122 @@ TSharedPtr<FJsonObject> HandleStartTrace(const TSharedPtr<FJsonObject>& Params)
                                     : (Status == FTraceAuxiliary::ETraceSystemStatus::TracingToCustomRelay) ? TEXT("custom_relay")
                                     : TEXT("other");
 
-        TSharedPtr<FJsonObject> Resp = MakeShared<FJsonObject>();
-        Resp->SetBoolField  (TEXT("tracing"),         true);
-        Resp->SetBoolField  (TEXT("already_tracing"), true);
-        Resp->SetStringField(TEXT("destination"),     FTraceAuxiliary::GetTraceDestinationString());
         Resp->SetStringField(TEXT("connection_type"), StatusStr);
         Resp->SetNumberField(TEXT("elapsed_s"),       TraceStartTime > 0.0 ? (FPlatformTime::Seconds() - TraceStartTime) : 0.0);
         Resp->SetStringField(TEXT("note"),            TEXT("A trace is already active. Call stop_trace first to start a new one."));
-        return mcp_common::MakeOkReply(Resp);
     }
-
-    FString Channels = TEXT("cpu,frame,bookmark");
-    Params->TryGetStringField(TEXT("channels"), Channels);
-
-    FString OutputPath;
-    if (!Params->TryGetStringField(TEXT("output_path"), OutputPath) || OutputPath.IsEmpty())
+    else
     {
-        const FString Stamp = FDateTime::Now().ToString(TEXT("%Y%m%d_%H%M%S"));
-        OutputPath = FPaths::Combine(FPaths::ProfilingDir(), FString::Printf(TEXT("MCP_%s.utrace"), *Stamp));
+        FString Channels = TEXT("cpu,frame,bookmark");
+        Params->TryGetStringField(TEXT("channels"), Channels);
+
+        FString OutputPath;
+        if (!Params->TryGetStringField(TEXT("output_path"), OutputPath) || OutputPath.IsEmpty())
+        {
+            const FString Stamp = FDateTime::Now().ToString(TEXT("%Y%m%d_%H%M%S"));
+            OutputPath = FPaths::Combine(FPaths::ProfilingDir(), FString::Printf(TEXT("MCP_%s.utrace"), *Stamp));
+        }
+
+        // Pre-create the parent directory if it does not exist — FTraceAuxiliary::Start
+        // doesn't mkdir for us and silently fails to a missing destination.
+        IFileManager& FM = IFileManager::Get();
+        const FString OutDir = FPaths::GetPath(OutputPath);
+        if (!OutDir.IsEmpty() && !FM.DirectoryExists(*OutDir))
+        {
+            FM.MakeDirectory(*OutDir, /*Tree=*/true);
+        }
+
+        const bool bOk = FTraceAuxiliary::Start(
+            FTraceAuxiliary::EConnectionType::File,
+            *OutputPath,
+            *Channels,
+            /*Options=*/nullptr,
+            /*LogCategory=*/LogCore
+        );
+
+        if (!bOk)
+        {
+            return mcp_common::MakeErrorReply(
+                FString::Printf(TEXT("FTraceAuxiliary::Start returned false (path='%s', channels='%s'). "
+                                     "Check that UE_TRACE_SERVER_CONTROLS_ENABLED is compiled in (it is in editor "
+                                     "by default, but disabled in Shipping builds)."),
+                                *OutputPath, *Channels));
+        }
+
+        TraceStartTime = FPlatformTime::Seconds();
+        Resp->SetStringField(TEXT("requested_output_path"), OutputPath);
+        Resp->SetStringField(TEXT("channels"),        Channels);
+        Resp->SetNumberField(TEXT("started_at_s"),    TraceStartTime);
+        Resp->SetStringField(TEXT("note"),            TEXT("Trace active. Mark moments in it with add_trace_bookmark (the bookmark channel must be on), then stop_trace to flush. ")
+                                                      TEXT("start_timing_region/end_timing_region time a stretch of work in memory only and write nothing into the trace."));
     }
 
-    // Pre-create the parent directory if it does not exist — FTraceAuxiliary::Start
-    // doesn't mkdir for us and silently fails to a missing destination.
-    IFileManager& FM = IFileManager::Get();
-    const FString OutDir = FPaths::GetPath(OutputPath);
-    if (!OutDir.IsEmpty() && !FM.DirectoryExists(*OutDir))
-    {
-        FM.MakeDirectory(*OutDir, /*Tree=*/true);
-    }
-
-    const bool bOk = FTraceAuxiliary::Start(
-        FTraceAuxiliary::EConnectionType::File,
-        *OutputPath,
-        *Channels,
-        /*Options=*/nullptr,
-        /*LogCategory=*/LogCore
-    );
-
-    if (!bOk)
-    {
-        return mcp_common::MakeErrorReply(
-            FString::Printf(TEXT("FTraceAuxiliary::Start returned false (path='%s', channels='%s'). "
-                                 "Check that UE_TRACE_SERVER_CONTROLS_ENABLED is compiled in (it is in editor "
-                                 "by default, but disabled in Shipping builds)."),
-                            *OutputPath, *Channels));
-    }
-
-    TraceStartTime = FPlatformTime::Seconds();
-
-    TSharedPtr<FJsonObject> Resp = MakeShared<FJsonObject>();
-    Resp->SetBoolField  (TEXT("tracing"),         true);
-    Resp->SetBoolField  (TEXT("already_tracing"), false);
-    Resp->SetStringField(TEXT("destination"),     OutputPath);
-    Resp->SetStringField(TEXT("channels"),        Channels);
-    Resp->SetNumberField(TEXT("started_at_s"),    TraceStartTime);
-    Resp->SetStringField(TEXT("note"),            TEXT("Trace active. Mark moments in it with add_trace_bookmark (the bookmark channel must be on), then stop_trace to flush. ")
-                                                  TEXT("start_timing_region/end_timing_region time a stretch of work in memory only and write nothing into the trace."));
-    return mcp_common::MakeOkReply(Resp);
+    // The trace system says whether a trace is connected now, and to what: the one found running, or the one Start
+    // accepted.
+    const bool bTracing = FTraceAuxiliary::IsConnected();
+    Resp->SetBoolField  (TEXT("tracing"),         bTracing);
+    Resp->SetStringField(TEXT("destination"),     bTracing ? FTraceAuxiliary::GetTraceDestinationString() : FString());
+    return mcp_common::MakeOutcomeReply(Resp, bTracing, bTracing ? FString()
+        : FString(TEXT("start_trace: no trace is connected right after the call; read get_trace_status.")));
 }
 
-// MCP:stop_trace - Stop the active Unreal Insights trace and return its destination, duration and file size. Idempotent — calling stop_trace when no trace is active returns was_tracing:false with a note instead of failing.
-//   @returns { stopped: bool, was_tracing: bool, destination?: string, duration_s?: float, size_bytes?: int, note: string } -- with no trace running only stopped:false, was_tracing:false and note; when the engine's Stop() refuses because the trace is already stopping, stopped is false and size_bytes is absent; after a stop, note says to open the .utrace in Unreal Insights. duration_s is 0 for a trace start_trace did not start.
+// MCP:stop_trace - Stop the active Unreal Insights trace and return its destination, duration and file size. Idempotent — calling stop_trace when no trace is active returns was_tracing:false with a note instead of failing. connected_after is the trace system read right after Stop: the writer closes the file asynchronously, so it may still be true after an accepted stop (not verifiable here; get_trace_status confirms). A Stop() the engine refuses while a trace is still connected is an error; refused with the trace already gone, it succeeds with stopped false.
+//   @returns { stopped: bool, was_tracing: bool, connected_after?: bool, destination?: string, duration_s?: float, size_bytes?: int, note: string } -- with no trace running only stopped:false, was_tracing:false and note; when the engine's Stop() refuses, stopped is false and size_bytes is absent; after a stop, note says to open the .utrace in Unreal Insights, and size_bytes may be read before the final flush. duration_s is 0 for a trace start_trace did not start.
 TSharedPtr<FJsonObject> HandleStopTrace(const TSharedPtr<FJsonObject>& Params)
 {
-    if (!FTraceAuxiliary::IsConnected())
-    {
-        TSharedPtr<FJsonObject> Resp = MakeShared<FJsonObject>();
-        Resp->SetBoolField  (TEXT("stopped"),     false);
-        Resp->SetBoolField  (TEXT("was_tracing"), false);
-        Resp->SetStringField(TEXT("note"),        TEXT("No active trace to stop."));
-        return mcp_common::MakeOkReply(Resp);
-    }
-
-    const FString  Dest     = FTraceAuxiliary::GetTraceDestinationString();
-    const double   ElapsedS = TraceStartTime > 0.0 ? (FPlatformTime::Seconds() - TraceStartTime) : 0.0;
-    const bool     bOk      = FTraceAuxiliary::Stop();
-    TraceStartTime = 0.0;
-
-    if (!bOk)
-    {
-        // Idempotent in the wider sense — between Stop() and IsConnected() flipping
-        // to false there's a brief window where a second Stop call returns false but
-        // the trace IS being torn down. Don't fail the caller; report partial state
-        // so the agent doesn't chase a phantom error. (Honest but not
-        // gratuitously noisy.)
-        TSharedPtr<FJsonObject> Resp = MakeShared<FJsonObject>();
-        Resp->SetBoolField  (TEXT("stopped"),      false);
-        Resp->SetBoolField  (TEXT("was_tracing"),  true);
-        Resp->SetStringField(TEXT("destination"),  Dest);
-        Resp->SetNumberField(TEXT("duration_s"),   ElapsedS);
-        Resp->SetStringField(TEXT("note"),         TEXT("Stop returned false (trace was already stopping or torn down). "
-                                                        "The .utrace file at the destination above is the final recording."));
-        return mcp_common::MakeOkReply(Resp);
-    }
-
-    // File-based traces produce a .utrace file — read its size for the response.
-    IFileManager& FM = IFileManager::Get();
-    const int64    SizeBytes = Dest.IsEmpty() ? 0 : FM.FileSize(*Dest);
-
+    const bool bWasTracing = FTraceAuxiliary::IsConnected();
     TSharedPtr<FJsonObject> Resp = MakeShared<FJsonObject>();
-    Resp->SetBoolField  (TEXT("stopped"),     true);
-    Resp->SetBoolField  (TEXT("was_tracing"), true);
-    Resp->SetStringField(TEXT("destination"), Dest);
-    Resp->SetNumberField(TEXT("duration_s"),  ElapsedS);
-    Resp->SetNumberField(TEXT("size_bytes"),  SizeBytes);
-    Resp->SetStringField(TEXT("note"),        TEXT("Open this .utrace in UnrealInsights for analysis. "
-                                                   "Double-click the file or use Trace.Start <path> in Insights."));
-    return mcp_common::MakeOkReply(Resp);
+    Resp->SetBoolField(TEXT("was_tracing"), bWasTracing);
+    bool bOk = false;
+    if (bWasTracing)
+    {
+        const FString  Dest     = FTraceAuxiliary::GetTraceDestinationString();
+        const double   ElapsedS = TraceStartTime > 0.0 ? (FPlatformTime::Seconds() - TraceStartTime) : 0.0;
+        bOk = FTraceAuxiliary::Stop();
+        TraceStartTime = 0.0;
+        Resp->SetStringField(TEXT("destination"),     Dest);
+        Resp->SetNumberField(TEXT("duration_s"),      ElapsedS);
+        if (bOk)
+        {
+            // File-based traces produce a .utrace file — read its size for the response.
+            IFileManager& FM = IFileManager::Get();
+            Resp->SetNumberField(TEXT("size_bytes"), Dest.IsEmpty() ? 0 : FM.FileSize(*Dest));
+            Resp->SetStringField(TEXT("note"),       TEXT("Open this .utrace in UnrealInsights for analysis. "
+                                                          "Double-click the file or use Trace.Start <path> in Insights."));
+        }
+        else
+        {
+            Resp->SetStringField(TEXT("note"),       TEXT("Stop returned false; if the trace is no longer connected, the .utrace file "
+                                                          "at the destination above is the final recording."));
+        }
+    }
+    else
+    {
+        Resp->SetStringField(TEXT("note"),        TEXT("No active trace to stop."));
+    }
+    Resp->SetBoolField(TEXT("stopped"), bOk);
+
+    // Stop only asks the writer to close the trace, so a trace still connected right after an accepted stop is the
+    // pending teardown. A refused Stop (one already stopping, say), or no trace to stop, is fine only once no trace
+    // is connected.
+    const bool bConnectedAfter = FTraceAuxiliary::IsConnected();
+    const bool bEnded = bOk || !bConnectedAfter;
+    if (bWasTracing)
+    {
+        Resp->SetBoolField(TEXT("connected_after"), bConnectedAfter);
+    }
+
+    mcp_common::EMcpVerification Verification = mcp_common::EMcpVerification::Verified;
+    if (bConnectedAfter)
+    {
+        Verification = bOk ? mcp_common::EMcpVerification::NotVerifiable : mcp_common::EMcpVerification::Failed;
+    }
+    return mcp_common::MakeVerifiedReply(Resp, bEnded, Verification,
+        TEXT("FTraceAuxiliary::Stop return + FTraceAuxiliary::IsConnected after it"),
+        bConnectedAfter
+            ? TEXT("The trace is still connected right after Stop; an accepted stop closes the file asynchronously -- get_trace_status confirms connected false.")
+            : TEXT("No trace is connected."),
+        bEnded ? FString() : FString(TEXT("stop_trace: a trace is still connected after the call and no Stop was accepted; read get_trace_status and call again.")));
 }
 
 // MCP:get_trace_status - Reports whether Unreal Insights tracing is available in this build, whether a trace is recording right now, and to which file or server. Read-only and instant: it starts and stops nothing. Call it before start_trace to see whether a trace is already running (for example one started with -trace on the command line, which start_trace would not replace), or after stop_trace to confirm the recording ended. list_traces lists the recorded .utrace files on disk, and list_timing_regions the open timers of start_timing_region, which are not traces.
@@ -632,9 +645,9 @@ TSharedPtr<FJsonObject> HandleGetTraceStatus(const TSharedPtr<FJsonObject>& Para
     return mcp_common::MakeOkReply(Resp);
 }
 
-// MCP:add_trace_bookmark - Emit a TRACE_BOOKMARK into the active .utrace at the current frame. The bookmark channel must be enabled in the trace (default start_trace channels include it). The text is dynamic via printf-style formatting, but the Format token itself is a TEXT() literal as required by the macro's static_assert.
+// MCP:add_trace_bookmark - Emit a TRACE_BOOKMARK into the active .utrace at the current frame. The bookmark channel must be enabled in the trace (default start_trace channels include it). The text is dynamic via printf-style formatting, but the Format token itself is a TEXT() literal as required by the macro's static_assert. With no trace connected it is an error; bookmarked true means the event was emitted while a trace was connected. Whether it reaches the file (the bookmark channel on) is not verifiable here: open the .utrace in Insights.
 //   @param text - The bookmark text. Becomes the bookmark label in UnrealInsights.
-//   @returns { bookmarked: bool, text: string, frame: int, note: string }
+//   @returns { bookmarked: bool, text: string, frame: int, note: string, verification: object }
 TSharedPtr<FJsonObject> HandleBookmark(const TSharedPtr<FJsonObject>& Params)
 {
     FString Text;
@@ -656,12 +669,15 @@ TSharedPtr<FJsonObject> HandleBookmark(const TSharedPtr<FJsonObject>& Params)
     // the assertion.
     TRACE_BOOKMARK(TEXT("%s"), *Text);
 
+    // Reached only with a trace connected (checked above): the event was emitted into it.
     TSharedPtr<FJsonObject> Resp = MakeShared<FJsonObject>();
     Resp->SetBoolField  (TEXT("bookmarked"), true);
     Resp->SetStringField(TEXT("text"),       Text);
     Resp->SetNumberField(TEXT("frame"),      static_cast<double>(GFrameCounter));
-    Resp->SetStringField(TEXT("note"),       TEXT("Bookmark landed in the active .utrace. Open in UnrealInsights to view."));
-    return mcp_common::MakeOkReply(Resp);
+    Resp->SetStringField(TEXT("note"),       TEXT("Bookmark emitted into the active trace. Open the .utrace in UnrealInsights to view it."));
+    return mcp_common::MakeVerifiedReply(Resp, true, mcp_common::EMcpVerification::NotVerifiable,
+        TEXT("FTraceAuxiliary::IsConnected before TRACE_BOOKMARK"),
+        TEXT("A trace was connected when the bookmark was emitted; whether the trace records it (its bookmark channel enabled) is not read here."));
 }
 
 // MCP:start_timing_region - Starts a named wall-clock timer in this editor session, to measure how long a stretch of work (several tool calls, a PIE run) takes; end_timing_region with the same name stops it and returns the elapsed time in ms. It needs no Insights trace and writes nothing to a trace or to disk: the start time is kept in memory only and is lost when the editor restarts. Idempotent: a name that is already open keeps its original start time and returns already_started true with started false. list_timing_regions shows the open timers; for engine-level profiling use start_trace with add_trace_bookmark instead.
@@ -698,31 +714,29 @@ TSharedPtr<FJsonObject> HandleRegionStart(const TSharedPtr<FJsonObject>& Params)
     return mcp_common::MakeOkReply(Resp);
 }
 
-// MCP:end_timing_region - Close an open named region and return its duration in ms. Removes the region from the active set; subsequent end_timing_region with the same name returns an error.
+// MCP:end_timing_region - Close an open named region and return its duration in ms. Removes the region from the active set; subsequent end_timing_region with the same name returns an error. ended is whether the region was open and is now removed; a name that is not open fails the call with ended false.
 //   @param name - Region identifier. Must match an open region.
-//   @returns { ended: bool, name: string, duration_ms: float, duration_s: float }
+//   @returns { ended: bool, name: string, duration_ms?: float, duration_s?: float } -- the durations only when ended
 TSharedPtr<FJsonObject> HandleRegionEnd(const TSharedPtr<FJsonObject>& Params)
 {
     FString Name;
     if (TSharedPtr<FJsonObject> Missing = mcp_common::ReadRequiredString(Params, TEXT("name"), Name)) { return Missing; }
 
-    const double* StartTime = ActiveRegions.Find(Name);
-    if (!StartTime)
-    {
-        return mcp_common::MakeErrorReply(
-            FString::Printf(TEXT("Region '%s' was not started. Call start_timing_region first."), *Name));
-    }
-
-    const double DurationS = FPlatformTime::Seconds() - *StartTime;
-    const float  DurationMs = static_cast<float>(DurationS * 1000.0);
-    ActiveRegions.Remove(Name);
+    // One read-and-remove: its answer is whether this name was open and is now closed.
+    double StartTime = 0.0;
+    const bool bEnded = ActiveRegions.RemoveAndCopyValue(Name, StartTime);
 
     TSharedPtr<FJsonObject> Resp = MakeShared<FJsonObject>();
-    Resp->SetBoolField  (TEXT("ended"),       true);
+    Resp->SetBoolField  (TEXT("ended"),       bEnded);
     Resp->SetStringField(TEXT("name"),        Name);
-    Resp->SetNumberField(TEXT("duration_ms"), DurationMs);
-    Resp->SetNumberField(TEXT("duration_s"),  DurationS);
-    return mcp_common::MakeOkReply(Resp);
+    if (bEnded)
+    {
+        const double DurationS = FPlatformTime::Seconds() - StartTime;
+        Resp->SetNumberField(TEXT("duration_ms"), static_cast<float>(DurationS * 1000.0));
+        Resp->SetNumberField(TEXT("duration_s"),  DurationS);
+    }
+    return mcp_common::MakeOutcomeReply(Resp, bEnded, bEnded ? FString() : FString::Printf(
+        TEXT("Region '%s' was not started. Call start_timing_region first."), *Name));
 }
 
 // MCP:list_traces - Enumerate .utrace files in <ProjectDir>/Saved/Profiling/, returning their path, size and modification time, sorted by name and paged with offset/limit.
@@ -767,14 +781,14 @@ TSharedPtr<FJsonObject> HandleListTraces(const TSharedPtr<FJsonObject>& Params)
 // Headless-friendly (no Slate / no render).
 // ===========================================================================
 
-// MCP:create_runtime_virtual_texture - Create a URuntimeVirtualTexture asset at directory_path/asset_name with the given material type, tile count and tile size (both exponents, clamped silently), and save it; the save result is not checked. Returns asset_path, tile_count, tile_size and size in texels. Then use create_runtime_virtual_texture_volume and assign_runtime_virtual_texture_to_landscape.
+// MCP:create_runtime_virtual_texture - Create a URuntimeVirtualTexture asset at directory_path/asset_name with the given material type, tile count and tile size (both exponents, clamped silently), and save it. The settings are read back off the asset: applied is false, and the call fails, when one differs from the (clamped) request; a failed save also fails it, with saved=false and save_error. Returns asset_path, tile_count, tile_size and size in texels. Then use create_runtime_virtual_texture_volume and assign_runtime_virtual_texture_to_landscape.
 //   @param asset_name - Name of the new RVT asset (e.g. "RVT_Landscape"), without a folder.
 //   @param directory_path - Content folder as a long package path (e.g. "/Game/VirtualTextures"), not a relative one (default /Game).
 //   @param material_type - One of "BaseColor_Normal_Specular", "BaseColor_Normal_Roughness" or "WorldHeight", case-insensitive (default "BaseColor_Normal_Specular"); any other value, BaseColor_YCoCg included, is refused.
 //   @param tile_count - Exponent of the size in tiles: 2^n tiles, clamped to 0..12 (default 8 = 256 tiles); a texel value such as 256 is clamped to 12.
 //   @param tile_size - Exponent of the tile size: 2^(n+6) texels, clamped to 0..4 (default 2 = 256 texels).
 //   @param continuous_update - When true, already mapped pages are re-rendered round-robin (bContinuousUpdate); default false.
-//   @returns { asset_path, material_type, tile_count, tile_size, size }
+//   @returns { asset_path, material_type, tile_count, tile_size, size, applied, saved, save_error? }
 TSharedPtr<FJsonObject> HandleCreateRVTAsset(const TSharedPtr<FJsonObject>& Params)
 {
     FString AssetName, DirPath;
@@ -809,20 +823,28 @@ TSharedPtr<FJsonObject> HandleCreateRVTAsset(const TSharedPtr<FJsonObject>& Para
     }
     UPackage* Package = RVT->GetOutermost();
     // TileCount/TileSize/MaterialType/bContinuousUpdate are PROTECTED. Use reflection to set them.
-    if (FIntProperty* TileCountProp = FindFProperty<FIntProperty>(RVT->GetClass(), TEXT("TileCount")))
+    const int32 TileCountClamped = FMath::Clamp(TileCountLog2, 0, 12);
+    const int32 TileSizeClamped = FMath::Clamp(TileSizeLog2, 0, 4);
+    FIntProperty* TileCountProp = FindFProperty<FIntProperty>(RVT->GetClass(), TEXT("TileCount"));
+    if (TileCountProp)
     {
-        const int32 TileCountClamped = FMath::Clamp(TileCountLog2, 0, 12);
         TileCountProp->SetPropertyValue_InContainer(RVT, TileCountClamped);
     }
-    if (FIntProperty* TileSizeProp = FindFProperty<FIntProperty>(RVT->GetClass(), TEXT("TileSize")))
+    FIntProperty* TileSizeProp = FindFProperty<FIntProperty>(RVT->GetClass(), TEXT("TileSize"));
+    if (TileSizeProp)
     {
-        const int32 TileSizeClamped = FMath::Clamp(TileSizeLog2, 0, 4);
         TileSizeProp->SetPropertyValue_InContainer(RVT, TileSizeClamped);
     }
-    if (FByteProperty* MatTypeProp = FindFProperty<FByteProperty>(RVT->GetClass(), TEXT("MaterialType")))
+    // MaterialType is an `enum class : uint8` UPROPERTY, so it reflects as an FEnumProperty (an FByteProperty only
+    // for an old TEnumAsByte declaration): write its underlying integer.
+    if (FEnumProperty* MatTypeEnumProp = FindFProperty<FEnumProperty>(RVT->GetClass(), TEXT("MaterialType")))
     {
-        const uint8 MatTypeByte = (uint8)MatType;
-        MatTypeProp->SetPropertyValue_InContainer(RVT, MatTypeByte);
+        MatTypeEnumProp->GetUnderlyingProperty()->SetIntPropertyValue(
+            MatTypeEnumProp->ContainerPtrToValuePtr<void>(RVT), static_cast<int64>(MatType));
+    }
+    else if (FByteProperty* MatTypeProp = FindFProperty<FByteProperty>(RVT->GetClass(), TEXT("MaterialType")))
+    {
+        MatTypeProp->SetPropertyValue_InContainer(RVT, static_cast<uint8>(MatType));
     }
     if (FBoolProperty* ContinuousProp = FindFProperty<FBoolProperty>(RVT->GetClass(), TEXT("bContinuousUpdate")))
     {
@@ -830,14 +852,14 @@ TSharedPtr<FJsonObject> HandleCreateRVTAsset(const TSharedPtr<FJsonObject>& Para
     }
 
     FAssetRegistryModule::AssetCreated(RVT);
-    Package->MarkPackageDirty();
-    const FString PackageFileName = FPackageName::LongPackageNameToFilename(
-        Package->GetName(), FPackageName::GetAssetPackageExtension());
-    FSavePackageArgs SaveArgs;
-    SaveArgs.TopLevelFlags = RF_Public | RF_Standalone;
-    SaveArgs.SaveFlags = SAVE_NoError;
-    SaveArgs.Error = GError;
-    UPackage::SavePackage(Package, RVT, *PackageFileName, SaveArgs);
+    FString SaveError;
+    const bool bSaved = mcp_common::SaveAssetPackage(Package, RVT, SaveError);
+
+    // Re-read the saved asset: a property the reflection lookup missed was never written.
+    const bool bApplied = TileCountProp != nullptr && TileCountProp->GetPropertyValue_InContainer(RVT) == TileCountClamped
+        && TileSizeProp != nullptr && TileSizeProp->GetPropertyValue_InContainer(RVT) == TileSizeClamped
+        && RVT->GetMaterialType() == MatType
+        && RVT->GetContinuousUpdate() == bContinuous;
 
     TSharedPtr<FJsonObject> Data = MakeShared<FJsonObject>();
     Data->SetStringField(TEXT("asset_path"), RVT->GetPathName());
@@ -845,7 +867,14 @@ TSharedPtr<FJsonObject> HandleCreateRVTAsset(const TSharedPtr<FJsonObject>& Para
     Data->SetNumberField(TEXT("tile_count"), RVT->GetTileCount());
     Data->SetNumberField(TEXT("tile_size"), RVT->GetTileSize());
     Data->SetNumberField(TEXT("size"), RVT->GetSize());
-    return mcp_common::MakeOkReply(Data);
+    Data->SetBoolField(TEXT("applied"), bApplied);
+    if (!bApplied)
+    {
+        mcp_common::AddSaveOutcome(Data, bSaved, SaveError);
+        return mcp_common::MakeOutcomeReply(Data, false,
+            mcp_common::MeasuredOutcomeError(TEXT("create_runtime_virtual_texture"), TEXT("applied")));
+    }
+    return mcp_common::MakeSavedReply(Data, bSaved, TEXT("create_runtime_virtual_texture"), SaveError);
 }
 
 // MCP:get_runtime_virtual_texture_info - Read a URuntimeVirtualTexture asset without changing it: material_type (full enum name, e.g. "ERuntimeVirtualTextureMaterialType::WorldHeight"), tile_count in tiles, tile_size and size in texels (not the exponents create_runtime_virtual_texture takes), and continuous_update.
@@ -895,12 +924,36 @@ TSharedPtr<FJsonObject> HandleGetRVTInfo(const TSharedPtr<FJsonObject>& Params)
 // (the URuntimeVirtualTextureComponent that registers the producer + defines the
 // world-space region) nothing PRODUCES the RVT -- the chain is incomplete.
 
-// MCP:create_runtime_virtual_texture_volume - Spawn an ARuntimeVirtualTextureVolume (the RVT producer that registers the runtime virtual texture into the scene and defines its world-space region) bound to an RVT asset. Without a volume, assign_runtime_virtual_texture_to_landscape only wires the landscape as a writer -- nothing produces the RVT. Optionally fits the volume bounds to an actor (usually the landscape) in the same call. Headless-safe: spawns with a null VirtualTexture (no render-state) then binds a valid RVT. Idempotent: returns the existing volume if one already targets this RVT.
+namespace UEAgentPerformanceImpl
+{
+    /**
+     * The actor URuntimeVirtualTextureComponent::BoundsAlignActor names now (a protected UPROPERTY, so it is read by
+     * reflection): null when unset, not loaded, or the property is not found.
+     */
+    const AActor* ReadRVTBoundsAlignActor(const URuntimeVirtualTextureComponent* Comp)
+    {
+        const FObjectPropertyBase* Prop = CastField<FObjectPropertyBase>(
+            URuntimeVirtualTextureComponent::StaticClass()->FindPropertyByName(TEXT("BoundsAlignActor")));
+        return Prop ? Cast<AActor>(Prop->GetObjectPropertyValue_InContainer(Comp)) : nullptr;
+    }
+
+    /** The fit's evidence: RuntimeVirtualTexture::SetBounds computes the transform itself, so it is reported, not checked. */
+    void AddRVTBoundsFitEvidence(const TSharedPtr<FJsonObject>& Data, const ARuntimeVirtualTextureVolume* Volume)
+    {
+        Data->SetArrayField(TEXT("volume_location"), mcp_common::VectorToJsonArray(Volume->GetActorLocation()));
+        Data->SetArrayField(TEXT("volume_scale"), mcp_common::VectorToJsonArray(Volume->GetActorScale3D()));
+        mcp_common::AddVerificationEvidence(Data, mcp_common::EMcpVerification::NotVerifiable,
+            TEXT("RuntimeVirtualTexture::SetBounds"),
+            TEXT("the align actor binding is re-read; the transform SetBounds computed is reported as volume_location/volume_scale, not compared with an expected box"));
+    }
+}
+
+// MCP:create_runtime_virtual_texture_volume - Spawn an ARuntimeVirtualTextureVolume (the RVT producer that registers the runtime virtual texture into the scene and defines its world-space region) bound to an RVT asset. Without a volume, assign_runtime_virtual_texture_to_landscape only wires the landscape as a writer -- nothing produces the RVT. Optionally fits the volume bounds to an actor (usually the landscape) in the same call. Headless-safe: spawns with a null VirtualTexture (no render-state) then binds a valid RVT. Idempotent: returns the existing volume if one already targets this RVT. The new volume is read back (alive in the editor world, RVT bound, label, align actor); a mismatch fails the call. The fitted transform is reported, not checked.
 //   @param rvt_asset_path - Required. /Game path to the URuntimeVirtualTexture asset (create_runtime_virtual_texture).
 //   @param bounds_align_actor - Optional. Name/label of an actor (usually the ALandscape) to fit the volume bounds to; runs the engine "Set Bounds" after binding.
 //   @param volume_name - Optional. Actor label for the spawned volume.
 //   @param location - Optional [x,y,z] spawn location (default [0,0,0]; overridden by the bounds-align when bounds_align_actor is given).
-//   @returns { volume_name, rvt_asset_path, bounds_aligned, bounds_align_actor?, already_existed }
+//   @returns { volume_name, rvt_asset_path, bounds_aligned, bounds_align_actor?, already_existed, rvt_bound?, volume_location?, volume_scale?, verification? }
 TSharedPtr<FJsonObject> HandleCreateRVTVolume(const TSharedPtr<FJsonObject>& Params)
 {
     UWorld* World = nullptr;
@@ -927,7 +980,8 @@ TSharedPtr<FJsonObject> HandleCreateRVTVolume(const TSharedPtr<FJsonObject>& Par
             D->SetStringField(TEXT("rvt_asset_path"), RVTPath);
             D->SetBoolField(TEXT("bounds_aligned"), false);
             D->SetBoolField(TEXT("already_existed"), true);
-            return mcp_common::MakeOkReply(D);
+            return mcp_common::MakeNoChangeReply(D,
+                TEXT("TActorIterator found an ARuntimeVirtualTextureVolume whose GetVirtualTexture is the RVT"));
         }
     }
 
@@ -1000,24 +1054,36 @@ TSharedPtr<FJsonObject> HandleCreateRVTVolume(const TSharedPtr<FJsonObject>& Par
     }
     Volume->MarkPackageDirty();
 
+    // Read the new volume back: alive in the editor world, the RVT bound, the label and align actor it was given.
+    const bool bAlive = IsValid(Volume) && !Volume->IsActorBeingDestroyed() && Volume->GetWorld() == World;
+    const bool bRVTBound = Comp->GetVirtualTexture() == RVT;
+    const bool bLabelHolds = VolumeLabel.IsEmpty() || Volume->GetActorLabel() == VolumeLabel.TrimStartAndEnd();
+    const bool bAlignHolds = AlignActor == nullptr || UEAgentPerformanceImpl::ReadRVTBoundsAlignActor(Comp) == AlignActor;
+    const bool bCreated = bAlive && bRVTBound && bLabelHolds && bAlignHolds;
+
     TSharedPtr<FJsonObject> D = MakeShared<FJsonObject>();
     D->SetStringField(TEXT("volume_name"), Volume->GetActorLabel());
     D->SetStringField(TEXT("rvt_asset_path"), RVTPath);
-    D->SetBoolField(TEXT("bounds_aligned"), bAligned);
+    D->SetBoolField(TEXT("rvt_bound"), bRVTBound);
+    D->SetBoolField(TEXT("bounds_aligned"), bAligned && bAlignHolds);
     if (AlignActor)
     {
         D->SetStringField(TEXT("bounds_align_actor"), AlignName);
+        UEAgentPerformanceImpl::AddRVTBoundsFitEvidence(D, Volume);
     }
     D->SetBoolField(TEXT("already_existed"), false);
-    return mcp_common::MakeOkReply(D);
+    return mcp_common::MakeOutcomeReply(D, bCreated, bCreated ? FString() : FString::Printf(
+        TEXT("create_runtime_virtual_texture_volume: the spawned volume '%s' reads back alive=%s, rvt_bound=%s, label_ok=%s, align_actor_ok=%s."),
+        *Volume->GetActorLabel(), bAlive ? TEXT("true") : TEXT("false"), bRVTBound ? TEXT("true") : TEXT("false"),
+        bLabelHolds ? TEXT("true") : TEXT("false"), bAlignHolds ? TEXT("true") : TEXT("false")));
 }
 
-// MCP:set_runtime_virtual_texture_volume_bounds - Fit an existing ARuntimeVirtualTextureVolume's bounds to an actor -- the engine "Set Bounds" button (RuntimeVirtualTexture::SetBounds). Sets the volume's BoundsAlignActor and recomputes its transform to cover that actor (a landscape uses its complete bounds) plus any primitives writing to the volume's RVT. The volume must already have its RVT bound (create_runtime_virtual_texture_volume). Optional landscape texel-snap + bounds expansion.
+// MCP:set_runtime_virtual_texture_volume_bounds - Fit an existing ARuntimeVirtualTextureVolume's bounds to an actor -- the engine "Set Bounds" button (RuntimeVirtualTexture::SetBounds). Sets the volume's BoundsAlignActor and recomputes its transform to cover that actor (a landscape uses its complete bounds) plus any primitives writing to the volume's RVT. The volume must already have its RVT bound (create_runtime_virtual_texture_volume). Optional landscape texel-snap + bounds expansion. The align actor, snap and expand values are read back off the component and applied is false, failing the call, when one differs; the transform SetBounds computes is reported (volume_location/volume_scale), not checked.
 //   @param volume_name - Required. Actor name/label of the ARuntimeVirtualTextureVolume.
 //   @param bounds_align_actor - Required. Name/label of the actor (usually the ALandscape) to fit the bounds to.
 //   @param snap_to_landscape - Optional bool. Snap virtual-texture texels to landscape vertices (only meaningful when the align actor is a landscape).
 //   @param expand_bounds - Optional float >= 0. Amount to expand the computed bounds.
-//   @returns { volume_name, bounds_align_actor, snap_to_landscape, expand_bounds, applied }
+//   @returns { volume_name, bounds_align_actor, snap_to_landscape, expand_bounds, applied, volume_location, volume_scale, verification }
 TSharedPtr<FJsonObject> HandleSetRVTVolumeBounds(const TSharedPtr<FJsonObject>& Params)
 {
     UWorld* World = nullptr;
@@ -1056,18 +1122,25 @@ TSharedPtr<FJsonObject> HandleSetRVTVolumeBounds(const TSharedPtr<FJsonObject>& 
         return mcp_common::MakeErrorReply(FString::Printf(TEXT("bounds_align_actor not found: %s"), *AlignName));
     }
 
-    // snap/expand are protected UPROPERTYs with no public setter -> reflection.
+    // snap/expand are protected UPROPERTYs with no public setter -> reflection, and are read back the same way.
     bool bSnap = false;
+    bool bSnapHolds = true;
     if (Params->TryGetBoolField(TEXT("snap_to_landscape"), bSnap))
     {
         FString Err;
-        mcp_common::SetObjectProperty(Comp, TEXT("bSnapBoundsToLandscape"), MakeShared<FJsonValueBoolean>(bSnap), Err);
+        const bool bWritten = mcp_common::SetObjectProperty(Comp, TEXT("bSnapBoundsToLandscape"), MakeShared<FJsonValueBoolean>(bSnap), Err);
+        const FBoolProperty* SnapProp = FindFProperty<FBoolProperty>(Comp->GetClass(), TEXT("bSnapBoundsToLandscape"));
+        bSnapHolds = bWritten && SnapProp != nullptr && SnapProp->GetPropertyValue_InContainer(Comp) == bSnap;
     }
     double ExpandD = 0.0;
+    bool bExpandHolds = true;
     if (Params->TryGetNumberField(TEXT("expand_bounds"), ExpandD))
     {
         FString Err;
-        mcp_common::SetObjectProperty(Comp, TEXT("ExpandBounds"), MakeShared<FJsonValueNumber>(ExpandD), Err);
+        const bool bWritten = mcp_common::SetObjectProperty(Comp, TEXT("ExpandBounds"), MakeShared<FJsonValueNumber>(ExpandD), Err);
+        const FNumericProperty* ExpandProp = FindFProperty<FNumericProperty>(Comp->GetClass(), TEXT("ExpandBounds"));
+        bExpandHolds = bWritten && ExpandProp != nullptr && FMath::IsNearlyEqual(
+            ExpandProp->GetFloatingPointPropertyValue(ExpandProp->ContainerPtrToValuePtr<void>(Comp)), ExpandD, 1e-3);
     }
 
     FScopedTransaction Transaction(NSLOCTEXT("UEAgent", "SetRVTVolumeBounds", "Set RVT Volume Bounds (MCP)"));
@@ -1075,13 +1148,20 @@ TSharedPtr<FJsonObject> HandleSetRVTVolumeBounds(const TSharedPtr<FJsonObject>& 
     RuntimeVirtualTexture::SetBounds(Comp);  // Modify + SetActorTransform + PostEditMove on the volume
     Volume->MarkPackageDirty();
 
+    const bool bAlignHolds = UEAgentPerformanceImpl::ReadRVTBoundsAlignActor(Comp) == AlignActor;
+    const bool bApplied = bAlignHolds && bSnapHolds && bExpandHolds;
+
     TSharedPtr<FJsonObject> D = MakeShared<FJsonObject>();
     D->SetStringField(TEXT("volume_name"), Volume->GetActorLabel());
     D->SetStringField(TEXT("bounds_align_actor"), AlignName);
     D->SetBoolField(TEXT("snap_to_landscape"), bSnap);
     D->SetNumberField(TEXT("expand_bounds"), ExpandD);
-    D->SetBoolField(TEXT("applied"), true);
-    return mcp_common::MakeOkReply(D);
+    D->SetBoolField(TEXT("applied"), bApplied);
+    UEAgentPerformanceImpl::AddRVTBoundsFitEvidence(D, Volume);
+    return mcp_common::MakeOutcomeReply(D, bApplied, bApplied ? FString() : FString::Printf(
+        TEXT("set_runtime_virtual_texture_volume_bounds: '%s' reads back align_actor_ok=%s, snap_ok=%s, expand_ok=%s after the write."),
+        *Volume->GetActorLabel(), bAlignHolds ? TEXT("true") : TEXT("false"),
+        bSnapHolds ? TEXT("true") : TEXT("false"), bExpandHolds ? TEXT("true") : TEXT("false")));
 }
 
 namespace UEAgentPerformanceImpl
@@ -1297,10 +1377,10 @@ TSharedPtr<FJsonObject> HandleAssignRVTToLandscape(const TSharedPtr<FJsonObject>
 // Unassign RVT + region introspection.
 // ---------------------------------------------------------------------------
 
-// MCP:unassign_runtime_virtual_texture_from_landscape - Inverse of assign_runtime_virtual_texture_to_landscape: clears ONE slot of a landscape's RuntimeVirtualTextures array, breaking the binding without leaving a dangling entry behind. It unbinds only -- the RVT asset itself survives (delete_asset with expected_class "RuntimeVirtualTexture" destroys that). Reports the asset path that was in the slot, so the operation is reversible.
+// MCP:unassign_runtime_virtual_texture_from_landscape - Inverse of assign_runtime_virtual_texture_to_landscape: clears ONE slot of a landscape's RuntimeVirtualTextures array, and the same slot of each of its streaming proxies (assign writes them, and in World Partition they are what render), breaking the binding without leaving a dangling entry behind. The landscape and every proxy are read back: cleared is false, and the call fails, when any still holds an RVT in the slot. It unbinds only -- the RVT asset itself survives (delete_asset with expected_class "RuntimeVirtualTexture" destroys that). Reports the asset path that was in the slot, so the operation is reversible.
 //   @param landscape_name - Actor name (or label) of the ALandscape actor (omit for first landscape in world)
 //   @param slot_index - 0-based index to clear (default 0)
-//   @returns { cleared, slot_index, previous_rvt_asset_path?, landscape }
+//   @returns { cleared, slot_index, previous_rvt_asset_path?, landscape, proxies_cleared, proxies_still_bound }
 
 TSharedPtr<FJsonObject> HandleUnassignRVTFromLandscape(const TSharedPtr<FJsonObject>& Params)
 {
@@ -1351,19 +1431,58 @@ TSharedPtr<FJsonObject> HandleUnassignRVTFromLandscape(const TSharedPtr<FJsonObj
     {
         PreviousPath = Landscape->RuntimeVirtualTextures[SlotIdx]->GetPathName();
     }
-    Landscape->Modify();
-    Landscape->RuntimeVirtualTextures[SlotIdx] = nullptr;
-    Landscape->MarkPackageDirty();
+    UEAgentPerformanceImpl::WriteRVTSlot(*Landscape, SlotIdx, nullptr);
+
+    // The streaming proxies keep their own copy of the array (assign writes every one of them), and in World Partition
+    // they are what render, so the slot is cleared on each of them as well.
+    TArray<ALandscapeStreamingProxy*> Proxies;
+    if (ULandscapeInfo* Info = Landscape->GetLandscapeInfo())
+    {
+        Info->ForEachLandscapeProxy([&Proxies](ALandscapeProxy* Proxy) -> bool
+        {
+            if (ALandscapeStreamingProxy* StreamingProxy = Cast<ALandscapeStreamingProxy>(Proxy))
+            {
+                Proxies.AddUnique(StreamingProxy);
+            }
+            return true;   // keep walking
+        });
+    }
+    auto SlotIsBound = [SlotIdx](const ALandscapeProxy& Proxy)
+    {
+        return Proxy.RuntimeVirtualTextures.IsValidIndex(SlotIdx) && Proxy.RuntimeVirtualTextures[SlotIdx] != nullptr;
+    };
+    int32 ProxiesCleared = 0;
+    for (ALandscapeStreamingProxy* Proxy : Proxies)
+    {
+        if (Proxy && SlotIsBound(*Proxy))
+        {
+            UEAgentPerformanceImpl::WriteRVTSlot(*Proxy, SlotIdx, nullptr);
+            ++ProxiesCleared;
+        }
+    }
+
+    // Re-read the landscape and every proxy: none may still hold an RVT in the slot.
+    int32 ProxiesStillBound = 0;
+    for (const ALandscapeStreamingProxy* Proxy : Proxies)
+    {
+        ProxiesStillBound += (Proxy && SlotIsBound(*Proxy)) ? 1 : 0;
+    }
+    const bool bLandscapeCleared = !SlotIsBound(*Landscape);
+    const bool bCleared = bLandscapeCleared && ProxiesStillBound == 0;
 
     TSharedPtr<FJsonObject> Resp = MakeShared<FJsonObject>();
-    Resp->SetBoolField(TEXT("cleared"), true);
+    Resp->SetBoolField(TEXT("cleared"), bCleared);
     Resp->SetNumberField(TEXT("slot_index"), SlotIdx);
     if (!PreviousPath.IsEmpty())
     {
         Resp->SetStringField(TEXT("previous_rvt_asset_path"), PreviousPath);
     }
     Resp->SetStringField(TEXT("landscape"), Landscape->GetName());
-    return mcp_common::MakeOkReply(Resp);
+    Resp->SetNumberField(TEXT("proxies_cleared"), ProxiesCleared);
+    Resp->SetNumberField(TEXT("proxies_still_bound"), ProxiesStillBound);
+    return mcp_common::MakeOutcomeReply(Resp, bCleared, bCleared ? FString() : FString::Printf(
+        TEXT("unassign_runtime_virtual_texture_from_landscape: after the clear, slot %d of '%s' reads landscape_cleared=%s and %d streaming proxy(ies) still holding an RVT."),
+        SlotIdx, *Landscape->GetName(), bLandscapeCleared ? TEXT("true") : TEXT("false"), ProxiesStillBound));
 }
 
 // MCP:list_timing_regions - Read-side of start_timing_region: the named timing regions still OPEN in this bridge instance, each with how long it has been running. Use it to spot a region you forgot to close, or to read an elapsed time without ending the region. Entries disappear when end_timing_region closes them, one name at a time; the state is per bridge instance and does not survive a restart.

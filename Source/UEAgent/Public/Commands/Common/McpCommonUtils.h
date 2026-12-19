@@ -723,6 +723,17 @@ namespace mcp_common
                                                 const TSharedPtr<FJsonValue>& Value, FString& OutErrorMessage);
 
     /**
+     * Whether Property of the object or struct at Container holds Value, as SetPropertyValueFromJson would write it:
+     * Value is converted into a scratch copy of the held value and compared element by element with FProperty::Identical
+     * and PPF_DeepComparison. A JSON object given to an object property (a subobject the write builds) is compared field
+     * by field against the held subobject, since each conversion builds a new one; a key the class has no property for
+     * is skipped, as the converter skips it. False when Value does not convert.
+     * PropertyName only feeds the converter's errors.
+     */
+    UEAGENT_API bool PropertyHoldsJson(FProperty* Property, const void* Container, const FString& PropertyName,
+                                       const TSharedPtr<FJsonValue>& Value);
+
+    /**
      * The editor world (GEditor's edit context), or nullptr if
      * GEditor is null. Used by every handler that needs to spawn /
      * look up / mutate actors in the editor's world.
@@ -1148,6 +1159,20 @@ namespace mcp_common
         const FString& VerificationMethod,
         const FString& VerificationDetail = FString(),
         const FString& ErrorMessage = FString());
+
+    /**
+     * Reply for a write that had nothing to do: the handler READ the target and found it already as requested
+     * (already present, already absent, already set), so nothing was changed or saved. success is true; data gets
+     * changed=false unless the caller set it, and a Verified evidence entry naming the read that proved it.
+     * Use it only on a path reached after that read, never for a check that was skipped: a skipped check is
+     * NotAttempted, an unobservable one NotVerifiable (MakeVerifiedReply).
+     *   ReadMethod -- the read that found the state, e.g. "USkeleton::GetAnimNotifies contains the name".
+     *   Detail     -- optional; what was found.
+     */
+    UEAGENT_API TSharedPtr<FJsonObject> MakeNoChangeReply(
+        const TSharedPtr<FJsonObject>& Data,
+        const FString& ReadMethod,
+        const FString& Detail = FString());
 
     // =====================================================================
     // RECURSIVE FGameplayTag GUARDRAIL

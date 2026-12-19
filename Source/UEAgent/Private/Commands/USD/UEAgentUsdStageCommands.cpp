@@ -365,7 +365,7 @@ TSharedPtr<FJsonObject> HandleCreateUsdStage(const TSharedPtr<FJsonObject>& Para
 // ---------------------------------------------------------------------------
 // close_usd_stage
 // ---------------------------------------------------------------------------
-// MCP:close_usd_stage - Close a USD stage by its LLM-facing stage_name.  Removes the stage from the LLM-facing UEAgent::UsdRegistry::GStageNameCache AND calls UnrealUSDWrapper::EraseStageFromCache on it — this is the ONLY way to release a memory stage (memory stages are never closed automatically, even on editor shutdown). If stage_name is not in the cache the call returns success with a note rather than an error (idempotent — closing an already-closed stage is a no-op). The 'removed_from_cache' field reports whether the stage was actually present in the UnrealUSDWrapper stage cache at close time.
+// MCP:close_usd_stage - Close a USD stage by its LLM-facing stage_name.  Removes the stage from the LLM-facing UEAgent::UsdRegistry::GStageNameCache AND calls UnrealUSDWrapper::EraseStageFromCache on it — this is the ONLY way to release a memory stage (memory stages are never closed automatically, even on editor shutdown). If stage_name is not in the cache the call returns success with a note rather than an error (idempotent — closing an already-closed stage is a no-op). closed is read back: the name must be gone from the registry and the stage from the USD stage cache, else success is false. 'removed_from_cache' is true when the stage was in the UnrealUSDWrapper stage cache at close time and is not after it.
 //   @param stage_name [string!] - Name the stage was registered under via open_usd_stage or create_usd_stage.
 //   @returns { stage_name: string, closed: bool, was_in_cache: bool, removed_from_cache: bool, note: string? }
 
@@ -377,37 +377,44 @@ TSharedPtr<FJsonObject> HandleCloseUsdStage(const TSharedPtr<FJsonObject>& Param
     TSharedPtr<FJsonObject> Data = MakeShared<FJsonObject>();
     Data->SetStringField(TEXT("stage_name"), StageName);
 
-    UE::FUsdStage* Found = UEAgent::UsdRegistry::GStageNameCache.Find(StageName);
-    if (!Found || !(*Found))
+    const auto IsInUsdCache = [](const UE::FUsdStage& Candidate)
     {
-        // Idempotent: not in cache = already closed. Return success with a note.
-        Data->SetBoolField(TEXT("closed"), true);
-        Data->SetBoolField(TEXT("was_in_cache"), false);
-        Data->SetBoolField(TEXT("removed_from_cache"), false);
-        Data->SetStringField(TEXT("note"), TEXT("stage_name not in cache (already closed or never opened)"));
-        return mcp_common::MakeOkReply(Data);
-    }
-
-    const UE::FUsdStage Stage = *Found;
-
-    // Was it in the UnrealUSDWrapper stage cache? Snapshot before erase.
-    bool bWasInUsdCache = false;
-    for (const UE::FUsdStage& S : UnrealUSDWrapper::GetAllStagesFromCache())
-    {
-        if (S && S == Stage)  // FUsdStage operator== compares underlying pxr::UsdStageRefPtr
+        for (const UE::FUsdStage& S : UnrealUSDWrapper::GetAllStagesFromCache())
         {
-            bWasInUsdCache = true;
-            break;
+            if (S && S == Candidate)  // FUsdStage operator== compares underlying pxr::UsdStageRefPtr
+            {
+                return true;
+            }
         }
+        return false;
+    };
+
+    // Not registered = already closed: an honest no-op, read from the registry. Otherwise the stage is erased from
+    // the USD stage cache and the registry, then both are read again.
+    UE::FUsdStage* Found = UEAgent::UsdRegistry::GStageNameCache.Find(StageName);
+    const bool bRegistered = Found && *Found;
+    bool bWasInUsdCache = false;
+    bool bStillInUsdCache = false;
+    if (bRegistered)
+    {
+        const UE::FUsdStage Stage = *Found;
+        bWasInUsdCache = IsInUsdCache(Stage);
+        UnrealUSDWrapper::EraseStageFromCache(Stage);
+        UEAgent::UsdRegistry::GStageNameCache.Remove(StageName);
+        bStillInUsdCache = IsInUsdCache(Stage);
     }
+    else
+    {
+        Data->SetStringField(TEXT("note"), TEXT("stage_name not in cache (already closed or never opened)"));
+    }
+    const bool bClosed = !UEAgent::UsdRegistry::GStageNameCache.Contains(StageName) && !bStillInUsdCache;
 
-    UnrealUSDWrapper::EraseStageFromCache(Stage);
-    UEAgent::UsdRegistry::GStageNameCache.Remove(StageName);
-
-    Data->SetBoolField(TEXT("closed"), true);
+    Data->SetBoolField(TEXT("closed"), bClosed);
     Data->SetBoolField(TEXT("was_in_cache"), bWasInUsdCache);
-    Data->SetBoolField(TEXT("removed_from_cache"), bWasInUsdCache);
-    return mcp_common::MakeOkReply(Data);
+    Data->SetBoolField(TEXT("removed_from_cache"), bWasInUsdCache && !bStillInUsdCache);
+    return mcp_common::MakeOutcomeReply(Data, bClosed, bClosed ? FString() : FString::Printf(
+        TEXT("close_usd_stage: '%s' is still %s after the close"), *StageName,
+        bStillInUsdCache ? TEXT("in the USD stage cache") : TEXT("registered under that name")));
 }
 
 // ---------------------------------------------------------------------------
@@ -570,7 +577,7 @@ TSharedPtr<FJsonObject> HandleSetUsdStageTimeRange(const TSharedPtr<FJsonObject>
 // ---------------------------------------------------------------------------
 // save_usd_stage
 // ---------------------------------------------------------------------------
-// MCP:save_usd_stage - Save a USD stage's file layers to disk: the root layer and every sublayer of its stack (UE::FSdfLayer::Save on each), each one only when it is dirty unless force is set. layers reports every layer with was_dirty, saved, dirty after and, for one left alone, skipped ("clean", or "anonymous" for an in-memory layer, which has no file); layers_saved counts the writes. Session layers are never saved (they are in-memory by design); a memory-only stage is exported with flatten_usd_stage instead. When nothing needs saving (every layer clean) nothing is written and the call succeeds with layers_saved 0, saved false and a note. saved is true when at least one layer was written and every dirty layer was; a dirty layer left unsaved -- its Save returned false, or it is anonymous, with no file to write -- fails the call with saved false and a save_error naming it. Use force=true to re-write clean file layers (rare — typically only when a downstream tool requires a specific mtime). list_usd_stage_layers shows which layers are dirty first.
+// MCP:save_usd_stage - Save a USD stage's file layers to disk: the root layer and every sublayer of its stack (UE::FSdfLayer::Save on each), each one only when it is dirty unless force is set. layers reports every layer with was_dirty, saved, dirty after and, for one left alone, skipped ("clean", or "anonymous" for an in-memory layer, which has no file); layers_saved counts the writes. Session layers are never saved (they are in-memory by design); a memory-only stage is exported with flatten_usd_stage instead. When nothing needs saving (every layer clean) nothing is written and the call succeeds with layers_saved 0, saved false and a note. saved is true when at least one layer was written and every dirty layer was; a dirty layer left unsaved -- its Save returned false or it still reads dirty after it, or it is anonymous, with no file to write -- fails the call with saved false and a save_error naming it. Use force=true to re-write clean file layers (rare — typically only when a downstream tool requires a specific mtime). list_usd_stage_layers shows which layers are dirty first.
 //   @param stage_name [string!] - Name the stage was registered under, OR an absolute file path to auto-open.
 //   @param force [bool] - Re-save every file layer of the stack even when it is clean (default false: only dirty layers are written).
 //   @returns { stage_name: string, resolution: string, saved: bool, layers_saved: int, layers: [{ identifier: string, real_path: string, is_root: bool, was_dirty: bool, saved: bool, dirty: bool, skipped?: string }], dirty: bool (the root layer after the save), force: bool, real_path: string (the root layer's), note?: string (nothing needed saving), save_error?: string (the dirty layers left unsaved), errors: [string]? }
@@ -636,7 +643,10 @@ TSharedPtr<FJsonObject> HandleSaveUsdStage(const TSharedPtr<FJsonObject>& Params
         }
         else
         {
-            UEAgent::UsdCommon::CaptureUsdErrors([&Layer, &bLayerSaved, bForce]() { bLayerSaved = Layer.Save(bForce); }, Result);
+            bool bSaveReturned = false;
+            UEAgent::UsdCommon::CaptureUsdErrors([&Layer, &bSaveReturned, bForce]() { bSaveReturned = Layer.Save(bForce); }, Result);
+            // Read back: a written layer reads clean afterwards.
+            bLayerSaved = bSaveReturned && !Layer.IsDirty();
             if (bLayerSaved)
             {
                 ++LayersWritten;
@@ -659,7 +669,7 @@ TSharedPtr<FJsonObject> HandleSaveUsdStage(const TSharedPtr<FJsonObject>& Params
     TArray<FString> Unsaved;
     if (LayersFailed.Num() > 0)
     {
-        Unsaved.Add(FString::Printf(TEXT("Save(force=%s) returned false for %s"), bForce ? TEXT("true") : TEXT("false"),
+        Unsaved.Add(FString::Printf(TEXT("Save(force=%s) returned false, or the layer still reads dirty, for %s"), bForce ? TEXT("true") : TEXT("false"),
             *FString::Join(LayersFailed, TEXT(", "))));
     }
     if (LayersDirtyAnonymous.Num() > 0)
@@ -672,14 +682,15 @@ TSharedPtr<FJsonObject> HandleSaveUsdStage(const TSharedPtr<FJsonObject>& Params
         return mcp_common::MakeSavedReply(Result, false, TEXT("save_usd_stage"), FString::Join(Unsaved, TEXT("; ")));
     }
 
-    // Every dirty layer was written. None dirty is not an error: nothing needed saving, so nothing was.
-    Result->SetBoolField(TEXT("saved"), LayersWritten > 0);
+    // Every dirty layer was written and reads clean. None dirty is not an error: nothing needed saving, so nothing was.
     if (LayersWritten == 0)
     {
+        Result->SetBoolField(TEXT("saved"), false);
         Result->SetStringField(TEXT("note"), FString::Printf(
             TEXT("Nothing to save: every layer of the stack of '%s' is clean, so no file was written (force=true re-writes clean file layers)."), *StageName));
+        return mcp_common::MakeNoChangeReply(Result, TEXT("UE::FSdfLayer::IsDirty is false for every layer of the stack"));
     }
-    return mcp_common::MakeOkReply(Result);
+    return mcp_common::MakeSavedReply(Result, LayersWritten > 0, TEXT("save_usd_stage"));
 }
 
 // ---------------------------------------------------------------------------

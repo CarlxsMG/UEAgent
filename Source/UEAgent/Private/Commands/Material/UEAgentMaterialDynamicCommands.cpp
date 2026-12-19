@@ -480,7 +480,7 @@ TSharedPtr<FJsonObject> HandleCopyMidParamsFromSource(
 // ---------------------------------------------------------------------------
 // create_dynamic_material_on_actor
 // ---------------------------------------------------------------------------
-// MCP:create_dynamic_material_on_actor - Give one material slot of a mesh component on an editor-world actor its own Material Instance Dynamic (UPrimitiveComponent::CreateDynamicMaterialInstance), which replaces the slot's material with the MID, in one undo step that marks the level dirty; no asset is created or saved. The actor is matched by object name or label (first match), the component is its first StaticMeshComponent, else its first mesh component. Without parent_material_path the MID wraps the slot's current material, and a slot already holding a MID returns that same MID with created false, changing nothing; with it, the slot is first set to that material. Pass mid_object_path to set_material_instance_dynamic_parameter, or to get_material_parameters as material_instance_path; verified confirms the slot holds the MID. A missing actor, mesh component or material, or an out-of-range element_index, is an error. Unowned MID: create_material_instance_dynamic; saved asset: create_material_instance.
+// MCP:create_dynamic_material_on_actor - Give one material slot of a mesh component on an editor-world actor its own Material Instance Dynamic (UPrimitiveComponent::CreateDynamicMaterialInstance), which replaces the slot's material with the MID, in one undo step that marks the level dirty; no asset is created or saved. The actor is matched by object name or label (first match), the component is its first StaticMeshComponent, else its first mesh component. Without parent_material_path the MID wraps the slot's current material, and a slot already holding a MID returns that same MID with created false, changing nothing; with it, the slot is first set to that material. Pass mid_object_path to set_material_instance_dynamic_parameter, or to get_material_parameters as material_instance_path; verified confirms the slot holds the MID, and the call fails when it does not or when the MID's parent is not the given parent_material_path. A missing actor, mesh component or material, or an out-of-range element_index, is an error. Unowned MID: create_material_instance_dynamic; saved asset: create_material_instance.
 //   @param actor_name - Name or label of the actor in the editor world; the first actor whose object name or label matches is used
 //   @param element_index - Material slot index on the mesh component (default 0); must be below the component's slot count
 //   @param parent_material_path - Optional source material for the MID (default slot's current material); when given it is assigned to the slot before the MID is made from it
@@ -570,9 +570,10 @@ TSharedPtr<FJsonObject> HandleCreateDynamicMaterialOnActor(
 		bCreated = MID != SlotMID && MID != ParentMat;
 	}
 
-	// Verify the slot now holds the MID.
+	// Verify the slot now holds the MID, made from the given source material (a source that is itself a MID is the MID).
 	UMaterialInterface* AssignedMat = MeshComp->GetMaterial(ElementIndex);
 	const bool bVerified = (AssignedMat == MID);
+	const bool bParentHolds = ParentMat == nullptr || MID == ParentMat || MID->Parent == ParentMat;
 
 	TSharedPtr<FJsonObject> Data = MakeShared<FJsonObject>();
 	Data->SetStringField(TEXT("actor_name"), Actor->GetName());
@@ -588,7 +589,11 @@ TSharedPtr<FJsonObject> HandleCreateDynamicMaterialOnActor(
 	{
 		Data->SetStringField(TEXT("note"), TEXT("The slot already holds this MID; nothing was created or changed."));
 	}
-	return mcp_common::MakeOkReply(Data);
+	const bool bOk = bVerified && bParentHolds;
+	return mcp_common::MakeOutcomeReply(Data, bOk, bOk ? FString() : FString::Printf(
+		TEXT("create_dynamic_material_on_actor: slot %d of %s reads back %s, with parent %s; verified and parent_material_path hold what was read."),
+		ElementIndex, *MeshComp->GetName(), AssignedMat ? *AssignedMat->GetName() : TEXT("None"),
+		MID->Parent ? *MID->Parent->GetName() : TEXT("None")));
 }
 
 const McpCommandFamilies::FRegistrar Registration =

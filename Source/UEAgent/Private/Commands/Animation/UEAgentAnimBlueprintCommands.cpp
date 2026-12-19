@@ -379,6 +379,52 @@ namespace
         return Incident.Num();
     }
 
+    /** The re-read of a removal: SMGraph no longer holds Node, and no transition left in it leaves or enters Node. */
+    bool AnimBp_GoneFromMachine(const UAnimationStateMachineGraph* SMGraph, const UEdGraphNode* Node)
+    {
+        for (UEdGraphNode* It : SMGraph->Nodes)
+        {
+            if (It == Node)
+            {
+                return false;
+            }
+            if (UAnimStateTransitionNode* T = Cast<UAnimStateTransitionNode>(It))
+            {
+                if (T->GetPreviousState() == Node || T->GetNextState() == Node)
+                {
+                    return false;
+                }
+            }
+        }
+        return true;
+    }
+
+    /**
+     * The failure of an edit whose re-read did not find what was asked for: Data gets saved (and save_error) as the
+     * save went, and the error is NotHeldError. The caller answers MakeSavedReply when the re-read holds.
+     */
+    TSharedPtr<FJsonObject> AnimBp_NotHeldReply(const TSharedPtr<FJsonObject>& Data, const FString& NotHeldError,
+        bool bSaved, const FString& SaveErr)
+    {
+        mcp_common::AddSaveOutcome(Data, bSaved, SaveErr);
+        return mcp_common::MakeOutcomeReply(Data, false, NotHeldError);
+    }
+
+    /**
+     * The reply of a step another handler ran for a composite command, when that step failed: it goes back to the
+     * caller as it is. Null when the step answered success, so the composite goes on.
+     */
+    TSharedPtr<FJsonObject> AnimBp_FailedStep(const TSharedPtr<FJsonObject>& StepReply, const TCHAR* Step)
+    {
+        if (!StepReply.IsValid())
+        {
+            return mcp_common::MakeErrorReply(FString::Printf(TEXT("%s returned no reply."), Step));
+        }
+        bool bSucceeded = false;
+        StepReply->TryGetBoolField(TEXT("success"), bSucceeded);
+        return bSucceeded ? nullptr : StepReply;
+    }
+
     /**
      * Where the rule variable VariableName lives on AnimBP: "generated" (OutProperty is its property on the
      * generated or skeleton class) or "new_blueprint" (declared on the AnimBP but not compiled into the generated
@@ -486,7 +532,7 @@ namespace
 // ---------------------------------------------------------------------------
 // create_anim_blueprint
 // ---------------------------------------------------------------------------
-// MCP:create_anim_blueprint - Create an Animation Blueprint (parent UAnimInstance) for a skeleton at package_path/name with the editor factory, compile it and save it; an existing Animation Blueprint at that path is returned unchanged (already_existed=true). Refused while PIE runs unless force=true. Returns asset_path, generated_class and target_skeleton_set.
+// MCP:create_anim_blueprint - Create an Animation Blueprint (parent UAnimInstance) for a skeleton at package_path/name with the editor factory, compile it and save it; an existing Animation Blueprint at that path is returned unchanged (already_existed=true), and fails the call when skeleton_path is given and it targets another skeleton. A new blueprint whose compiled class does not derive from UAnimInstance fails the call. Refused while PIE runs unless force=true. Returns asset_path, generated_class and target_skeleton_set.
 //   @param package_path - UE content folder, e.g. /Game/MyGame
 //   @param name - Asset name for the new Animation Blueprint
 //   @param skeleton_path - Optional skeleton path; defaults to /Engine/EngineMeshes/SkeletalCube_Skeleton
@@ -533,7 +579,16 @@ TSharedPtr<FJsonObject> HandleCreateAnimBlueprint(const TSharedPtr<FJsonObject>&
         UAnimBlueprint* Existing = mcp_common::LoadAssetOrSoftPath<UAnimBlueprint>(FullPath);
         if (Existing)
         {
-            return mcp_common::MakeOkReply(AssetReply(Existing, false));
+            // The existing blueprint answers the request only when it targets the skeleton asked for; with no
+            // skeleton_path, the default skeleton is not a request.
+            if (Params->HasField(TEXT("skeleton_path")) && Existing->TargetSkeleton != Skeleton)
+            {
+                return mcp_common::MakeOutcomeReply(AssetReply(Existing, false), false, FString::Printf(
+                    TEXT("create_anim_blueprint: %s already exists for skeleton %s, not %s; nothing was changed"), *FullPath,
+                    Existing->TargetSkeleton ? *Existing->TargetSkeleton->GetPathName() : TEXT("None"), *Skeleton->GetPathName()));
+            }
+            return mcp_common::MakeNoChangeReply(AssetReply(Existing, false),
+                TEXT("UEditorAssetLibrary::DoesAssetExist found an Animation Blueprint at the path, with the requested skeleton when one is given"));
         }
     }
 
@@ -563,15 +618,25 @@ TSharedPtr<FJsonObject> HandleCreateAnimBlueprint(const TSharedPtr<FJsonObject>&
 
     FAssetRegistryModule::AssetCreated(AnimBP);
 
+    // Re-read what the compile produced: a generated class deriving from UAnimInstance.
+    const bool bAnimInstance = AnimBP->GeneratedClass && AnimBP->GeneratedClass->IsChildOf(UAnimInstance::StaticClass());
+
     FString SaveErr;
     const bool bSaved = mcp_common::SaveAssetPackage(AnimBP->GetOutermost(), AnimBP, SaveErr);
-    return mcp_common::MakeSavedReply(AssetReply(AnimBP, true), bSaved, TEXT("create_anim_blueprint"), SaveErr);
+    TSharedPtr<FJsonObject> Reply = AssetReply(AnimBP, true);
+    if (!bAnimInstance)
+    {
+        return AnimBp_NotHeldReply(Reply, FString::Printf(
+            TEXT("create_anim_blueprint: %s was created but has no generated class deriving from UAnimInstance after its compile."),
+            *AnimBP->GetPathName()), bSaved, SaveErr);
+    }
+    return mcp_common::MakeSavedReply(Reply, bSaved, TEXT("create_anim_blueprint"), SaveErr);
 }
 
 // ---------------------------------------------------------------------------
 // add_anim_state_machine
 // ---------------------------------------------------------------------------
-// MCP:add_anim_state_machine - Add a state machine node named machine_name to the top-level AnimGraph of an Animation Blueprint, then mark the blueprint structurally modified and save it without compiling (compile_anim_blueprint gives runtime effect). Idempotent by name: an existing machine is returned unchanged (already_existed true). The node starts with only its entry and is not connected to the Output Pose: wire it with connect_pins (graph_name="AnimGraph"), fill it with add_anim_state, add_anim_conduit and add_anim_transition, or build it in one call with build_anim_state_machine. Refused while PIE runs unless force=true; a failed save is an error, the change kept in memory.
+// MCP:add_anim_state_machine - Add a state machine node named machine_name to the top-level AnimGraph of an Animation Blueprint, then mark the blueprint structurally modified and save it without compiling (compile_anim_blueprint gives runtime effect). Idempotent by name: an existing machine is returned unchanged (already_existed true). The node starts with only its entry and is not connected to the Output Pose: wire it with connect_pins (graph_name="AnimGraph"), fill it with add_anim_state, add_anim_conduit and add_anim_transition, or build it in one call with build_anim_state_machine. A new machine that machine_name does not then resolve to fails the call. Refused while PIE runs unless force=true; a failed save is an error, the change kept in memory.
 //   @param anim_blueprint_path - Path to the UAnimBlueprint asset
 //   @param machine_name - Name for the new state machine
 //   @returns { anim_blueprint_path: string, machine_name: string, node_class: string, state_machine_graph: string, state_machine_created: bool, already_existed: bool, saved: bool, state_machine_count: int, save_error?: string }
@@ -605,7 +670,8 @@ TSharedPtr<FJsonObject> HandleAddAnimStateMachine(const TSharedPtr<FJsonObject>&
     // Idempotent: if a state machine with this bound-graph name already exists, return it.
     if (UAnimGraphNode_StateMachine* ExistingSM = FindStateMachineByName(AnimBP, MachineName))
     {
-        return mcp_common::MakeOkReply(MachineNodeReply(ExistingSM, false));
+        return mcp_common::MakeNoChangeReply(MachineNodeReply(ExistingSM, false),
+            TEXT("FindStateMachineByName found the machine on the AnimGraph"));
     }
 
     // Insert a UAnimGraphNode_StateMachine into the AnimGraph using the editor asset
@@ -632,15 +698,25 @@ TSharedPtr<FJsonObject> HandleAddAnimStateMachine(const TSharedPtr<FJsonObject>&
 
     FBlueprintEditorUtils::MarkBlueprintAsStructurallyModified(AnimBP);
 
+    // Re-read: the AnimGraph now resolves machine_name to the new node, as every other tool will look it up.
+    const bool bResolved = FindStateMachineByName(AnimBP, MachineName) == SMNode;
+
     FString SaveErr;
     const bool bSaved = mcp_common::SaveAssetPackage(AnimBP->GetOutermost(), AnimBP, SaveErr);
-    return mcp_common::MakeSavedReply(MachineNodeReply(SMNode, true), bSaved, TEXT("add_anim_state_machine"), SaveErr);
+    TSharedPtr<FJsonObject> Reply = MachineNodeReply(SMNode, true);
+    if (!bResolved)
+    {
+        return AnimBp_NotHeldReply(Reply, FString::Printf(
+            TEXT("add_anim_state_machine: the AnimGraph does not resolve '%s' to the new state machine (its graph is named '%s')."),
+            *MachineName, *SMNode->EditorStateMachineGraph->GetName()), bSaved, SaveErr);
+    }
+    return mcp_common::MakeSavedReply(Reply, bSaved, TEXT("add_anim_state_machine"), SaveErr);
 }
 
 // ---------------------------------------------------------------------------
 // add_anim_state
 // ---------------------------------------------------------------------------
-// MCP:add_anim_state - Add a state node named state_name to an existing state machine of an Animation Blueprint, then mark the blueprint structurally modified and save it without compiling (compile_anim_blueprint gives runtime effect). Not an undo step. Idempotent by name: a state of that name (case-insensitive) is returned unchanged with already_existed true, and nothing is saved. The machine must sit on the top-level AnimGraph (add_anim_state_machine creates it); a missing blueprint or machine is an error. The new state is unconnected and its animation graph empty: link it with add_anim_transition, fill it with add_graph_node (graph_name="<Machine> > <State>"), check the machine with get_anim_state_machine_info; remove_anim_state is the inverse. Refused while PIE runs unless force=true; a failed save is an error, the change kept in memory.
+// MCP:add_anim_state - Add a state node named state_name to an existing state machine of an Animation Blueprint, then mark the blueprint structurally modified and save it without compiling (compile_anim_blueprint gives runtime effect). Not an undo step. Idempotent by name: a state of that name (case-insensitive) is returned unchanged with already_existed true, and nothing is saved. The machine must sit on the top-level AnimGraph (add_anim_state_machine creates it); a missing blueprint or machine is an error. The new state is unconnected and its animation graph empty: link it with add_anim_transition, fill it with add_graph_node (graph_name="<Machine> > <State>"), check the machine with get_anim_state_machine_info; remove_anim_state is the inverse. A new state that state_name does not then resolve to (a conduit already holds the name) fails the call. Refused while PIE runs unless force=true; a failed save is an error, the change kept in memory.
 //   @param anim_blueprint_path - Content path of the UAnimBlueprint (object or package path), e.g. '/Game/Characters/ABP_Hero'.
 //   @param machine_name - Name of a state machine on the blueprint's top-level AnimGraph, as get_anim_blueprint_info lists it in state_machines (case-insensitive), e.g. 'Locomotion'.
 //   @param state_name - Name for the new state, e.g. 'Idle'; the reply's state_name is the name its graph actually got.
@@ -677,7 +753,8 @@ TSharedPtr<FJsonObject> HandleAddAnimState(const TSharedPtr<FJsonObject>& Params
             if (Existing->BoundGraph &&
                 Existing->BoundGraph->GetName().Equals(StateName, ESearchCase::IgnoreCase))
             {
-                return mcp_common::MakeOkReply(StateNodeReply(Existing, false));
+                return mcp_common::MakeNoChangeReply(StateNodeReply(Existing, false),
+                    TEXT("the state machine graph holds a state whose bound graph has the name"));
             }
         }
     }
@@ -703,15 +780,25 @@ TSharedPtr<FJsonObject> HandleAddAnimState(const TSharedPtr<FJsonObject>& Params
 
     FBlueprintEditorUtils::MarkBlueprintAsStructurallyModified(AnimBP);
 
+    // Re-read: the machine now resolves state_name to the new state (a conduit of that name would shadow it).
+    const bool bResolved = FindStateByName(SMGraph, StateName) == StateNode;
+
     FString SaveErr;
     const bool bSaved = mcp_common::SaveAssetPackage(AnimBP->GetOutermost(), AnimBP, SaveErr);
-    return mcp_common::MakeSavedReply(StateNodeReply(StateNode, true), bSaved, TEXT("add_anim_state"), SaveErr);
+    TSharedPtr<FJsonObject> Reply = StateNodeReply(StateNode, true);
+    if (!bResolved)
+    {
+        return AnimBp_NotHeldReply(Reply, FString::Printf(
+            TEXT("add_anim_state: state machine '%s' does not resolve '%s' to the new state (its graph is named '%s'; another node may hold the name)."),
+            *MachineName, *StateName, *StateNode->BoundGraph->GetName()), bSaved, SaveErr);
+    }
+    return mcp_common::MakeSavedReply(Reply, bSaved, TEXT("add_anim_state"), SaveErr);
 }
 
 // ---------------------------------------------------------------------------
 // add_anim_conduit
 // ---------------------------------------------------------------------------
-// MCP:add_anim_conduit - Add a conduit node named conduit_name to an existing state machine of an Animation Blueprint (a missing blueprint or machine is an error; create the machine with add_anim_state_machine), then mark the blueprint structurally modified and save it without compiling. Idempotent by name: an existing conduit is returned unchanged (already_existed true). The conduit is placed unconnected: link it to states with add_anim_transition; remove_anim_conduit undoes it. Refused while PIE runs unless force=true; a failed save is an error, the change kept in memory.
+// MCP:add_anim_conduit - Add a conduit node named conduit_name to an existing state machine of an Animation Blueprint (a missing blueprint or machine is an error; create the machine with add_anim_state_machine), then mark the blueprint structurally modified and save it without compiling. Idempotent by name: an existing conduit is returned unchanged (already_existed true). The conduit is placed unconnected: link it to states with add_anim_transition; remove_anim_conduit undoes it. A new conduit that conduit_name does not then resolve to (a state already holds the name) fails the call. Refused while PIE runs unless force=true; a failed save is an error, the change kept in memory.
 //   @param anim_blueprint_path - Path to the UAnimBlueprint asset
 //   @param machine_name - Name of the target state machine
 //   @param conduit_name - Name for the new conduit
@@ -747,7 +834,8 @@ TSharedPtr<FJsonObject> HandleAddAnimConduit(const TSharedPtr<FJsonObject>& Para
             const UEdGraph* Bound = Existing->GetBoundGraph();
             if (Bound && Bound->GetName().Equals(ConduitName, ESearchCase::IgnoreCase))
             {
-                return mcp_common::MakeOkReply(ConduitNodeReply(Existing, false));
+                return mcp_common::MakeNoChangeReply(ConduitNodeReply(Existing, false),
+                    TEXT("the state machine graph holds a conduit whose bound graph has the name"));
             }
         }
     }
@@ -770,15 +858,25 @@ TSharedPtr<FJsonObject> HandleAddAnimConduit(const TSharedPtr<FJsonObject>& Para
 
     FBlueprintEditorUtils::MarkBlueprintAsStructurallyModified(AnimBP);
 
+    // Re-read: the machine now resolves conduit_name to the new conduit (a state of that name would shadow it).
+    const bool bResolved = FindStateByName(SMGraph, ConduitName) == ConduitNode;
+
     FString SaveErr;
     const bool bSaved = mcp_common::SaveAssetPackage(AnimBP->GetOutermost(), AnimBP, SaveErr);
-    return mcp_common::MakeSavedReply(ConduitNodeReply(ConduitNode, true), bSaved, TEXT("add_anim_conduit"), SaveErr);
+    TSharedPtr<FJsonObject> Reply = ConduitNodeReply(ConduitNode, true);
+    if (!bResolved)
+    {
+        return AnimBp_NotHeldReply(Reply, FString::Printf(
+            TEXT("add_anim_conduit: state machine '%s' does not resolve '%s' to the new conduit (its graph is named '%s'; another node may hold the name)."),
+            *MachineName, *ConduitName, *ConduitNode->GetBoundGraph()->GetName()), bSaved, SaveErr);
+    }
+    return mcp_common::MakeSavedReply(Reply, bSaved, TEXT("add_anim_conduit"), SaveErr);
 }
 
 // ---------------------------------------------------------------------------
 // add_anim_transition
 // ---------------------------------------------------------------------------
-// MCP:add_anim_transition - Add a transition from source_state to target_state in an existing state machine of an Animation Blueprint, set its crossfade, blend mode, bidirectional flag and priority, then mark the blueprint structurally modified and save it without compiling (compile_anim_blueprint gives runtime effect). The machine (top-level AnimGraph) and both endpoints (a state or a conduit) are matched by name without case; a missing one, the same state twice or an unknown blend_mode is an error. Idempotent per pair: an existing source->target transition is returned unchanged with already_existed=true and nothing is saved (to change its settings, remove_anim_transition and add it again). It starts with no rule: wire one with set_anim_transition_rule_from_bool, set_anim_transition_rule_from_comparison or set_anim_transition_rule_automatic. Refused while PIE runs unless force=true; a failed save is an error, the change kept in memory.
+// MCP:add_anim_transition - Add a transition from source_state to target_state in an existing state machine of an Animation Blueprint, set its crossfade, blend mode, bidirectional flag and priority, then mark the blueprint structurally modified and save it without compiling (compile_anim_blueprint gives runtime effect). The machine (top-level AnimGraph) and both endpoints (a state or a conduit) are matched by name without case; a missing one, the same state twice or an unknown blend_mode is an error. Idempotent per pair: an existing source->target transition is returned unchanged with already_existed=true and nothing is saved (to change its settings, remove_anim_transition and add it again). It starts with no rule: wire one with set_anim_transition_rule_from_bool, set_anim_transition_rule_from_comparison or set_anim_transition_rule_automatic. A new transition that the source's transition list does not then lead to the target through fails the call. Refused while PIE runs unless force=true; a failed save is an error, the change kept in memory.
 //   @param anim_blueprint_path - Path to the UAnimBlueprint asset
 //   @param machine_name - Name of the state machine that owns both states
 //   @param source_state - Name of the source state or conduit (transition origin), matched without case
@@ -861,7 +959,8 @@ TSharedPtr<FJsonObject> HandleAddAnimTransition(const TSharedPtr<FJsonObject>& P
         {
             if (T && T->GetNextState() == TargetState)
             {
-                return mcp_common::MakeOkReply(TransitionNodeReply(T, false));
+                return mcp_common::MakeNoChangeReply(TransitionNodeReply(T, false),
+                    TEXT("UAnimStateNodeBase::GetTransitionList of the source leads to the target"));
             }
         }
     }
@@ -888,9 +987,20 @@ TSharedPtr<FJsonObject> HandleAddAnimTransition(const TSharedPtr<FJsonObject>& P
 
     FBlueprintEditorUtils::MarkBlueprintAsStructurallyModified(AnimBP);
 
+    // Re-read the wiring: the source's transition list now leads to the target through the new node (a transition
+    // left with an unlinked pin destroys itself).
+    const bool bWired = FindTransitionBySourceTarget(SMGraph, SourceName, TargetName) == TransitionNode;
+
     FString SaveErr;
     const bool bSaved = mcp_common::SaveAssetPackage(AnimBP->GetOutermost(), AnimBP, SaveErr);
-    return mcp_common::MakeSavedReply(TransitionNodeReply(TransitionNode, true), bSaved, TEXT("add_anim_transition"), SaveErr);
+    TSharedPtr<FJsonObject> Reply = TransitionNodeReply(TransitionNode, true);
+    if (!bWired)
+    {
+        return AnimBp_NotHeldReply(Reply, FString::Printf(
+            TEXT("add_anim_transition: state machine '%s' does not lead from '%s' to '%s' through the new transition after wiring it."),
+            *MachineName, *SourceName, *TargetName), bSaved, SaveErr);
+    }
+    return mcp_common::MakeSavedReply(Reply, bSaved, TEXT("add_anim_transition"), SaveErr);
 }
 
 // ---------------------------------------------------------------------------
@@ -900,7 +1010,7 @@ TSharedPtr<FJsonObject> HandleAddAnimTransition(const TSharedPtr<FJsonObject>& P
 // UAnimationStateMachineGraphs; each command calls the node's DestroyNode() override so its bound subgraph is
 // torn down, not leaked.
 
-// MCP:remove_anim_state - Remove a state node from a state machine of an Animation Blueprint, together with its animation graph and every transition into or out of it (cascaded_transitions_removed), then mark the blueprint structurally modified and save it without compiling (compile_anim_blueprint gives runtime effect). Not an undo step. Idempotent by name: a state that is not there is a success with already_absent=true, and nothing is changed or saved. A name that belongs to a conduit is an error (use remove_anim_conduit), and so is a missing blueprint or machine. List the states first with get_anim_state_machine_info; add_anim_state is the inverse, and remove_anim_transition takes out a single transition instead. Refused while PIE runs unless force=true; a failed save is an error, the change kept in memory.
+// MCP:remove_anim_state - Remove a state node from a state machine of an Animation Blueprint, together with its animation graph and every transition into or out of it (cascaded_transitions_removed), then mark the blueprint structurally modified and save it without compiling (compile_anim_blueprint gives runtime effect). Not an undo step. Idempotent by name: a state that is not there is a success with already_absent=true, and nothing is changed or saved. A name that belongs to a conduit is an error (use remove_anim_conduit), and so is a missing blueprint or machine. removed is re-read off the machine: a state or incident transition still there fails the call. List the states first with get_anim_state_machine_info; add_anim_state is the inverse, and remove_anim_transition takes out a single transition instead. Refused while PIE runs unless force=true; a failed save is an error, the change kept in memory.
 //   @param anim_blueprint_path - Content path of the UAnimBlueprint (object or package path), e.g. '/Game/Characters/ABP_Hero'.
 //   @param machine_name - Name of a state machine on the blueprint's top-level AnimGraph, as get_anim_blueprint_info lists it in state_machines (case-insensitive), e.g. 'Locomotion'.
 //   @param state_name - Name of the state to remove, as get_anim_state_machine_info lists it (case-insensitive), e.g. 'Idle'.
@@ -942,7 +1052,7 @@ TSharedPtr<FJsonObject> HandleRemoveAnimState(const TSharedPtr<FJsonObject>& Par
         Resp->SetNumberField(TEXT("transition_count"), AnimBp_CountNodes<UAnimStateTransitionNode>(SMGraph));
         Resp->SetNumberField(TEXT("cascaded_transitions_removed"), 0);
         Resp->SetBoolField(TEXT("saved"), false);
-        return mcp_common::MakeOkReply(Resp);
+        return mcp_common::MakeNoChangeReply(Resp, TEXT("FindStateByName found no node of that name in the machine"));
     }
 
     const int32 TransitionsBefore = AnimBp_CountNodes<UAnimStateTransitionNode>(SMGraph);
@@ -966,27 +1076,34 @@ TSharedPtr<FJsonObject> HandleRemoveAnimState(const TSharedPtr<FJsonObject>& Par
     FBlueprintEditorUtils::MarkBlueprintAsStructurallyModified(AnimBP);
 
     const int32 TransitionsAfter = AnimBp_CountNodes<UAnimStateTransitionNode>(SMGraph);
+    const bool bRemoved = AnimBp_GoneFromMachine(SMGraph, StateNode);
     UE_LOG(LogTemp, Verbose,
-        TEXT("[MCP] remove_anim_state: '%s' removed; cascaded transitions removed=%d (after=%d)"),
-        *StateName, CascadedRemoved, TransitionsAfter);
+        TEXT("[MCP] remove_anim_state: '%s' removed=%d; cascaded transitions removed=%d (after=%d)"),
+        *StateName, bRemoved ? 1 : 0, CascadedRemoved, TransitionsAfter);
 
     FString SaveErr;
     const bool bSaved = mcp_common::SaveAssetPackage(AnimBP->GetOutermost(), AnimBP, SaveErr);
 
     TSharedPtr<FJsonObject> Resp = AnimBp_MachineReply(AnimBP, SMGraph);
     Resp->SetStringField(TEXT("state_name"), StateName);
-    Resp->SetBoolField(TEXT("removed"), true);
+    Resp->SetBoolField(TEXT("removed"), bRemoved);
     Resp->SetBoolField(TEXT("already_absent"), false);
     Resp->SetNumberField(TEXT("state_count"), AnimBp_CountNodes<UAnimStateNode>(SMGraph));
     Resp->SetNumberField(TEXT("transition_count"), TransitionsAfter);
     Resp->SetNumberField(TEXT("cascaded_transitions_removed"), CascadedRemoved);
+    if (!bRemoved)
+    {
+        return AnimBp_NotHeldReply(Resp, FString::Printf(
+            TEXT("remove_anim_state: state machine '%s' still holds state '%s', or a transition into or out of it, after destroying it."),
+            *MachineName, *StateName), bSaved, SaveErr);
+    }
     return mcp_common::MakeSavedReply(Resp, bSaved, TEXT("remove_anim_state"), SaveErr);
 }
 
 // ---------------------------------------------------------------------------
 // remove_anim_conduit
 // ---------------------------------------------------------------------------
-// MCP:remove_anim_conduit - Remove a conduit node from a state machine of an Animation Blueprint, together with its rule graph and every transition into or out of it (cascaded_transitions_removed), then mark the blueprint structurally modified and save it without compiling (compile_anim_blueprint gives runtime effect). Not an undo step. Idempotent by name: a conduit that is not there is a success with already_absent=true, and nothing is changed or saved. A name that belongs to a state is an error (use remove_anim_state), and so is a missing blueprint or machine. List the conduits first with get_anim_state_machine_info; add_anim_conduit is the inverse, and remove_anim_transition takes out a single transition instead. Refused while PIE runs unless force=true; a failed save is an error, the change kept in memory.
+// MCP:remove_anim_conduit - Remove a conduit node from a state machine of an Animation Blueprint, together with its rule graph and every transition into or out of it (cascaded_transitions_removed), then mark the blueprint structurally modified and save it without compiling (compile_anim_blueprint gives runtime effect). Not an undo step. Idempotent by name: a conduit that is not there is a success with already_absent=true, and nothing is changed or saved. A name that belongs to a state is an error (use remove_anim_state), and so is a missing blueprint or machine. removed is re-read off the machine: a conduit or incident transition still there fails the call. List the conduits first with get_anim_state_machine_info; add_anim_conduit is the inverse, and remove_anim_transition takes out a single transition instead. Refused while PIE runs unless force=true; a failed save is an error, the change kept in memory.
 //   @param anim_blueprint_path - Content path of the UAnimBlueprint (object or package path), e.g. '/Game/Characters/ABP_Hero'.
 //   @param machine_name - Name of a state machine on the blueprint's top-level AnimGraph, as get_anim_blueprint_info lists it in state_machines (case-insensitive), e.g. 'Locomotion'.
 //   @param conduit_name - Name of the conduit to remove, as get_anim_state_machine_info lists it (case-insensitive), e.g. 'ToAirborne'.
@@ -1025,7 +1142,7 @@ TSharedPtr<FJsonObject> HandleRemoveAnimConduit(const TSharedPtr<FJsonObject>& P
         Resp->SetNumberField(TEXT("transition_count"), AnimBp_CountNodes<UAnimStateTransitionNode>(SMGraph));
         Resp->SetNumberField(TEXT("cascaded_transitions_removed"), 0);
         Resp->SetBoolField(TEXT("saved"), false);
-        return mcp_common::MakeOkReply(Resp);
+        return mcp_common::MakeNoChangeReply(Resp, TEXT("FindStateByName found no node of that name in the machine"));
     }
 
     const int32 TransitionsBefore = AnimBp_CountNodes<UAnimStateTransitionNode>(SMGraph);
@@ -1046,27 +1163,34 @@ TSharedPtr<FJsonObject> HandleRemoveAnimConduit(const TSharedPtr<FJsonObject>& P
     FBlueprintEditorUtils::MarkBlueprintAsStructurallyModified(AnimBP);
 
     const int32 TransitionsAfter = AnimBp_CountNodes<UAnimStateTransitionNode>(SMGraph);
+    const bool bRemoved = AnimBp_GoneFromMachine(SMGraph, ConduitNode);
     UE_LOG(LogTemp, Verbose,
-        TEXT("[MCP] remove_anim_conduit: '%s' removed; cascaded transitions removed=%d (after=%d)"),
-        *ConduitName, CascadedRemoved, TransitionsAfter);
+        TEXT("[MCP] remove_anim_conduit: '%s' removed=%d; cascaded transitions removed=%d (after=%d)"),
+        *ConduitName, bRemoved ? 1 : 0, CascadedRemoved, TransitionsAfter);
 
     FString SaveErr;
     const bool bSaved = mcp_common::SaveAssetPackage(AnimBP->GetOutermost(), AnimBP, SaveErr);
 
     TSharedPtr<FJsonObject> Resp = AnimBp_MachineReply(AnimBP, SMGraph);
     Resp->SetStringField(TEXT("conduit_name"), ConduitName);
-    Resp->SetBoolField(TEXT("removed"), true);
+    Resp->SetBoolField(TEXT("removed"), bRemoved);
     Resp->SetBoolField(TEXT("already_absent"), false);
     Resp->SetNumberField(TEXT("conduit_count"), AnimBp_CountNodes<UAnimStateConduitNode>(SMGraph));
     Resp->SetNumberField(TEXT("transition_count"), TransitionsAfter);
     Resp->SetNumberField(TEXT("cascaded_transitions_removed"), CascadedRemoved);
+    if (!bRemoved)
+    {
+        return AnimBp_NotHeldReply(Resp, FString::Printf(
+            TEXT("remove_anim_conduit: state machine '%s' still holds conduit '%s', or a transition into or out of it, after destroying it."),
+            *MachineName, *ConduitName), bSaved, SaveErr);
+    }
     return mcp_common::MakeSavedReply(Resp, bSaved, TEXT("remove_anim_conduit"), SaveErr);
 }
 
 // ---------------------------------------------------------------------------
 // remove_anim_transition
 // ---------------------------------------------------------------------------
-// MCP:remove_anim_transition - Remove the transition from source_state to target_state in a state machine of an Animation Blueprint, with its rule graph (kept while a bidirectional twin shares it), then mark the blueprint structurally modified and save it without compiling (compile_anim_blueprint gives runtime effect). Only that direction goes; the states stay. Not an undo step. Idempotent: a missing source or target state, or no transition between them, is a success with already_absent=true, and nothing is changed or saved; a missing blueprint or machine is an error. add_anim_transition is the inverse; clear_anim_transition_rule empties the rule but keeps the transition; remove_state_transition is the StateTree counterpart. Refused while PIE runs unless force=true; a failed save is an error, the change kept in memory.
+// MCP:remove_anim_transition - Remove the transition from source_state to target_state in a state machine of an Animation Blueprint, with its rule graph (kept while a bidirectional twin shares it), then mark the blueprint structurally modified and save it without compiling (compile_anim_blueprint gives runtime effect). Only that direction goes; the states stay. Not an undo step. Idempotent: a missing source or target state, or no transition between them, is a success with already_absent=true, and nothing is changed or saved; a missing blueprint or machine is an error. removed is re-read off the machine: a transition node still there fails the call. add_anim_transition is the inverse; clear_anim_transition_rule empties the rule but keeps the transition; remove_state_transition is the StateTree counterpart. Refused while PIE runs unless force=true; a failed save is an error, the change kept in memory.
 //   @param anim_blueprint_path - Content path of the UAnimBlueprint (object or package path), e.g. '/Game/Characters/ABP_Hero'.
 //   @param machine_name - Name of a state machine on the blueprint's top-level AnimGraph, as get_anim_blueprint_info lists it in state_machines (case-insensitive), e.g. 'Locomotion'.
 //   @param source_state - Name of the state or conduit the transition leaves, as get_anim_state_machine_info lists it (case-insensitive), e.g. 'Idle'.
@@ -1095,7 +1219,8 @@ TSharedPtr<FJsonObject> HandleRemoveAnimTransition(const TSharedPtr<FJsonObject>
         Resp->SetBoolField(TEXT("already_absent"), true);
         Resp->SetNumberField(TEXT("transition_count"), AnimBp_CountNodes<UAnimStateTransitionNode>(SMGraph));
         Resp->SetBoolField(TEXT("saved"), false);
-        return mcp_common::MakeOkReply(Resp);
+        return mcp_common::MakeNoChangeReply(Resp,
+            TEXT("FindTransitionBySourceTarget found no transition from the source to the target"));
     }
 
     SMGraph->Modify();
@@ -1113,21 +1238,28 @@ TSharedPtr<FJsonObject> HandleRemoveAnimTransition(const TSharedPtr<FJsonObject>
     FBlueprintEditorUtils::MarkBlueprintAsStructurallyModified(AnimBP);
 
     const int32 TransitionsAfter = AnimBp_CountNodes<UAnimStateTransitionNode>(SMGraph);
+    const bool bRemoved = AnimBp_GoneFromMachine(SMGraph, Transition);
 
     FString SaveErr;
     const bool bSaved = mcp_common::SaveAssetPackage(AnimBP->GetOutermost(), AnimBP, SaveErr);
 
     TSharedPtr<FJsonObject> Resp = AnimBp_TransitionReply(AnimBP, SMGraph, SourceName, TargetName);
-    Resp->SetBoolField(TEXT("removed"), true);
+    Resp->SetBoolField(TEXT("removed"), bRemoved);
     Resp->SetBoolField(TEXT("already_absent"), false);
     Resp->SetNumberField(TEXT("transition_count"), TransitionsAfter);
+    if (!bRemoved)
+    {
+        return AnimBp_NotHeldReply(Resp, FString::Printf(
+            TEXT("remove_anim_transition: state machine '%s' still holds the transition '%s' -> '%s' after destroying it."),
+            *MachineName, *SourceName, *TargetName), bSaved, SaveErr);
+    }
     return mcp_common::MakeSavedReply(Resp, bSaved, TEXT("remove_anim_transition"), SaveErr);
 }
 
 // ---------------------------------------------------------------------------
 // compile_anim_blueprint
 // ---------------------------------------------------------------------------
-// MCP:compile_anim_blueprint - Compile an Animation Blueprint synchronously and save its package, even when the compile fails; returns status (EBlueprintStatus name), is_up_to_date, has_error and the error and warning messages with their counts. Refused while PIE runs unless force=true. Use get_anim_blueprint_info to inspect without compiling.
+// MCP:compile_anim_blueprint - Compile an Animation Blueprint synchronously and save its package, even when the compile fails; returns status (EBlueprintStatus name), is_up_to_date, has_error and the error and warning messages with their counts. compiled is true only with no compiler error and a status other than BS_Error; compiled false fails the call (saved still says whether the package reached disk). Refused while PIE runs unless force=true. Use get_anim_blueprint_info to inspect without compiling.
 //   @param anim_blueprint_path - Path to the UAnimBlueprint asset
 //   @returns { anim_blueprint_path: string, compiled: bool, status: string, is_up_to_date: bool, has_error: bool, error_count: int, warning_count: int, errors: [string], warnings: [string], saved: bool, save_error?: string }
 TSharedPtr<FJsonObject> HandleCompileAnimBlueprint(const TSharedPtr<FJsonObject>& Params)
@@ -1166,12 +1298,15 @@ TSharedPtr<FJsonObject> HandleCompileAnimBlueprint(const TSharedPtr<FJsonObject>
         }
     }
 
+    // The compile's outcome as the log and the blueprint read it: no error message and not in the error state.
+    const bool bCompiled = Errors.Num() == 0 && !bHasError;
+
     FString SaveErr;
     const bool bSaved = mcp_common::SaveAssetPackage(AnimBP->GetOutermost(), AnimBP, SaveErr);
 
     TSharedPtr<FJsonObject> Resp = MakeShared<FJsonObject>();
     Resp->SetStringField(TEXT("anim_blueprint_path"), AnimBP->GetPathName());
-    Resp->SetBoolField(TEXT("compiled"), true);
+    Resp->SetBoolField(TEXT("compiled"), bCompiled);
     Resp->SetStringField(TEXT("status"),
         StatusEnum ? StatusEnum->GetNameStringByValue(static_cast<int64>(Status)) : FString::FromInt(static_cast<int32>(Status)));
     Resp->SetBoolField(TEXT("is_up_to_date"), bUpToDate);
@@ -1180,6 +1315,12 @@ TSharedPtr<FJsonObject> HandleCompileAnimBlueprint(const TSharedPtr<FJsonObject>
     Resp->SetNumberField(TEXT("warning_count"), Warnings.Num());
     Resp->SetArrayField(TEXT("errors"), Errors);
     Resp->SetArrayField(TEXT("warnings"), Warnings);
+    if (!bCompiled)
+    {
+        return AnimBp_NotHeldReply(Resp, FString::Printf(
+            TEXT("compile_anim_blueprint: %s did not compile (status %s, %d error(s)); the payload lists the errors."),
+            *AnimBP->GetPathName(), *Resp->GetStringField(TEXT("status")), Errors.Num()), bSaved, SaveErr);
+    }
     return mcp_common::MakeSavedReply(Resp, bSaved, TEXT("compile_anim_blueprint"), SaveErr);
 }
 
@@ -1377,7 +1518,7 @@ TSharedPtr<FJsonObject> HandleGetAnimStateMachineInfo(const TSharedPtr<FJsonObje
 // ---------------------------------------------------------------------------
 // clear_anim_transition_rule
 // ---------------------------------------------------------------------------
-// MCP:clear_anim_transition_rule - Empty the rule of one transition (source_state to target_state) in an Animation Blueprint state machine: every rule-graph node but the result node is deleted, then the blueprint is marked structurally modified and saved without compiling (compile_anim_blueprint). The transition and its settings stay; with nothing wired it is never taken unless its automatic rule is on (set_anim_transition_rule_automatic). Not an undo step. An already empty rule is a success with removed_count 0, nothing saved; a missing blueprint, machine, state or transition is an error. No need to clear first for a new rule: set_anim_transition_rule_from_bool and set_anim_transition_rule_from_comparison rebuild it; remove_anim_transition drops the whole transition. Refused while PIE runs unless force=true; a failed save is an error, the change kept in memory.
+// MCP:clear_anim_transition_rule - Empty the rule of one transition (source_state to target_state) in an Animation Blueprint state machine: every rule-graph node but the result node is deleted, then the blueprint is marked structurally modified and saved without compiling (compile_anim_blueprint). The transition and its settings stay; with nothing wired it is never taken unless its automatic rule is on (set_anim_transition_rule_automatic). Not an undo step. An already empty rule is a success with removed_count 0, nothing saved; a missing blueprint, machine, state or transition is an error. rule_cleared is re-read: a node other than the result left in the rule graph fails the call. No need to clear first for a new rule: set_anim_transition_rule_from_bool and set_anim_transition_rule_from_comparison rebuild it; remove_anim_transition drops the whole transition. Refused while PIE runs unless force=true; a failed save is an error, the change kept in memory.
 //   @param anim_blueprint_path - Content path of the UAnimBlueprint (object or package path), e.g. '/Game/Characters/ABP_Hero'.
 //   @param machine_name - Name of a state machine on the blueprint's top-level AnimGraph, as get_anim_blueprint_info lists it in state_machines (case-insensitive), e.g. 'Locomotion'.
 //   @param source_state - Name of the state or conduit the transition leaves, as get_anim_state_machine_info lists it (case-insensitive), e.g. 'Idle'.
@@ -1424,23 +1565,32 @@ TSharedPtr<FJsonObject> HandleClearAnimTransitionRule(const TSharedPtr<FJsonObje
         Resp->SetNumberField(TEXT("removed_count"), 0);
         Resp->SetNumberField(TEXT("remaining_rule_nodes"), 0);
         Resp->SetBoolField(TEXT("saved"), false);
-        return mcp_common::MakeOkReply(Resp);
+        return mcp_common::MakeNoChangeReply(Resp,
+            TEXT("the transition's rule graph holds no node besides its UAnimGraphNode_TransitionResult"));
     }
 
     const int32 RemovedCount = AnimBp_RemoveRuleContributors(AnimBP, RuleGraph);
 
     FBlueprintEditorUtils::MarkBlueprintAsStructurallyModified(AnimBP);
 
+    // Re-read the rule graph: only the result sink may be left.
     const int32 AfterCount = CountContributors();
+    const bool bCleared = AfterCount == 0;
 
     FString SaveErr;
     const bool bSaved = mcp_common::SaveAssetPackage(AnimBP->GetOutermost(), AnimBP, SaveErr);
 
     TSharedPtr<FJsonObject> Resp = AnimBp_TransitionReply(AnimBP, SMGraph, SourceName, TargetName);
-    Resp->SetBoolField(TEXT("rule_cleared"), RemovedCount > 0);
+    Resp->SetBoolField(TEXT("rule_cleared"), bCleared);
     Resp->SetBoolField(TEXT("sink_present"), HasTransitionResultSink(RuleGraph));
     Resp->SetNumberField(TEXT("removed_count"), RemovedCount);
     Resp->SetNumberField(TEXT("remaining_rule_nodes"), AfterCount);
+    if (!bCleared)
+    {
+        return AnimBp_NotHeldReply(Resp, FString::Printf(
+            TEXT("clear_anim_transition_rule: the rule graph of '%s' -> '%s' still holds %d node(s) besides its result after the removal."),
+            *SourceName, *TargetName, AfterCount), bSaved, SaveErr);
+    }
     return mcp_common::MakeSavedReply(Resp, bSaved, TEXT("clear_anim_transition_rule"), SaveErr);
 }
 
@@ -1839,7 +1989,7 @@ TSharedPtr<FJsonObject> HandleSetAnimTransitionRuleFromComparison(const TSharedP
 // AnimGraph and binds the foot bone references. Aim offset assets are made by
 // create_blend_space (blend_space_type AimOffset / AimOffset1D).
 
-// MCP:create_locomotion_anim_blueprint - Create in one call an Animation Blueprint for a skeleton with a locomotion state machine: the machine, its states (Idle, Walk, Run by default), the entry wired to the first state and a transition each way between consecutive states, then compile and save it. Use it as the quick start for a character; for any other layout build the machine from a JSON spec with build_anim_state_machine, or step by step with create_anim_blueprint, add_anim_state_machine, add_anim_state and add_anim_transition. What it leaves to do: the states are empty (put an animation in each with add_graph_node) and the transitions have no rule, so they are never taken (set_anim_transition_rule_from_comparison, _from_bool or _automatic). Idempotent: an existing Animation Blueprint, machine, state or transition is reused, not duplicated, and an entry already wired is left alone; an existing blueprint is kept even if its skeleton is not skeleton_path. Compile errors are not reported here (check with compile_anim_blueprint); a failed save is an error. Refused while PIE runs unless force=true.
+// MCP:create_locomotion_anim_blueprint - Create in one call an Animation Blueprint for a skeleton with a locomotion state machine: the machine, its states (Idle, Walk, Run by default), the entry wired to the first state and a transition each way between consecutive states, then compile and save it. Use it as the quick start for a character; for any other layout build the machine from a JSON spec with build_anim_state_machine, or step by step with create_anim_blueprint, add_anim_state_machine, add_anim_state and add_anim_transition. What it leaves to do: the states are empty (put an animation in each with add_graph_node) and the transitions have no rule, so they are never taken (set_anim_transition_rule_from_comparison, _from_bool or _automatic). Idempotent: an existing Animation Blueprint, machine, state or transition is reused, not duplicated, and an entry already wired is left alone; an existing blueprint is kept even if its skeleton is not skeleton_path. The machine is re-read at the end: a state, an entry link or a requested transition it lacks is listed in not_built and fails the call; transition_count counts the transitions found. Compile errors are not reported here (check with compile_anim_blueprint); a failed save is an error. Refused while PIE runs unless force=true.
 //   @renamed-from scaffold_locomotion_animbp
 //   @param package_path - Content folder for the asset, e.g. "/Game/Characters/Hero/Animation" (a trailing slash is ignored).
 //   @param asset_name - Name of the Animation Blueprint, e.g. "ABP_Hero"; the asset is package_path/asset_name.
@@ -1847,7 +1997,7 @@ TSharedPtr<FJsonObject> HandleSetAnimTransitionRuleFromComparison(const TSharedP
 //   @param machine_name - Name of the state machine node in the AnimGraph (default "Locomotion"); a machine of that name is reused.
 //   @param states - State names in order, e.g. ["Idle", "Walk", "Run", "Sprint"] (default ["Idle", "Walk", "Run"]); the first is the entry state, and transitions link each state with the next one.
 //   @param add_transitions - Whether to add the two-way transitions between consecutive states, with a 0.2 s crossfade (default true); false leaves the states unlinked.
-//   @returns { anim_blueprint_path, package_path, skeleton_path, machine_name, state_count, transition_count, entry_wired, entry_state, note_states_are_empty, already_existed, saved, save_error? }
+//   @returns { anim_blueprint_path, package_path, skeleton_path, machine_name, state_count, transition_count, entry_wired, entry_state, note_states_are_empty, already_existed, not_built?, saved, save_error? }
 TSharedPtr<FJsonObject> HandleScaffoldLocomotionAnimBp(
     const TSharedPtr<FJsonObject>& Params)
 {
@@ -1892,12 +2042,10 @@ TSharedPtr<FJsonObject> HandleScaffoldLocomotionAnimBp(
     }
 
     // Add the Locomotion state machine (idempotent).
+    if (TSharedPtr<FJsonObject> Failed = AnimBp_FailedStep(
+            HandleAddAnimStateMachine(AnimBp_MachineRequest(AnimBP->GetPathName(), MachineName)), TEXT("add_anim_state_machine")))
     {
-        TSharedPtr<FJsonObject> SMPayload = HandleAddAnimStateMachine(AnimBp_MachineRequest(AnimBP->GetPathName(), MachineName));
-        if (!SMPayload.IsValid() || !SMPayload->GetBoolField(TEXT("success")))
-        {
-            return SMPayload;
-        }
+        return Failed;
     }
 
     // Add the default states.
@@ -1924,10 +2072,9 @@ TSharedPtr<FJsonObject> HandleScaffoldLocomotionAnimBp(
     {
         TSharedPtr<FJsonObject> StParams = AnimBp_MachineRequest(AnimBP->GetPathName(), MachineName);
         StParams->SetStringField(TEXT("state_name"), StateName);
-        TSharedPtr<FJsonObject> StatePayload = HandleAddAnimState(StParams);
-        if (!StatePayload.IsValid() || !StatePayload->GetBoolField(TEXT("success")))
+        if (TSharedPtr<FJsonObject> Failed = AnimBp_FailedStep(HandleAddAnimState(StParams), TEXT("add_anim_state")))
         {
-            return StatePayload;
+            return Failed;
         }
     }
 
@@ -1955,7 +2102,7 @@ TSharedPtr<FJsonObject> HandleScaffoldLocomotionAnimBp(
                     if (EntryPin && FirstStateIn && EntryPin->LinkedTo.Num() == 0)
                     {
                         EntryPin->MakeLinkTo(FirstStateIn);
-                        bEntryWired = true;
+                        bEntryWired = EntryPin->LinkedTo.Contains(FirstStateIn);
                     }
                     else if (EntryPin && EntryPin->LinkedTo.Num() > 0)
                     {
@@ -1969,8 +2116,8 @@ TSharedPtr<FJsonObject> HandleScaffoldLocomotionAnimBp(
     // Add bidirectional transitions between consecutive states.
     bool bAddTransitions = true;
     Params->TryGetBoolField(TEXT("add_transitions"), bAddTransitions);
-    int32 TransitionsAdded = 0;
-    if (bAddTransitions && StateNames.Num() >= 2)
+    const bool bLinkStates = bAddTransitions && StateNames.Num() >= 2;
+    if (bLinkStates)
     {
         for (int32 i = 0; i + 1 < StateNames.Num(); ++i)
         {
@@ -1981,12 +2128,41 @@ TSharedPtr<FJsonObject> HandleScaffoldLocomotionAnimBp(
 
                 TSharedPtr<FJsonObject> TrParams = AnimBp_TransitionRequest(AnimBP->GetPathName(), MachineName, Source, Target);
                 TrParams->SetNumberField(TEXT("crossfade_duration"), 0.2);
-                TSharedPtr<FJsonObject> TrPayload = HandleAddAnimTransition(TrParams);
-                if (TrPayload.IsValid() && TrPayload->GetBoolField(TEXT("success")))
+                HandleAddAnimTransition(TrParams);
+            }
+        }
+    }
+
+    // Re-read the machine as built: each state resolves by name and, with add_transitions, each consecutive pair is
+    // linked both ways. What is missing is listed in not_built.
+    TArray<FString> NotBuilt;
+    int32 TransitionsHeld = 0;
+    {
+        UAnimGraphNode_StateMachine* BuiltNode = FindStateMachineByName(AnimBP, MachineName);
+        UAnimationStateMachineGraph* BuiltGraph = BuiltNode ? BuiltNode->EditorStateMachineGraph : nullptr;
+        for (int32 i = 0; i < StateNames.Num(); ++i)
+        {
+            if (!FindStateByName(BuiltGraph, StateNames[i]))
+            {
+                NotBuilt.Add(FString::Printf(TEXT("state %s"), *StateNames[i]));
+            }
+            for (int32 Dir = 0; bLinkStates && i + 1 < StateNames.Num() && Dir < 2; ++Dir)
+            {
+                const FString& Source = (Dir == 0) ? StateNames[i] : StateNames[i + 1];
+                const FString& Target = (Dir == 0) ? StateNames[i + 1] : StateNames[i];
+                if (FindTransitionBySourceTarget(BuiltGraph, Source, Target))
                 {
-                    ++TransitionsAdded;
+                    ++TransitionsHeld;
+                }
+                else
+                {
+                    NotBuilt.Add(FString::Printf(TEXT("transition %s -> %s"), *Source, *Target));
                 }
             }
+        }
+        if (!bEntryWired)
+        {
+            NotBuilt.Add(TEXT("entry"));
         }
     }
 
@@ -2004,7 +2180,7 @@ TSharedPtr<FJsonObject> HandleScaffoldLocomotionAnimBp(
     Data->SetStringField(TEXT("skeleton_path"), Skeleton->GetPathName());
     Data->SetStringField(TEXT("machine_name"), MachineName);
     Data->SetNumberField(TEXT("state_count"), StateNames.Num());
-    Data->SetNumberField(TEXT("transition_count"), TransitionsAdded);
+    Data->SetNumberField(TEXT("transition_count"), TransitionsHeld);
     // Without an entry the machine does not compile; surface it in the response.
     Data->SetBoolField(TEXT("entry_wired"), bEntryWired);
     Data->SetStringField(TEXT("entry_state"), StateNames.Num() > 0 ? StateNames[0] : FString());
@@ -2014,6 +2190,14 @@ TSharedPtr<FJsonObject> HandleScaffoldLocomotionAnimBp(
              "graph_name=\"<machine> > <state>\") and wire it to the StateResult, or the AnimBP "
              "compiles clean and evaluates to the reference pose."));
     Data->SetBoolField(TEXT("already_existed"), bAlreadyExistedABP);
+    const bool bBuilt = NotBuilt.Num() == 0;
+    if (!bBuilt)
+    {
+        Data->SetArrayField(TEXT("not_built"), mcp_common::StringsToJson(NotBuilt));
+        return AnimBp_NotHeldReply(Data, FString::Printf(
+            TEXT("create_locomotion_anim_blueprint: machine '%s' of %s re-reads without %s."),
+            *MachineName, *AnimBP->GetPathName(), *FString::Join(NotBuilt, TEXT(", "))), bSaved, SaveErr);
+    }
     return mcp_common::MakeSavedReply(Data, bSaved, TEXT("create_locomotion_anim_blueprint"), SaveErr);
 }
 
@@ -2137,7 +2321,7 @@ TSharedPtr<FJsonObject> HandleSetupFootIk(
 // re-implementing them; each primitive is idempotent on its own, so the orchestrator only coordinates the
 // steps and aggregates their errors.
 
-// MCP:build_anim_state_machine - Atomic JSON-spec builder for an Animation Blueprint state machine. Builds (or reuses) the state machine, then iterates states, transitions, and per-transition rules in one idempotent call. Replaces 8+ primitive cmds (add_anim_state_machine + add_anim_state + add_anim_transition + set_anim_transition_rule_*) with a single spec. Re-running with the same spec is a no-op (each primitive is internally idempotent: state-by-name, transition-by-source+target). For repeated invocations that change rule shape, the rule is re-applied on the existing transition.
+// MCP:build_anim_state_machine - Atomic JSON-spec builder for an Animation Blueprint state machine. Builds (or reuses) the state machine, then iterates states, transitions, and per-transition rules in one idempotent call. Replaces 8+ primitive cmds (add_anim_state_machine + add_anim_state + add_anim_transition + set_anim_transition_rule_*) with a single spec. Re-running with the same spec is a no-op (each primitive is internally idempotent: state-by-name, transition-by-source+target). For repeated invocations that change rule shape, the rule is re-applied on the existing transition. Any failed step (listed in errors) fails the call; the build goes on past it and the steps that succeeded stay applied.
 //   @param anim_blueprint_path - Path to the UAnimBlueprint asset
 //   @param state_machine_name - Target state machine name (created if missing via add_anim_state_machine)
 //   @param spec [object!] - JSON describing the graph shape. states: [{name: str, animation?: str (/Game/Anim/Foo — optional; load-bearing for the runtime state asset but NOT created here), loop?: bool, pos?: [x, y]}]. transitions: [{from: str, to: str, blend?: number (= crossfade_duration seconds), bidirectional?: bool, priority_order?: int, rule?: object}]. Each rule variant maps 1:1 to an existing primitive cmd: {type: "automatic", enabled?: bool = false, trigger_time?: number = 0.0} | {type: "bool", variable: str (must exist on the AnimBP), invert?: bool = false} | {type: "comparison", variable: str (must be float/double on the AnimBP), operator: "=="|"!="|">"|"<"|">="|"<=", comparison_value: number}. An absent rule leaves the transition inert (no rule wired).
@@ -2206,7 +2390,8 @@ TSharedPtr<FJsonObject> HandleBuildAnimationStateMachine(const TSharedPtr<FJsonO
         Resp->SetBoolField(TEXT("machine_already_existed"), false);
         Resp->SetBoolField(TEXT("compiled"), false);
         Resp->SetBoolField(TEXT("compiled_after"), bCompileAfter);
-        return mcp_common::MakeOkReply(Resp);
+        return mcp_common::MakeOutcomeReply(Resp, false, FString::Printf(
+            TEXT("build_anim_state_machine: AnimBlueprint load failed: %s"), *AnimBPPath));
     }
     UAnimGraphNode_StateMachine* SMNode = FindStateMachineByName(AnimBP, MachineName);
     const bool bMachineAlreadyExisted = (SMNode != nullptr);
@@ -2438,8 +2623,11 @@ TSharedPtr<FJsonObject> HandleBuildAnimationStateMachine(const TSharedPtr<FJsonO
     }
 
     // ---- Final response ----
+    // Every step reports its own re-read outcome (the primitives fail on what they cannot read back), so the build
+    // holds only when no step failed.
+    const bool bBuilt = Errors.Num() == 0;
     TSharedPtr<FJsonObject> Resp = MakeShared<FJsonObject>();
-    Resp->SetBoolField(TEXT("success"), Errors.Num() == 0);
+    Resp->SetBoolField(TEXT("success"), bBuilt);
     Resp->SetStringField(TEXT("anim_blueprint_path"), AnimBPPath);
     Resp->SetStringField(TEXT("machine_name"), MachineName);
     Resp->SetBoolField(TEXT("machine_already_existed"), bMachineAlreadyExisted);
@@ -2451,7 +2639,8 @@ TSharedPtr<FJsonObject> HandleBuildAnimationStateMachine(const TSharedPtr<FJsonO
     Resp->SetArrayField(TEXT("errors"), Errors);
     Resp->SetBoolField(TEXT("compiled_after"), bCompileAfter);
     Resp->SetBoolField(TEXT("compiled"), bCompiled);
-    return mcp_common::MakeOkReply(Resp);
+    return mcp_common::MakeOutcomeReply(Resp, bBuilt, bBuilt ? FString() : FString::Printf(
+        TEXT("build_anim_state_machine: %d step(s) failed on machine '%s'; errors lists each."), Errors.Num(), *MachineName));
 }
 
 const McpCommandFamilies::FRegistrar Registration =

@@ -29,6 +29,8 @@
 #include "GameFramework/Volume.h"
 #include "ActorFactories/ActorFactory.h"
 #include "Builders/CubeBuilder.h"
+#include "Model.h"                    // UModel: create_water_body_exclusion_volume reads its brush back
+#include "Engine/Polys.h"             // UPolys
 // MCP:set_water_zone_settings reads AWaterZone::RenderTargetResolution by reflection --
 // its getter (AWaterZone::GetRenderTargetResolution) is NOT exported with UE_API, so
 // calling it from this module would not link. FStructProperty lives here.
@@ -309,9 +311,9 @@ namespace
 		Data->SetBoolField(TEXT("has_waves"), Comp->HasWaves());
 		Data->SetNumberField(TEXT("num_waves"), Waves->GetGerstnerWaves().Num());
 		Data->SetNumberField(TEXT("max_wave_height"), Comp->GetMaxWaveHeight());
-		// "applied" = the waves object was set on the body (the authoring action
+		// "applied" = the body reads back this waves object (the authoring action
 		// succeeded), independent of whether the generator yielded any waves.
-		Data->SetBoolField(TEXT("applied"), Comp->GetWaterWaves() != nullptr);
+		Data->SetBoolField(TEXT("applied"), Comp->GetWaterWaves() == Waves);
 
 		// Sum of per-wave Steepness. GerstnerWaveEvaluation.cpp confirms
 		// Q_i*k_i == Steepness_i for this parametrization, so Sigma(steepness) <= 1 is
@@ -330,7 +332,7 @@ namespace
 // ---------------------------------------------------------------------------
 // create_water_zone
 // ---------------------------------------------------------------------------
-// MCP:create_water_zone - Spawn a new AWaterZone actor in the editor world at location, unrotated, and label it. Not idempotent: every call adds another zone, even with a label already in use. Nothing is saved. Returns actor_label, actor_name and has_water_mesh; link bodies via water_zone_label of create_lake_water_body and its siblings.
+// MCP:create_water_zone - Spawn a new AWaterZone actor in the editor world at location, unrotated, and label it. Not idempotent: every call adds another zone, even with a label already in use. Nothing is saved. The zone is read back: one not in the editor world with the label fails the call. Returns actor_label, actor_name and has_water_mesh; link bodies via water_zone_label of create_lake_water_body and its siblings.
 //   @retired spawn_actor - type="WaterZone", name, location
 //   @param actor_label - Label to assign to the new AWaterZone actor
 //   @param location - World location [X, Y, Z] in cm; anything but a 3-number array means the origin.
@@ -353,11 +355,20 @@ TSharedPtr<FJsonObject> HandleCreateWaterZone(
 	}
 	Zone->SetActorLabel(ActorLabel);
 
+	// Read back: the zone is live in the editor world and carries the label (the engine trims it and keeps the
+	// default one for an invalid label).
+	const FString WantedLabel = ActorLabel.TrimStartAndEnd();
+	const FString LabelNow = Zone->GetActorLabel();
+	const bool bCreated = IsValid(Zone) && !Zone->IsActorBeingDestroyed() && Zone->GetWorld() == World
+		&& LabelNow == WantedLabel;
+
 	TSharedPtr<FJsonObject> Data = MakeShared<FJsonObject>();
-	Data->SetStringField(TEXT("actor_label"), Zone->GetActorLabel());
+	Data->SetStringField(TEXT("actor_label"), LabelNow);
 	Data->SetStringField(TEXT("actor_name"), Zone->GetName());
 	Data->SetBoolField(TEXT("has_water_mesh"), Zone->GetWaterMeshComponent() != nullptr);
-	return mcp_common::MakeOkReply(Data);
+	return mcp_common::MakeOutcomeReply(Data, bCreated, bCreated ? FString() : FString::Printf(
+		TEXT("create_water_zone: spawned '%s' reads back label '%s' (in the editor world=%s) after asking for '%s'."),
+		*Zone->GetName(), *LabelNow, Zone->GetWorld() == World ? TEXT("true") : TEXT("false"), *WantedLabel));
 }
 
 // ---------------------------------------------------------------------------
@@ -780,7 +791,7 @@ TSharedPtr<FJsonObject> HandleGetWaterBodyInfo(
 	return mcp_common::MakeOkReply(Data);
 }
 
-// MCP:set_water_body_material - Set the surface water material on a water body's UWaterBodyComponent (body found by actor label in the editor world, material loaded by asset path) and rebuild its material instances. The change is one undo step and dirties the level; nothing is saved. The material it already has changes nothing, adds no undo step and still answers set=true; set confirms the component now holds the requested material, and material is that material's short name, not its path. An unknown label, a body without a water body component, or a path that does not load as a UMaterialInterface is an error. Read it back with get_water_body_info; other body settings: set_water_body_properties; waves: set_water_body_gerstner_waves.
+// MCP:set_water_body_material - Set the surface water material on a water body's UWaterBodyComponent (body found by actor label in the editor world, material loaded by asset path) and rebuild its material instances. The change is one undo step and dirties the level; nothing is saved. The material it already has changes nothing, adds no undo step and still answers set=true; set confirms the component now holds the requested material (false fails the call), and material is that material's short name, not its path. An unknown label, a body without a water body component, or a path that does not load as a UMaterialInterface is an error. Read it back with get_water_body_info; other body settings: set_water_body_properties; waves: set_water_body_gerstner_waves.
 //   @param water_body_label - Actor label of the AWaterBody in the editor world (case-insensitive; the object name does not match).
 //   @param material_path - Asset path of the UMaterialInterface (a material or material instance), e.g. "/Game/Water/M_Water" (the object path form also works).
 //   @returns { water_body_label: string, material: string, set: bool }
@@ -812,11 +823,15 @@ TSharedPtr<FJsonObject> HandleSetWaterBodyMaterial(
 		Comp->SetWaterMaterial(Mat);
 	}
 
+	const UMaterialInterface* MaterialNow = Comp->GetWaterMaterial();
+	const bool bSet = MaterialNow == Mat;
 	TSharedPtr<FJsonObject> Data = MakeShared<FJsonObject>();
 	Data->SetStringField(TEXT("water_body_label"), BodyLabel);
-	Data->SetStringField(TEXT("material"), Comp->GetWaterMaterial() ? Comp->GetWaterMaterial()->GetName() : FString(TEXT("None")));
-	Data->SetBoolField(TEXT("set"), Comp->GetWaterMaterial() == Mat);
-	return mcp_common::MakeOkReply(Data);
+	Data->SetStringField(TEXT("material"), MaterialNow ? MaterialNow->GetName() : FString(TEXT("None")));
+	Data->SetBoolField(TEXT("set"), bSet);
+	return mcp_common::MakeOutcomeReply(Data, bSet, bSet ? FString() : FString::Printf(
+		TEXT("set_water_body_material: '%s' reads back material %s after asking for %s."),
+		*BodyLabel, MaterialNow ? *MaterialNow->GetPathName() : TEXT("None"), *Mat->GetPathName()));
 }
 
 // MCP:set_water_zone_settings - Set a water zone's planar extent and/or its water-info render-target resolution, then RE-READ both from the actor (extent, world bounds, texel density) instead of echoing the request back. For a read without changing anything use get_water_zone_info; place a zone with spawn_actor (type="WaterZone"). Only the values passed are written, and one the zone already holds is skipped, so a repeat call changes nothing. One undo step; the level is marked dirty, not saved (save_level). applied is derived from the read-back: false, with an error, when the extent read back differs (GetZoneExtent multiplies by the actor scale; see actor_scale) or the resolution does. water_info_texel_size_uu (extent / resolution) tells whether shorelines can resolve. A label no AWaterZone has is an error.
@@ -1068,7 +1083,7 @@ TSharedPtr<FJsonObject> HandleGetRiverSplinePoints(
 	return mcp_common::MakeOkReply(Data);
 }
 
-// MCP:set_river_width_depth_at_point - Set the width and/or depth of a river water body, found by actor label in the editor world, at the spline point at or before input_key (point i sits at key i; past the last point, the last one), then synchronize the spline so the river rebuilds; nothing is saved. A value below 0.0001 is stored as 0.0001, as the engine's sync does. width and depth are read back from that point, named by point_index. A value already held is not written: applied is false with a note and nothing changes; otherwise the call is one undo step that dirties the actor's package. Neither width nor depth, a non-river body, an unknown label, a spline without points or a key before the first point is an error and nothing changes. All points at once: set_river_widths_depths; point positions: get_water_body_spline_points.
+// MCP:set_river_width_depth_at_point - Set the width and/or depth of a river water body, found by actor label in the editor world, at the spline point at or before input_key (point i sits at key i; past the last point, the last one), then synchronize the spline so the river rebuilds; nothing is saved. A value below 0.0001 is stored as 0.0001, as the engine's sync does. width and depth are read back from that point, named by point_index. A value already held is not written: applied is false with a note and nothing changes; otherwise the call is one undo step that dirties the actor's package. success is the point holding every value given after the sync: when it does not, the call fails and width/depth carry what it holds. Neither width nor depth, a non-river body, an unknown label, a spline without points or a key before the first point is an error and nothing changes. All points at once: set_river_widths_depths; point positions: get_water_body_spline_points.
 //   @param water_body_label - Label of the AWaterBodyRiver actor
 //   @param input_key - Spline input key at which to set width/depth; a key before the first spline point (below 0) is an error and nothing is changed
 //   @param width - Optional new river width at the point at or before the key (give width, depth or both)
@@ -1156,19 +1171,25 @@ TSharedPtr<FJsonObject> HandleSetRiverWidthDepthAtPoint(
 	// The read-back is the point the setters write, not the curve evaluated at the key, which interpolates between
 	// points; after the sync every curve has one point per spline point, at key i for point i.
 	const int32 PointIndex = Water_CurvePointIndex(bHasWidth ? Metadata->RiverWidth : Metadata->Depth, InputKey);
+	const float WidthHeld = Water_CurvePointValue(Metadata->RiverWidth, Water_CurvePointIndex(Metadata->RiverWidth, InputKey), InputKey);
+	const float DepthHeld = Water_CurvePointValue(Metadata->Depth, Water_CurvePointIndex(Metadata->Depth, InputKey), InputKey);
+	// The verdict is the point holding every value asked for, written now or already there.
+	const bool bHeld = (!bHasWidth || WidthHeld == Width) && (!bHasDepth || DepthHeld == Depth);
 
 	TSharedPtr<FJsonObject> Data = MakeShared<FJsonObject>();
 	Data->SetStringField(TEXT("water_body_label"), BodyLabel);
 	Data->SetNumberField(TEXT("input_key"), InputKey);
 	Data->SetNumberField(TEXT("point_index"), PointIndex);
-	Data->SetNumberField(TEXT("width"), Water_CurvePointValue(Metadata->RiverWidth, PointIndex, InputKey));
-	Data->SetNumberField(TEXT("depth"), Water_CurvePointValue(Metadata->Depth, PointIndex, InputKey));
-	Data->SetBoolField(TEXT("applied"), bApplied);
+	Data->SetNumberField(TEXT("width"), WidthHeld);
+	Data->SetNumberField(TEXT("depth"), DepthHeld);
+	Data->SetBoolField(TEXT("applied"), bApplied && bHeld);
 	if (!bApplied)
 	{
 		Data->SetStringField(TEXT("note"), TEXT("The spline point already holds these values; nothing was changed"));
 	}
-	return mcp_common::MakeOkReply(Data);
+	return mcp_common::MakeOutcomeReply(Data, bHeld, bHeld ? FString() : FString::Printf(
+		TEXT("set_river_width_depth_at_point: after the write and the spline sync point %d holds width %g, depth %g, not the width %g / depth %g asked for (an omitted one is not compared)"),
+		PointIndex, WidthHeld, DepthHeld, Width, Depth));
 }
 
 // MCP:set_river_widths_depths - Set the width and/or depth of every spline point of a river water body, found by actor label: the arrays are indexed by point (point i at key i), each given one with point_count entries. A value below 0.0001 is stored as 0.0001, as the spline sync does. The points are written in one undo step dirtying the actor's package, then the spline is synchronized once to rebuild the river; nothing is saved. widths and depths are read back from the points; applied_widths or applied_depths is true when that array changed a point and every point holds it, and success is false when one does not. Arrays already held change nothing: both false, a note, no undo step. Neither array, a wrong length, a non-river body or an unknown label is an error. One point: set_river_width_depth_at_point.
@@ -1293,31 +1314,29 @@ TSharedPtr<FJsonObject> HandleSetRiverWidthsDepths(
 		}
 	}
 
+	// Every point holding every given array, written now or already there, is the verdict.
+	const bool bHeld = Mismatch.IsEmpty();
 	TSharedPtr<FJsonObject> Data = MakeShared<FJsonObject>();
 	Data->SetStringField(TEXT("water_body_label"), BodyLabel);
 	Data->SetNumberField(TEXT("point_count"), PointCount);
-	Data->SetBoolField(TEXT("applied_widths"), bWidthsChange && Mismatch.IsEmpty());
-	Data->SetBoolField(TEXT("applied_depths"), bDepthsChange && Mismatch.IsEmpty());
+	Data->SetBoolField(TEXT("applied_widths"), bWidthsChange && bHeld);
+	Data->SetBoolField(TEXT("applied_depths"), bDepthsChange && bHeld);
 	Data->SetArrayField(TEXT("widths"), WidthsOut);
 	Data->SetArrayField(TEXT("depths"), DepthsOut);
-	if (!Mismatch.IsEmpty())
-	{
-		return mcp_common::MakeOutcomeReply(Data, false, FString::Printf(
-			TEXT("set_river_widths_depths: after the write and the spline sync %s; widths and depths carry what the points hold"),
-			*Mismatch));
-	}
-	if (!bWidthsChange && !bDepthsChange)
+	if (bHeld && !bWidthsChange && !bDepthsChange)
 	{
 		Data->SetStringField(TEXT("note"), TEXT("The spline points already hold these values; nothing was changed"));
 	}
-	return mcp_common::MakeOkReply(Data);
+	return mcp_common::MakeOutcomeReply(Data, bHeld, bHeld ? FString() : FString::Printf(
+		TEXT("set_river_widths_depths: after the write and the spline sync %s; widths and depths carry what the points hold"),
+		*Mismatch));
 }
 
 // ---------------------------------------------------------------------------
 // Gerstner waves authoring + wave info read-back + exclusion volumes
 // ---------------------------------------------------------------------------
 
-// MCP:set_water_body_gerstner_waves - Build a Gerstner wave set (UGerstnerWaterWaves + simple parametric generator) and apply it to a wave-supporting water body (Lake/Ocean; rivers are rejected). The generator ramps per-wave Steepness from large_wave_steepness to small_wave_steepness; the no-self-intersection (no fold, no black-crest) criterion is total_steepness (returned) <= 1 — lower the two steepness params and/or num_waves if it exceeds 1.
+// MCP:set_water_body_gerstner_waves - Build a Gerstner wave set (UGerstnerWaterWaves + simple parametric generator) and apply it to a wave-supporting water body (Lake/Ocean; rivers are rejected). The generator ramps per-wave Steepness from large_wave_steepness to small_wave_steepness; the no-self-intersection (no fold, no black-crest) criterion is total_steepness (returned) <= 1 — lower the two steepness params and/or num_waves if it exceeds 1. applied is read back (the body holds the new waves object); false fails the call.
 //   @param water_body_label - Label of the AWaterBody actor (must support waves: Lake or Ocean)
 //   @param num_waves - Optional wave count for the generator (>= 1; default 16)
 //   @param min_wavelength - Optional minimum wavelength in uu
@@ -1360,13 +1379,17 @@ TSharedPtr<FJsonObject> HandleSetWaterBodyGerstnerWaves(
 
 	ApplyGerstnerWaves(Body, Waves, Generator);
 
+	// Read back: the body's component now resolves to the new waves object.
+	const bool bApplied = Comp->GetWaterWaves() == Waves;
 	TSharedPtr<FJsonObject> Data = MakeShared<FJsonObject>();
 	Data->SetStringField(TEXT("water_body_label"), Body->GetActorLabel());
 	FillWaveState(Data, Comp, Waves);
-	return mcp_common::MakeOkReply(Data);
+	return mcp_common::MakeOutcomeReply(Data, bApplied, bApplied ? FString() : FString::Printf(
+		TEXT("set_water_body_gerstner_waves: '%s' does not read back the new Gerstner waves object after SetWaterWaves."),
+		*Body->GetActorLabel()));
 }
 
-// MCP:create_water_body_exclusion_volume - Spawn an AWaterBodyExclusionVolume (a brush volume that excludes water bodies), build its cube brush, set the exclusion mode, and optionally bind specific water bodies by label.
+// MCP:create_water_body_exclusion_volume - Spawn an AWaterBodyExclusionVolume (a brush volume that excludes water bodies), build its cube brush, set the exclusion mode, and optionally bind specific water bodies by label (a label that resolves to no water body is skipped). Read back: brush_built is whether the brush holds polys and water_body_count the bound bodies found in its list; a volume outside the editor world, without its label or polys, or missing a resolved body fails the call.
 //   @param actor_label - Label to assign to the new exclusion volume actor
 //   @param location - Optional [X, Y, Z] world location (defaults to origin)
 //   @param size - Optional cube brush size in uu (defaults to 200)
@@ -1393,7 +1416,6 @@ TSharedPtr<FJsonObject> HandleCreateWaterBodyExclusionVolume(
 
 	// A freshly spawned brush volume has no geometry (zero bounds, no collision).
 	// Build a default cube brush the same way the editor's volume factory does.
-	bool bBrushBuilt = false;
 	if (UCubeBuilder* Builder = NewObject<UCubeBuilder>())
 	{
 		double Size = 0.0;
@@ -1404,7 +1426,6 @@ TSharedPtr<FJsonObject> HandleCreateWaterBodyExclusionVolume(
 			Builder->Z = static_cast<float>(Size);
 		}
 		UActorFactory::CreateBrushForVolumeActor(Volume, Builder);
-		bBrushBuilt = true;
 	}
 
 	// Exclusion mode (engine default = remove the listed bodies from exclusion).
@@ -1415,7 +1436,7 @@ TSharedPtr<FJsonObject> HandleCreateWaterBodyExclusionVolume(
 		: EWaterExclusionMode::RemoveWaterBodiesListFromExclusion;
 
 	// Bind explicit water bodies into the volume's list (resolved by actor label).
-	int32 BoundCount = 0;
+	TArray<AWaterBody*> Resolved;
 	const TArray<TSharedPtr<FJsonValue>>* LabelsArr = nullptr;
 	if (Params->TryGetArrayField(TEXT("water_body_labels"), LabelsArr) && LabelsArr)
 	{
@@ -1427,7 +1448,7 @@ TSharedPtr<FJsonObject> HandleCreateWaterBodyExclusionVolume(
 				if (AWaterBody* Bound = Cast<AWaterBody>(mcp_common::FindActorByLabel(World, Label)))
 				{
 					Volume->WaterBodies.Add(Bound);
-					++BoundCount;
+					Resolved.Add(Bound);
 				}
 			}
 		}
@@ -1436,14 +1457,32 @@ TSharedPtr<FJsonObject> HandleCreateWaterBodyExclusionVolume(
 	// Finalize: recompute which water bodies this volume affects.
 	Volume->UpdateOverlappingWaterBodies(FWaterExclusionVolumeChangedParams());
 
+	// Read back: the volume is live in the editor world with its label, its brush holds polys, and every body that
+	// resolved is in its list.
+	const FString WantedLabel = ActorLabel.TrimStartAndEnd();
+	const FString LabelNow = Volume->GetActorLabel();
+	const bool bInWorld = IsValid(Volume) && !Volume->IsActorBeingDestroyed() && Volume->GetWorld() == World
+		&& LabelNow == WantedLabel;
+	const bool bBrushBuilt = Volume->Brush != nullptr && Volume->Brush->Polys != nullptr
+		&& Volume->Brush->Polys->Element.Num() > 0;
+	int32 BoundCount = 0;
+	for (AWaterBody* Each : Resolved)
+	{
+		BoundCount += Volume->WaterBodies.Contains(Each) ? 1 : 0;
+	}
+	const bool bCreated = bInWorld && bBrushBuilt && BoundCount == Resolved.Num();
+
 	TSharedPtr<FJsonObject> Data = MakeShared<FJsonObject>();
-	Data->SetStringField(TEXT("actor_label"), Volume->GetActorLabel());
+	Data->SetStringField(TEXT("actor_label"), LabelNow);
 	Data->SetStringField(TEXT("actor_name"), Volume->GetName());
 	Data->SetStringField(TEXT("exclusion_mode"),
 		Volume->ExclusionMode == EWaterExclusionMode::AddWaterBodiesListToExclusion ? TEXT("add") : TEXT("remove"));
 	Data->SetNumberField(TEXT("water_body_count"), BoundCount);
 	Data->SetBoolField(TEXT("brush_built"), bBrushBuilt);
-	return mcp_common::MakeOkReply(Data);
+	return mcp_common::MakeOutcomeReply(Data, bCreated, bCreated ? FString() : FString::Printf(
+		TEXT("create_water_body_exclusion_volume: '%s' reads back label '%s' in the editor world=%s, brush with polys=%s, %d of %d resolved water bodies in its list."),
+		*Volume->GetName(), *LabelNow, bInWorld ? TEXT("true") : TEXT("false"), bBrushBuilt ? TEXT("true") : TEXT("false"),
+		BoundCount, Resolved.Num()));
 }
 
 // ---------------------------------------------------------------------------
@@ -1524,12 +1563,23 @@ namespace
 		static_cast<UObject*>(Comp)->PostEditChangeProperty(Event);
 	}
 
+	/** Adds Key to Mismatches when the value read back, Held, is not the Wanted one the call asked for. */
+	void Water_CheckHeld(TArray<FString>& Mismatches, const TCHAR* Key, float Held, float Wanted)
+	{
+		if (!FMath::IsNearlyEqual(Held, Wanted, KINDA_SMALL_NUMBER))
+		{
+			Mismatches.Add(FString::Printf(TEXT("%s holds %g, not %g"), Key, Held, Wanted));
+		}
+	}
+
 	/**
 	 * Write Value into Member, calling BeforeWrite first and AfterWrite after, unless Member already holds it exactly;
-	 * then report it in Fields under Key (with whether Member already held it) and in Applied.
+	 * then report what Member holds in Fields under Key (with whether it already held it) and in Applied, and add Key
+	 * to Mismatches when AfterWrite's follow-up left Member holding something else.
 	 */
 	void Water_ApplyFloat(float& Member, float Value, const TCHAR* Key, const TSharedPtr<FJsonObject>& Fields,
-		TArray<TSharedPtr<FJsonValue>>& Applied, TFunctionRef<void()> BeforeWrite, TFunctionRef<void()> AfterWrite)
+		TArray<TSharedPtr<FJsonValue>>& Applied, TArray<FString>& Mismatches, TFunctionRef<void()> BeforeWrite,
+		TFunctionRef<void()> AfterWrite)
 	{
 		// The same exact comparison decides already_set and the write, so already_set is true only when nothing was written.
 		const bool bAlready = (Member == Value);
@@ -1541,10 +1591,11 @@ namespace
 		}
 		EmitFloatField(Fields, Key, Member, bAlready);
 		Applied.Add(MakeShared<FJsonValueString>(Key));
+		Water_CheckHeld(Mismatches, Key, Member, Value);
 	}
 }
 
-// MCP:set_water_body_properties - Set only the given settings of a lake, ocean or river water body, found by actor label in the editor world, reading each back with already_set; nothing is saved. Use it over set_properties for water_velocity/audio_intensity, which live per spline point: they go to the point at or before input_key, are read back from it and synchronize the spline. water_height_offset is ocean-only; the ocean's setter clamps it to >= 0 and rebuilds the body. Every other field that changes gets the editor's change notification, updating the water mesh and landscape. All checks run before any write: a spline value without input_key, a key before the first spline point, water_height_offset on a non-ocean body or an unknown label is an error that changes nothing. A value held exactly is not written (already_set true); otherwise the call is one undo step dirtying the actor's package. River width/depth: set_river_width_depth_at_point; waves: set_water_body_gerstner_waves.
+// MCP:set_water_body_properties - Set only the given settings of a lake, ocean or river water body, found by actor label in the editor world, reading each back with already_set; nothing is saved. Use it over set_properties for water_velocity/audio_intensity, which live per spline point: they go to the point at or before input_key, are read back from it and synchronize the spline. water_height_offset is ocean-only; the ocean's setter clamps it to >= 0 and rebuilds the body. Every other field that changes gets the editor's change notification, updating the water mesh and landscape. All checks run before any write: a spline value without input_key, a key before the first spline point, water_height_offset on a non-ocean body or an unknown label is an error that changes nothing. A value held exactly is not written (already_set true); otherwise the call is one undo step dirtying the actor's package. success is every given field reading back as asked (the ocean offset as clamped); a field the follow-up changed fails the call, naming it. River width/depth: set_river_width_depth_at_point; waves: set_water_body_gerstner_waves.
 //   @param water_body_label [!] - Label of the AWaterBody actor (Lake/Ocean/River)
 //   @param water_velocity [number] - River/spline water velocity to set at input_key (requires input_key)
 //   @param audio_intensity [number] - Spline audio intensity to set at input_key (requires input_key)
@@ -1619,6 +1670,8 @@ TSharedPtr<FJsonObject> HandleSetWaterBodyProperties(
 
 	TSharedPtr<FJsonObject> Fields = MakeShared<FJsonObject>();
 	TArray<TSharedPtr<FJsonValue>> Applied;
+	// Every field is read back after its write; one that does not hold the value asked for fails the call.
+	TArray<FString> Mismatches;
 	auto MarkApplied = [&Applied](const TCHAR* Key) { Applied.Add(MakeShared<FJsonValueString>(Key)); };
 
 	// Each object is recorded once, right before its first write that changes a value: the call is one undo step
@@ -1674,16 +1727,18 @@ TSharedPtr<FJsonObject> HandleSetWaterBodyProperties(
 	if (bWantsVelocity)
 	{
 		const int32 PointIndex = Water_CurvePointIndex(Metadata->WaterVelocityScalar, InputKey);
-		EmitFloatField(Fields, TEXT("water_velocity"),
-			Water_CurvePointValue(Metadata->WaterVelocityScalar, PointIndex, InputKey), bVelocityAlready);
+		const float Held = Water_CurvePointValue(Metadata->WaterVelocityScalar, PointIndex, InputKey);
+		EmitFloatField(Fields, TEXT("water_velocity"), Held, bVelocityAlready);
 		MarkApplied(TEXT("water_velocity"));
+		Water_CheckHeld(Mismatches, TEXT("water_velocity"), Held, WantVelocity);
 	}
 	if (bWantsAudio)
 	{
 		const int32 PointIndex = Water_CurvePointIndex(Metadata->AudioIntensity, InputKey);
-		EmitFloatField(Fields, TEXT("audio_intensity"),
-			Water_CurvePointValue(Metadata->AudioIntensity, PointIndex, InputKey), bAudioAlready);
+		const float Held = Water_CurvePointValue(Metadata->AudioIntensity, PointIndex, InputKey);
+		EmitFloatField(Fields, TEXT("audio_intensity"), Held, bAudioAlready);
 		MarkApplied(TEXT("audio_intensity"));
+		Water_CheckHeld(Mismatches, TEXT("audio_intensity"), Held, WantAudio);
 	}
 
 	// --- Group B: public UPROPERTY data members (last-write-wins) ------------
@@ -1693,28 +1748,28 @@ TSharedPtr<FJsonObject> HandleSetWaterBodyProperties(
 		double D = 0.0;
 		if (Params->TryGetNumberField(TEXT("target_wave_mask_depth"), D))
 		{
-			Water_ApplyFloat(Comp->TargetWaveMaskDepth, static_cast<float>(D), TEXT("target_wave_mask_depth"), Fields, Applied,
+			Water_ApplyFloat(Comp->TargetWaveMaskDepth, static_cast<float>(D), TEXT("target_wave_mask_depth"), Fields, Applied, Mismatches,
 				RecordComp, [Comp]() { Water_NotifyComponentChange(Comp, GET_MEMBER_NAME_CHECKED(UWaterBodyComponent, TargetWaveMaskDepth)); });
 		}
 		if (Params->TryGetNumberField(TEXT("max_wave_height_offset"), D))
 		{
-			Water_ApplyFloat(Comp->MaxWaveHeightOffset, static_cast<float>(D), TEXT("max_wave_height_offset"), Fields, Applied,
+			Water_ApplyFloat(Comp->MaxWaveHeightOffset, static_cast<float>(D), TEXT("max_wave_height_offset"), Fields, Applied, Mismatches,
 				RecordComp, [Comp]() { Water_NotifyComponentChange(Comp, GET_MEMBER_NAME_CHECKED(UWaterBodyComponent, MaxWaveHeightOffset)); });
 		}
 		if (Params->TryGetNumberField(TEXT("collision_height_offset"), D))
 		{
-			Water_ApplyFloat(Comp->CollisionHeightOffset, static_cast<float>(D), TEXT("collision_height_offset"), Fields, Applied,
+			Water_ApplyFloat(Comp->CollisionHeightOffset, static_cast<float>(D), TEXT("collision_height_offset"), Fields, Applied, Mismatches,
 				RecordComp, [Comp]() { Water_NotifyComponentChange(Comp, GET_MEMBER_NAME_CHECKED(UWaterBodyComponent, CollisionHeightOffset)); });
 		}
 		if (Params->TryGetNumberField(TEXT("shape_dilation"), D))
 		{
-			Water_ApplyFloat(Comp->ShapeDilation, static_cast<float>(D), TEXT("shape_dilation"), Fields, Applied,
+			Water_ApplyFloat(Comp->ShapeDilation, static_cast<float>(D), TEXT("shape_dilation"), Fields, Applied, Mismatches,
 				RecordComp, [Comp]() { Water_NotifyComponentChange(Comp, GET_MEMBER_NAME_CHECKED(UWaterBodyComponent, ShapeDilation)); });
 		}
 		if (Params->TryGetNumberField(TEXT("post_process_blend_weight"), D))
 		{
 			Water_ApplyFloat(Comp->UnderwaterPostProcessSettings.BlendWeight, static_cast<float>(D),
-				TEXT("post_process_blend_weight"), Fields, Applied, RecordComp, [Comp]()
+				TEXT("post_process_blend_weight"), Fields, Applied, Mismatches, RecordComp, [Comp]()
 				{
 					Water_NotifyComponentChange(Comp, GET_MEMBER_NAME_CHECKED(UWaterBodyComponent, UnderwaterPostProcessSettings),
 						GET_MEMBER_NAME_CHECKED(FUnderwaterPostProcessSettings, BlendWeight));
@@ -1732,6 +1787,10 @@ TSharedPtr<FJsonObject> HandleSetWaterBodyProperties(
 			}
 			EmitBoolField(Fields, TEXT("affects_landscape"), Comp->bAffectsLandscape, bAlready);
 			MarkApplied(TEXT("affects_landscape"));
+			if (Comp->bAffectsLandscape != B)
+			{
+				Mismatches.Add(FString::Printf(TEXT("affects_landscape holds %s"), Comp->bAffectsLandscape ? TEXT("true") : TEXT("false")));
+			}
 		}
 	}
 
@@ -1750,6 +1809,7 @@ TSharedPtr<FJsonObject> HandleSetWaterBodyProperties(
 		}
 		EmitFloatField(Fields, TEXT("water_height_offset"), Ocean->GetHeightOffset(), bAlready);
 		MarkApplied(TEXT("water_height_offset"));
+		Water_CheckHeld(Mismatches, TEXT("water_height_offset"), Ocean->GetHeightOffset(), Want);
 		bOceanNote = true;
 	}
 
@@ -1764,7 +1824,10 @@ TSharedPtr<FJsonObject> HandleSetWaterBodyProperties(
 			TEXT("height_offset regenerates the ocean dynamic mesh; without an active WaterZone ")
 			TEXT("the visual effect is not materialized, the value is persisted"));
 	}
-	return mcp_common::MakeOkReply(Data);
+	const bool bHeld = Mismatches.Num() == 0;
+	return mcp_common::MakeOutcomeReply(Data, bHeld, bHeld ? FString() : FString::Printf(
+		TEXT("set_water_body_properties: read back after the write, %s; fields carry what the body holds"),
+		*FString::Join(Mismatches, TEXT("; "))));
 }
 
 // MCP:create_water_body - Spawn a water body actor -- a lake, an ocean or a river, by body_type -- through the Water plugin's own actor factory, optionally link it to a WaterZone, and READ BACK the wave height the factory attached (a lake is born with the ocean's waves and nothing else reveals it; disable_waves removes them and proves it). affects_landscape carves the landscape with the water brush (off by default). The actor exists in memory: save_level puts it on disk. Shape a river or lake with the spline tools; set_water_body_properties sets per-point velocity and audio, set_properties the rest.

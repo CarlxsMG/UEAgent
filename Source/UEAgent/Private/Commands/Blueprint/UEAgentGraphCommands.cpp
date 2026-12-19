@@ -508,6 +508,25 @@ TSharedPtr<FJsonObject> NodeReply(UEdGraphNode* Node, const FString& BlueprintNa
     return Reply;
 }
 
+// mcp_common::MakeNoChangeReply for a node reply whose node was already there (ReadMethod names the read that found
+// it), with the payload lifted back to the top level: build_blueprint_graph and callers read a node reply's node_id
+// there, as on the path that makes the node.
+TSharedPtr<FJsonObject> NodeNoChangeReply(const TSharedPtr<FJsonObject>& Reply, const TCHAR* ReadMethod)
+{
+    TSharedPtr<FJsonObject> Verdict = mcp_common::MakeNoChangeReply(Reply, ReadMethod);
+    const TSharedPtr<FJsonObject>* Data = nullptr;
+    if (Verdict->TryGetObjectField(TEXT("data"), Data) && Data && Data->IsValid())
+    {
+        const TSharedPtr<FJsonObject> Payload = *Data;
+        Verdict->RemoveField(TEXT("data"));
+        for (const TPair<FString, TSharedPtr<FJsonValue>>& Field : Payload->Values)
+        {
+            Verdict->SetField(Field.Key, Field.Value);
+        }
+    }
+    return Verdict;
+}
+
 // The error of a node command whose node, read back, is not on its graph (or not set up as asked).
 FString NodeNotPlacedError(const TCHAR* Command, const UEdGraph* Graph, const TCHAR* What)
 {
@@ -827,7 +846,7 @@ namespace
 //   @param position_x - Node X position on the graph canvas (ignored when node_position is set)
 //   @param position_y - Node Y position on the graph canvas (ignored when node_position is set)
 //   @param node_position - Node canvas position as [x, y]; takes precedence over position_x/position_y
-//   @returns { node_id, class, title, pos_x, pos_y, comment, pins: [{ name, direction, type, linked_to, default }], blueprint_name, graph_name, compiled, plus the fields of its node_type } -- event: event_name, is_override (true for a live override), already_exists; custom_event: event_name, node_title, already_existed; cast: cast_to; call_function: function_library, function; make_struct and break_struct: struct_type; select: index_pin, return_value_pin, option_pins, option_count, index_enum; macro_instance: input_pins, output_pins; get_component_by_class: component_class, return_pin_type (when it does not name the class, the pin stayed generic).
+//   @returns { node_id, class, title, pos_x, pos_y, comment, pins: [{ name, direction, type, linked_to, default }], blueprint_name, graph_name, compiled, plus the fields of its node_type } -- event: event_name, is_override (true for a live override), already_exists; custom_event: event_name, node_title, already_existed (with changed=false when the event was already there); cast: cast_to; call_function: function_library, function; make_struct and break_struct: struct_type; select: index_pin, return_value_pin, option_pins, option_count, index_enum; macro_instance: input_pins, output_pins; get_component_by_class: component_class, return_pin_type (when it does not name the class, the pin stayed generic).
 TSharedPtr<FJsonObject> HandleAddGraphNode(const TSharedPtr<FJsonObject>& Params)
 {
     if (TSharedPtr<FJsonObject> Routed = McpGraphRouter::Route(TEXT("add_graph_node"), Params)) { return Routed; }
@@ -868,7 +887,8 @@ TSharedPtr<FJsonObject> HandleAddGraphNode(const TSharedPtr<FJsonObject>& Params
                     Existing->SetStringField(TEXT("node_title"), ExistingEvent->GetNodeTitle(ENodeTitleType::ListView).ToString());
                     Existing->SetBoolField(TEXT("already_existed"), true);
                     Existing->SetBoolField(TEXT("compiled"), false);
-                    return Existing;
+                    return UEAgentGraphCommandsImpl::NodeNoChangeReply(Existing,
+                        TEXT("UK2Node_CustomEvent::CustomFunctionName of a node in the graph equals event_name"));
                 }
             }
         }
@@ -2215,11 +2235,11 @@ TSharedPtr<FJsonObject> HandleAddBlueprintVariable(const TSharedPtr<FJsonObject>
     return Result;
 }
 
-// MCP:set_blueprint_variable_default - Set the default value of a variable DECLARED on this Blueprint: writes the live CDO and mirrors the result back into the serialized variable description so it survives save/reload. LIMIT (not a lie, a hard boundary): it CANNOT touch an INHERITED variable -- it answers "Variable 'X' is not declared on this blueprint" -- so the "child that only overrides a parent default" pattern needs the CDO route (execute_python + set_editor_property + compile_blueprint + save). And on a class with actors already placed in a level, the placed instances keep their serialized value: verify on the instances, never on the CDO.
+// MCP:set_blueprint_variable_default - Set the default value of a variable DECLARED on this Blueprint: writes the live CDO and mirrors the result back into the serialized variable description so it survives save/reload; stored reads the CDO back, and a CDO that does not hold the parsed value gives success false. LIMIT (not a lie, a hard boundary): it CANNOT touch an INHERITED variable -- it answers "Variable 'X' is not declared on this blueprint" -- so the "child that only overrides a parent default" pattern needs the CDO route (execute_python + set_editor_property + compile_blueprint + save). And on a class with actors already placed in a level, the placed instances keep their serialized value: verify on the instances, never on the CDO.
 //   @param blueprint_name - Blueprint asset name or path
 //   @param variable_name - Name of a variable declared on THIS Blueprint (inherited ones are refused)
 //   @param value - New default in exported-text form, parsed into the variable's type; empty allowed. A value the type cannot parse is an error AND the previous value is restored (the engine's struct import zeroes the target before parsing, so a failed parse wipes the CDO).
-//   @returns { blueprint_name, variable_name, default_value, roundtrip_verified } -- default_value is re-exported from the CDO after the write, so it is the real stored value. WARNING: roundtrip_verified:false means the exported text does NOT re-import into the type (e.g. FGameplayTagContainer): the CDO holds the right value and the compiler's property copy carries it, but the serialized description was deliberately left empty because feeding an unparseable string back through a Full compile ZEROES the default. Verify that variable on the CDO after compiling, and prefer wiring it in the graph if it must survive a fresh regeneration.
+//   @returns { blueprint_name, variable_name, default_value, stored, roundtrip_verified } -- default_value is re-exported from the CDO after the write, so it is the real stored value; stored is the CDO holding the parsed value, and false makes success false. WARNING: roundtrip_verified:false means the exported text does NOT re-import into the type (e.g. FGameplayTagContainer): the CDO holds the right value and the compiler's property copy carries it, but the serialized description was deliberately left empty because feeding an unparseable string back through a Full compile ZEROES the default. Verify that variable on the CDO after compiling, and prefer wiring it in the graph if it must survive a fresh regeneration.
 TSharedPtr<FJsonObject> HandleSetBpVariableDefault(const TSharedPtr<FJsonObject>& Params)
 {
     FString BlueprintName, VarName, Value;
@@ -2299,11 +2319,28 @@ TSharedPtr<FJsonObject> HandleSetBpVariableDefault(const TSharedPtr<FJsonObject>
         VarDesc.DefaultValue.Empty();
     }
 
+    // Stored is read back: the value, parsed again on its own, is identical to what the CDO now holds.
+    bool bStored = false;
+    {
+        FDefaultConstructedPropertyElement Wanted(Property);
+        uint8* const WantedPtr = static_cast<uint8*>(Wanted.GetObjAddress());
+        bStored = FBlueprintEditorUtils::PropertyValueFromString_Direct(Property, Value, WantedPtr, CDO)
+            && Property->Identical(WantedPtr, ValuePtr, PPF_DeepComparison); // an instanced subobject compares by content
+    }
+
     FBlueprintEditorUtils::MarkBlueprintAsStructurallyModified(Blueprint);
 
     TSharedPtr<FJsonObject> Result = UEAgentGraphCommandsImpl::BlueprintReply(BlueprintName, TEXT("variable_name"), VarName);
     Result->SetStringField(TEXT("default_value"), EffectiveValue);
+    Result->SetBoolField(TEXT("stored"), bStored);
     Result->SetBoolField(TEXT("roundtrip_verified"), bRoundTrips);
+    Result->SetBoolField(TEXT("success"), bStored);
+    if (!bStored)
+    {
+        Result->SetStringField(TEXT("error"), FString::Printf(
+            TEXT("set_blueprint_variable_default: the CDO's '%s' does not hold '%s' after the write (it reads '%s')"),
+            *VarName, *Value, *EffectiveValue));
+    }
     return Result;
 }
 
@@ -3641,11 +3678,12 @@ TSharedPtr<FJsonObject> HandleRemoveFunctionParameter(const TSharedPtr<FJsonObje
 
     // The re-read: no signature node keeps the parameter.
     const TArray<FString> Left = UserPinNames(SignatureNodes(Owner, bIsOutput));
-    if (Left.Contains(ParamName))
+    const bool bRemoved = !Left.Contains(ParamName);
+    if (!bRemoved)
     {
         return mcp_common::MakeErrorReply(FString::Printf(TEXT("'%s' is still on the signature after RemoveUserDefinedPinByName"), *ParamName));
     }
-    Result->SetBoolField(TEXT("removed"), true);
+    Result->SetBoolField(TEXT("removed"), bRemoved);
     Result->SetArrayField(TEXT("params_left"), mcp_common::StringsToJson(Left));
     return Result;
 }
@@ -3921,11 +3959,12 @@ TSharedPtr<FJsonObject> HandleRemoveFunctionLocalVariable(const TSharedPtr<FJson
     FBlueprintEditorUtils::RemoveVariableNodes(Blueprint, VarFName, /*bForSelfOnly=*/true, FuncGraph);
     FBlueprintEditorUtils::MarkBlueprintAsStructurallyModified(Blueprint);
 
-    if (FBlueprintEditorUtils::FindLocalVariable(Blueprint, FuncGraph, VarFName) != nullptr)
+    const bool bRemoved = FBlueprintEditorUtils::FindLocalVariable(Blueprint, FuncGraph, VarFName) == nullptr;
+    if (!bRemoved)
     {
         return mcp_common::MakeErrorReply(FString::Printf(TEXT("Local variable '%s' is still on the function after the removal"), *VarName));
     }
-    Result->SetBoolField(TEXT("removed"), true);
+    Result->SetBoolField(TEXT("removed"), bRemoved);
     Result->SetArrayField(TEXT("local_variables"), mcp_common::StringsToJson(LocalNames()));
     return Result;
 }
@@ -3982,11 +4021,12 @@ TSharedPtr<FJsonObject> HandleRemoveBlueprintMacro(const TSharedPtr<FJsonObject>
     FBlueprintEditorUtils::RemoveGraph(Blueprint, MacroGraph, EGraphRemoveFlags::MarkTransient);
     FBlueprintEditorUtils::MarkBlueprintAsStructurallyModified(Blueprint);
 
-    if (FindMacroGraph(Blueprint, MacroName) != nullptr)
+    const bool bRemoved = FindMacroGraph(Blueprint, MacroName) == nullptr;
+    if (!bRemoved)
     {
         return mcp_common::MakeErrorReply(FString::Printf(TEXT("Macro '%s' is still in MacroGraphs after RemoveGraph"), *MacroName));
     }
-    Result->SetBoolField(TEXT("removed"), true);
+    Result->SetBoolField(TEXT("removed"), bRemoved);
     Result->SetNumberField(TEXT("instance_count"), InstanceCount);
     Result->SetNumberField(TEXT("instances_removed"), InstanceCount);
     Result->SetNumberField(TEXT("macro_count"), Blueprint->MacroGraphs.Num());
@@ -4191,14 +4231,14 @@ namespace
     }
 }
 
-// MCP:add_blueprint_timeline_track - Add a track to a Timeline of a Blueprint, with optional keys, as the Timeline editor's "+ Track" does: a float, vector, color or event track whose curve is made inside the Blueprint, then the timeline node is reconstructed (a float/vector/color track gets an output pin of its name, an event track an exec output) and the Blueprint compiled; one undo step (the compile is not undone). The reply re-reads the timeline (tracks, output_pins). keys is [[time, value], ...]: value a number for float, [x,y,z] for vector, [r,g,b] or [r,g,b,a] for color, nothing for event ([time] or a bare time). A track name already used on the timeline, a malformed key or an unknown track_type is an error and nothing changes; so is a missing Blueprint or timeline. Keys past the timeline length stay but play only if length grows. Refused during PIE unless force=true. Timelines come from add_timeline_to_blueprint; read: get_blueprint_timeline_info; inverse: remove_blueprint_timeline_track.
+// MCP:add_blueprint_timeline_track - Add a track to a Timeline of a Blueprint, with optional keys, as the Timeline editor's "+ Track" does: a float, vector, color or event track whose curve is made inside the Blueprint, then the timeline node is reconstructed (a float/vector/color track gets an output pin of its name, an event track an exec output) and the Blueprint compiled; one undo step (the compile is not undone). The reply re-reads the timeline (tracks, output_pins). keys is [[time, value], ...]: value a number for float, [x,y,z] for vector, [r,g,b] or [r,g,b,a] for color, nothing for event ([time] or a bare time). A track name already used on the timeline, a malformed key or an unknown track_type is an error and nothing changes; so is a missing Blueprint or timeline. Keys past the timeline length stay but play only if length grows. Refused during PIE unless force=true. added is read back after the compile (the track is on the timeline and its node has the track's output pin); the call fails when it is false. Timelines come from add_timeline_to_blueprint; read: get_blueprint_timeline_info; inverse: remove_blueprint_timeline_track.
 //   @param blueprint_name - Name (or full object path) of an Actor Blueprint.
 //   @param timeline_name - The timeline's variable name, as add_timeline_to_blueprint returned it.
 //   @param track_type - float | vector | color | event; linearcolor is accepted as color.
 //   @param track_name - Name of the new track, unique on this timeline; it names the node's output pin.
 //   @param keys [array] - Optional keys, [[time, value], ...] (see the description for value by track type).
 //   @param interpolation - Optional key interpolation for float/vector/color: "linear" (default) | "cubic" | "constant".
-//   @returns { blueprint_name, timeline_name, track_name, track_type, added, keys_added, curve, length, length_mode, auto_play, loop, replicated, ignore_time_dilation, track_count, tracks: [{track_name, track_type, curve, external_curve, key_count, keys: [{time, value}]}], node_id, graph_name, output_pins: [string] }
+//   @returns { blueprint_name, timeline_name, track_name, track_type, added, keys_added, curve, length, length_mode, auto_play, loop, replicated, ignore_time_dilation, track_count, tracks: [{track_name, track_type, curve, external_curve, key_count, keys: [{time, value}]}], node_id, graph_name, output_pins: [string], success, error? }
 TSharedPtr<FJsonObject> HandleAddBlueprintTimelineTrack(const TSharedPtr<FJsonObject>& Params)
 {
     FString BlueprintName, TimelineName, TrackTypeRaw, TrackName;
@@ -4359,17 +4399,30 @@ TSharedPtr<FJsonObject> HandleAddBlueprintTimelineTrack(const TSharedPtr<FJsonOb
     // The re-read, after the compile: the template the Blueprint holds now.
     UTimelineTemplate* After = Blueprint->FindTimelineTemplateByVariableName(FName(*TimelineName));
     int32 FoundType = INDEX_NONE, FoundIndex = INDEX_NONE;
-    if (!After || !FindTimelineTrack(After, TrackFName, FoundType, FoundIndex))
-    {
-        return mcp_common::MakeErrorReply(FString::Printf(TEXT("Track '%s' is not on timeline '%s' after the compile"), *TrackName, *TimelineName));
-    }
+    const bool bOnTemplate = After != nullptr && FindTimelineTrack(After, TrackFName, FoundType, FoundIndex);
+    // The reconstructed node has an output pin of the track's name (a data pin, or an exec pin for an event track).
+    const UK2Node_Timeline* AfterNode = After ? FBlueprintEditorUtils::FindNodeForTimeline(Blueprint, After) : nullptr;
+    const bool bHasPin = AfterNode != nullptr && AfterNode->FindPin(TrackFName, EGPD_Output) != nullptr;
+    const bool bAdded = bOnTemplate && bHasPin;
+
     TSharedPtr<FJsonObject> Result = UEAgentGraphCommandsImpl::BlueprintReply(BlueprintName, TEXT("timeline_name"), TimelineName);
     Result->SetStringField(TEXT("track_name"), TrackName);
-    Result->SetStringField(TEXT("track_type"), TimelineTrackTypeName(FoundType));
-    Result->SetBoolField(TEXT("added"), true);
+    Result->SetStringField(TEXT("track_type"), bOnTemplate ? FString(TimelineTrackTypeName(FoundType)) : TrackType);
+    Result->SetBoolField(TEXT("added"), bAdded);
     Result->SetNumberField(TEXT("keys_added"), Keys.Num());
     Result->SetStringField(TEXT("curve"), Curve ? Curve->GetPathName() : FString());
-    AddTimelineState(Result, After, FBlueprintEditorUtils::FindNodeForTimeline(Blueprint, After));
+    if (After)
+    {
+        AddTimelineState(Result, After, AfterNode);
+    }
+    Result->SetBoolField(TEXT("success"), bAdded);
+    if (!bAdded)
+    {
+        Result->SetStringField(TEXT("error"), !bOnTemplate
+            ? FString::Printf(TEXT("add_blueprint_timeline_track: track '%s' is not on timeline '%s' after the compile."), *TrackName, *TimelineName)
+            : FString::Printf(TEXT("add_blueprint_timeline_track: track '%s' is on timeline '%s', but its node has no output pin '%s' after the reconstruct."),
+                *TrackName, *TimelineName, *TrackName));
+    }
     return Result;
 }
 
@@ -4435,12 +4488,13 @@ TSharedPtr<FJsonObject> HandleRemoveBlueprintTimelineTrack(const TSharedPtr<FJso
 
     UTimelineTemplate* After = Blueprint->FindTimelineTemplateByVariableName(FName(*TimelineName));
     int32 StillType = INDEX_NONE, StillIndex = INDEX_NONE;
-    if (!After || FindTimelineTrack(After, TrackFName, StillType, StillIndex))
+    const bool bRemoved = After != nullptr && !FindTimelineTrack(After, TrackFName, StillType, StillIndex);
+    if (!bRemoved)
     {
         return mcp_common::MakeErrorReply(FString::Printf(TEXT("Track '%s' is still on timeline '%s' after the removal"), *TrackName, *TimelineName));
     }
     Result->SetStringField(TEXT("track_type"), TimelineTrackTypeName(Type));
-    Result->SetBoolField(TEXT("removed"), true);
+    Result->SetBoolField(TEXT("removed"), bRemoved);
     AddTimelineState(Result, After, FBlueprintEditorUtils::FindNodeForTimeline(Blueprint, After));
     return Result;
 }
@@ -5275,7 +5329,7 @@ TSharedPtr<FJsonObject> HandleAddTimelineToBlueprint(const TSharedPtr<FJsonObjec
 //   @param position_x - Node X position on the graph canvas (ignored when node_position is set)
 //   @param position_y - Node Y position on the graph canvas (ignored when node_position is set)
 //   @param node_position - Node canvas position as [x, y]; takes precedence over position_x/position_y
-//   @returns { node_id, class, title, pins:[...the delegate's params as OUTPUT pins...], blueprint_name, graph_name, component_name, delegate, custom_function_name, bound, already_exists? } -- bound is a post-compile re-lookup (the real oracle); already_exists is only present when an existing binding was reused.
+//   @returns { node_id, class, title, pins:[...the delegate's params as OUTPUT pins...], blueprint_name, graph_name, component_name, delegate, custom_function_name, bound, already_exists?, changed? } -- bound is a post-compile re-lookup (the real oracle); already_exists (with changed=false) is only present when an existing binding was reused.
 TSharedPtr<FJsonObject> HandleAddComponentBoundEvent(const TSharedPtr<FJsonObject>& Params)
 {
     FString BlueprintName, ComponentName, DelegateName;
@@ -5319,7 +5373,8 @@ TSharedPtr<FJsonObject> HandleAddComponentBoundEvent(const TSharedPtr<FJsonObjec
         ExistingResult->SetStringField(TEXT("delegate"), DelegateName);
         ExistingResult->SetBoolField(TEXT("already_exists"), true);
         ExistingResult->SetBoolField(TEXT("bound"), true);
-        return ExistingResult;
+        return UEAgentGraphCommandsImpl::NodeNoChangeReply(ExistingResult,
+            TEXT("FKismetEditorUtilities::FindBoundEventForComponent finds the binding"));
     }
 
     // Component bound events live in the event (uber) graph.
@@ -6585,7 +6640,7 @@ TSharedPtr<FJsonObject> HandleRecombineBlueprintPin(const TSharedPtr<FJsonObject
 //   @param blueprint_name - Blueprint name or path.
 //   @param variable_name - Name of a variable DECLARED on this Blueprint (inherited ones are refused).
 //   @param condition - ELifetimeCondition name, with or without the COND_ prefix (e.g. "OwnerOnly" or "COND_OwnerOnly"); an unknown name is an error.
-//   @returns { blueprint_name, variable_name, condition, is_replicated, note? } -- condition is the canonical COND_ name that was stored; is_replicated:false means the setting has no effect yet.
+//   @returns { blueprint_name, variable_name, condition, is_replicated, success, error?, note? } -- condition is the canonical COND_ name read back from the variable after the compile, and the call fails when it is not the one asked for; is_replicated:false means the setting has no effect yet.
 TSharedPtr<FJsonObject> HandleSetReplicationCondition(const TSharedPtr<FJsonObject>& Params)
 {
     FString BlueprintName, VarName, ConditionStr;
@@ -6619,9 +6674,23 @@ TSharedPtr<FJsonObject> HandleSetReplicationCondition(const TSharedPtr<FJsonObje
     FBlueprintEditorUtils::MarkBlueprintAsStructurallyModified(Blueprint);
     FKismetEditorUtilities::CompileBlueprint(Blueprint, EBlueprintCompileOptions::None);
 
+    // The re-read, after the compile: the condition the variable's description holds now.
+    const int32 IndexAfter = FBlueprintEditorUtils::FindNewVariableIndex(Blueprint, VName);
+    const bool bFound = IndexAfter != INDEX_NONE;
+    const int64 StoredVal = bFound ? static_cast<int64>(Blueprint->NewVariables[IndexAfter].ReplicationCondition) : INDEX_NONE;
+    const bool bStored = StoredVal == EnumVal;
+
     TSharedPtr<FJsonObject> Result = UEAgentGraphCommandsImpl::BlueprintReply(BlueprintName, TEXT("variable_name"), VarName);
-    Result->SetStringField(TEXT("condition"), CondEnum->GetNameStringByValue(EnumVal));
+    Result->SetStringField(TEXT("condition"), bFound ? CondEnum->GetNameStringByValue(StoredVal) : FString());
     Result->SetBoolField(TEXT("is_replicated"), bIsReplicated);
+    Result->SetBoolField(TEXT("success"), bStored);
+    if (!bStored)
+    {
+        const FString Found = bFound ? TEXT("holds ") + CondEnum->GetNameStringByValue(StoredVal) : FString(TEXT("is no longer declared"));
+        Result->SetStringField(TEXT("error"), FString::Printf(
+            TEXT("set_replication_condition: after the compile '%s' %s instead of %s."), *VarName, *Found,
+            *CondEnum->GetNameStringByValue(EnumVal)));
+    }
     if (!bIsReplicated)
     {
         Result->SetStringField(TEXT("note"), TEXT("Variable is not Replicated/RepNotify -- condition is stored but has no effect until set_blueprint_variable_replication enables CPF_Net."));
@@ -6637,7 +6706,7 @@ TSharedPtr<FJsonObject> HandleSetReplicationCondition(const TSharedPtr<FJsonObje
 //   @param connections - [{from_node, from_pin, to_node, to_pin}, ...]; from_node/to_node may be a local 'id' from 'nodes' (or "<id>.custom_event" for an add_object_bound_event step's handler event) or a pre-existing real NodeGuid.
 //   @param pin_defaults - [{node, pin, value}, ...]; node may be a local 'id' from 'nodes' (or "<id>.custom_event") or a pre-existing real NodeGuid.
 //   @param stop_on_error [bool] - Stop (and try to roll back the whole transaction) on the first failing step; defaults to true, unlike batch's default false, since connections/pin_defaults depend on earlier nodes existing. With stop_on_error:false there is NO rollback at all -- the editor's global undo is never touched, every step is attempted, and whatever half-built shape remains is cleaned up with remove_graph_node/disconnect_pin. That is the safer mode when other work is live in the editor's undo buffer.
-//   @returns { blueprint_name, graph_name, nodes: [{index, id, command_type, ok, node_id?, custom_event_node_id?, error?}], connections: [{index, ok, error?}], pin_defaults: [{index, ok, error?}], stopped_early, rollback_required, rolled_back, transaction_opened, undo_queue_len_before, undo_queue_len_after, top_transaction_title, rollback_refused_reason?, warning? }. rolled_back reports whether the undo ACTUALLY ran, not the intention: the rollback is refused (rolled_back:false + rollback_refused_reason + warning) whenever the top of the editor's undo stack is not this call's own transaction, because GEditor->UndoTransaction is global and would otherwise revert another agent's or another session's work in memory while the disk stays clean. A payload that fails pre-validation returns instead { success:false, error, validation_errors: [{section, index, id?, error}], transaction_opened:false, blueprint_name, graph_name } and never opens a transaction.
+//   @returns { blueprint_name, graph_name, nodes: [{index, id, command_type, ok, node_id?, custom_event_node_id?, error?}], connections: [{index, ok, error?}], pin_defaults: [{index, ok, error?}], stopped_early, rollback_required, rolled_back, transaction_opened, undo_queue_len_before, undo_queue_len_after, top_transaction_title, success, error?, rollback_refused_reason?, warning? }. success is false when any step failed, rolled back or not. rolled_back reports whether the undo ACTUALLY ran, not the intention: the rollback is refused (rolled_back:false + rollback_refused_reason + warning) whenever the top of the editor's undo stack is not this call's own transaction, because GEditor->UndoTransaction is global and would otherwise revert another agent's or another session's work in memory while the disk stays clean. A payload that fails pre-validation returns instead { success:false, error, validation_errors: [{section, index, id?, error}], transaction_opened:false, blueprint_name, graph_name } and never opens a transaction.
 TSharedPtr<FJsonObject> HandleBuildBlueprintGraph(const TSharedPtr<FJsonObject>& Params)
 {
     FString BlueprintName;
@@ -7194,6 +7263,14 @@ TSharedPtr<FJsonObject> HandleBuildBlueprintGraph(const TSharedPtr<FJsonObject>&
     Result->SetNumberField(TEXT("undo_queue_len_before"), UndoQueueLenBefore);
     Result->SetNumberField(TEXT("undo_queue_len_after"), UndoQueueLenAfter);
     Result->SetStringField(TEXT("top_transaction_title"), TopTransactionTitle);
+    // The verdict is every step's own reply: one that failed (ok:false, with its error) fails the call.
+    Result->SetBoolField(TEXT("success"), !bAnyError);
+    if (bAnyError)
+    {
+        Result->SetStringField(TEXT("error"), FString::Printf(
+            TEXT("build_blueprint_graph: at least one step failed (read the ok:false entries of nodes, connections and pin_defaults); stopped_early=%s, rolled_back=%s."),
+            bStoppedEarly ? TEXT("true") : TEXT("false"), bRolledBack ? TEXT("true") : TEXT("false")));
+    }
     if (bRollbackRequired && !bRolledBack)
     {
         Result->SetStringField(TEXT("rollback_refused_reason"), RollbackRefusedReason);
@@ -7291,12 +7368,12 @@ TSharedPtr<FJsonObject> HandleGetPropertyAccessPath(const TSharedPtr<FJsonObject
     return Result;
 }
 
-// MCP:set_property_access_path - Rewrite a UK2Node_PropertyAccess node's binding Path and reconstruct the node so the leaf property re-resolves and the Value pin re-types, then return the path READ BACK -- so resolved:true is real evidence the new binding points at something. It does NOT recompile: follow with compile_blueprint with return_messages=true. reconstructed:false means the PropertyAccessEditor feature was unavailable: the path WAS written but text_path/resolved_pin stay stale until the graph reopens.
+// MCP:set_property_access_path - Rewrite a UK2Node_PropertyAccess node's binding Path and reconstruct the node so the leaf property re-resolves and the Value pin re-types, then return the path READ BACK -- so resolved:true is real evidence the new binding points at something. It does NOT recompile: follow with compile_blueprint with return_messages=true. reconstructed:false means the PropertyAccessEditor feature was unavailable: the path WAS written but text_path/resolved_pin stay stale until the graph reopens. The call fails when the node's Path, read back, is not the path given.
 //   @param blueprint_name - Blueprint name or path (usually an Animation Blueprint).
 //   @param node_id - NodeGuid of the property-access node; any other node class is refused by name.
 //   @param path [array|string] - The new path: either an array of segment strings (["InAnimInstance","Foo"]) OR a dotted string ("InAnimInstance.Foo"). An empty result is an error, never a cleared binding.
 //   @param graph_name - Target graph name; defaults to the Blueprint's event graph when omitted.
-//   @returns { node_id, graph_name, reconstructed, path:[string], text_path, resolved, resolved_pin, note? } -- path/text_path/resolved are re-read AFTER the reconstruct, so they are the oracle rather than an echo.
+//   @returns { node_id, graph_name, reconstructed, path:[string], text_path, resolved, resolved_pin, success, error?, note? } -- path/text_path/resolved are re-read AFTER the reconstruct, so they are the oracle rather than an echo.
 TSharedPtr<FJsonObject> HandleSetPropertyAccessPath(const TSharedPtr<FJsonObject>& Params)
 {
     UBlueprint* Blueprint = nullptr;
@@ -7369,6 +7446,17 @@ TSharedPtr<FJsonObject> HandleSetPropertyAccessPath(const TSharedPtr<FJsonObject
             TEXT("Path set but node NOT reconstructed: the 'PropertyAccessEditor' modular feature is not available (TextPath/resolved pin may be stale until the graph reopens)."));
     }
     PA_FillPayload(Node, Result);
+    // Read the Path back from the node: the segments it holds now are the verdict.
+    const FArrayProperty* PathProp = CastField<FArrayProperty>(Node->GetClass()->FindPropertyByName(TEXT("Path")));
+    const bool bPathHeld = PathProp && CastField<FStrProperty>(PathProp->Inner)
+        && *PathProp->ContainerPtrToValuePtr<TArray<FString>>(Node) == Segments;
+    Result->SetBoolField(TEXT("success"), bPathHeld);
+    if (!bPathHeld)
+    {
+        Result->SetStringField(TEXT("error"), FString::Printf(
+            TEXT("set_property_access_path: node %s does not hold the path '%s' after the write; path in this payload is what it holds."),
+            *Node->NodeGuid.ToString(), *FString::Join(Segments, TEXT("."))));
+    }
     return Result;
 }
 

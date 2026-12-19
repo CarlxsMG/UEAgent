@@ -244,14 +244,14 @@ TSharedPtr<FJsonObject> ResolveNewBlueprintPackage(const FString& Name, const FS
 
 // Asset creation, component templates, compile and spawn
 
-// MCP:create_blueprint - Create a new Blueprint asset, optionally as a child of ANY parent class -- native or another Blueprint (pass its "..._C" class or asset path) -- and save it to disk immediately unless PIE is running or save=false. This is also the way to make the framework classes (a GameMode, GameState, PlayerController, PlayerState, GameInstance or HUD Blueprint: pass that class as parent_class) and Blueprint subsystems (parent_class a USubsystem class such as "GameInstanceSubsystem"; lifetime says which family), and it makes Blueprint Function Libraries and Macro Libraries, which have no Actor parent and which the normal path would reject. It does NOT create interfaces (create_blueprint_interface). A plain Blueprint already at the path is returned unchanged with already_exists=true and saved=false, nothing saved and blueprint_type not applied -- when parent_class is given, only if its parent is parent_class or derives from it, otherwise it is an error and nothing is changed; another asset class there (a Widget or Anim Blueprint included) is an error and nothing is created. It never confirms the parent of a new Blueprint: read it back with get_blueprint_parent.
+// MCP:create_blueprint - Create a new Blueprint asset, optionally as a child of ANY parent class -- native or another Blueprint (pass its "..._C" class or asset path) -- and save it to disk immediately unless PIE is running or save=false. This is also the way to make the framework classes (a GameMode, GameState, PlayerController, PlayerState, GameInstance or HUD Blueprint: pass that class as parent_class) and Blueprint subsystems (parent_class a USubsystem class such as "GameInstanceSubsystem"; lifetime says which family), and it makes Blueprint Function Libraries and Macro Libraries, which have no Actor parent and which the normal path would reject. It does NOT create interfaces (create_blueprint_interface). A plain Blueprint already at the path is returned unchanged with already_exists=true and saved=false, nothing saved and blueprint_type not applied -- when parent_class is given, only if its parent is parent_class or derives from it, otherwise it is an error and nothing is changed; another asset class there (a Widget or Anim Blueprint included) is an error and nothing is created. A new Blueprint is read back: the call fails when it does not hold the resolved parent or when its save was attempted and failed (it then exists only in memory).
 //   @pack blueprint_authoring
 //   @param name - Blueprint name. Either a bare name (created under 'path' or /Game/Blueprints/) OR a full content path ("/Game/MyGame/Systems/World/BP_Foo"); an object-path form ("/Game/.../BP_Foo.BP_Foo") is also accepted.
 //   @param parent_class - Optional parent class. Accepts a native name ("Actor", "Pawn", "Character", "GameModeBase", "PlayerController", "GameInstanceSubsystem", "BlueprintFunctionLibrary"), a "/Script/Module.Class" path, a Blueprint generated-class path ("/Game/.../BP_X.BP_X_C"), or a Blueprint asset path ("/Game/.../BP_X"). Defaults to AActor. Passing "BlueprintFunctionLibrary" makes a Function Library. When given, a Blueprint already at the path must have it (or a subclass of it) as parent.
 //   @param blueprint_type - Optional Blueprint type override: "normal" (default), "function_library" (a UBlueprintFunctionLibrary of static functions; parent_class is ignored/forced), or "macro" (a Macro Library; keeps parent_class or defaults to Actor). Function-library is also auto-detected from parent_class="BlueprintFunctionLibrary".
 //   @param path - Optional target content folder ("/Game/MyGame/Systems"). Used only when 'name' is a bare name; ignored when 'name' is already a full path.
 //   @param save - Optional bool (default true). false registers the new Blueprint and marks its package dirty without saving it -- persist it later with save_asset.
-//   @returns { name: string, path: string, package_path: string, parent_class: string, generated_class: string, blueprint_type: string, already_exists: bool, saved: bool (false for a Blueprint already there: nothing saved), save_error?: string, note?: string, is_multiplayer?: bool, lifetime?: string } -- parent_class is, for a new Blueprint, what was REQUESTED and resolved, not proof the asset carries it (confirm a child's real parent with get_blueprint_parent), and for one already there its own parent. is_multiplayer appears for a GameMode (true when the parent derives from AGameMode); lifetime for a subsystem (Editor, Engine, GameInstance, World, LocalPlayer or Unknown). saved:false is honest: it carries save_error when PIE was running or the Blueprint already there has unsaved changes, and a note when save=false or an existing Blueprint is returned unchanged -- an unsaved Blueprint exists only in the editor and a later compile on it also returns success.
+//   @returns { name: string, path: string, package_path: string, parent_class: string, generated_class: string, blueprint_type: string, already_exists: bool, saved: bool (false for a Blueprint already there: nothing saved), save_error?: string, note?: string, is_multiplayer?: bool, lifetime?: string, success?: bool, error?: string } -- parent_class is read from the Blueprint, new or already there. success and error appear for a new Blueprint: success false when its parent is not the resolved parent_class or its save failed. is_multiplayer appears for a GameMode (true when the parent derives from AGameMode); lifetime for a subsystem (Editor, Engine, GameInstance, World, LocalPlayer or Unknown). saved:false is honest: it carries save_error when PIE was running or the Blueprint already there has unsaved changes, and a note when save=false or an existing Blueprint is returned unchanged -- an unsaved Blueprint exists only in the editor and a later compile on it also returns success.
 
 TSharedPtr<FJsonObject> HandleCreateBlueprint(const TSharedPtr<FJsonObject>& Params)
 {
@@ -499,11 +499,27 @@ TSharedPtr<FJsonObject> HandleCreateBlueprint(const TSharedPtr<FJsonObject>& Par
         SaveError = UnsavedNote(NewBlueprint);
     }
 
-    TSharedPtr<FJsonObject> Reply = BlueprintReply(NewBlueprint, bAlreadyExists ? NewBlueprint->ParentClass.Get() : SelectedParentClass,
-        bAlreadyExists, bSaved, SaveError);
+    // The parent is read from the Blueprint itself, for a new one as for one already there.
+    TSharedPtr<FJsonObject> Reply = BlueprintReply(NewBlueprint, NewBlueprint->ParentClass.Get(), bAlreadyExists, bSaved, SaveError);
     if (!bSave && !bAlreadyExists)
     {
         Reply->SetStringField(TEXT("note"), TEXT("save=false: the Blueprint is registered and its package marked dirty, but not saved; persist it with save_asset"));
+    }
+    if (!bAlreadyExists)
+    {
+        // A new Blueprint holds the resolved parent, and a save that was attempted reached disk.
+        const bool bParentHeld = NewBlueprint->ParentClass.Get() == SelectedParentClass;
+        const bool bSaveFailed = bSave && !bPieActive && !bSaved;
+        const bool bCreated = bParentHeld && !bSaveFailed;
+        Reply->SetBoolField(TEXT("success"), bCreated);
+        if (!bCreated)
+        {
+            Reply->SetStringField(TEXT("error"), !bParentHeld
+                ? FString::Printf(TEXT("create_blueprint: '%s' was created with parent %s instead of %s."), *NewBlueprint->GetName(),
+                    NewBlueprint->ParentClass ? *NewBlueprint->ParentClass->GetPathName() : TEXT("None"), *SelectedParentClass->GetPathName())
+                : FString::Printf(TEXT("create_blueprint: '%s' was created in memory but its save failed; read save_error, then save_asset it."),
+                    *NewBlueprint->GetName()));
+        }
     }
     return Reply;
 }
@@ -1774,12 +1790,9 @@ TSharedPtr<FJsonObject> HandleSetStaticMeshProperties(const TSharedPtr<FJsonObje
     Reply->SetStringField(TEXT("material"), HeldMaterial ? HeldMaterial->GetPathName() : FString(TEXT("None")));
     Reply->SetBoolField(TEXT("static_mesh_set"), bMeshSet);
     Reply->SetBoolField(TEXT("material_set"), bMaterialSet);
-    if ((NewMesh && !bMeshSet) || (SlotZeroMaterial && !bMaterialSet))
-    {
-        return mcp_common::MakeOutcomeReply(Reply, false,
-            TEXT("The component template did not take every value passed; static_mesh and material say what it holds"));
-    }
-    return Reply;
+    const bool bAllHeld = (!NewMesh || bMeshSet) && (!SlotZeroMaterial || bMaterialSet);
+    return mcp_common::MakeOutcomeReply(Reply, bAllHeld, bAllHeld ? FString() :
+        FString(TEXT("The component template did not take every value passed; static_mesh and material say what it holds")));
 }
 
 // MCP:set_mesh_material_color - Tint one material slot of a Blueprint component template by creating a DYNAMIC material instance (MID) over the current or given material, setting one vector parameter, and assigning the MID to the slot. A MID is a RUNTIME object, so this is a quick preview, NOT the way to author a change that must survive save/reload -- for a persistent tint make a MaterialInstanceConstant and assign it with apply_material_to_blueprint. A parameter_name the material does not declare is accepted silently and simply does nothing.
@@ -2594,11 +2607,22 @@ bool IsImplementedInterfaceGraph(const UBlueprint* Blueprint, UEdGraph* Graph)
         [Graph](const FBPInterfaceDescription& Interface) { return Interface.Graphs.Contains(Graph); });
 }
 
-// What add_blueprint_function answers: the function graph the Blueprint has for the request.
-TSharedPtr<FJsonObject> FunctionGraphReply(const FString& BlueprintName, const FString& FunctionName, const UEdGraph& Graph)
+// What add_blueprint_function answers: the function graph the Blueprint has for the request. success is read back:
+// the Blueprint lists Graph among its graphs and, for an event override, Graph holds Node.
+TSharedPtr<FJsonObject> FunctionGraphReply(UBlueprint* Blueprint, const FString& BlueprintName, const FString& FunctionName,
+    UEdGraph& Graph, UEdGraphNode* Node = nullptr)
 {
+    TArray<UEdGraph*> AllGraphs;
+    Blueprint->GetAllGraphs(AllGraphs);
+    const bool bPresent = AllGraphs.Contains(&Graph) && (!Node || Graph.Nodes.Contains(Node));
     TSharedPtr<FJsonObject> Reply = MakeShared<FJsonObject>();
-    Reply->SetBoolField(TEXT("success"), true);
+    Reply->SetBoolField(TEXT("success"), bPresent);
+    if (!bPresent)
+    {
+        Reply->SetStringField(TEXT("error"), FString::Printf(
+            TEXT("add_blueprint_function: '%s' does not list graph '%s'%s after the change."),
+            *Blueprint->GetName(), *Graph.GetName(), Node ? TEXT(" holding the event override node") : TEXT("")));
+    }
     Reply->SetStringField(TEXT("graph_name"), Graph.GetName());
     Reply->SetStringField(TEXT("blueprint_name"), BlueprintName);
     Reply->SetStringField(TEXT("function_name"), FunctionName);
@@ -2606,10 +2630,10 @@ TSharedPtr<FJsonObject> FunctionGraphReply(const FString& BlueprintName, const F
 }
 
 // The reply of an override: which shape it took, whether it was there already, and the graph to wire.
-TSharedPtr<FJsonObject> OverrideReply(const FString& BlueprintName, const FString& FunctionName, const UEdGraph& Graph,
-    const TCHAR* Kind, bool bAlreadyExisted)
+TSharedPtr<FJsonObject> OverrideReply(UBlueprint* Blueprint, const FString& BlueprintName, const FString& FunctionName,
+    UEdGraph& Graph, const TCHAR* Kind, bool bAlreadyExisted, UEdGraphNode* Node = nullptr)
 {
-    TSharedPtr<FJsonObject> Reply = FunctionGraphReply(BlueprintName, FunctionName, Graph);
+    TSharedPtr<FJsonObject> Reply = FunctionGraphReply(Blueprint, BlueprintName, FunctionName, Graph, Node);
     Reply->SetStringField(TEXT("kind"), Kind);
     Reply->SetBoolField(TEXT("already_existed"), bAlreadyExisted);
     Reply->SetBoolField(TEXT("created"), !bAlreadyExisted);
@@ -2638,7 +2662,7 @@ TSharedPtr<FJsonObject> ImplementInheritedMember(UBlueprint* Blueprint, const FS
     if (UEdGraph* Existing = FUEAgentGraphUtils::FindGraphByNameDeep(Blueprint, FunctionName))
     {
         FBlueprintEditorUtils::MarkBlueprintAsStructurallyModified(Blueprint);
-        return OverrideReply(BlueprintName, FunctionName, *Existing, TEXT("function"), true);
+        return OverrideReply(Blueprint, BlueprintName, FunctionName, *Existing, TEXT("function"), true);
     }
 
     // 3) Not a function graph yet -> resolve the override target (interface method OR parent virtual).
@@ -2709,7 +2733,11 @@ TSharedPtr<FJsonObject> ImplementInheritedMember(UBlueprint* Blueprint, const FS
             EventGraph->NotifyGraphChanged();
         }
 
-        TSharedPtr<FJsonObject> Reply = OverrideReply(BlueprintName, FunctionName, *EventGraph, TEXT("event"), bAlready);
+        // An existing override can sit on another ubergraph page or in a collapsed graph: answer with the graph that
+        // holds the node, which is the one the read-back must find it in.
+        UEdGraph* NodeGraph = EventNode->GetGraph();
+        TSharedPtr<FJsonObject> Reply = OverrideReply(Blueprint, BlueprintName, FunctionName,
+            NodeGraph ? *NodeGraph : *EventGraph, TEXT("event"), bAlready, EventNode);
         Reply->SetStringField(TEXT("node_id"), EventNode->NodeGuid.ToString());
         return Reply;
     }
@@ -2724,7 +2752,7 @@ TSharedPtr<FJsonObject> ImplementInheritedMember(UBlueprint* Blueprint, const FS
     }
     FBlueprintEditorUtils::AddFunctionGraph(Blueprint, NewGraph, /*bIsUserCreated=*/false, OverrideFuncClass);
     FBlueprintEditorUtils::MarkBlueprintAsStructurallyModified(Blueprint);
-    return OverrideReply(BlueprintName, FunctionName, *NewGraph, TEXT("function"), false);
+    return OverrideReply(Blueprint, BlueprintName, FunctionName, *NewGraph, TEXT("function"), false);
 }
 }
 
@@ -2733,7 +2761,7 @@ TSharedPtr<FJsonObject> ImplementInheritedMember(UBlueprint* Blueprint, const FS
 //   @param function_name - Name for the new function; with override=true, the EXACT name of the inherited (interface or parent-class) function to override (e.g. "CanInteract", "GetInteractText").
 //   @param override - Optional. When true, create an OVERRIDE of an inherited function ('My Blueprint > Override'): resolves the interface/parent-virtual signature and creates the override graph (function-shape) or event override node (event-shape) with the inherited signature + exact name -- NOT a new deduped function. When omitted and the name collides with an inherited overridable function, the call errors with a hint (instead of silently making a '<name>_0' shadow); pass override=false to force a brand-new function anyway.
 //   @param node_position [array] - Optional [x, y] canvas position for an event-override node that override=true CREATES (an existing one is not moved; a function graph has no single node to place).
-//   @returns { blueprint_name: string, function_name: string, graph_name: string, success: bool [, kind, already_existed, created, was_already_overridden, node_id, already_exists, is_interface_function, note] } -- with override=true: kind='function' (graph_name is an editable function-override graph, ready to wire with get_graph_nodes / connect_pins) or kind='event' (an event OVERRIDE node was created or reused in the event graph graph_name names, and node_id is that node); created is !already_existed, and was_already_overridden is already_existed. success:true can come back WITHOUT the graph actually appearing, so confirm with get_blueprint_functions before wiring it.
+//   @returns { blueprint_name: string, function_name: string, graph_name: string, success: bool, error?: string [, kind, already_existed, created, was_already_overridden, node_id, already_exists, is_interface_function, note] } -- with override=true: kind='function' (graph_name is an editable function-override graph, ready to wire with get_graph_nodes / connect_pins) or kind='event' (an event OVERRIDE node was created or reused in the graph graph_name names: the event graph, or for an existing override the page or collapsed graph that holds it; node_id is that node); created is !already_existed, and was_already_overridden is already_existed. success is read back: the Blueprint lists graph_name among its graphs (and, for kind='event', that graph holds the node), otherwise the call fails with error. graph_name is the graph's real name.
 
 TSharedPtr<FJsonObject> HandleAddBlueprintFunction(const TSharedPtr<FJsonObject>& Params)
 {
@@ -2787,7 +2815,7 @@ TSharedPtr<FJsonObject> HandleAddBlueprintFunction(const TSharedPtr<FJsonObject>
         {
             return mcp_common::MakeErrorReply(FString::Printf(TEXT("Function already exists: %s"), *FunctionName));
         }
-        TSharedPtr<FJsonObject> Reply = UEAgentBlueprintCommandsImpl::FunctionGraphReply(BlueprintName, FunctionName, *Existing);
+        TSharedPtr<FJsonObject> Reply = UEAgentBlueprintCommandsImpl::FunctionGraphReply(Blueprint, BlueprintName, FunctionName, *Existing);
         Reply->SetBoolField(TEXT("already_exists"), true);
         Reply->SetBoolField(TEXT("is_interface_function"), true);
         Reply->SetStringField(TEXT("note"), TEXT("Interface-override function graph (has a return value): it already exists and is editable. Wire it with get_graph_nodes/connect_pins/set_pin_default_value, or call add_blueprint_function with override=true."));
@@ -2810,7 +2838,7 @@ TSharedPtr<FJsonObject> HandleAddBlueprintFunction(const TSharedPtr<FJsonObject>
         return mcp_common::MakeErrorReply(TEXT("Failed to add function graph"));
     }
     FBlueprintEditorUtils::MarkBlueprintAsModified(Blueprint);
-    return UEAgentBlueprintCommandsImpl::FunctionGraphReply(BlueprintName, FunctionName, *Created);
+    return UEAgentBlueprintCommandsImpl::FunctionGraphReply(Blueprint, BlueprintName, FunctionName, *Created);
 }
 
 // MCP:remove_blueprint_function - Delete a function graph OWNED BY the Blueprint (Blueprint->FunctionGraphs) by name. WARNING: It resolves more graphs than it can delete: name lookup goes through FindGraph (all graphs, interface overrides and macros included) but the delete only touches FunctionGraphs and only when bAllowDeletion is true, so an INTERFACE OVERRIDE resolves and cannot be removed. That case is a hard error naming the reason -- to change an interface override, author the signature on the INTERFACE and re-create it (add_function_parameter on the BPI_ -> compile_blueprint -> add_blueprint_function with override=true). Not idempotent: a name that does not resolve is an error. TRAP when deleting to re-create: the class is NOT regenerated here, so an immediate add_blueprint_function with the same name fails with "is an inherited overridable function (declared on <this very class>)" because the stale UFunction is still in the generated class -- put a compile_blueprint BETWEEN the two calls. Callers of the removed function are left broken until the next compile. A macro graph: remove_blueprint_macro.
@@ -2846,22 +2874,8 @@ TSharedPtr<FJsonObject> HandleRemoveBlueprintFunction(const TSharedPtr<FJsonObje
     //     and additionally requires bAllowDeletion, which an interface-override graph has FALSE.
     // Either way the delete is a silent no-op that leaves the graph whole (same NodeGuids, same
     // wiring), so success is decided by re-reading FunctionGraphs afterwards.
-    const bool bWasOwnFunctionGraph = Blueprint->FunctionGraphs.Contains(ResolvedGraph);
-
-    UBlueprintEditorLibrary::RemoveFunctionGraph(Blueprint, GraphFName);
-
-    // POST-CHECK: FBlueprintEditorUtils::RemoveGraph does FunctionGraphs.Remove(GraphToRemove)
-    // (BlueprintEditorUtils.cpp), so a real delete leaves this Contains false. Report BEFORE
-    // marking the asset modified -- nothing changed, so nothing should be dirtied.
-    if (Blueprint->FunctionGraphs.Contains(ResolvedGraph))
-    {
-        return mcp_common::MakeErrorReply(FString::Printf(
-            TEXT("Graph '%s' resolved but was NOT removed (bAllowDeletion=%d). RemoveFunctionGraph only "
-                 "deletes user-deletable graphs of Blueprint->FunctionGraphs. Nothing was changed."),
-            *FunctionName, ResolvedGraph->bAllowDeletion ? 1 : 0));
-    }
-
-    if (!bWasOwnFunctionGraph)
+    // Only an own function graph can go: anything else is refused before the delete runs, so nothing changes.
+    if (!Blueprint->FunctionGraphs.Contains(ResolvedGraph))
     {
         return mcp_common::MakeErrorReply(FString::Printf(
             TEXT("Graph '%s' exists but is NOT an own function graph (interface override / macro / "
@@ -2872,13 +2886,28 @@ TSharedPtr<FJsonObject> HandleRemoveBlueprintFunction(const TSharedPtr<FJsonObje
             *FunctionName));
     }
 
-    // Only a confirmed delete dirties the asset.
-    FBlueprintEditorUtils::MarkBlueprintAsModified(Blueprint);
+    UBlueprintEditorLibrary::RemoveFunctionGraph(Blueprint, GraphFName);
+
+    // POST-CHECK: FBlueprintEditorUtils::RemoveGraph does FunctionGraphs.Remove(GraphToRemove)
+    // (BlueprintEditorUtils.cpp), so a real delete leaves this Contains false. Only a confirmed
+    // delete dirties the asset -- otherwise nothing changed, so nothing should be dirtied.
+    const bool bRemoved = !Blueprint->FunctionGraphs.Contains(ResolvedGraph);
+    if (bRemoved)
+    {
+        FBlueprintEditorUtils::MarkBlueprintAsModified(Blueprint);
+    }
 
     TSharedPtr<FJsonObject> Reply = MakeShared<FJsonObject>();
     Reply->SetStringField(TEXT("blueprint_name"), BlueprintName);
     Reply->SetStringField(TEXT("removed_function"), FunctionName);
-    Reply->SetBoolField(TEXT("success"), true);
+    Reply->SetBoolField(TEXT("success"), bRemoved);
+    if (!bRemoved)
+    {
+        Reply->SetStringField(TEXT("error"), FString::Printf(
+            TEXT("Graph '%s' resolved but was NOT removed (bAllowDeletion=%d). RemoveFunctionGraph only "
+                 "deletes user-deletable graphs of Blueprint->FunctionGraphs. Nothing was changed."),
+            *FunctionName, ResolvedGraph->bAllowDeletion ? 1 : 0));
+    }
     return Reply;
 }
 
@@ -3687,7 +3716,7 @@ namespace
 // Senses are authored on the AIPerceptionComponent SCS template: SensesConfig is EditDefaultsOnly +
 // Instanced, so a config created there as a subobject persists with the asset.
 
-// MCP:add_ai_perception_sense - Configure a sight or hearing sense on an AIPerceptionComponent TEMPLATE of a Blueprint, creating the config as an Instanced subobject of the template so it persists with the asset, and saving the package. Idempotent: ConfigureSense dedups by config class, so re-calling with the same sense_type UPDATES the existing config in place instead of stacking a second one. Only "sight" and "hearing" are supported (no damage, touch or team senses). It authors the TEMPLATE only -- whether the AI actually perceives anything is a live-PIE question this cannot answer; read the authored result back with get_ai_perception_senses. Inverse: remove_ai_perception_sense.
+// MCP:add_ai_perception_sense - Configure a sight or hearing sense on an AIPerceptionComponent TEMPLATE of a Blueprint, creating the config as an Instanced subobject of the template so it persists with the asset, and saving the package. Idempotent: ConfigureSense dedups by config class, so re-calling with the same sense_type UPDATES the existing config in place instead of stacking a second one. Only "sight" and "hearing" are supported (no damage, touch or team senses). It authors the TEMPLATE only: after the compile the template is read back, and the call fails (nothing saved) when it does not configure the sense or, with dominant=true, does not hold it as the dominant sense; the sense fields and dominant in the reply are read from it. Whether the AI actually perceives anything is a live-PIE question this cannot answer; get_ai_perception_senses reads the template too. Inverse: remove_ai_perception_sense.
 //   @param blueprint_name - Name of the blueprint owning the component
 //   @param component_name - Name of the AIPerceptionComponent SCS node
 //   @param sense_type - "sight" or "hearing"
@@ -3699,7 +3728,7 @@ namespace
 //   @param detect_enemies - Optional bool affiliation filter
 //   @param detect_neutrals - Optional bool affiliation filter
 //   @param detect_friendlies - Optional bool affiliation filter
-//   @returns { blueprint_name, component_name, sense_type, config_class, <sense fields>, note }
+//   @returns { blueprint_name, component_name, sense_type, config_class, <sense fields>, dominant, success, error?, note }
 //   @note Runtime perception detection is PIE-only and out of scope; this only authors the template config.
 
 TSharedPtr<FJsonObject> HandleAddAIPerceptionSense(const TSharedPtr<FJsonObject>& Params)
@@ -3791,22 +3820,45 @@ TSharedPtr<FJsonObject> HandleAddAIPerceptionSense(const TSharedPtr<FJsonObject>
     FBlueprintEditorUtils::MarkBlueprintAsModified(Blueprint);
     FKismetEditorUtilities::CompileBlueprint(Blueprint);
 
+    // The re-read, on the template the Blueprint holds after the compile: a config of this class is configured there
+    // and, when asked, its sense is the dominant one.
+    UAIPerceptionComponent* After = FindPerceptionTemplate(Blueprint, ComponentName, FindErr);
+    const UAISenseConfig* Stored = nullptr;
+    if (After)
+    {
+        for (UAIPerceptionComponent::TAISenseConfigConstIterator It = After->GetSensesConfigIterator(); It; ++It)
+        {
+            if (*It && (*It)->GetClass() == AuthoredConfig->GetClass())
+            {
+                Stored = *It;
+                break;
+            }
+        }
+    }
+    const bool bIsDominant = After && After->GetDominantSense() == AuthoredConfig->GetSenseImplementation();
+    const bool bConfigured = Stored != nullptr && (!bDominant || bIsDominant);
+
     FString SaveErr;
-    if (!SavePerceptionBlueprint(Blueprint, SaveErr))
+    if (bConfigured && !SavePerceptionBlueprint(Blueprint, SaveErr))
     {
         return mcp_common::MakeErrorReply(SaveErr);
     }
 
-    UE_LOG(LogTemp, Verbose, TEXT("add_ai_perception_sense: configured '%s' sense on %s.%s"),
-           *SenseType, *BlueprintName, *ComponentName);
-
-    // Read back the configured sense from the template for an honest round-trip.
-    TSharedPtr<FJsonObject> ResultObj = SenseConfigToJson(AuthoredConfig);
+    // The sense fields as the template stores them (empty when no config of this class is there).
+    TSharedPtr<FJsonObject> ResultObj = SenseConfigToJson(Stored);
     ResultObj->SetStringField(TEXT("blueprint_name"), BlueprintName);
     ResultObj->SetStringField(TEXT("component_name"), ComponentName);
-    ResultObj->SetBoolField(TEXT("dominant"), bDominant);
+    ResultObj->SetBoolField(TEXT("dominant"), bIsDominant);
+    ResultObj->SetBoolField(TEXT("success"), bConfigured);
+    if (!bConfigured)
+    {
+        const FString Found = Stored ? FString(TEXT("holds the sense but not as the dominant sense"))
+            : FString::Printf(TEXT("configures no %s"), *AuthoredConfig->GetClass()->GetName());
+        ResultObj->SetStringField(TEXT("error"), FString::Printf(
+            TEXT("add_ai_perception_sense: after the compile the template of '%s' %s; nothing was saved."), *ComponentName, *Found));
+    }
     ResultObj->SetStringField(TEXT("note"),
-        TEXT("Authored the perception sense config on the SCS component template; runtime detection is PIE-only and out of scope."));
+        TEXT("The sense config and dominant sense are read back from the SCS component template after the compile; whether the AI perceives anything at runtime is PIE-only and not measured."));
     return ResultObj;
 }
 
@@ -3859,7 +3911,7 @@ TSharedPtr<FJsonObject> HandleGetAIPerceptionSenses(const TSharedPtr<FJsonObject
 //   @param blueprint_name - Name of the blueprint owning the component
 //   @param component_name - Name of the AIPerceptionComponent SCS node
 //   @param sense_type - "sight", "hearing", or the short name / class name of another configured sense ("damage", "AISenseConfig_Damage")
-//   @returns { blueprint_name, component_name, sense_type, removed, removed_count, dominant_cleared, senses: [string], sense_count, saved, note? }
+//   @returns { blueprint_name, component_name, sense_type, removed, removed_count, dominant_cleared, senses: [string], sense_count, changed?, saved, note? }
 
 TSharedPtr<FJsonObject> HandleRemoveAIPerceptionSense(const TSharedPtr<FJsonObject>& Params)
 {
@@ -3935,7 +3987,8 @@ TSharedPtr<FJsonObject> HandleRemoveAIPerceptionSense(const TSharedPtr<FJsonObje
         Reply->SetNumberField(TEXT("sense_count"), Names.Num());
         Reply->SetBoolField(TEXT("saved"), false);
         Reply->SetStringField(TEXT("note"), FString::Printf(TEXT("the template configures no %s; nothing changed"), *Wanted));
-        return Reply;
+        return mcp_common::MakeNoChangeReply(Reply,
+            TEXT("UAIPerceptionComponent::SensesConfig on the template holds no config of that class"));
     }
 
     Perc->Modify();
@@ -3965,14 +4018,15 @@ TSharedPtr<FJsonObject> HandleRemoveAIPerceptionSense(const TSharedPtr<FJsonObje
             }
         }
     }
-    if (!After || Left.ContainsByPredicate([&Wanted](const FString& Name) { return Name.Equals(Wanted, ESearchCase::IgnoreCase); }))
+    const bool bGone = After && !Left.ContainsByPredicate([&Wanted](const FString& Name) { return Name.Equals(Wanted, ESearchCase::IgnoreCase); });
+    if (!bGone)
     {
         return mcp_common::MakeErrorReply(FString::Printf(TEXT("%s is still configured on the template after the removal; nothing was saved"), *Wanted));
     }
 
     FString SaveErr;
     const bool bSaved = SavePerceptionBlueprint(Blueprint, SaveErr);
-    Reply->SetBoolField(TEXT("removed"), true);
+    Reply->SetBoolField(TEXT("removed"), bGone);
     Reply->SetNumberField(TEXT("removed_count"), ToRemove.Num());
     Reply->SetBoolField(TEXT("dominant_cleared"), bDominantCleared);
     Reply->SetArrayField(TEXT("senses"), mcp_common::StringsToJson(Left));

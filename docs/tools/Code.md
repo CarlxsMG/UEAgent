@@ -58,7 +58,7 @@ Turn Live Coding on or off for this editor session, as the Live Coding toggle do
 
 Compile the C++ modules of the running editor and patch them in, as the editor's Live Coding compile button does; returns as soon as the compile is requested, so poll get_cpp_compile_status for the result and the compiler's errors.
 
-One compile at a time: a call while one runs answers already_running true and starts nothing. Live Coding has no cancel. A patch reinstances live objects of the changed classes, so it is refused during Play-in-Editor without force.
+One compile at a time: a call while one runs fails with already_running true and starts nothing. compile_started is the compiler's answer to the request and the call fails when it is false; the build's own result is not measured here (verification not_verifiable): read it with get_cpp_compile_status. Live Coding has no cancel. A patch reinstances live objects of the changed classes, so it is refused during Play-in-Editor without force.
 
 mode "auto" (default) uses Live Coding when it has started in this session and refuses otherwise with the reason; "live_coding" also starts Live Coding first, like the button; "hot_reload" compiles without Live Coding, only when Live Coding has not started, and can corrupt the defaults of Blueprints built on the reloaded classes, so auto never picks it.
 
@@ -66,4 +66,4 @@ mode "auto" (default) uses Live Coding when it has started in this session and r
 |---|---|---|---|
 | `mode` | string | no | Optional "auto" \| "live_coding" \| "hot_reload". Default "auto". |
 
-**Returns:** `{ compile_started: bool, already_running: bool, mode: string, log_cursor_before?: int, note: string }`
+**Returns:** `{ compile_started: bool, already_running: bool, mode: string, log_cursor_before?: int, note: string, verification?: object }`

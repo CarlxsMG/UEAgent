@@ -652,7 +652,7 @@ TSharedPtr<FJsonObject> HandleGetBehaviorTreeInfo(const TSharedPtr<FJsonObject>&
 // Runtime: run / stop
 //----------------------------------------------------------------------//
 
-// MCP:run_behavior_tree - Start a BehaviorTree asset with AAIController::RunBehaviorTree on an AIController or the pawn it possesses. The actor is looked up in a running PIE world first, where a placed pawn is possessed by its AI controller, then in the editor world, where no pawn is possessed (so an editor-world pawn errors with no AIController); world says which answered (pie or editor) and world_name names it. Returns started and ai_controller; runtime state only, nothing is saved. An actor found in neither world, a tree that does not load, or no AIController is an error. Read the run with get_behavior_tree_status; stop it with stop_behavior_tree.
+// MCP:run_behavior_tree - Start a BehaviorTree asset with AAIController::RunBehaviorTree on an AIController or the pawn it possesses. The actor is looked up in a running PIE world first, where a placed pawn is possessed by its AI controller, then in the editor world, where no pawn is possessed (so an editor-world pawn errors with no AIController); world says which answered (pie or editor) and world_name names it. Returns started and ai_controller; runtime state only, nothing is saved. started is read back from the controller's brain component, which must have this tree started as its root: false makes success false (a start deferred behind a task still aborting, or a tree the component could not push, e.g. one with no root node). An actor found in neither world, a tree that does not load, no AIController, or a run the controller refuses is an error. Read the run with get_behavior_tree_status; stop it with stop_behavior_tree.
 //   @param actor_name - Object name or label of the pawn or AIController, searched in the PIE world first, then the editor world (first match).
 //   @param behavior_tree_path - Asset path of the UBehaviorTree, e.g. "/Game/AI/BT_Enemy"; a bare asset name is not resolved.
 //   @returns { actor_name: string, world: "pie"|"editor", world_name: string, behavior_tree_path: string, started: bool, ai_controller: string }
@@ -690,7 +690,16 @@ TSharedPtr<FJsonObject> HandleRunBehaviorTree(const TSharedPtr<FJsonObject>& Par
             FString::Printf(TEXT("No AAIController found for actor '%s' in the %s world. A behavior tree runs on an AIController or the pawn it possesses: in PIE a placed pawn is possessed by its AIControllerClass, in the editor world no pawn is."), *ActorName, *WorldLabel));
     }
 
-    const bool bStarted = AICon->RunBehaviorTree(BTAsset);
+    if (!AICon->RunBehaviorTree(BTAsset))
+    {
+        return mcp_common::MakeErrorReply(
+            FString::Printf(TEXT("RunBehaviorTree failed for actor '%s' (controller could not start the tree)."), *ActorName));
+    }
+
+    // RunBehaviorTree answers true once it has handed the tree to StartTree, which defers the start while a previous
+    // tree is still aborting a task and starts nothing for a tree it cannot push: the brain component is re-read.
+    UBehaviorTreeComponent* BTComp = Cast<UBehaviorTreeComponent>(AICon->GetBrainComponent());
+    const bool bStarted = BTComp && BTComp->TreeHasBeenStarted() && BTComp->GetRootTree() == BTAsset;
 
     TSharedPtr<FJsonObject> Result = MakeShared<FJsonObject>();
     Result->SetStringField(TEXT("actor_name"), ActorName);
@@ -698,14 +707,9 @@ TSharedPtr<FJsonObject> HandleRunBehaviorTree(const TSharedPtr<FJsonObject>& Par
     Result->SetStringField(TEXT("behavior_tree_path"), BTPath);
     Result->SetBoolField(TEXT("started"), bStarted);
     Result->SetStringField(TEXT("ai_controller"), AICon->GetName());
-
-    if (!bStarted)
-    {
-        return mcp_common::MakeErrorReply(
-            FString::Printf(TEXT("RunBehaviorTree failed for actor '%s' (controller could not start the tree)."), *ActorName));
-    }
-
-    return mcp_common::MakeOkReply(Result);
+    return mcp_common::MakeOutcomeReply(Result, bStarted, bStarted ? FString() : FString::Printf(
+        TEXT("run_behavior_tree: '%s' accepted the tree but its brain component does not have %s started (a previous task may still be aborting, or the tree could not be pushed); read get_behavior_tree_status."),
+        *AICon->GetName(), *BTAsset->GetName()));
 }
 
 // MCP:stop_behavior_tree - Stop the behavior tree of an actor with StopTree (Safe mode), through its AIController brain component or else a UBehaviorTreeComponent on the actor. The actor is looked up in a running PIE world first, then in the editor world; world says which answered (pie or editor) and world_name names it. Runtime state only, nothing saved. was_running is read before the stop (running and not paused); stopped is true when a started tree, running or paused, is no longer started afterwards. A tree that was not started is not an error: success with stopped false and a note. A tree still started after the call (a task still aborting) is an error. An actor found in neither world, or one with no behavior tree component, is an error. Unlike pause_behavior_tree it cannot be continued with resume_behavior_tree: start again with restart_behavior_tree (the last tree) or run_behavior_tree.
@@ -746,19 +750,19 @@ TSharedPtr<FJsonObject> HandleStopBehaviorTree(const TSharedPtr<FJsonObject>& Pa
     Result->SetStringField(TEXT("actor_name"), ActorName);
     AddAnsweringWorld(Result, WorldLabel, Actor);
     Result->SetBoolField(TEXT("was_running"), bWasRunning);
-    Result->SetBoolField(TEXT("stopped"), bWasStarted && !bStillStarted);
-    if (bStillStarted)
-    {
-        return mcp_common::MakeOutcomeReply(Result, false, FString::Printf(
-            TEXT("stop_behavior_tree: the tree of '%s' is still started after StopTree (a task is still aborting); call again"),
-            *ActorName));
-    }
+    // A tree that was not started before the call had nothing to stop: StopTree never starts one.
     if (!bWasStarted)
     {
+        Result->SetBoolField(TEXT("stopped"), false);
         Result->SetStringField(TEXT("note"), TEXT("No behavior tree was started on this actor; nothing was stopped."));
+        return mcp_common::MakeNoChangeReply(Result, TEXT("UBehaviorTreeComponent::TreeHasBeenStarted read false before StopTree"));
     }
 
-    return mcp_common::MakeOkReply(Result);
+    const bool bStopped = !bStillStarted;
+    Result->SetBoolField(TEXT("stopped"), bStopped);
+    return mcp_common::MakeOutcomeReply(Result, bStopped, bStopped ? FString() : FString::Printf(
+        TEXT("stop_behavior_tree: the tree of '%s' is still started after StopTree (a task is still aborting); call again"),
+        *ActorName));
 }
 
 //----------------------------------------------------------------------//
@@ -1087,7 +1091,7 @@ TSharedPtr<FJsonObject> HandleCreateBlackboardData(const TSharedPtr<FJsonObject>
         // Returned unchanged: nothing was written, so nothing is saved.
         R->SetBoolField(TEXT("saved"), false);
         R->SetStringField(TEXT("message"), TEXT("BlackboardData already exists; returned it unchanged, nothing saved"));
-        return mcp_common::MakeOkReply(R);
+        return mcp_common::MakeNoChangeReply(R, TEXT("LoadAssetOrSoftPath found a UBlackboardData at the path"));
     }
 
     FString CreateError;
@@ -1114,7 +1118,7 @@ TSharedPtr<FJsonObject> HandleCreateBlackboardData(const TSharedPtr<FJsonObject>
     return mcp_common::MakeSavedReply(Result, bSaved, TEXT("create_blackboard_data"), SaveError);
 }
 
-// MCP:add_blackboard_key - Append one key to the own Keys of a UBlackboardData asset loaded by path, re-index its key IDs and save it; no undo step. key_type is Bool, Int, Float, Vector, Rotator, String, Name, Object, Class or Enum (case-insensitive); instance_synced defaults to false. An Object, Class or Enum key gets no base class or enum here: use set_blackboard_key_subsettings. Idempotent: a key of that name and type already there is a success with already_exists=true and saved=false, nothing added or saved (its instance_synced untouched); the same name with another type is an error. A name a parent blackboard already has is an error naming that parent, nothing added: a key of that name would shadow the parent's. verified confirms the key resolves by name. A failed save gives success false, saved=false and save_error, with the key added in memory. Inverse: remove_blackboard_key; read: get_blackboard_data; create the asset: create_blackboard_data.
+// MCP:add_blackboard_key - Append one key to the own Keys of a UBlackboardData asset loaded by path, re-index its key IDs and save it; no undo step. key_type is Bool, Int, Float, Vector, Rotator, String, Name, Object, Class or Enum (case-insensitive); instance_synced defaults to false. An Object, Class or Enum key gets no base class or enum here: use set_blackboard_key_subsettings. Idempotent: a key of that name and type already there is a success with already_exists=true and saved=false, nothing added or saved (its instance_synced untouched); the same name with another type is an error. A name a parent blackboard already has is an error naming that parent, nothing added: a key of that name would shadow the parent's. verified confirms the key resolves by name; false makes success false. A failed save gives success false, saved=false and save_error, with the key added in memory. Inverse: remove_blackboard_key; read: get_blackboard_data; create the asset: create_blackboard_data.
 //   @param blackboard_path - Path to the UBlackboardData asset.
 //   @param key_name - New key name (must be unique on the asset).
 //   @param key_type - One of Bool|Int|Float|Vector|Rotator|String|Name|Object|Class|Enum.
@@ -1201,7 +1205,7 @@ TSharedPtr<FJsonObject> HandleAddBlackboardKey(const TSharedPtr<FJsonObject>& Pa
                     KeysArray.Add(MakeShared<FJsonValueObject>(KeyObj));
                 }
                 Result->SetArrayField(TEXT("keys"), KeysArray);
-                return mcp_common::MakeOkReply(Result);
+                return mcp_common::MakeNoChangeReply(Result, TEXT("UBlackboardData::Keys has an entry of that name and key type class"));
             }
             else
             {
@@ -1249,10 +1253,13 @@ TSharedPtr<FJsonObject> HandleAddBlackboardKey(const TSharedPtr<FJsonObject>& Pa
     // Emit the full key list so callers can confirm names/types after the add.
     Result->SetArrayField(TEXT("keys"), BehaviorTree_KeysToJson(BBData));
 
-    return mcp_common::MakeSavedReply(Result, bSaved, TEXT("add_blackboard_key"), SaveError);
+    // The verdict needs both the re-read and the save; `saved` tells the caller which one failed.
+    mcp_common::AddSaveOutcome(Result, bSaved, SaveError);
+    return mcp_common::MakeOutcomeReply(Result, bVerified && bSaved,
+        (bVerified && bSaved) ? FString() : mcp_common::SavedOutcomeError(TEXT("add_blackboard_key")));
 }
 
-// MCP:remove_blackboard_key - Remove a key from a UBlackboardData asset and save it.  Inverse of add_blackboard_key: drops the matching FBlackboardEntry from UBlackboardData::Keys (then UpdateKeyIDs to re-index). Addresses the key by key_name (as add_blackboard_key created it) or by index into the asset's own Keys array (parent-chain keys are not touched). Idempotent: a missing key returns removed:false / already_absent:true.
+// MCP:remove_blackboard_key - Remove a key from a UBlackboardData asset and save it.  Inverse of add_blackboard_key: drops the matching FBlackboardEntry from UBlackboardData::Keys (then UpdateKeyIDs to re-index). Addresses the key by key_name (as add_blackboard_key created it) or by index into the asset's own Keys array (parent-chain keys are not touched). Idempotent: a missing key returns removed:false / already_absent:true. removed is read back from the asset's own Keys; false, or a failed save (saved=false, save_error), makes success false.
 //   @param blackboard_path - Path to the UBlackboardData asset.
 //   @param key_name - Name of the key to remove (as passed to add_blackboard_key); provide this or 'index'.
 //   @param index [number] - Alternative to key_name: 0-based position in this asset's own Keys array (excludes inherited parent keys).
@@ -1323,7 +1330,9 @@ TSharedPtr<FJsonObject> HandleRemoveBlackboardKey(const TSharedPtr<FJsonObject>&
         R->SetNumberField(TEXT("key_count"), BBData->Keys.Num());
         R->SetBoolField(TEXT("saved"), false);
         R->SetArrayField(TEXT("keys"), BehaviorTree_KeysToJson(BBData));
-        return mcp_common::MakeOkReply(R);
+        return mcp_common::MakeNoChangeReply(R, KeyIndex >= 0
+            ? TEXT("UBlackboardData::Keys has no entry at that index")
+            : TEXT("UBlackboardData::Keys has no entry of that name"));
     }
 
     BBData->Modify();
@@ -1335,8 +1344,11 @@ TSharedPtr<FJsonObject> HandleRemoveBlackboardKey(const TSharedPtr<FJsonObject>&
     FString SaveError;
     const bool bSaved = mcp_common::SaveAssetPackage(Package, BBData, SaveError);
 
-    // Read-back verification: the removed key must not resolve by name.
-    const bool bStillPresent = (BBData->GetKeyID(FName(*FoundName)) != FBlackboard::InvalidKey);
+    // Read-back verification: no own key keeps the removed name (GetKeyID would also see a parent's key of that name,
+    // which this command never touches).
+    const FName FoundFName(*FoundName);
+    const bool bStillPresent = BBData->Keys.ContainsByPredicate(
+        [&FoundFName](const FBlackboardEntry& Entry) { return Entry.EntryName == FoundFName; });
 
     TSharedPtr<FJsonObject> Result = MakeShared<FJsonObject>();
     Result->SetStringField(TEXT("blackboard_path"), BBData->GetPathName());
@@ -1347,7 +1359,10 @@ TSharedPtr<FJsonObject> HandleRemoveBlackboardKey(const TSharedPtr<FJsonObject>&
     Result->SetNumberField(TEXT("key_count"), BBData->Keys.Num());
     Result->SetArrayField(TEXT("keys"), BehaviorTree_KeysToJson(BBData));
 
-    return mcp_common::MakeSavedReply(Result, bSaved, TEXT("remove_blackboard_key"), SaveError);
+    // The verdict needs both the re-read and the save; `saved` tells the caller which one failed.
+    mcp_common::AddSaveOutcome(Result, bSaved, SaveError);
+    return mcp_common::MakeOutcomeReply(Result, !bStillPresent && bSaved,
+        (!bStillPresent && bSaved) ? FString() : mcp_common::SavedOutcomeError(TEXT("remove_blackboard_key")));
 }
 
 // MCP:set_blackboard_key_subsettings - Constrain an existing blackboard key's subsettings on a UBlackboardData asset and save. This is the SECOND HALF of add_blackboard_key, which only sets EntryName/KeyType/bInstanceSynced: it fills the per-type filter the editor would otherwise make you pick by hand -- BaseClass for an Object/Class key, EnumType for an Enum key. At least one of base_class / enum_type is required, and the one you supply must match the key's type. A value already in place is a no-op: already_set=true and saved=false, nothing saved.
@@ -1534,7 +1549,7 @@ TSharedPtr<FJsonObject> HandleSetBlackboardKeySubsettings(const TSharedPtr<FJson
     Result->SetStringField(TEXT("note"), TEXT("the key already has these subsettings; nothing changed, nothing saved"));
     Result->SetArrayField(TEXT("keys"), BehaviorTree_KeysToJson(BBData));
 
-    return mcp_common::MakeOkReply(Result);
+    return mcp_common::MakeNoChangeReply(Result, TEXT("the key's BaseClass or EnumType already holds the resolved type"));
 }
 
 // MCP:create_behavior_tree - Create a UBehaviorTree asset at package_path/name (default folder /Game/AI), optionally bound to the UBlackboardData at blackboard_path, register it and save it; no undo step, and the tree starts with no root node (add one with set_behavior_tree_root). An existing tree at that path is returned with already_exists=true: when blackboard_path names a different blackboard it is rebound and saved (blackboard_rebound=true), otherwise it is left unchanged with saved=false and a message, nothing saved, so a repeat call is idempotent. A blackboard_path that does not load, or a name taken by an asset of another class, is an error; a failed save of a new or rebound tree gives success false with saved=false and save_error. Make the blackboard with create_blackboard_data; read the tree with get_behavior_tree_info; add nodes with add_behavior_tree_child.
@@ -1611,7 +1626,9 @@ TSharedPtr<FJsonObject> HandleCreateBehaviorTree(const TSharedPtr<FJsonObject>& 
         }
         R->SetBoolField(TEXT("saved"), false);
         R->SetStringField(TEXT("message"), TEXT("BehaviorTree already exists; returned it unchanged, nothing saved"));
-        return mcp_common::MakeOkReply(R);
+        return mcp_common::MakeNoChangeReply(R, BBData
+            ? TEXT("LoadAssetOrSoftPath found a UBehaviorTree at the path whose BlackboardAsset is already the requested one")
+            : TEXT("LoadAssetOrSoftPath found a UBehaviorTree at the path"));
     }
 
     FString CreateError;
@@ -1791,7 +1808,7 @@ namespace
             R->SetBoolField(TEXT("already_exists"), true);
             R->SetNumberField(TEXT("child_count"), Parent->Children.Num());
             R->SetBoolField(TEXT("saved"), false);
-            return mcp_common::MakeOkReply(R);
+            return mcp_common::MakeNoChangeReply(R, TEXT("UBTCompositeNode::Children of the parent has a node of that name"));
         }
 
         BTAsset->Modify();
@@ -1819,22 +1836,29 @@ namespace
         FString SaveError;
         const bool bSaved = mcp_common::SaveAssetPackage(Package, BTAsset, SaveError);
 
+        // Re-read: the parent resolves child_name, as later calls address it, to the new node.
+        const bool bVerified = FindChildByName(Parent, ChildName) == NewNode;
+
         TSharedPtr<FJsonObject> R = BehaviorTree_NodeReply(BTAsset, ResolvedParentName, TEXT("child_name"), ChildName);
         R->SetStringField(TEXT("child_class"), NodeClass->GetName());
         R->SetStringField(TEXT("child_kind"), bComposite ? TEXT("composite") : TEXT("task"));
         R->SetBoolField(TEXT("already_exists"), false);
         R->SetNumberField(TEXT("child_count"), Parent->Children.Num());
-        return mcp_common::MakeSavedReply(R, bSaved, TEXT("add_behavior_tree_child"), SaveError);
+        R->SetBoolField(TEXT("verified"), bVerified);
+        // The verdict needs both the re-read and the save; `saved` tells the caller which one failed.
+        mcp_common::AddSaveOutcome(R, bSaved, SaveError);
+        return mcp_common::MakeOutcomeReply(R, bVerified && bSaved,
+            (bVerified && bSaved) ? FString() : mcp_common::SavedOutcomeError(TEXT("add_behavior_tree_child")));
     }
 }
 
-// MCP:add_behavior_tree_child - Add a child under a BehaviorTree composite: a composite (Selector/Sequence/SimpleParallel) when composite is given, or a leaf task (Wait/MoveTo/PlaySound/RunBehavior/...) when task_class is given; exactly one of the two. The child is appended to the parent's Children (array order = execution order). Authoring is data-only: ParentNode/ExecutionIndex are assigned by the BT runtime at load (run_behavior_tree). Idempotent by child_name within the parent, whatever its kind. The returned child_name is how you address a composite as a parent for further children. Configure the node (a MoveTo's key, a Wait's time) with set_behavior_tree_node_property; read its settings with get_object_info on its object_path from get_behavior_tree_info. A failed save makes success false, with saved=false and save_error, the child kept in memory.
+// MCP:add_behavior_tree_child - Add a child under a BehaviorTree composite: a composite (Selector/Sequence/SimpleParallel) when composite is given, or a leaf task (Wait/MoveTo/PlaySound/RunBehavior/...) when task_class is given; exactly one of the two. The child is appended to the parent's Children (array order = execution order). Authoring is data-only: ParentNode/ExecutionIndex are assigned by the BT runtime at load (run_behavior_tree). Idempotent by child_name within the parent, whatever its kind. The returned child_name is how you address a composite as a parent for further children. Configure the node (a MoveTo's key, a Wait's time) with set_behavior_tree_node_property; read its settings with get_object_info on its object_path from get_behavior_tree_info. verified is read back: the parent resolves child_name to the new node; false makes success false. A failed save makes success false, with saved=false and save_error, the child kept in memory.
 //   @param behavior_tree_path - Path to the UBehaviorTree asset (its RootNode must already be set via set_behavior_tree_root).
 //   @param composite [string] - Concrete composite class: "Selector" | "Sequence" | "SimpleParallel" (or a BTComposite_* class name). Give this or task_class, not both.
 //   @param task_class [string] - Concrete task class: "Wait" | "MoveTo" | "PlaySound" | "RunBehavior" | "FinishWithResult" (or a BTTask_* class name). Give this or composite, not both.
 //   @param parent_name - Optional parent composite name (a child_name from a prior add); "Root" or omitted targets the RootNode.
 //   @param child_name - Optional stable name for the new node (its identity for idempotency/addressing); defaults to the class type without its BTComposite_/BTTask_ prefix.
-//   @returns { behavior_tree_path: string, parent_name: string, child_name: string, child_class: string, child_kind: "composite"|"task", already_exists: bool, child_count: int, saved: bool, save_error?: string }
+//   @returns { behavior_tree_path: string, parent_name: string, child_name: string, child_class: string, child_kind: "composite"|"task", already_exists: bool, child_count: int, verified?: bool, saved: bool, save_error?: string }
 
 TSharedPtr<FJsonObject> HandleAddBehaviorTreeChild(const TSharedPtr<FJsonObject>& Params)
 {
@@ -1959,7 +1983,7 @@ namespace
             R->SetBoolField(TEXT("already_absent"), true);
             R->SetNumberField(TEXT("child_count"), Parent->Children.Num());
             R->SetBoolField(TEXT("saved"), false);
-            return mcp_common::MakeOkReply(R);
+            return mcp_common::MakeNoChangeReply(R, TEXT("UBTCompositeNode::Children of the parent has no node of that name and kind"));
         }
 
         BTAsset->Modify();
@@ -1970,16 +1994,20 @@ namespace
         FString SaveError;
         const bool bSaved = mcp_common::SaveAssetPackage(Package, BTAsset, SaveError);
 
+        const bool bRemoved = Parent->Children.Num() == CountBefore - 1;
         TSharedPtr<FJsonObject> R = BehaviorTree_NodeReply(BTAsset, ResolvedParentName, TEXT("child_name"), FoundName);
         R->SetStringField(TEXT("child_kind"), FoundKind);
-        R->SetBoolField(TEXT("removed"), Parent->Children.Num() == CountBefore - 1);
+        R->SetBoolField(TEXT("removed"), bRemoved);
         R->SetBoolField(TEXT("already_absent"), false);
         R->SetNumberField(TEXT("child_count"), Parent->Children.Num());
-        return mcp_common::MakeSavedReply(R, bSaved, TEXT("remove_behavior_tree_child"), SaveError);
+        // The verdict needs both the re-read and the save; `saved` tells the caller which one failed.
+        mcp_common::AddSaveOutcome(R, bSaved, SaveError);
+        return mcp_common::MakeOutcomeReply(R, bRemoved && bSaved,
+            (bRemoved && bSaved) ? FString() : mcp_common::SavedOutcomeError(TEXT("remove_behavior_tree_child")));
     }
 }
 
-// MCP:remove_behavior_tree_child - Remove a child, composite or task, from a BehaviorTree composite.  Inverse of add_behavior_tree_child: drops the matching entry from the parent's Children array and saves. With kind, only child-edges of that kind are considered (a node of the other kind with the same name is untouched, and an index pointing at the other kind is an error); omitted, an edge of either kind matches. child_kind reports the kind of the edge removed. Idempotent: a missing child returns removed:false / already_absent:true. A failed save makes success false, with saved=false and save_error, the removal kept in memory.
+// MCP:remove_behavior_tree_child - Remove a child, composite or task, from a BehaviorTree composite.  Inverse of add_behavior_tree_child: drops the matching entry from the parent's Children array and saves. With kind, only child-edges of that kind are considered (a node of the other kind with the same name is untouched, and an index pointing at the other kind is an error); omitted, an edge of either kind matches. child_kind reports the kind of the edge removed. Idempotent: a missing child returns removed:false / already_absent:true. removed is read back from the parent's child count; false makes success false. A failed save makes success false, with saved=false and save_error, the removal kept in memory.
 //   @param behavior_tree_path - Path to the UBehaviorTree asset.
 //   @param child_name - Name of the child to remove (a child_name from a prior add_behavior_tree_child); provide this or 'index'.
 //   @param index [number] - Alternative to child_name: 0-based position in the parent's Children array.
@@ -2001,13 +2029,13 @@ TSharedPtr<FJsonObject> HandleRemoveBehaviorTreeChild(const TSharedPtr<FJsonObje
 // while ONE composite is active (UBTCompositeNode::Services). Idempotent by NodeName.
 // ===========================================================================
 
-// MCP:add_behavior_tree_decorator - Attach a decorator (execution condition) to a specific child-edge of a BehaviorTree composite.  The decorator is appended to that child's Decorators array and gates whether the child may run. Authoring is data-only: ParentNode/ExecutionIndex are assigned by the BT runtime at load (run_behavior_tree). Idempotent by decorator_name within the child-edge. Configure it (key, condition) with set_behavior_tree_node_property; read: get_object_info on its object_path.
+// MCP:add_behavior_tree_decorator - Attach a decorator (execution condition) to a specific child-edge of a BehaviorTree composite.  The decorator is appended to that child's Decorators array and gates whether the child may run. Authoring is data-only: ParentNode/ExecutionIndex are assigned by the BT runtime at load (run_behavior_tree). Idempotent by decorator_name within the child-edge. verified is read back: the child-edge resolves decorator_name to the new node; false, or a failed save (saved=false, save_error), makes success false. Configure it (key, condition) with set_behavior_tree_node_property; read: get_object_info on its object_path.
 //   @param behavior_tree_path - Path to the UBehaviorTree asset (its RootNode must already be set, with the target child added).
 //   @param child_name [string!] - Name of the existing child (a child_name from a prior add_behavior_tree_child) whose edge the decorator gates.
 //   @param decorator_class [string!] - Concrete decorator class: "Cooldown" | "Loop" | "TimeLimit" | "Blackboard" | ... (or a BTDecorator_* class name).
 //   @param parent_name - Optional parent composite name owning the child-edge; "Root" or omitted targets the RootNode.
 //   @param decorator_name - Optional stable name for the new decorator (its identity for idempotency); defaults to the decorator type.
-//   @returns { behavior_tree_path: string, parent_name: string, child_name: string, decorator_name: string, decorator_class: string, already_exists: bool, decorator_count: int, saved: bool, save_error?: string }
+//   @returns { behavior_tree_path: string, parent_name: string, child_name: string, decorator_name: string, decorator_class: string, already_exists: bool, decorator_count: int, verified?: bool, saved: bool, save_error?: string }
 
 TSharedPtr<FJsonObject> HandleAddBTDecorator(const TSharedPtr<FJsonObject>& Params)
 {
@@ -2072,7 +2100,7 @@ TSharedPtr<FJsonObject> HandleAddBTDecorator(const TSharedPtr<FJsonObject>& Para
             R->SetBoolField(TEXT("already_exists"), true);
             R->SetNumberField(TEXT("decorator_count"), Edge->Decorators.Num());
             R->SetBoolField(TEXT("saved"), false);
-            return mcp_common::MakeOkReply(R);
+            return mcp_common::MakeNoChangeReply(R, TEXT("FBTCompositeChild::Decorators of the child edge has a decorator of that name"));
         }
     }
 
@@ -2091,15 +2119,24 @@ TSharedPtr<FJsonObject> HandleAddBTDecorator(const TSharedPtr<FJsonObject>& Para
     FString SaveError;
     const bool bSaved = mcp_common::SaveAssetPackage(Package, BTAsset, SaveError);
 
+    // Re-read: the child-edge resolves decorator_name, as remove_behavior_tree_decorator addresses it, to the new node.
+    FString ResolvedName;
+    const int32 ResolvedIndex = BehaviorTree_FindAuxNode(Edge->Decorators, INDEX_NONE, DecoratorName, ResolvedName);
+    const bool bVerified = ResolvedIndex != INDEX_NONE && Edge->Decorators[ResolvedIndex] == NewDecorator;
+
     TSharedPtr<FJsonObject> R = BehaviorTree_NodeReply(BTAsset, ResolvedParentName, TEXT("child_name"), ChildName);
     R->SetStringField(TEXT("decorator_name"), DecoratorName);
     R->SetStringField(TEXT("decorator_class"), DecoratorClass->GetName());
     R->SetBoolField(TEXT("already_exists"), false);
     R->SetNumberField(TEXT("decorator_count"), Edge->Decorators.Num());
-    return mcp_common::MakeSavedReply(R, bSaved, TEXT("add_behavior_tree_decorator"), SaveError);
+    R->SetBoolField(TEXT("verified"), bVerified);
+    // The verdict needs both the re-read and the save; `saved` tells the caller which one failed.
+    mcp_common::AddSaveOutcome(R, bSaved, SaveError);
+    return mcp_common::MakeOutcomeReply(R, bVerified && bSaved,
+        (bVerified && bSaved) ? FString() : mcp_common::SavedOutcomeError(TEXT("add_behavior_tree_decorator")));
 }
 
-// MCP:remove_behavior_tree_decorator - Remove a decorator (execution condition) from a specific child-edge of a BehaviorTree composite.  Inverse of add_behavior_tree_decorator: drops the matching entry from that child's Decorators array (FBTCompositeChild::Decorators). Idempotent: a missing decorator returns removed:false / already_absent:true.
+// MCP:remove_behavior_tree_decorator - Remove a decorator (execution condition) from a specific child-edge of a BehaviorTree composite.  Inverse of add_behavior_tree_decorator: drops the matching entry from that child's Decorators array (FBTCompositeChild::Decorators). Idempotent: a missing decorator returns removed:false / already_absent:true. removed is read back from the edge's decorator count; false, or a failed save (saved=false, save_error), makes success false.
 //   @param behavior_tree_path - Path to the UBehaviorTree asset.
 //   @param child_name [string!] - Name of the existing child (a child_name from a prior add) whose edge the decorator gates.
 //   @param decorator_name - Name of the decorator to remove (a decorator_name from a prior add_behavior_tree_decorator); provide this or 'index'.
@@ -2166,30 +2203,35 @@ TSharedPtr<FJsonObject> HandleRemoveBTDecorator(const TSharedPtr<FJsonObject>& P
         R->SetBoolField(TEXT("already_absent"), true);
         R->SetNumberField(TEXT("decorator_count"), Edge->Decorators.Num());
         R->SetBoolField(TEXT("saved"), false);
-        return mcp_common::MakeOkReply(R);
+        return mcp_common::MakeNoChangeReply(R, TEXT("FBTCompositeChild::Decorators of the child edge has no decorator of that name"));
     }
 
     BTAsset->Modify();
+    const int32 CountBefore = Edge->Decorators.Num();
     Edge->Decorators.RemoveAt(FoundIndex, 1, EAllowShrinking::No);
 
     UPackage* Package = BTAsset->GetOutermost();
     FString SaveError;
     const bool bSaved = mcp_common::SaveAssetPackage(Package, BTAsset, SaveError);
 
+    const bool bRemoved = Edge->Decorators.Num() == CountBefore - 1;
     TSharedPtr<FJsonObject> R = BehaviorTree_NodeReply(BTAsset, ResolvedParentName, TEXT("child_name"), ChildName);
     R->SetStringField(TEXT("decorator_name"), FoundName);
-    R->SetBoolField(TEXT("removed"), true);
+    R->SetBoolField(TEXT("removed"), bRemoved);
     R->SetBoolField(TEXT("already_absent"), false);
     R->SetNumberField(TEXT("decorator_count"), Edge->Decorators.Num());
-    return mcp_common::MakeSavedReply(R, bSaved, TEXT("remove_behavior_tree_decorator"), SaveError);
+    // The verdict needs both the re-read and the save; `saved` tells the caller which one failed.
+    mcp_common::AddSaveOutcome(R, bSaved, SaveError);
+    return mcp_common::MakeOutcomeReply(R, bRemoved && bSaved,
+        (bRemoved && bSaved) ? FString() : mcp_common::SavedOutcomeError(TEXT("remove_behavior_tree_decorator")));
 }
 
-// MCP:add_behavior_tree_service - Attach a service (background tick) to a BehaviorTree composite.  The service is appended to the composite's Services array and ticks while that composite branch is active. Authoring is data-only: ParentNode/ExecutionIndex are assigned by the BT runtime at load (run_behavior_tree). Idempotent by service_name within the composite. Configure it with set_behavior_tree_node_property; read: get_object_info on its object_path.
+// MCP:add_behavior_tree_service - Attach a service (background tick) to a BehaviorTree composite.  The service is appended to the composite's Services array and ticks while that composite branch is active. Authoring is data-only: ParentNode/ExecutionIndex are assigned by the BT runtime at load (run_behavior_tree). Idempotent by service_name within the composite. verified is read back: the composite resolves service_name to the new node; false, or a failed save (saved=false, save_error), makes success false. Configure it with set_behavior_tree_node_property; read: get_object_info on its object_path.
 //   @param behavior_tree_path - Path to the UBehaviorTree asset (its RootNode must already be set via set_behavior_tree_root).
 //   @param service_class [string!] - Concrete service class: "DefaultFocus" | "RunEQS" | ... (or a BTService_* class name).
 //   @param parent_name - Optional composite name to attach the service to; "Root" or omitted targets the RootNode.
 //   @param service_name - Optional stable name for the new service (its identity for idempotency); defaults to the service type.
-//   @returns { behavior_tree_path: string, parent_name: string, service_name: string, service_class: string, already_exists: bool, service_count: int, saved: bool, save_error?: string }
+//   @returns { behavior_tree_path: string, parent_name: string, service_name: string, service_class: string, already_exists: bool, service_count: int, verified?: bool, saved: bool, save_error?: string }
 
 TSharedPtr<FJsonObject> HandleAddBTService(const TSharedPtr<FJsonObject>& Params)
 {
@@ -2241,7 +2283,7 @@ TSharedPtr<FJsonObject> HandleAddBTService(const TSharedPtr<FJsonObject>& Params
             R->SetBoolField(TEXT("already_exists"), true);
             R->SetNumberField(TEXT("service_count"), Composite->Services.Num());
             R->SetBoolField(TEXT("saved"), false);
-            return mcp_common::MakeOkReply(R);
+            return mcp_common::MakeNoChangeReply(R, TEXT("UBTCompositeNode::Services of the composite has a service of that name"));
         }
     }
 
@@ -2260,14 +2302,23 @@ TSharedPtr<FJsonObject> HandleAddBTService(const TSharedPtr<FJsonObject>& Params
     FString SaveError;
     const bool bSaved = mcp_common::SaveAssetPackage(Package, BTAsset, SaveError);
 
+    // Re-read: the composite resolves service_name, as remove_behavior_tree_service addresses it, to the new node.
+    FString ResolvedName;
+    const int32 ResolvedIndex = BehaviorTree_FindAuxNode(Composite->Services, INDEX_NONE, ServiceName, ResolvedName);
+    const bool bVerified = ResolvedIndex != INDEX_NONE && Composite->Services[ResolvedIndex] == NewService;
+
     TSharedPtr<FJsonObject> R = BehaviorTree_NodeReply(BTAsset, ResolvedParentName, TEXT("service_name"), ServiceName);
     R->SetStringField(TEXT("service_class"), ServiceClass->GetName());
     R->SetBoolField(TEXT("already_exists"), false);
     R->SetNumberField(TEXT("service_count"), Composite->Services.Num());
-    return mcp_common::MakeSavedReply(R, bSaved, TEXT("add_behavior_tree_service"), SaveError);
+    R->SetBoolField(TEXT("verified"), bVerified);
+    // The verdict needs both the re-read and the save; `saved` tells the caller which one failed.
+    mcp_common::AddSaveOutcome(R, bSaved, SaveError);
+    return mcp_common::MakeOutcomeReply(R, bVerified && bSaved,
+        (bVerified && bSaved) ? FString() : mcp_common::SavedOutcomeError(TEXT("add_behavior_tree_service")));
 }
 
-// MCP:remove_behavior_tree_service - Remove a service (background tick) from a BehaviorTree composite.  Inverse of add_behavior_tree_service: drops the matching entry from the composite's Services array (UBTCompositeNode::Services). Idempotent: a missing service returns removed:false / already_absent:true.
+// MCP:remove_behavior_tree_service - Remove a service (background tick) from a BehaviorTree composite.  Inverse of add_behavior_tree_service: drops the matching entry from the composite's Services array (UBTCompositeNode::Services). Idempotent: a missing service returns removed:false / already_absent:true. removed is read back from the composite's service count; false, or a failed save (saved=false, save_error), makes success false.
 //   @param behavior_tree_path - Path to the UBehaviorTree asset.
 //   @param service_name - Name of the service to remove (a service_name from a prior add_behavior_tree_service); provide this or 'index'.
 //   @param index [number] - Alternative to service_name: 0-based position in the composite's Services array.
@@ -2320,28 +2371,33 @@ TSharedPtr<FJsonObject> HandleRemoveBTService(const TSharedPtr<FJsonObject>& Par
         R->SetBoolField(TEXT("already_absent"), true);
         R->SetNumberField(TEXT("service_count"), Composite->Services.Num());
         R->SetBoolField(TEXT("saved"), false);
-        return mcp_common::MakeOkReply(R);
+        return mcp_common::MakeNoChangeReply(R, TEXT("UBTCompositeNode::Services of the composite has no service of that name"));
     }
 
     BTAsset->Modify();
+    const int32 CountBefore = Composite->Services.Num();
     Composite->Services.RemoveAt(FoundIndex, 1, EAllowShrinking::No);
 
     UPackage* Package = BTAsset->GetOutermost();
     FString SaveError;
     const bool bSaved = mcp_common::SaveAssetPackage(Package, BTAsset, SaveError);
 
+    const bool bRemoved = Composite->Services.Num() == CountBefore - 1;
     TSharedPtr<FJsonObject> R = BehaviorTree_NodeReply(BTAsset, ResolvedParentName, TEXT("service_name"), FoundName);
-    R->SetBoolField(TEXT("removed"), true);
+    R->SetBoolField(TEXT("removed"), bRemoved);
     R->SetBoolField(TEXT("already_absent"), false);
     R->SetNumberField(TEXT("service_count"), Composite->Services.Num());
-    return mcp_common::MakeSavedReply(R, bSaved, TEXT("remove_behavior_tree_service"), SaveError);
+    // The verdict needs both the re-read and the save; `saved` tells the caller which one failed.
+    mcp_common::AddSaveOutcome(R, bSaved, SaveError);
+    return mcp_common::MakeOutcomeReply(R, bRemoved && bSaved,
+        (bRemoved && bSaved) ? FString() : mcp_common::SavedOutcomeError(TEXT("remove_behavior_tree_service")));
 }
 
 // ============================================================================
 // Runtime BT lifecycle (pause/resume/restart/status) + AI perception (sight radius / perceived actors)
 // ============================================================================
 
-// MCP:pause_behavior_tree - Pause the behavior tree of an actor (its AIController brain component, else a UBehaviorTreeComponent on the actor) with PauseLogic. The actor is looked up in a running PIE world first, then in the editor world; world says which answered (pie or editor) and world_name names it. paused is always true, not read back; was_running is measured. Runtime state only, nothing saved. An actor found in neither world, or one with no behavior tree component, is an error. Continue it with resume_behavior_tree.
+// MCP:pause_behavior_tree - Pause the behavior tree of an actor (its AIController brain component, else a UBehaviorTreeComponent on the actor) with PauseLogic. The actor is looked up in a running PIE world first, then in the editor world; world says which answered (pie or editor) and world_name names it. paused is read back from the component (IsPaused); false makes success false. was_running is read before the pause. Runtime state only, nothing saved. An actor found in neither world, or one with no behavior tree component, is an error. Continue it with resume_behavior_tree.
 //   @param actor_name - Object name or label of the pawn, its AIController, or an actor with a UBehaviorTreeComponent, searched in the PIE world first, then the editor world (first match).
 //   @returns { actor_name, world: "pie"|"editor", world_name: string, paused, was_running }
 TSharedPtr<FJsonObject> HandlePauseBehaviorTree(const TSharedPtr<FJsonObject>& Params)
@@ -2356,15 +2412,17 @@ TSharedPtr<FJsonObject> HandlePauseBehaviorTree(const TSharedPtr<FJsonObject>& P
     }
     const bool bWasRunning = BTC->IsRunning();
     BTC->PauseLogic(TEXT("mcp_w152_pause"));
+    const bool bPaused = BTC->IsPaused();
     TSharedPtr<FJsonObject> R = MakeShared<FJsonObject>();
     R->SetStringField(TEXT("actor_name"), ActorName);
     AddAnsweringWorld(R, WorldLabel, BTC);
-    R->SetBoolField(TEXT("paused"), true);
+    R->SetBoolField(TEXT("paused"), bPaused);
     R->SetBoolField(TEXT("was_running"), bWasRunning);
-    return mcp_common::MakeOkReply(R);
+    return mcp_common::MakeOutcomeReply(R, bPaused, bPaused ? FString() : FString::Printf(
+        TEXT("pause_behavior_tree: the behavior tree component of '%s' does not read as paused after PauseLogic."), *ActorName));
 }
 
-// MCP:resume_behavior_tree - Resume a behavior tree paused by pause_behavior_tree (ResumeLogic), through the actor's AIController brain component or a UBehaviorTreeComponent on the actor. The actor is looked up in a running PIE world first, then in the editor world; world says which answered (pie or editor) and world_name names it. Returns was_paused and is_paused, both read from the component. Runtime state only, nothing saved. An actor found in neither world, or one with no behavior tree component, is an error.
+// MCP:resume_behavior_tree - Resume a behavior tree paused by pause_behavior_tree (ResumeLogic), through the actor's AIController brain component or a UBehaviorTreeComponent on the actor. The actor is looked up in a running PIE world first, then in the editor world; world says which answered (pie or editor) and world_name names it. Returns was_paused and is_paused, both read from the component: a tree still paused after the call makes success false; one that was not paused is a success with was_paused false. Runtime state only, nothing saved. An actor found in neither world, or one with no behavior tree component, is an error.
 //   @param actor_name - Name or label of the AI-possessed pawn (or AIController) whose UBehaviorTreeComponent to resume, searched in the PIE world first, then the editor world.
 //   @returns { actor_name, world: "pie"|"editor", world_name: string, was_paused: bool, is_paused: bool }
 TSharedPtr<FJsonObject> HandleResumeBehaviorTree(const TSharedPtr<FJsonObject>& Params)
@@ -2379,17 +2437,19 @@ TSharedPtr<FJsonObject> HandleResumeBehaviorTree(const TSharedPtr<FJsonObject>& 
     }
     const bool bWasPaused = BTC->IsPaused();
     BTC->ResumeLogic(TEXT("mcp_w152_resume"));
+    const bool bStillPaused = BTC->IsPaused();
     TSharedPtr<FJsonObject> R = MakeShared<FJsonObject>();
     R->SetStringField(TEXT("actor_name"), ActorName);
     AddAnsweringWorld(R, WorldLabel, BTC);
     R->SetBoolField(TEXT("was_paused"), bWasPaused);
-    R->SetBoolField(TEXT("is_paused"), BTC->IsPaused());
-    return mcp_common::MakeOkReply(R);
+    R->SetBoolField(TEXT("is_paused"), bStillPaused);
+    return mcp_common::MakeOutcomeReply(R, !bStillPaused, !bStillPaused ? FString() : FString::Printf(
+        TEXT("resume_behavior_tree: the behavior tree component of '%s' still reads as paused after ResumeLogic."), *ActorName));
 }
 
-// MCP:restart_behavior_tree - Restart the current behavior tree of an actor from its root (RestartTree), through its AIController brain component or a UBehaviorTreeComponent on the actor; a stopped tree starts again from the last tree it ran. The actor is looked up in a running PIE world first, then in the editor world; world says which answered (pie or editor) and world_name names it. restarted is always true, not measured: check get_behavior_tree_status. Runtime state only, nothing saved. An actor found in neither world, or one with no behavior tree component, is an error.
+// MCP:restart_behavior_tree - Restart the current behavior tree of an actor from its root (RestartTree), through its AIController brain component or a UBehaviorTreeComponent on the actor; a stopped tree starts again from the last tree it ran. The actor is looked up in a running PIE world first, then in the editor world; world says which answered (pie or editor) and world_name names it. restarted is read back: whether a tree is started on the component after the call; false makes success false (no tree ran before, or a stop is still aborting a task). That execution went back to the root is processed on the component's tick, so verification is not_verifiable: check get_behavior_tree_status. Runtime state only, nothing saved. An actor found in neither world, or one with no behavior tree component, is an error.
 //   @param actor_name - Name or label of the AI-possessed pawn (or AIController) whose UBehaviorTreeComponent to restart, searched in the PIE world first, then the editor world.
-//   @returns { actor_name, world: "pie"|"editor", world_name: string, restarted: bool }
+//   @returns { actor_name, world: "pie"|"editor", world_name: string, restarted: bool, verification: { status: "failed"|"not_verifiable", ... }, verification_checks }
 TSharedPtr<FJsonObject> HandleRestartBehaviorTree(const TSharedPtr<FJsonObject>& Params)
 {
     FString ActorName;
@@ -2401,11 +2461,21 @@ TSharedPtr<FJsonObject> HandleRestartBehaviorTree(const TSharedPtr<FJsonObject>&
         return LookupError;
     }
     BTC->RestartTree();
+    // A stopped tree is started again inside RestartTree (unless a task is still aborting); a running one only gets
+    // its root execution requested, which the component processes on its tick. What is read here is the start.
+    const bool bStarted = BTC->TreeHasBeenStarted();
     TSharedPtr<FJsonObject> R = MakeShared<FJsonObject>();
     R->SetStringField(TEXT("actor_name"), ActorName);
     AddAnsweringWorld(R, WorldLabel, BTC);
-    R->SetBoolField(TEXT("restarted"), true);
-    return mcp_common::MakeOkReply(R);
+    R->SetBoolField(TEXT("restarted"), bStarted);
+    return mcp_common::MakeVerifiedReply(R, bStarted,
+        bStarted ? mcp_common::EMcpVerification::NotVerifiable : mcp_common::EMcpVerification::Failed,
+        TEXT("UBehaviorTreeComponent::TreeHasBeenStarted"),
+        bStarted ? TEXT("a tree is started after RestartTree; its re-execution from the root runs on the component's tick and is not measured")
+                 : TEXT("no tree is started after RestartTree"),
+        bStarted ? FString() : FString::Printf(
+            TEXT("restart_behavior_tree: no behavior tree is started on '%s' after RestartTree (none ran before, or a stop is still aborting a task); start one with run_behavior_tree."),
+            *ActorName));
 }
 
 // MCP:get_behavior_tree_status - Read the live state of the behavior tree component driving one actor: has_bt (whether a UBehaviorTreeComponent was found, through the actor's AIController brain or on the actor itself), is_running, is_paused, bt_asset_name (the tree it is running) and active_node_name (the node it is executing, empty when none). The actor is looked up in a running PIE world first, where possessed AI pawns run their trees, then in the editor world; world says which answered (pie or editor) and world_name names it. Read-only. An actor without a tree is a success with has_bt false; an actor found in neither world is an error. Inspect the tree asset itself with get_behavior_tree_info and blackboard values with get_blackboard_value; change the run state with run_behavior_tree, pause_behavior_tree, resume_behavior_tree, restart_behavior_tree or stop_behavior_tree, which look the actor up the same way.

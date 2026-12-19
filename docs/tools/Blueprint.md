@@ -10,7 +10,7 @@ Back to the [index](README.md).
 
 *Additive, idempotent.*
 
-Configure a sight or hearing sense on an AIPerceptionComponent TEMPLATE of a Blueprint, creating the config as an Instanced subobject of the template so it persists with the asset, and saving the package. Idempotent: ConfigureSense dedups by config class, so re-calling with the same sense_type UPDATES the existing config in place instead of stacking a second one. Only "sight" and "hearing" are supported (no damage, touch or team senses). It authors the TEMPLATE only -- whether the AI actually perceives anything is a live-PIE question this cannot answer; read the authored result back with get_ai_perception_senses. Inverse: remove_ai_perception_sense.
+Configure a sight or hearing sense on an AIPerceptionComponent TEMPLATE of a Blueprint, creating the config as an Instanced subobject of the template so it persists with the asset, and saving the package. Idempotent: ConfigureSense dedups by config class, so re-calling with the same sense_type UPDATES the existing config in place instead of stacking a second one. Only "sight" and "hearing" are supported (no damage, touch or team senses). It authors the TEMPLATE only: after the compile the template is read back, and the call fails (nothing saved) when it does not configure the sense or, with dominant=true, does not hold it as the dominant sense; the sense fields and dominant in the reply are read from it. Whether the AI actually perceives anything is a live-PIE question this cannot answer; get_ai_perception_senses reads the template too. Inverse: remove_ai_perception_sense.
 
 | Parameter | Type | Required | Description |
 |---|---|---|---|
@@ -26,7 +26,7 @@ Configure a sight or hearing sense on an AIPerceptionComponent TEMPLATE of a Blu
 | `detect_neutrals` | boolean | no | Optional bool affiliation filter |
 | `detect_friendlies` | boolean | no | Optional bool affiliation filter |
 
-**Returns:** `{ blueprint_name, component_name, sense_type, config_class, <sense fields>, note }`
+**Returns:** `{ blueprint_name, component_name, sense_type, config_class, <sense fields>, dominant, success, error?, note }`
 
 ## `add_blueprint_function`
 
@@ -41,13 +41,13 @@ Create a NEW function graph on a Blueprint, or with override=true a real OVERRID
 | `override` | boolean | no | Optional. When true, create an OVERRIDE of an inherited function ('My Blueprint > Override'): resolves the interface/parent-virtual signature and creates the override graph (function-shape) or event override node (event-shape) with the inherited signature + exact name -- NOT a new deduped function. When omitted and the name collides with an inherited overridable function, the call errors with a hint (instead of silently making a '&lt;name>_0' shadow); pass override=false to force a brand-new function anyway. |
 | `node_position` | array | no | Optional [x, y] canvas position for an event-override node that override=true CREATES (an existing one is not moved; a function graph has no single node to place). |
 
-**Returns:** `{ blueprint_name: string, function_name: string, graph_name: string, success: bool [, kind, already_existed, created, was_already_overridden, node_id, already_exists, is_interface_function, note] } -- with override=true: kind='function' (graph_name is an editable function-override graph, ready to wire with get_graph_nodes / connect_pins) or kind='event' (an event OVERRIDE node was created or reused in the event graph graph_name names, and node_id is that node); created is !already_existed, and was_already_overridden is already_existed. success:true can come back WITHOUT the graph actually appearing, so confirm with get_blueprint_functions before wiring it.`
+**Returns:** `{ blueprint_name: string, function_name: string, graph_name: string, success: bool, error?: string [, kind, already_existed, created, was_already_overridden, node_id, already_exists, is_interface_function, note] } -- with override=true: kind='function' (graph_name is an editable function-override graph, ready to wire with get_graph_nodes / connect_pins) or kind='event' (an event OVERRIDE node was created or reused in the graph graph_name names: the event graph, or for an existing override the page or collapsed graph that holds it; node_id is that node); created is !already_existed, and was_already_overridden is already_existed. success is read back: the Blueprint lists graph_name among its graphs (and, for kind='event', that graph holds the node), otherwise the call fails with error. graph_name is the graph's real name.`
 
 ## `add_blueprint_timeline_track`
 
 *Additive.*
 
-Add a track to a Timeline of a Blueprint, with optional keys, as the Timeline editor's "+ Track" does: a float, vector, color or event track whose curve is made inside the Blueprint, then the timeline node is reconstructed (a float/vector/color track gets an output pin of its name, an event track an exec output) and the Blueprint compiled; one undo step (the compile is not undone). The reply re-reads the timeline (tracks, output_pins). keys is [[time, value], ...]: value a number for float, [x,y,z] for vector, [r,g,b] or [r,g,b,a] for color, nothing for event ([time] or a bare time). A track name already used on the timeline, a malformed key or an unknown track_type is an error and nothing changes; so is a missing Blueprint or timeline. Keys past the timeline length stay but play only if length grows. Refused during PIE unless force=true. Timelines come from add_timeline_to_blueprint; read: get_blueprint_timeline_info; inverse: remove_blueprint_timeline_track.
+Add a track to a Timeline of a Blueprint, with optional keys, as the Timeline editor's "+ Track" does: a float, vector, color or event track whose curve is made inside the Blueprint, then the timeline node is reconstructed (a float/vector/color track gets an output pin of its name, an event track an exec output) and the Blueprint compiled; one undo step (the compile is not undone). The reply re-reads the timeline (tracks, output_pins). keys is [[time, value], ...]: value a number for float, [x,y,z] for vector, [r,g,b] or [r,g,b,a] for color, nothing for event ([time] or a bare time). A track name already used on the timeline, a malformed key or an unknown track_type is an error and nothing changes; so is a missing Blueprint or timeline. Keys past the timeline length stay but play only if length grows. Refused during PIE unless force=true. added is read back after the compile (the track is on the timeline and its node has the track's output pin); the call fails when it is false. Timelines come from add_timeline_to_blueprint; read: get_blueprint_timeline_info; inverse: remove_blueprint_timeline_track.
 
 | Parameter | Type | Required | Description |
 |---|---|---|---|
@@ -58,7 +58,7 @@ Add a track to a Timeline of a Blueprint, with optional keys, as the Timeline ed
 | `keys` | array | no | Optional keys, [[time, value], ...] (see the description for value by track type). |
 | `interpolation` | string | no | Optional key interpolation for float/vector/color: "linear" (default) \| "cubic" \| "constant". |
 
-**Returns:** `{ blueprint_name, timeline_name, track_name, track_type, added, keys_added, curve, length, length_mode, auto_play, loop, replicated, ignore_time_dilation, track_count, tracks: [{track_name, track_type, curve, external_curve, key_count, keys: [{time, value}]}], node_id, graph_name, output_pins: [string] }`
+**Returns:** `{ blueprint_name, timeline_name, track_name, track_type, added, keys_added, curve, length, length_mode, auto_play, loop, replicated, ignore_time_dilation, track_count, tracks: [{track_name, track_type, curve, external_curve, key_count, keys: [{time, value}]}], node_id, graph_name, output_pins: [string], success, error? }`
 
 ## `add_blueprint_variable`
 
@@ -130,7 +130,7 @@ Bind a multicast delegate OF ONE OF THIS BLUEPRINT'S OWN COMPONENTS (OnComponent
 | `position_y` | number | no | Node Y position on the graph canvas (ignored when node_position is set) |
 | `node_position` | array | no | Node canvas position as [x, y]; takes precedence over position_x/position_y |
 
-**Returns:** `{ node_id, class, title, pins:[...the delegate's params as OUTPUT pins...], blueprint_name, graph_name, component_name, delegate, custom_function_name, bound, already_exists? } -- bound is a post-compile re-lookup (the real oracle); already_exists is only present when an existing binding was reused.`
+**Returns:** `{ node_id, class, title, pins:[...the delegate's params as OUTPUT pins...], blueprint_name, graph_name, component_name, delegate, custom_function_name, bound, already_exists?, changed? } -- bound is a post-compile re-lookup (the real oracle); already_exists (with changed=false) is only present when an existing binding was reused.`
 
 ## `add_component_to_blueprint`
 
@@ -264,7 +264,7 @@ A Blueprint is compiled only with compile=true and never saved; refused during P
 | `position_y` | number | no | Node Y position on the graph canvas (ignored when node_position is set) |
 | `node_position` | array | no | Node canvas position as [x, y]; takes precedence over position_x/position_y |
 
-**Returns:** `{ node_id, class, title, pos_x, pos_y, comment, pins: [{ name, direction, type, linked_to, default }], blueprint_name, graph_name, compiled, plus the fields of its node_type } -- event: event_name, is_override (true for a live override), already_exists; custom_event: event_name, node_title, already_existed; cast: cast_to; call_function: function_library, function; make_struct and break_struct: struct_type; select: index_pin, return_value_pin, option_pins, option_count, index_enum; macro_instance: input_pins, output_pins; get_component_by_class: component_class, return_pin_type (when it does not name the class, the pin stayed generic).`
+**Returns:** `{ node_id, class, title, pos_x, pos_y, comment, pins: [{ name, direction, type, linked_to, default }], blueprint_name, graph_name, compiled, plus the fields of its node_type } -- event: event_name, is_override (true for a live override), already_exists; custom_event: event_name, node_title, already_existed (with changed=false when the event was already there); cast: cast_to; call_function: function_library, function; make_struct and break_struct: struct_type; select: index_pin, return_value_pin, option_pins, option_count, index_enum; macro_instance: input_pins, output_pins; get_component_by_class: component_class, return_pin_type (when it does not name the class, the pin stayed generic).`
 
 ## `add_input_action_event_node`
 
@@ -400,7 +400,7 @@ Build several nodes, wire their pins, and set pin defaults in one pass, wrapped 
 | `pin_defaults` | array | no | [{node, pin, value}, ...]; node may be a local 'id' from 'nodes' (or "&lt;id>.custom_event") or a pre-existing real NodeGuid. |
 | `stop_on_error` | boolean | no | Stop (and try to roll back the whole transaction) on the first failing step; defaults to true, unlike batch's default false, since connections/pin_defaults depend on earlier nodes existing. With stop_on_error:false there is NO rollback at all -- the editor's global undo is never touched, every step is attempted, and whatever half-built shape remains is cleaned up with remove_graph_node/disconnect_pin. That is the safer mode when other work is live in the editor's undo buffer. |
 
-**Returns:** `{ blueprint_name, graph_name, nodes: [{index, id, command_type, ok, node_id?, custom_event_node_id?, error?}], connections: [{index, ok, error?}], pin_defaults: [{index, ok, error?}], stopped_early, rollback_required, rolled_back, transaction_opened, undo_queue_len_before, undo_queue_len_after, top_transaction_title, rollback_refused_reason?, warning? }. rolled_back reports whether the undo ACTUALLY ran, not the intention: the rollback is refused (rolled_back:false + rollback_refused_reason + warning) whenever the top of the editor's undo stack is not this call's own transaction, because GEditor->UndoTransaction is global and would otherwise revert another agent's or another session's work in memory while the disk stays clean. A payload that fails pre-validation returns instead { success:false, error, validation_errors: [{section, index, id?, error}], transaction_opened:false, blueprint_name, graph_name } and never opens a transaction.`
+**Returns:** `{ blueprint_name, graph_name, nodes: [{index, id, command_type, ok, node_id?, custom_event_node_id?, error?}], connections: [{index, ok, error?}], pin_defaults: [{index, ok, error?}], stopped_early, rollback_required, rolled_back, transaction_opened, undo_queue_len_before, undo_queue_len_after, top_transaction_title, success, error?, rollback_refused_reason?, warning? }. success is false when any step failed, rolled back or not. rolled_back reports whether the undo ACTUALLY ran, not the intention: the rollback is refused (rolled_back:false + rollback_refused_reason + warning) whenever the top of the editor's undo stack is not this call's own transaction, because GEditor->UndoTransaction is global and would otherwise revert another agent's or another session's work in memory while the disk stays clean. A payload that fails pre-validation returns instead { success:false, error, validation_errors: [{section, index, id?, error}], transaction_opened:false, blueprint_name, graph_name } and never opens a transaction.`
 
 ## `compile_blueprint`
 
@@ -457,7 +457,7 @@ In a Blueprint the schema type-checks the pair (AnimGraph pose links included); 
 
 **Pack `blueprint_authoring`:** `enable_toolset` adds it to a client's list ([tool lists](../clients.md#tool-lists)).
 
-Create a new Blueprint asset, optionally as a child of ANY parent class -- native or another Blueprint (pass its "..._C" class or asset path) -- and save it to disk immediately unless PIE is running or save=false. This is also the way to make the framework classes (a GameMode, GameState, PlayerController, PlayerState, GameInstance or HUD Blueprint: pass that class as parent_class) and Blueprint subsystems (parent_class a USubsystem class such as "GameInstanceSubsystem"; lifetime says which family), and it makes Blueprint Function Libraries and Macro Libraries, which have no Actor parent and which the normal path would reject. It does NOT create interfaces (create_blueprint_interface). A plain Blueprint already at the path is returned unchanged with already_exists=true and saved=false, nothing saved and blueprint_type not applied -- when parent_class is given, only if its parent is parent_class or derives from it, otherwise it is an error and nothing is changed; another asset class there (a Widget or Anim Blueprint included) is an error and nothing is created. It never confirms the parent of a new Blueprint: read it back with get_blueprint_parent.
+Create a new Blueprint asset, optionally as a child of ANY parent class -- native or another Blueprint (pass its "..._C" class or asset path) -- and save it to disk immediately unless PIE is running or save=false. This is also the way to make the framework classes (a GameMode, GameState, PlayerController, PlayerState, GameInstance or HUD Blueprint: pass that class as parent_class) and Blueprint subsystems (parent_class a USubsystem class such as "GameInstanceSubsystem"; lifetime says which family), and it makes Blueprint Function Libraries and Macro Libraries, which have no Actor parent and which the normal path would reject. It does NOT create interfaces (create_blueprint_interface). A plain Blueprint already at the path is returned unchanged with already_exists=true and saved=false, nothing saved and blueprint_type not applied -- when parent_class is given, only if its parent is parent_class or derives from it, otherwise it is an error and nothing is changed; another asset class there (a Widget or Anim Blueprint included) is an error and nothing is created. A new Blueprint is read back: the call fails when it does not hold the resolved parent or when its save was attempted and failed (it then exists only in memory).
 
 | Parameter | Type | Required | Description |
 |---|---|---|---|
@@ -467,7 +467,7 @@ Create a new Blueprint asset, optionally as a child of ANY parent class -- nativ
 | `path` | string | no | Optional target content folder ("/Game/MyGame/Systems"). Used only when 'name' is a bare name; ignored when 'name' is already a full path. |
 | `save` | boolean | no | Optional bool (default true). false registers the new Blueprint and marks its package dirty without saving it -- persist it later with save_asset. |
 
-**Returns:** `{ name: string, path: string, package_path: string, parent_class: string, generated_class: string, blueprint_type: string, already_exists: bool, saved: bool (false for a Blueprint already there: nothing saved), save_error?: string, note?: string, is_multiplayer?: bool, lifetime?: string } -- parent_class is, for a new Blueprint, what was REQUESTED and resolved, not proof the asset carries it (confirm a child's real parent with get_blueprint_parent), and for one already there its own parent. is_multiplayer appears for a GameMode (true when the parent derives from AGameMode); lifetime for a subsystem (Editor, Engine, GameInstance, World, LocalPlayer or Unknown). saved:false is honest: it carries save_error when PIE was running or the Blueprint already there has unsaved changes, and a note when save=false or an existing Blueprint is returned unchanged -- an unsaved Blueprint exists only in the editor and a later compile on it also returns success.`
+**Returns:** `{ name: string, path: string, package_path: string, parent_class: string, generated_class: string, blueprint_type: string, already_exists: bool, saved: bool (false for a Blueprint already there: nothing saved), save_error?: string, note?: string, is_multiplayer?: bool, lifetime?: string, success?: bool, error?: string } -- parent_class is read from the Blueprint, new or already there. success and error appear for a new Blueprint: success false when its parent is not the resolved parent_class or its save failed. is_multiplayer appears for a GameMode (true when the parent derives from AGameMode); lifetime for a subsystem (Editor, Engine, GameInstance, World, LocalPlayer or Unknown). saved:false is honest: it carries save_error when PIE was running or the Blueprint already there has unsaved changes, and a note when save=false or an existing Blueprint is returned unchanged -- an unsaved Blueprint exists only in the editor and a later compile on it also returns success.`
 
 ## `create_blueprint_from_actors`
 
@@ -514,7 +514,7 @@ Create an EMPTY, Tunnel-terminated macro graph owned by this Blueprint's MacroGr
 
 *Additive, idempotent.*
 
-Create an Editor Utility Blueprint at package_path/name with the editor factory, parented to parent_class, then compile and save it. Idempotent by path: an Editor Utility Blueprint already there is returned as it is (created=false, already_existed=true, saved=false), nothing compiled or saved, with the parent_class it really has; the requested parent_class is not applied to it. A parent_class that does not resolve or cannot back a Blueprint, another kind of asset at that path, or an invalid path is an error and nothing is created. A failed save makes success false with save_error and keeps the new asset in memory. Refused during PIE unless force=true. A tool with a UI panel: create_editor_utility_widget_blueprint. Right-click actions are made here too: parent_class "AssetActionUtility" (Content Browser assets) or "ActorActionUtility" (level actors) -- their CallInEditor functions become the actions.
+Create an Editor Utility Blueprint at package_path/name with the editor factory, parented to parent_class, then compile and save it. Idempotent by path: an Editor Utility Blueprint already there is returned as it is (created=false, already_existed=true, saved=false), nothing compiled or saved, with the parent_class it really has; the requested parent_class is not applied to it. A parent_class that does not resolve or cannot back a Blueprint, another kind of asset at that path, or an invalid path is an error and nothing is created. A new Blueprint is read back: one whose parent_class is not the requested class, or a failed save, makes success false (save_error for the save) and keeps the new asset in memory. Refused during PIE unless force=true. A tool with a UI panel: create_editor_utility_widget_blueprint. Right-click actions are made here too: parent_class "AssetActionUtility" (Content Browser assets) or "ActorActionUtility" (level actors) -- their CallInEditor functions become the actions.
 
 | Parameter | Type | Required | Description |
 |---|---|---|---|
@@ -528,7 +528,7 @@ Create an Editor Utility Blueprint at package_path/name with the editor factory,
 
 *Additive, idempotent.*
 
-Create an Editor Utility Widget Blueprint at package_path/name with the editor factory, parented to UEditorUtilityWidget, give it a CanvasPanel root named RootCanvas when the factory made no root, then compile and save it. Idempotent by path: an Editor Utility Widget Blueprint already there is returned as it is (created=false, already_existed=true, saved=false), nothing compiled or saved, with the parent_class and root it really has. Another kind of asset at that path, or an invalid path, is an error and nothing is created. A failed save makes success false with save_error and keeps the new asset in memory. Refused during PIE unless force=true. Open it as a tab with run_editor_utility_widget; find them with list_editor_utility_widgets; a plain Widget Blueprint is create_widget_blueprint.
+Create an Editor Utility Widget Blueprint at package_path/name with the editor factory, parented to UEditorUtilityWidget, give it a CanvasPanel root named RootCanvas when the factory made no root, then compile and save it. Idempotent by path: an Editor Utility Widget Blueprint already there is returned as it is (created=false, already_existed=true, saved=false), nothing compiled or saved, with the parent_class and root it really has. Another kind of asset at that path, or an invalid path, is an error and nothing is created. A new Blueprint is read back: one whose parent is not UEditorUtilityWidget or that has no root widget, or a failed save, makes success false (save_error for the save) and keeps the new asset in memory. Refused during PIE unless force=true. Open it as a tab with run_editor_utility_widget; find them with list_editor_utility_widgets; a plain Widget Blueprint is create_widget_blueprint.
 
 | Parameter | Type | Required | Description |
 |---|---|---|---|
@@ -928,7 +928,7 @@ Collapse a previously split struct pin back into ONE pin (inverse of split_bluep
 
 *Destructive.*
 
-Repair a LOCAL function graph's parameter pins so they match a parent UFUNCTION -- for an override whose signature went stale after a reparent -- WITHOUT nuking the graph's downstream nodes, which is what re-creating the override by hand costs you. It diffs the parent's parameters against the function's entry/result pins: mode='add_missing' (the default) only ADDS the missing pins, so it is non-destructive and safe to run blind; mode='remove_extra' / 'mirror' also DROP pins the parent lacks, which can sever downstream connections, and are therefore gated behind force_remove=true -- without it the extra pins are merely REPORTED (partially_implemented=true).
+Repair a LOCAL function graph's parameter pins so they match a parent UFUNCTION -- for an override whose signature went stale after a reparent -- WITHOUT nuking the graph's downstream nodes, which is what re-creating the override by hand costs you. It diffs the parent's parameters against the function's entry/result pins: mode='add_missing' (the default) only ADDS the missing pins, so it is non-destructive and safe to run blind; mode='remove_extra' / 'mirror' also DROP pins the parent lacks, which can sever downstream connections, and are therefore gated behind force_remove=true -- without it the extra pins are merely REPORTED (partially_implemented=true). The pins are re-read after the reconstruct: a parameter the mode should add that is still missing, or an extra pin force_remove should drop that is still there, fails the call (still_missing / still_extra).
 
 | Parameter | Type | Required | Description |
 |---|---|---|---|
@@ -938,7 +938,7 @@ Repair a LOCAL function graph's parameter pins so they match a parent UFUNCTION 
 | `mode` | string | no | Optional (default 'add_missing'): 'add_missing' \| 'remove_extra' \| 'mirror'. |
 | `force_remove` | boolean | no | Optional (default false): actually remove extra pins for 'remove_extra'/'mirror' (may drop connections). |
 
-**Returns:** `{ blueprint_name, function_name, parent_class, mode, added:[{name,direction}], removed:[{name,direction}], extra_pins:[{name,direction}], missing_pins:[{name,direction}], removal_performed, partially_implemented, note, success }`
+**Returns:** `{ blueprint_name, function_name, parent_class, mode, added:[{name,direction}], removed:[{name,direction}], extra_pins:[{name,direction}], missing_pins:[{name,direction}], removal_performed, partially_implemented, still_missing:[{name,direction}], still_extra:[{name,direction}], note, success, error? }`
 
 ## `remove_ai_perception_sense`
 
@@ -952,7 +952,7 @@ Remove a sense (its config) from an AIPerceptionComponent TEMPLATE of a Blueprin
 | `component_name` | string | yes | Name of the AIPerceptionComponent SCS node |
 | `sense_type` | string | yes | "sight", "hearing", or the short name / class name of another configured sense ("damage", "AISenseConfig_Damage") |
 
-**Returns:** `{ blueprint_name, component_name, sense_type, removed, removed_count, dominant_cleared, senses: [string], sense_count, saved, note? }`
+**Returns:** `{ blueprint_name, component_name, sense_type, removed, removed_count, dominant_cleared, senses: [string], sense_count, changed?, saved, note? }`
 
 ## `remove_blueprint_function`
 
@@ -1166,20 +1166,20 @@ Change a Blueprint's parent class, guarded and rollback-capable; asking for the 
 
 *Destructive.*
 
-Invoke one CallInEditor action of a scripted Asset or Actor Action Utility Blueprint (by asset path) on a new transient instance of its class, as the right-click menu does but with no Content Browser or level selection. function_name picks the action, case-insensitive, else the first one found; the reply always lists every action in action_functions. Only a parameterless action runs: one that takes parameters, a name that matches no action, a utility with no actions or an abstract utility class is a success with invoked=false and a note saying why. What the action does is up to its Blueprint; this tool saves nothing itself. A missing asset, one that is not a Blueprint, or a Blueprint that is not an Asset/Actor Action Utility is an error. Find them with list_scripted_action_utilities; create one with create_editor_utility_blueprint (parent_class "AssetActionUtility" or "ActorActionUtility").
+Invoke one CallInEditor action of a scripted Asset or Actor Action Utility Blueprint (by asset path) on a new transient instance of its class, as the right-click menu does but with no Content Browser or level selection. function_name picks the action, case-insensitive, else the first one found; the reply always lists every action in action_functions. Only a parameterless action runs: one that takes parameters, a name that matches no action, a utility with no actions or an abstract utility class fails with invoked=false and a note saying why. What the action does is up to its Blueprint and is not read back (verification not_verifiable); this tool saves nothing itself. A missing asset, one that is not a Blueprint, or a Blueprint that is not an Asset/Actor Action Utility is an error. Find them with list_scripted_action_utilities; create one with create_editor_utility_blueprint (parent_class "AssetActionUtility" or "ActorActionUtility").
 
 | Parameter | Type | Required | Description |
 |---|---|---|---|
 | `utility_path` | string | yes | Asset path of the utility Blueprint, e.g. "/Game/EditorTools/EUA_RenameTextures" (the object path form also works). |
 | `function_name` | string | no | Name of the CallInEditor action to run, case-insensitive; when absent the first action found on the class runs. |
 
-**Returns:** `{ utility_path, kind, generated_class, action_functions, function_name, function_found, invoked, note }`
+**Returns:** `{ utility_path, kind, generated_class, action_functions, function_name, function_found, invoked, note, verification? }`
 
 ## `run_editor_utility_widget`
 
 *Destructive.*
 
-Open an Editor Utility Widget Blueprint (by asset path) as an editor tab through UEditorUtilitySubsystem: register its tab spawner and invoke the tab, which creates the widget and so runs whatever its Blueprint does on construct. The tab ID is the asset path plus _ActiveTab, so a repeat call brings back the same tab instead of adding a second one. Nothing is saved. widget_spawned is false when no live widget came back; in a commandlet nothing is registered and tab_id is empty. A missing asset, or one that is not an Editor Utility Widget Blueprint, is an error. Create one with create_editor_utility_widget_blueprint; find them with list_editor_utility_widgets; right-click actions: run_asset_action_utility.
+Open an Editor Utility Widget Blueprint (by asset path) as an editor tab through UEditorUtilitySubsystem: register its tab spawner and invoke the tab, which creates the widget and so runs whatever its Blueprint does on construct. The tab ID is the asset path plus _ActiveTab, so a repeat call brings back the same tab instead of adding a second one. Nothing is saved. tab_exists is read back from the subsystem and is the verdict: the call fails when no live tab exists, as in a commandlet, where nothing is registered and tab_id is empty. widget_spawned is false when no live widget came back. A missing asset, or one that is not an Editor Utility Widget Blueprint, is an error. Create one with create_editor_utility_widget_blueprint; find them with list_editor_utility_widgets; right-click actions: run_asset_action_utility.
 
 | Parameter | Type | Required | Description |
 |---|---|---|---|
@@ -1290,7 +1290,7 @@ Turn a Blueprint FUNCTION into an RPC (rpc_type Server / Client / NetMulticast, 
 
 *Destructive, idempotent.*
 
-Set the default value of a variable DECLARED on this Blueprint: writes the live CDO and mirrors the result back into the serialized variable description so it survives save/reload. LIMIT (not a lie, a hard boundary): it CANNOT touch an INHERITED variable -- it answers "Variable 'X' is not declared on this blueprint" -- so the "child that only overrides a parent default" pattern needs the CDO route (execute_python + set_editor_property + compile_blueprint + save). And on a class with actors already placed in a level, the placed instances keep their serialized value: verify on the instances, never on the CDO.
+Set the default value of a variable DECLARED on this Blueprint: writes the live CDO and mirrors the result back into the serialized variable description so it survives save/reload; stored reads the CDO back, and a CDO that does not hold the parsed value gives success false. LIMIT (not a lie, a hard boundary): it CANNOT touch an INHERITED variable -- it answers "Variable 'X' is not declared on this blueprint" -- so the "child that only overrides a parent default" pattern needs the CDO route (execute_python + set_editor_property + compile_blueprint + save). And on a class with actors already placed in a level, the placed instances keep their serialized value: verify on the instances, never on the CDO.
 
 | Parameter | Type | Required | Description |
 |---|---|---|---|
@@ -1298,7 +1298,7 @@ Set the default value of a variable DECLARED on this Blueprint: writes the live 
 | `variable_name` | string | yes | Name of a variable declared on THIS Blueprint (inherited ones are refused) |
 | `value` | string | no | New default in exported-text form, parsed into the variable's type; empty allowed. A value the type cannot parse is an error AND the previous value is restored (the engine's struct import zeroes the target before parsing, so a failed parse wipes the CDO). |
 
-**Returns:** `{ blueprint_name, variable_name, default_value, roundtrip_verified } -- default_value is re-exported from the CDO after the write, so it is the real stored value. WARNING: roundtrip_verified:false means the exported text does NOT re-import into the type (e.g. FGameplayTagContainer): the CDO holds the right value and the compiler's property copy carries it, but the serialized description was deliberately left empty because feeding an unparseable string back through a Full compile ZEROES the default. Verify that variable on the CDO after compiling, and prefer wiring it in the graph if it must survive a fresh regeneration.`
+**Returns:** `{ blueprint_name, variable_name, default_value, stored, roundtrip_verified } -- default_value is re-exported from the CDO after the write, so it is the real stored value; stored is the CDO holding the parsed value, and false makes success false. WARNING: roundtrip_verified:false means the exported text does NOT re-import into the type (e.g. FGameplayTagContainer): the CDO holds the right value and the compiler's property copy carries it, but the serialized description was deliberately left empty because feeding an unparseable string back through a Full compile ZEROES the default. Verify that variable on the CDO after compiling, and prefer wiring it in the graph if it must survive a fresh regeneration.`
 
 ## `set_blueprint_variable_metadata`
 
@@ -1426,7 +1426,7 @@ MetaSound: value is read as the input's type ("440", "true", "Hello"), node_id=@
 
 *Destructive, idempotent.*
 
-Rewrite a UK2Node_PropertyAccess node's binding Path and reconstruct the node so the leaf property re-resolves and the Value pin re-types, then return the path READ BACK -- so resolved:true is real evidence the new binding points at something. It does NOT recompile: follow with compile_blueprint with return_messages=true. reconstructed:false means the PropertyAccessEditor feature was unavailable: the path WAS written but text_path/resolved_pin stay stale until the graph reopens.
+Rewrite a UK2Node_PropertyAccess node's binding Path and reconstruct the node so the leaf property re-resolves and the Value pin re-types, then return the path READ BACK -- so resolved:true is real evidence the new binding points at something. It does NOT recompile: follow with compile_blueprint with return_messages=true. reconstructed:false means the PropertyAccessEditor feature was unavailable: the path WAS written but text_path/resolved_pin stay stale until the graph reopens. The call fails when the node's Path, read back, is not the path given.
 
 | Parameter | Type | Required | Description |
 |---|---|---|---|
@@ -1435,7 +1435,7 @@ Rewrite a UK2Node_PropertyAccess node's binding Path and reconstruct the node so
 | `path` | array\|string | no | The new path: either an array of segment strings (["InAnimInstance","Foo"]) OR a dotted string ("InAnimInstance.Foo"). An empty result is an error, never a cleared binding. |
 | `graph_name` | string | no | Target graph name; defaults to the Blueprint's event graph when omitted. |
 
-**Returns:** `{ node_id, graph_name, reconstructed, path:[string], text_path, resolved, resolved_pin, note? } -- path/text_path/resolved are re-read AFTER the reconstruct, so they are the oracle rather than an echo.`
+**Returns:** `{ node_id, graph_name, reconstructed, path:[string], text_path, resolved, resolved_pin, success, error?, note? } -- path/text_path/resolved are re-read AFTER the reconstruct, so they are the oracle rather than an echo.`
 
 ## `set_replication_condition`
 
@@ -1449,7 +1449,7 @@ Set the ELifetimeCondition (COND_OwnerOnly, COND_SkipOwner, COND_InitialOnly...)
 | `variable_name` | string | yes | Name of a variable DECLARED on this Blueprint (inherited ones are refused). |
 | `condition` | string | yes | ELifetimeCondition name, with or without the COND_ prefix (e.g. "OwnerOnly" or "COND_OwnerOnly"); an unknown name is an error. |
 
-**Returns:** `{ blueprint_name, variable_name, condition, is_replicated, note? } -- condition is the canonical COND_ name that was stored; is_replicated:false means the setting has no effect yet.`
+**Returns:** `{ blueprint_name, variable_name, condition, is_replicated, success, error?, note? } -- condition is the canonical COND_ name read back from the variable after the compile, and the call fails when it is not the one asked for; is_replicated:false means the setting has no effect yet.`
 
 ## `split_blueprint_pin`
 

@@ -245,9 +245,9 @@ namespace UEAgentDocumentationCommandsImpl
     }
 }
 
-// MCP:generate_blueprint_docs - Documents every Blueprint asset under /Game in one reply, subclasses included (Widget, Anim and other Blueprints): per Blueprint its name, package path, class, parent class, type, compile state, the components its own Components panel adds, the names of its function and event graphs, and its own variables with their pin category. Read-only despite its name: it loads every Blueprint to read it, but writes and saves nothing, and the result comes back in the reply only, never as a file. On a big project it can take long and return a very large reply; plugin and engine content are not included, and an editor world is required. For one Blueprint use get_blueprint_info (get_blueprint_components for its real component tree) or export_blueprint_data; for one asset of any kind, create_asset_documentation; for project-wide counts without loading, create_project_overview.
+// MCP:generate_blueprint_docs - Documents every Blueprint asset under /Game in one reply, subclasses included (Widget, Anim and other Blueprints): per Blueprint its name, package path, class, parent class, type, compile state, the components its own Components panel adds, the names of its function and event graphs, and its own variables with their pin category. Read-only despite its name: it loads every Blueprint to read it, but writes and saves nothing, and the result comes back in the reply only, never as a file. On a big project it can take long and return a very large reply; plugin and engine content are not included, and an editor world is required. A Blueprint the registry lists but that does not load is named in not_loaded and fails the call; the others are still documented. For one Blueprint use get_blueprint_info (get_blueprint_components for its real component tree) or export_blueprint_data; for one asset of any kind, create_asset_documentation; for project-wide counts without loading, create_project_overview.
 //   @hints read-only
-//   @returns { blueprint_documentation: [{ blueprint_name, blueprint_path, blueprint_class, parent_class, blueprint_type, compilation_status, components: [{ component_name, component_class, parent_component, is_editable }], functions: [string], variables: [{name, type}] }], total_blueprints: int, generation_date: string, project_name: string } -- blueprint_type is Normal, Const, MacroLibrary, Interface, LevelScript or FunctionLibrary; compilation_status is UpToDate, UpToDateWithWarnings, Error, NeedsCompilation (changed since its last compile), BeingCreated or Unknown; components are the Blueprint's own construction-script nodes (its Components panel), each named by its variable name with the component it attaches to (empty for a root), and leave out the components it inherits
+//   @returns { blueprint_documentation: [{ blueprint_name, blueprint_path, blueprint_class, parent_class, blueprint_type, compilation_status, components: [{ component_name, component_class, parent_component, is_editable }], functions: [string], variables: [{name, type}] }], total_blueprints: int, registry_blueprints: int, not_loaded?: [string], generation_date: string, project_name: string } -- blueprint_type is Normal, Const, MacroLibrary, Interface, LevelScript or FunctionLibrary; compilation_status is UpToDate, UpToDateWithWarnings, Error, NeedsCompilation (changed since its last compile), BeingCreated or Unknown; components are the Blueprint's own construction-script nodes (its Components panel), each named by its variable name with the component it attaches to (empty for a root), and leave out the components it inherits
 
 TSharedPtr<FJsonObject> HandleGenerateBlueprintDocs(const TSharedPtr<FJsonObject>& Params)
 {
@@ -263,20 +263,34 @@ TSharedPtr<FJsonObject> HandleGenerateBlueprintDocs(const TSharedPtr<FJsonObject
     // loaded to be documented.
     const TArray<FAssetData> Candidates = Impl::GameAssetsOf(mcp_common::AssetRegistry(), UBlueprint::StaticClass(), /*bWithSubclasses*/ true);
     TArray<TSharedPtr<FJsonValue>> Documented;
+    TArray<FString> NotLoaded;
     for (const FAssetData& Entry : Candidates)
     {
         if (UBlueprint* Blueprint = Cast<UBlueprint>(Entry.GetAsset()))
         {
             Documented.Add(MakeShared<FJsonValueObject>(Impl::DocumentBlueprint(Blueprint, Entry)));
         }
+        else
+        {
+            NotLoaded.Add(Entry.GetObjectPathString());
+        }
     }
+    // The count is the verdict: every Blueprint the registry lists under /Game is documented, or the call says which were not.
+    const bool bAllDocumented = NotLoaded.Num() == 0;
 
     TSharedPtr<FJsonObject> Reply = MakeShared<FJsonObject>();
     Reply->SetArrayField(TEXT("blueprint_documentation"), Documented);
     Reply->SetNumberField(TEXT("total_blueprints"), Documented.Num());
+    Reply->SetNumberField(TEXT("registry_blueprints"), Candidates.Num());
+    if (!bAllDocumented)
+    {
+        Reply->SetArrayField(TEXT("not_loaded"), mcp_common::StringsToJson(NotLoaded));
+    }
     Reply->SetStringField(TEXT("generation_date"), FDateTime::Now().ToString());
     Reply->SetStringField(TEXT("project_name"), FApp::GetProjectName());
-    return mcp_common::MakeOkReply(Reply);
+    return mcp_common::MakeOutcomeReply(Reply, bAllDocumented, bAllDocumented ? FString() : FString::Printf(
+        TEXT("generate_blueprint_docs: %d of the %d Blueprints the registry lists under /Game did not load as a UBlueprint and are not documented; not_loaded lists them."),
+        NotLoaded.Num(), Candidates.Num()));
 }
 
 // MCP:create_asset_documentation - Builds a documentation record of one asset from the Asset Registry, without loading it: name, class, package and object path, .uasset size and timestamp, a coarse category and usage line chosen by class hierarchy, so subclasses count (3D Model for static meshes, Material for materials and material instances, Texture for every texture, Blueprint for every Blueprint kind, Audio for sound waves, cues and other sounds; any other class is Other), and its direct package dependencies and referencers, 100 of each at most with truncation flags. Read-only despite its name: nothing is loaded, written or saved, and the record comes back in the reply only. An asset the registry does not know, or no editor world, is an error. For complete edge lists use get_asset_dependencies and get_asset_referencers (get_asset_dependencies_recursive beyond depth 1); for every Blueprint at once, generate_blueprint_docs; for project-wide counts, create_project_overview.

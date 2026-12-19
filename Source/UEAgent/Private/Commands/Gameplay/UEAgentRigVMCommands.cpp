@@ -257,7 +257,7 @@ namespace
 //   @param node_type - BeginExecution, PrepareForExecution, GetTransform, SetTransform, AimBone, or TwoBoneIKSimple
 //   @param node_name - Optional node name to ask for; defaults to the rig-unit struct name, and a name already in the graph gets a unique suffix.
 //   @param position - Optional [x, y] editor graph position
-//   @returns { asset_path: string, node_name: string, node_title: string, node_type: string, pin_count: int, node_count: int, saved: bool, already_exists: bool, save_error: string }
+//   @returns { asset_path: string, node_name: string, node_title: string, node_type: string, pin_count: int, node_count: int, saved: bool, already_exists: bool, changed?: bool, save_error: string }
 TSharedPtr<FJsonObject> HandleAddRigVMNode(const TSharedPtr<FJsonObject>& Params)
 {
     FString RigPath, NodeType;
@@ -315,7 +315,8 @@ TSharedPtr<FJsonObject> HandleAddRigVMNode(const TSharedPtr<FJsonObject>& Params
                     Resp->SetNumberField(TEXT("node_count"), Model->GetNodes().Num());
                     Resp->SetBoolField(TEXT("saved"), false);
                     Resp->SetBoolField(TEXT("already_exists"), true);
-                    return mcp_common::MakeOkReply(Resp);
+                    return mcp_common::MakeNoChangeReply(Resp,
+                        TEXT("URigVMGraph::GetNodes has a unit node with this name and rig-unit struct"));
                 }
             }
         }
@@ -471,7 +472,7 @@ TSharedPtr<FJsonObject> HandleAddRigVMLink(const TSharedPtr<FJsonObject>& Params
 //   @param control_rig_path - Path to the UControlRigBlueprint asset
 //   @param target_pin - Input pin path NodeB.PinName whose incoming link(s) to break
 //   @param source_pin - Optional output pin path NodeA.PinName: only the link from it is broken
-//   @returns { asset_path: string, target_pin: string, source_pin?: string, removed: bool, links_removed: int, links_left: int, link_count: int, saved: bool, save_error: string }
+//   @returns { asset_path: string, target_pin: string, source_pin?: string, removed: bool, changed?: bool, links_removed: int, links_left: int, link_count: int, saved: bool, save_error: string }
 TSharedPtr<FJsonObject> HandleRemoveRigVMLink(const TSharedPtr<FJsonObject>& Params)
 {
     FString RigPath, TargetPin, SourcePin;
@@ -524,7 +525,8 @@ TSharedPtr<FJsonObject> HandleRemoveRigVMLink(const TSharedPtr<FJsonObject>& Par
         Resp->SetStringField(TEXT("note"), Source
             ? TEXT("the target pin has no link from that source pin; nothing changed")
             : TEXT("the target pin has no incoming link; nothing changed"));
-        return mcp_common::MakeOkReply(Resp);
+        return mcp_common::MakeNoChangeReply(Resp,
+            TEXT("URigVMPin::GetLinkedSourcePins on the target pin has no matching link"));
     }
 
     const bool bBroken = Source
@@ -548,7 +550,7 @@ TSharedPtr<FJsonObject> HandleRemoveRigVMLink(const TSharedPtr<FJsonObject>& Par
     FString SaveErr;
     const bool bSaved = RigVM_CompileAndSave(CRBP, SaveErr);
     URigVMGraph* ModelAfter = CRBP->GetDefaultModel();
-    Resp->SetBoolField(TEXT("removed"), true);
+    Resp->SetBoolField(TEXT("removed"), bGone);
     Resp->SetNumberField(TEXT("links_removed"), SourcesBefore.Num() - SourcesAfter.Num());
     Resp->SetNumberField(TEXT("links_left"), SourcesAfter.Num());
     Resp->SetNumberField(TEXT("link_count"), ModelAfter ? ModelAfter->GetLinks().Num() : 0);

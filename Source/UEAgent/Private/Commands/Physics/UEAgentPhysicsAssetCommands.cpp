@@ -513,7 +513,7 @@ namespace
 //   @param name - Asset name (e.g. 'PA_Cube').
 //   @param package_path - Content folder for the new asset (default /Game/Physics; an empty string also uses it)
 //   @param skeletal_mesh_path - Skeletal mesh to generate the bodies from (default /Engine/EngineMeshes/SkeletalCube); read only for a new asset, which fails when it does not load
-//   @returns { asset_path: string, asset_name: string, package_path: string, body_count: number, constraint_count: number, skeletal_mesh_path: string, bodies: [{ index: number, bone_name: string, object_path: string, primitive_count?: number }], skeleton_bones: [string], constraints: [object], already_existed: bool, created: bool, saved: bool, bodies_generated?: bool, generation_message?: string, save_error?: string, note?: string }
+//   @returns { asset_path: string, asset_name: string, package_path: string, body_count: number, constraint_count: number, skeletal_mesh_path: string, bodies: [{ index: number, bone_name: string, object_path: string, primitive_count?: number }], skeleton_bones: [string], constraints: [object], already_existed: bool, created: bool, saved: bool, bodies_generated?: bool, generation_message?: string, save_error?: string, note?: string, changed?: bool }
 TSharedPtr<FJsonObject> HandleCreatePhysicsAsset(const TSharedPtr<FJsonObject>& Params)
 {
     FString PackagePath;
@@ -551,7 +551,7 @@ TSharedPtr<FJsonObject> HandleCreatePhysicsAsset(const TSharedPtr<FJsonObject>& 
         ExObj->SetBoolField(TEXT("saved"), false);
         ExObj->SetStringField(TEXT("note"),
             TEXT("A physics asset already exists at this path; it was returned unchanged, skeletal_mesh_path was not read and nothing was saved"));
-        return mcp_common::MakeOkReply(ExObj);
+        return mcp_common::MakeNoChangeReply(ExObj, TEXT("UEditorAssetLibrary::DoesAssetExist, and the path loads as a UPhysicsAsset"));
     }
 
     FString SkelMeshPath = TEXT("/Engine/EngineMeshes/SkeletalCube");
@@ -593,15 +593,24 @@ TSharedPtr<FJsonObject> HandleCreatePhysicsAsset(const TSharedPtr<FJsonObject>& 
     FString SaveError;
     const bool bSaved = mcp_common::SaveAssetPackage(Package, PhysAsset, SaveError);
 
+    // Created is read back: the requested object path finds the new physics asset.
+    const bool bCreated = FindObject<UPhysicsAsset>(nullptr, *FString::Printf(TEXT("%s.%s"), *FullPath, *Name)) == PhysAsset;
+
     TSharedPtr<FJsonObject> ResultObj = MakeShared<FJsonObject>();
     FillPhysicsAssetPayload(PhysAsset, ResultObj);
     ResultObj->SetStringField(TEXT("package_path"), PackagePath);
     ResultObj->SetBoolField(TEXT("already_existed"), false);
-    ResultObj->SetBoolField(TEXT("created"), true);
+    ResultObj->SetBoolField(TEXT("created"), bCreated);
     ResultObj->SetBoolField(TEXT("bodies_generated"), bGenerated);
     if (!bGenerated && !ErrorMessage.IsEmpty())
     {
         ResultObj->SetStringField(TEXT("generation_message"), ErrorMessage.ToString());
+    }
+    if (!bCreated)
+    {
+        mcp_common::AddSaveOutcome(ResultObj, bSaved, SaveError);
+        return mcp_common::MakeOutcomeReply(ResultObj, false,
+            mcp_common::MeasuredOutcomeError(TEXT("create_physics_asset"), TEXT("created")));
     }
 
     return mcp_common::MakeSavedReply(ResultObj, bSaved, TEXT("create_physics_asset"), SaveError);
@@ -623,7 +632,7 @@ TSharedPtr<FJsonObject> HandleGetPhysicsAssetInfo(const TSharedPtr<FJsonObject>&
     return mcp_common::MakeOkReply(ResultObj);
 }
 
-// MCP:set_physics_body_properties - Set the physics type, a mass override and/or the advanced FBodyInstance fields (damping, mass scale, inertia scale, centre-of-mass nudge, gravity, mass update on scale) of one body of a UPhysicsAsset, chosen by body_index or else bone_name, then save the asset. Use it rather than set_properties, which needs the body setup's object path and the nested DefaultInstance struct: this picks the body by bone, goes through the engine setters for mass (which also switches the override on), mass scale and gravity, and saves. Only the fields you pass change; passing none is an error and nothing is written. An asset with no bodies, no body found, an unknown physics_type, a mass_scale below 0.001 or a vector that is not 3 numbers is an error, checked before any write. Every field is read back from the authored body (not the live physics actor, which is absent headless). success is false, with save_error, when the save fails (during PIE, for one).
+// MCP:set_physics_body_properties - Set the physics type, a mass override and/or the advanced FBodyInstance fields (damping, mass scale, inertia scale, centre-of-mass nudge, gravity, mass update on scale) of one body of a UPhysicsAsset, chosen by body_index or else bone_name, then save the asset. Use it rather than set_properties, which needs the body setup's object path and the nested DefaultInstance struct: this picks the body by bone, goes through the engine setters for mass (which also switches the override on), mass scale and gravity, and saves. Only the fields you pass change; passing none is an error and nothing is written. An asset with no bodies, no body found, an unknown physics_type, a mass_scale below 0.001 or a vector that is not 3 numbers is an error, checked before any write. Every field is read back from the authored body (not the live physics actor, which is absent headless); updated is false, failing the call, when a field given does not read back as written (an engine setter that clamps it, say). success is false, with save_error, when the save fails (during PIE, for one).
 //   @param physics_asset_path - /Game path to the UPhysicsAsset.
 //   @param body_index - 0-based index of the body in the asset; wins over bone_name when both are given
 //   @param bone_name - Bone whose body to configure, used when body_index is absent
@@ -794,7 +803,25 @@ TSharedPtr<FJsonObject> HandleSetPhysicsBodyProperties(const TSharedPtr<FJsonObj
     ResultObj->SetBoolField(TEXT("enable_gravity"), BI.bEnableGravity);
     ResultObj->SetBoolField(TEXT("update_mass_when_scale_changes"), BI.bUpdateMassWhenScaleChanges);
     ResultObj->SetNumberField(TEXT("applied_count"), Applied);
-    ResultObj->SetBoolField(TEXT("updated"), true);
+
+    // Every field given must read back off the authored body as written; the setters may clamp or refuse a value.
+    auto Holds = [](double Stored, double Wanted) { return FMath::IsNearlyEqual(Stored, Wanted, 1e-3 * FMath::Max(1.0, FMath::Abs(Wanted))); };
+    const bool bUpdated = (!bPhysicsTypeApplied || BodySetup->PhysicsType == NewType)
+        && (!bMassApplied || (BI.bOverrideMass != 0 && Holds(BI.GetMassOverride(), Mass)))
+        && (!bLinearDamping || Holds(BI.LinearDamping, LinearDamping))
+        && (!bAngularDamping || Holds(BI.AngularDamping, AngularDamping))
+        && (!bMassScale || Holds(BI.MassScale, MassScale))
+        && (!bInertiaTensorScale || BI.InertiaTensorScale.Equals(InertiaTensorScale, 1e-3))
+        && (!bComNudge || BI.COMNudge.Equals(ComNudge, 1e-3))
+        && (!bEnableGravityGiven || (BI.bEnableGravity != 0) == bEnableGravity)
+        && (!bUpdateMassOnScaleGiven || (BI.bUpdateMassWhenScaleChanges != 0) == bUpdateMassOnScale);
+    ResultObj->SetBoolField(TEXT("updated"), bUpdated);
+    if (!bUpdated)
+    {
+        mcp_common::AddSaveOutcome(ResultObj, bSaved, SaveError);
+        return mcp_common::MakeOutcomeReply(ResultObj, false,
+            mcp_common::MeasuredOutcomeError(TEXT("set_physics_body_properties"), TEXT("updated")));
+    }
 
     return mcp_common::MakeSavedReply(ResultObj, bSaved, TEXT("set_physics_body_properties"), SaveError);
 }
@@ -957,10 +984,10 @@ TSharedPtr<FJsonObject> HandleAddSimpleCollisionToStaticMesh(const TSharedPtr<FJ
 // Static-mesh collision CRUD: clear (RemoveSimpleCollision) and convex decomposition (primitives and K-DOP hulls
 // are add_static_mesh_simple_collision above).
 
-// MCP:remove_static_mesh_collision - Clear ALL simple/convex collision primitives from a UStaticMesh's BodySetup (the 'clear' half of the collision CRUD).  Calls UBodySetup::RemoveSimpleCollision (InvalidatePhysicsData + AggGeom.EmptyElements), rebuilds the physics meshes and saves; a failed save makes success false with save_error.  Reuses the same duplicate-first logic as add_static_mesh_simple_collision so a read-only /Engine source is copied into dest_path first (an existing copy there is reused); duplicated is true when this call created that copy.  Idempotent: clearing an already-empty BodySetup (or a mesh with no BodySetup) is a no-op reported via already_empty:true, where saved reports only the save of a copy this call created and is false, with nothing saved, when there is none.
+// MCP:remove_static_mesh_collision - Clear ALL simple/convex collision primitives from a UStaticMesh's BodySetup (the 'clear' half of the collision CRUD).  Calls UBodySetup::RemoveSimpleCollision (InvalidatePhysicsData + AggGeom.EmptyElements), rebuilds the physics meshes and saves; a failed save makes success false with save_error, and so does any element still on the BodySetup afterwards (collision_removed false: element_count is what was read back).  Reuses the same duplicate-first logic as add_static_mesh_simple_collision so a read-only /Engine source is copied into dest_path first (an existing copy there is reused); duplicated is true when this call created that copy.  Idempotent: clearing an already-empty BodySetup (or a mesh with no BodySetup) is a no-op reported via already_empty:true, where saved reports only the save of a copy this call created and is false, with nothing saved, when there is none.
 //   @param static_mesh_path - Path to the source UStaticMesh.
 //   @param dest_path - /Game path to duplicate a read-only /Engine source mesh into first (required only when the source is not under /Game).
-//   @returns { static_mesh_path, removed_count, element_count, collision_removed, already_empty, duplicated_to_game, duplicated, saved, save_error?, note? }
+//   @returns { static_mesh_path, removed_count, element_count, collision_removed, already_empty, duplicated_to_game, duplicated, saved, save_error?, note?, changed?: bool }
 TSharedPtr<FJsonObject> HandleRemoveStaticMeshCollision(const TSharedPtr<FJsonObject>& Params)
 {
     bool bDuplicated = false;
@@ -996,7 +1023,7 @@ TSharedPtr<FJsonObject> HandleRemoveStaticMeshCollision(const TSharedPtr<FJsonOb
         }
         EmptyObj->SetBoolField(TEXT("saved"), false);
         EmptyObj->SetStringField(TEXT("note"), TEXT("The mesh had no simple collision to clear; nothing was changed or saved"));
-        return mcp_common::MakeOkReply(EmptyObj);
+        return mcp_common::MakeNoChangeReply(EmptyObj, TEXT("UStaticMesh::GetBodySetup()->AggGeom.GetElementCount() is 0"));
     }
 
     FScopedTransaction Transaction(NSLOCTEXT("UEAgent", "RemoveStaticMeshCollision", "Remove Static Mesh Collision"));
@@ -1017,12 +1044,21 @@ TSharedPtr<FJsonObject> HandleRemoveStaticMeshCollision(const TSharedPtr<FJsonOb
 
     TSharedPtr<FJsonObject> ResultObj = MakeShared<FJsonObject>();
     ResultObj->SetStringField(TEXT("static_mesh_path"), StaticMesh->GetPathName());
+    // The call clears ALL simple collision: any element still there afterwards is a failure.
+    const bool bCleared = AfterCount == 0;
     ResultObj->SetNumberField(TEXT("removed_count"), BeforeCount - AfterCount);
     ResultObj->SetNumberField(TEXT("element_count"), AfterCount);
-    ResultObj->SetBoolField(TEXT("collision_removed"), AfterCount < BeforeCount);
+    ResultObj->SetBoolField(TEXT("collision_removed"), bCleared);
     ResultObj->SetBoolField(TEXT("already_empty"), false);
     ResultObj->SetBoolField(TEXT("duplicated_to_game"), bDuplicated);
     ResultObj->SetBoolField(TEXT("duplicated"), Copy.bCreated);
+    if (!bCleared)
+    {
+        mcp_common::AddSaveOutcome(ResultObj, bSaved, SaveError);
+        return mcp_common::MakeOutcomeReply(ResultObj, false, FString::Printf(
+            TEXT("remove_static_mesh_collision: %d of %d simple collision element(s) of '%s' are still there after RemoveSimpleCollision."),
+            AfterCount, BeforeCount, *StaticMesh->GetPathName()));
+    }
 
     return mcp_common::MakeSavedReply(ResultObj, bSaved, TEXT("remove_static_mesh_collision"), SaveError);
 }
@@ -1238,7 +1274,7 @@ TSharedPtr<FJsonObject> HandleAddPhysicsAssetConstraint(const TSharedPtr<FJsonOb
 //   @param physics_asset_path - /Game path to the UPhysicsAsset to remove the constraint from.
 //   @param constraint_name - Optional joint name (JointName) of the constraint to remove; preferred over constraint_index when both are given (see get_physics_asset_info).
 //   @param constraint_index - Optional constraint index to remove (used when constraint_name is absent).
-//   @returns { physics_asset_path: string, constraint_name: string, constraint_index: int, child_bone: string, parent_bone: string, removed: bool, already_absent: bool, constraint_count: int, saved: bool, save_error?: string }
+//   @returns { physics_asset_path: string, constraint_name: string, constraint_index: int, child_bone: string, parent_bone: string, removed: bool, already_absent: bool, constraint_count: int, saved: bool, save_error?: string, changed?: bool }
 TSharedPtr<FJsonObject> HandleRemovePhysicsAssetConstraint(const TSharedPtr<FJsonObject>& Params)
 {
     FString AssetPath;
@@ -1283,7 +1319,8 @@ TSharedPtr<FJsonObject> HandleRemovePhysicsAssetConstraint(const TSharedPtr<FJso
         AbsentObj->SetBoolField(TEXT("already_absent"), true);
         AbsentObj->SetNumberField(TEXT("constraint_count"), PhysAsset->ConstraintSetup.Num());
         AbsentObj->SetBoolField(TEXT("saved"), false);
-        return mcp_common::MakeOkReply(AbsentObj);
+        return mcp_common::MakeNoChangeReply(AbsentObj,
+            TEXT("UPhysicsAsset::FindConstraintIndex (or the given index) names no entry of ConstraintSetup"));
     }
 
     // Capture the joint's identity BEFORE deletion (the setup is freed by DestroyConstraint).
@@ -1291,12 +1328,14 @@ TSharedPtr<FJsonObject> HandleRemovePhysicsAssetConstraint(const TSharedPtr<FJso
     const FString ChildBone = CS->DefaultInstance.ConstraintBone1.ToString();
     const FString ParentBone = CS->DefaultInstance.ConstraintBone2.ToString();
 
+    const int32 ConstraintsBefore = PhysAsset->ConstraintSetup.Num();
     FScopedTransaction Transaction(NSLOCTEXT("UEAgent", "RemovePhysicsAssetConstraint", "Remove Physics Asset Constraint"));
     PhysAsset->Modify();
 
     // Bare ConstraintSetup.RemoveAt(Idx); constraints do not participate in the collision-disable
-    // table or the body index-maps, so there is nothing else to fix up.
+    // table or the body index-maps, so there is nothing else to fix up. The count read back says it went.
     FPhysicsAssetUtils::DestroyConstraint(PhysAsset, Idx);
+    const bool bRemoved = PhysAsset->ConstraintSetup.Num() == ConstraintsBefore - 1;
 
     PhysAsset->MarkPackageDirty();
     FString SaveError;
@@ -1305,20 +1344,26 @@ TSharedPtr<FJsonObject> HandleRemovePhysicsAssetConstraint(const TSharedPtr<FJso
     TSharedPtr<FJsonObject> ResultObj = PhysicsAsset_StartConstraintReply(PhysAsset, ConstraintName, Idx);
     ResultObj->SetStringField(TEXT("child_bone"), ChildBone);
     ResultObj->SetStringField(TEXT("parent_bone"), ParentBone);
-    ResultObj->SetBoolField(TEXT("removed"), true);
+    ResultObj->SetBoolField(TEXT("removed"), bRemoved);
     ResultObj->SetBoolField(TEXT("already_absent"), false);
     ResultObj->SetNumberField(TEXT("constraint_count"), PhysAsset->ConstraintSetup.Num());
+    if (!bRemoved)
+    {
+        mcp_common::AddSaveOutcome(ResultObj, bSaved, SaveError);
+        return mcp_common::MakeOutcomeReply(ResultObj, false,
+            mcp_common::MeasuredOutcomeError(TEXT("remove_physics_asset_constraint"), TEXT("removed")));
+    }
     return mcp_common::MakeSavedReply(ResultObj, bSaved, TEXT("remove_physics_asset_constraint"), SaveError);
 }
 
-// MCP:add_physics_asset_body - Add a body for one bone to a UPhysicsAsset (FPhysicsAssetUtils::CreateNewBody) with ONE collision primitive, in one undo step, then save the asset. Without radius, length or extent the primitive is FITTED to the preview mesh's vertices weighted to that bone, as the Physics Asset editor's Add Body does (FPhysicsAssetUtils::CreateCollisionsFromBones): a capsule, sphere, box or convex hull. With any of them it is a primitive of that size centred on the bone instead -- a capsule (radius, length), a sphere (radius) or a box (extent [x,y,z]); a convex hull is fitted only, so it refuses sizes. A bone with no vertices weighted to it cannot be fitted: that is an error naming the explicit-size way, and nothing is kept; so is a convex without a preview mesh. With no preview mesh and no sizes the primitive gets the default sizes (fitted=false, and a note says so). No constraint is made: joint it with add_physics_asset_constraint, tune it with set_physics_body_properties. A bone that already has a body is a success with already_existed=true and nothing changed or saved; a bone the preview mesh's skeleton does not have is an error. Inverse: remove_physics_asset_body; read: get_physics_asset_info. A failed save makes success false with save_error.
+// MCP:add_physics_asset_body - Add a body for one bone to a UPhysicsAsset (FPhysicsAssetUtils::CreateNewBody) with ONE collision primitive, in one undo step, then save the asset. Without radius, length or extent the primitive is FITTED to the preview mesh's vertices weighted to that bone, as the Physics Asset editor's Add Body does (FPhysicsAssetUtils::CreateCollisionsFromBones): a capsule, sphere, box or convex hull. With any of them it is a primitive of that size centred on the bone instead -- a capsule (radius, length), a sphere (radius) or a box (extent [x,y,z]); a convex hull is fitted only, so it refuses sizes. A bone with no vertices weighted to it cannot be fitted: that is an error naming the explicit-size way, and nothing is kept; so is a convex without a preview mesh. With no preview mesh and no sizes the primitive gets the default sizes (fitted=false, and a note says so). No constraint is made: joint it with add_physics_asset_constraint, tune it with set_physics_body_properties. A bone that already has a body is a success with already_existed=true and nothing changed or saved; a bone the preview mesh's skeleton does not have is an error, and so is a bone that resolves to no body when read back after the add (added false). Inverse: remove_physics_asset_body; read: get_physics_asset_info. A failed save makes success false with save_error.
 //   @param physics_asset_path - /Game path to the UPhysicsAsset.
 //   @param bone_name - Bone the body follows (one body per bone; get_physics_asset_info lists skeleton_bones).
 //   @param primitive - "capsule" (default), "sphere", "box" or "convex" (fitted only).
 //   @param radius [number] - Capsule or sphere radius in cm; giving it makes an explicit-size primitive instead of a fitted one (default 10 when another size is given).
 //   @param length [number] - Capsule length in cm between the two sphere centres; giving it makes an explicit-size primitive (default 20).
 //   @param extent [array] - Box size [x, y, z] in cm; giving it makes an explicit-size primitive (default [20, 20, 20]).
-//   @returns { physics_asset_path: string, bone_name: string, body_index: int, primitive: string, fitted: bool, added: bool, already_existed: bool, primitive_count: int, body_count: int, bone_in_skeleton: bool, saved: bool, save_error?: string, note?: string }
+//   @returns { physics_asset_path: string, bone_name: string, body_index: int, primitive: string, fitted: bool, added: bool, already_existed: bool, primitive_count: int, body_count: int, bone_in_skeleton: bool, saved: bool, save_error?: string, note?: string, changed?: bool }
 TSharedPtr<FJsonObject> HandleAddPhysicsAssetBody(const TSharedPtr<FJsonObject>& Params)
 {
     FString AssetPath, BoneName;
@@ -1380,7 +1425,7 @@ TSharedPtr<FJsonObject> HandleAddPhysicsAssetBody(const TSharedPtr<FJsonObject>&
         ResultObj->SetNumberField(TEXT("body_count"), PhysAsset->SkeletalBodySetups.Num());
         ResultObj->SetBoolField(TEXT("saved"), false);
         ResultObj->SetStringField(TEXT("note"), TEXT("the bone already has a body; nothing changed"));
-        return mcp_common::MakeOkReply(ResultObj);
+        return mcp_common::MakeNoChangeReply(ResultObj, TEXT("UPhysicsAsset::FindBodyIndex finds the bone"));
     }
 
     bool bBoneInSkeleton = false;
@@ -1460,8 +1505,9 @@ TSharedPtr<FJsonObject> HandleAddPhysicsAssetBody(const TSharedPtr<FJsonObject>&
     // The re-read: the body the bone resolves to now.
     const int32 ReadIndex = PhysAsset->FindBodyIndex(BoneFName);
     const USkeletalBodySetup* ReadBody = PhysAsset->SkeletalBodySetups.IsValidIndex(ReadIndex) ? PhysAsset->SkeletalBodySetups[ReadIndex].Get() : nullptr;
+    const bool bAdded = ReadBody != nullptr;
     ResultObj->SetNumberField(TEXT("body_index"), ReadIndex);
-    ResultObj->SetBoolField(TEXT("added"), ReadBody != nullptr);
+    ResultObj->SetBoolField(TEXT("added"), bAdded);
     ResultObj->SetBoolField(TEXT("already_existed"), false);
     ResultObj->SetNumberField(TEXT("primitive_count"), ReadBody ? ReadBody->AggGeom.GetElementCount() : 0);
     ResultObj->SetNumberField(TEXT("body_count"), PhysAsset->SkeletalBodySetups.Num());
@@ -1473,6 +1519,12 @@ TSharedPtr<FJsonObject> HandleAddPhysicsAssetBody(const TSharedPtr<FJsonObject>&
             ? TEXT("the physics asset has no preview mesh, so the bone name was not checked against a skeleton")
             : TEXT("the physics asset has no preview mesh, so the bone name was not checked and the primitive has the default sizes instead of a fit"));
     }
+    if (!bAdded)
+    {
+        mcp_common::AddSaveOutcome(ResultObj, bSaved, SaveError);
+        return mcp_common::MakeOutcomeReply(ResultObj, false,
+            mcp_common::MeasuredOutcomeError(TEXT("add_physics_asset_body"), TEXT("added")));
+    }
     return mcp_common::MakeSavedReply(ResultObj, bSaved, TEXT("add_physics_asset_body"), SaveError);
 }
 
@@ -1480,7 +1532,7 @@ TSharedPtr<FJsonObject> HandleAddPhysicsAssetBody(const TSharedPtr<FJsonObject>&
 //   @param physics_asset_path - /Game path to the UPhysicsAsset.
 //   @param bone_name - Bone whose body to remove; preferred over body_index when both are given.
 //   @param body_index [int] - Index of the body to remove (get_physics_asset_info lists them), used when bone_name is absent.
-//   @returns { physics_asset_path: string, bone_name: string, body_index: int, removed: bool, already_absent: bool, constraints_removed: int, body_count: int, constraint_count: int, saved: bool, save_error?: string }
+//   @returns { physics_asset_path: string, bone_name: string, body_index: int, removed: bool, already_absent: bool, constraints_removed: int, body_count: int, constraint_count: int, saved: bool, save_error?: string, changed?: bool }
 TSharedPtr<FJsonObject> HandleRemovePhysicsAssetBody(const TSharedPtr<FJsonObject>& Params)
 {
     FString AssetPath;
@@ -1513,7 +1565,8 @@ TSharedPtr<FJsonObject> HandleRemovePhysicsAssetBody(const TSharedPtr<FJsonObjec
         ResultObj->SetNumberField(TEXT("body_count"), PhysAsset->SkeletalBodySetups.Num());
         ResultObj->SetNumberField(TEXT("constraint_count"), PhysAsset->ConstraintSetup.Num());
         ResultObj->SetBoolField(TEXT("saved"), false);
-        return mcp_common::MakeOkReply(ResultObj);
+        return mcp_common::MakeNoChangeReply(ResultObj,
+            TEXT("UPhysicsAsset::FindBodyIndex (or the given index) names no entry of SkeletalBodySetups"));
     }
     const FName RemovedBone = PhysAsset->SkeletalBodySetups[Idx]->BoneName;
     const int32 ConstraintsBefore = PhysAsset->ConstraintSetup.Num();
@@ -1523,7 +1576,8 @@ TSharedPtr<FJsonObject> HandleRemovePhysicsAssetBody(const TSharedPtr<FJsonObjec
     FPhysicsAssetUtils::DestroyBody(PhysAsset, Idx);
     PhysAsset->MarkPackageDirty();
 
-    if (PhysAsset->FindBodyIndex(RemovedBone) != INDEX_NONE)
+    const bool bRemoved = PhysAsset->FindBodyIndex(RemovedBone) == INDEX_NONE;
+    if (!bRemoved)
     {
         return mcp_common::MakeErrorReply(FString::Printf(TEXT("Bone '%s' still has a body after DestroyBody; nothing was saved"), *RemovedBone.ToString()));
     }
@@ -1532,7 +1586,7 @@ TSharedPtr<FJsonObject> HandleRemovePhysicsAssetBody(const TSharedPtr<FJsonObjec
 
     ResultObj->SetStringField(TEXT("bone_name"), RemovedBone.ToString());
     ResultObj->SetNumberField(TEXT("body_index"), Idx);
-    ResultObj->SetBoolField(TEXT("removed"), true);
+    ResultObj->SetBoolField(TEXT("removed"), bRemoved);
     ResultObj->SetBoolField(TEXT("already_absent"), false);
     ResultObj->SetNumberField(TEXT("constraints_removed"), ConstraintsBefore - PhysAsset->ConstraintSetup.Num());
     ResultObj->SetNumberField(TEXT("body_count"), PhysAsset->SkeletalBodySetups.Num());

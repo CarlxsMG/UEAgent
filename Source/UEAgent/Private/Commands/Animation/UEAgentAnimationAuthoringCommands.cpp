@@ -120,15 +120,35 @@ namespace
             : FString::Printf(TEXT("%s%s; save not persisted (%s)"), Done, UnsavedNote, *SaveError);
     }
 
-    // The reply of a valid call that changed nothing: success with saved=false and Note under NoteField. The
-    // asset was neither modified, dirtied nor saved, so a Play-in-Editor session or a read-only root cannot
-    // turn the no-op into a failure.
-    TSharedPtr<FJsonObject> AnimAuthoring_NoChangeReply(const TSharedPtr<FJsonObject>& Obj, const FString& Note,
-        const TCHAR* NoteField = TEXT("message"))
+    // The reply of a valid call that changed nothing because ReadMethod found the asset already as requested:
+    // MakeNoChangeReply with saved=false and Note under NoteField. The asset was neither modified, dirtied nor
+    // saved, so a Play-in-Editor session or a read-only root cannot turn the no-op into a failure.
+    TSharedPtr<FJsonObject> AnimAuthoring_NoChangeReply(const TSharedPtr<FJsonObject>& Obj, const FString& ReadMethod,
+        const FString& Note, const TCHAR* NoteField = TEXT("message"))
     {
         Obj->SetBoolField(TEXT("saved"), false);
         Obj->SetStringField(NoteField, Note);
-        return mcp_common::MakeOkReply(Obj);
+        return mcp_common::MakeNoChangeReply(Obj, ReadMethod);
+    }
+
+    // The reply of a create call whose asset is already there: AnimAssetUtils::FindExisting found a ClassName
+    // at the path, so the existing asset is returned unchanged with already_existed=true and nothing is saved.
+    // Its other settings (skeleton, slots, axes) are not compared with the request; the payload re-reads them.
+    TSharedPtr<FJsonObject> AnimAuthoring_AlreadyExistsReply(const TSharedPtr<FJsonObject>& Obj, const TCHAR* ClassName)
+    {
+        Obj->SetBoolField(TEXT("already_existed"), true);
+        return AnimAuthoring_NoChangeReply(Obj,
+            FString::Printf(TEXT("AnimAssetUtils::FindExisting found a U%s at the path"), ClassName),
+            FString::Printf(TEXT("%s already exists; loaded the existing asset unchanged, nothing saved"), ClassName));
+    }
+
+    // The failure of a write whose re-read did not find what was asked for: Obj gets saved (and save_error) as the
+    // save went, and the error is NotHeldError. The caller answers MakeSavedReply when the re-read holds.
+    TSharedPtr<FJsonObject> AnimAuthoring_NotHeldReply(const TSharedPtr<FJsonObject>& Obj, const FString& NotHeldError,
+        bool bSaved, const FString& SaveError)
+    {
+        mcp_common::AddSaveOutcome(Obj, bSaved, SaveError);
+        return mcp_common::MakeOutcomeReply(Obj, false, NotHeldError);
     }
 
     // The optional "package_path" param without trailing slashes; DefaultFolder when absent or empty.
@@ -184,13 +204,13 @@ TSharedPtr<FJsonObject> HandleCreateAnimMontage(const TSharedPtr<FJsonObject>& P
 
     auto BuildPayload = [&](UAnimMontage* Montage, bool bCreated) -> TSharedPtr<FJsonObject>
     {
-        TSharedPtr<FJsonObject> Obj = MakeShared<FJsonObject>();
-        Obj->SetStringField(TEXT("name"), Name);
-        Obj->SetStringField(TEXT("package_path"), PackagePath);
-        Obj->SetStringField(TEXT("asset_path"), Montage->GetPathName());
-        Obj->SetStringField(TEXT("montage_path"), FullPath);
+        TSharedPtr<FJsonObject> Payload = MakeShared<FJsonObject>();
+        Payload->SetStringField(TEXT("name"), Name);
+        Payload->SetStringField(TEXT("package_path"), PackagePath);
+        Payload->SetStringField(TEXT("asset_path"), Montage->GetPathName());
+        Payload->SetStringField(TEXT("montage_path"), FullPath);
         const USkeleton* MontageSkeleton = Montage->GetSkeleton();
-        Obj->SetStringField(TEXT("skeleton_path"), MontageSkeleton ? MontageSkeleton->GetPathName() : FString());
+        Payload->SetStringField(TEXT("skeleton_path"), MontageSkeleton ? MontageSkeleton->GetPathName() : FString());
 
         // Read back the slot track names that actually landed on the montage.
         TArray<TSharedPtr<FJsonValue>> SlotNames;
@@ -203,22 +223,18 @@ TSharedPtr<FJsonObject> HandleCreateAnimMontage(const TSharedPtr<FJsonObject>& P
                 FirstSlot = Track.SlotName.ToString();
             }
         }
-        Obj->SetArrayField(TEXT("slot_names"), SlotNames);
-        Obj->SetStringField(TEXT("slot_name"), FirstSlot);
-        Obj->SetNumberField(TEXT("slot_count"), Montage->SlotAnimTracks.Num());
-        Obj->SetNumberField(TEXT("section_count"), Montage->CompositeSections.Num());
-        Obj->SetBoolField(TEXT("created"), bCreated);
-        return Obj;
+        Payload->SetArrayField(TEXT("slot_names"), SlotNames);
+        Payload->SetStringField(TEXT("slot_name"), FirstSlot);
+        Payload->SetNumberField(TEXT("slot_count"), Montage->SlotAnimTracks.Num());
+        Payload->SetNumberField(TEXT("section_count"), Montage->CompositeSections.Num());
+        Payload->SetBoolField(TEXT("created"), bCreated);
+        return Payload;
     };
 
     // Idempotent: if it already exists, load + return a stable payload. Nothing changed, so nothing is saved.
     if (UAnimMontage* Existing = AnimAssetUtils::FindExisting<UAnimMontage>(FullPath))
     {
-        TSharedPtr<FJsonObject> Obj = BuildPayload(Existing, /*bCreated=*/false);
-        Obj->SetBoolField(TEXT("already_existed"), true);
-        Obj->SetBoolField(TEXT("saved"), false);
-        Obj->SetStringField(TEXT("message"), TEXT("AnimMontage already exists; loaded the existing asset unchanged, nothing saved"));
-        return mcp_common::MakeOkReply(Obj);
+        return AnimAuthoring_AlreadyExistsReply(BuildPayload(Existing, /*bCreated=*/false), TEXT("AnimMontage"));
     }
 
     // Mirrors UAnimMontageFactory::FactoryCreateNew's mutation sequence.
@@ -449,44 +465,40 @@ TSharedPtr<FJsonObject> HandleCreateBlendSpace(const TSharedPtr<FJsonObject>& Pa
 
     auto BuildPayload = [&](UBlendSpace* BlendSpace, bool bCreated) -> TSharedPtr<FJsonObject>
     {
-        TSharedPtr<FJsonObject> Obj = MakeShared<FJsonObject>();
-        Obj->SetStringField(TEXT("name"), Name);
-        Obj->SetStringField(TEXT("package_path"), PackagePath);
-        Obj->SetStringField(TEXT("asset_path"), BlendSpace->GetPathName());
-        Obj->SetStringField(TEXT("blend_space_path"), FullPath);
-        Obj->SetStringField(TEXT("blend_space_type"), TypeNameOf(BlendSpace));
+        TSharedPtr<FJsonObject> Payload = MakeShared<FJsonObject>();
+        Payload->SetStringField(TEXT("name"), Name);
+        Payload->SetStringField(TEXT("package_path"), PackagePath);
+        Payload->SetStringField(TEXT("asset_path"), BlendSpace->GetPathName());
+        Payload->SetStringField(TEXT("blend_space_path"), FullPath);
+        Payload->SetStringField(TEXT("blend_space_type"), TypeNameOf(BlendSpace));
         const bool bAsset1D = BlendSpace->IsA<UBlendSpace1D>();
-        Obj->SetBoolField(TEXT("is_1d"), bAsset1D);
+        Payload->SetBoolField(TEXT("is_1d"), bAsset1D);
         const USkeleton* BSSkeleton = BlendSpace->GetSkeleton();
-        Obj->SetStringField(TEXT("skeleton_path"), BSSkeleton ? BSSkeleton->GetPathName() : FString());
+        Payload->SetStringField(TEXT("skeleton_path"), BSSkeleton ? BSSkeleton->GetPathName() : FString());
 
         // Read back the configured axes via the public const accessor.
         const FBlendParameter& XAxis = BlendSpace->GetBlendParameter(0);
-        Obj->SetStringField(TEXT("axis_name"), XAxis.DisplayName);
-        Obj->SetNumberField(TEXT("axis_min"), XAxis.Min);
-        Obj->SetNumberField(TEXT("axis_max"), XAxis.Max);
-        Obj->SetNumberField(TEXT("axis_grid_num"), XAxis.GridNum);
+        Payload->SetStringField(TEXT("axis_name"), XAxis.DisplayName);
+        Payload->SetNumberField(TEXT("axis_min"), XAxis.Min);
+        Payload->SetNumberField(TEXT("axis_max"), XAxis.Max);
+        Payload->SetNumberField(TEXT("axis_grid_num"), XAxis.GridNum);
         if (!bAsset1D)
         {
             const FBlendParameter& YAxis = BlendSpace->GetBlendParameter(1);
-            Obj->SetStringField(TEXT("y_axis_name"), YAxis.DisplayName);
-            Obj->SetNumberField(TEXT("y_axis_min"), YAxis.Min);
-            Obj->SetNumberField(TEXT("y_axis_max"), YAxis.Max);
-            Obj->SetNumberField(TEXT("y_axis_grid_num"), YAxis.GridNum);
+            Payload->SetStringField(TEXT("y_axis_name"), YAxis.DisplayName);
+            Payload->SetNumberField(TEXT("y_axis_min"), YAxis.Min);
+            Payload->SetNumberField(TEXT("y_axis_max"), YAxis.Max);
+            Payload->SetNumberField(TEXT("y_axis_grid_num"), YAxis.GridNum);
         }
-        Obj->SetNumberField(TEXT("sample_count"), BlendSpace->GetBlendSamples().Num());
-        Obj->SetBoolField(TEXT("created"), bCreated);
-        return Obj;
+        Payload->SetNumberField(TEXT("sample_count"), BlendSpace->GetBlendSamples().Num());
+        Payload->SetBoolField(TEXT("created"), bCreated);
+        return Payload;
     };
 
     // Idempotent: if it already exists, load + return a stable payload. Nothing changed, so nothing is saved.
     if (UBlendSpace* Existing = AnimAssetUtils::FindExisting<UBlendSpace>(FullPath))
     {
-        TSharedPtr<FJsonObject> Obj = BuildPayload(Existing, /*bCreated=*/false);
-        Obj->SetBoolField(TEXT("already_existed"), true);
-        Obj->SetBoolField(TEXT("saved"), false);
-        Obj->SetStringField(TEXT("message"), TEXT("BlendSpace already exists; loaded the existing asset unchanged, nothing saved"));
-        return mcp_common::MakeOkReply(Obj);
+        return AnimAuthoring_AlreadyExistsReply(BuildPayload(Existing, /*bCreated=*/false), TEXT("BlendSpace"));
     }
 
     UClass* BlendSpaceClass = bAimOffset
@@ -587,7 +599,8 @@ TSharedPtr<FJsonObject> HandleAddAnimNotifyName(const TSharedPtr<FJsonObject>& P
         Obj->SetBoolField(TEXT("added"), false);
         Obj->SetBoolField(TEXT("already_existed"), true);
         Obj->SetNumberField(TEXT("notify_count"), Skeleton->AnimationNotifies.Num());
-        return AnimAuthoring_NoChangeReply(Obj, TEXT("Anim notify name already registered on the skeleton; nothing changed, nothing saved"));
+        return AnimAuthoring_NoChangeReply(Obj, TEXT("USkeleton::AnimationNotifies contains the name"),
+            TEXT("Anim notify name already registered on the skeleton; nothing changed, nothing saved"));
     }
 
     {
@@ -648,7 +661,8 @@ TSharedPtr<FJsonObject> HandleRemoveAnimNotifyName(const TSharedPtr<FJsonObject>
         Obj->SetBoolField(TEXT("already_absent"), true);
         Obj->SetNumberField(TEXT("notify_count"), Skeleton->AnimationNotifies.Num());
         Obj->SetArrayField(TEXT("notify_names"), mcp_common::StringsToJson(NotifyNames()));
-        return AnimAuthoring_NoChangeReply(Obj, TEXT("Anim notify name is not registered on the skeleton; nothing changed, nothing saved"));
+        return AnimAuthoring_NoChangeReply(Obj, TEXT("USkeleton::AnimationNotifies does not contain the name"),
+            TEXT("Anim notify name is not registered on the skeleton; nothing changed, nothing saved"));
     }
 
     {
@@ -659,7 +673,9 @@ TSharedPtr<FJsonObject> HandleRemoveAnimNotifyName(const TSharedPtr<FJsonObject>
         Skeleton->Modify();
         Skeleton->RemoveAnimationNotify(NotifyFName);
     }
-    if (Skeleton->AnimationNotifies.Contains(NotifyFName))
+    // Re-read: the name is no longer registered.
+    const bool bRemoved = !Skeleton->AnimationNotifies.Contains(NotifyFName);
+    if (!bRemoved)
     {
         return mcp_common::MakeErrorReply(FString::Printf(TEXT("'%s' is still registered after RemoveAnimationNotify; nothing was saved"), *NotifyName));
     }
@@ -668,7 +684,7 @@ TSharedPtr<FJsonObject> HandleRemoveAnimNotifyName(const TSharedPtr<FJsonObject>
     const bool bSaved = AnimAuthoring_SavePackageOf(Skeleton, SaveError);
 
     Obj->SetBoolField(TEXT("present"), false);
-    Obj->SetBoolField(TEXT("removed"), true);
+    Obj->SetBoolField(TEXT("removed"), bRemoved);
     Obj->SetBoolField(TEXT("already_absent"), false);
     Obj->SetNumberField(TEXT("notify_count"), Skeleton->AnimationNotifies.Num());
     Obj->SetArrayField(TEXT("notify_names"), mcp_common::StringsToJson(NotifyNames()));
@@ -708,7 +724,8 @@ TSharedPtr<FJsonObject> HandleAddAnimCurveName(const TSharedPtr<FJsonObject>& Pa
         Obj->SetBoolField(TEXT("added"), false);
         Obj->SetBoolField(TEXT("already_existed"), true);
         Obj->SetNumberField(TEXT("curve_count"), Names.Num());
-        return AnimAuthoring_NoChangeReply(Obj, TEXT("Anim curve metadata already registered on the skeleton; nothing changed, nothing saved"));
+        return AnimAuthoring_NoChangeReply(Obj, TEXT("USkeleton::GetCurveMetaDataNames contains the name"),
+            TEXT("Anim curve metadata already registered on the skeleton; nothing changed, nothing saved"));
     }
 
     bool bAddedNew = false;
@@ -820,7 +837,7 @@ namespace
 // ---------------------------------------------------------------------------
 // add_montage_section
 // ---------------------------------------------------------------------------
-// MCP:add_montage_section - Add a composite section to a UAnimMontage at an absolute start time, or move the existing section of that name there; it does not link sections (use link_montage_sections). Saves the montage in an undo transaction and returns start_time, section_count, sections, already_existed and added (true only for a new section). A section of that name already at that start time is a success with changed=false and saved=false, and the montage is neither modified nor saved. A failed save makes success false, with saved=false and save_error.
+// MCP:add_montage_section - Add a composite section to a UAnimMontage at an absolute start time, or move the existing section of that name there; it does not link sections (use link_montage_sections). Saves the montage in an undo transaction and returns start_time, section_count, sections, already_existed and added (true only for a new section). A section of that name already at that start time is a success with changed=false and saved=false, and the montage is neither modified nor saved. changed is re-read: a section that does not then read back at start_time fails the call. A failed save makes success false, with saved=false and save_error.
 //   @param montage_path - Full asset path of the montage (e.g. '/Game/MyGame/AM_Example').
 //   @param section_name - Name of the section to add (e.g. 'Loop').
 //   @param start_time - Absolute section start time in seconds (default 0)
@@ -858,7 +875,8 @@ TSharedPtr<FJsonObject> HandleAddMontageSection(const TSharedPtr<FJsonObject>& P
         Obj->SetNumberField(TEXT("section_count"), Montage->CompositeSections.Num());
         Obj->SetArrayField(TEXT("sections"), CollectSectionNames(Montage));
         Obj->SetBoolField(TEXT("changed"), false);
-        return AnimAuthoring_NoChangeReply(Obj, TEXT("Montage section already exists at that start time; nothing changed, nothing saved"));
+        return AnimAuthoring_NoChangeReply(Obj, TEXT("UAnimMontage::CompositeSections holds the section at that start time"),
+            TEXT("Montage section already exists at that start time; nothing changed, nothing saved"));
     }
 
     {
@@ -875,14 +893,25 @@ TSharedPtr<FJsonObject> HandleAddMontageSection(const TSharedPtr<FJsonObject>& P
         Target->SetTime(static_cast<float>(StartTime));
     }
 
+    // Re-read: the montage now resolves the name to a section at the requested start time.
+    const FCompositeSection* Held = AnimAuthoring_FindSection(Montage, SectionFName);
+    const float HeldTime = Held ? Held->GetTime() : 0.0f;
+    const bool bHeld = Held && FMath::IsNearlyEqual(HeldTime, static_cast<float>(StartTime), KINDA_SMALL_NUMBER);
+
     FString SaveError;
     const bool bSaved = AnimAuthoring_SavePackageOf(Montage, SaveError);
 
-    Obj->SetNumberField(TEXT("start_time"), Target->GetTime());
+    Obj->SetNumberField(TEXT("start_time"), HeldTime);
     Obj->SetNumberField(TEXT("section_count"), Montage->CompositeSections.Num());
     Obj->SetArrayField(TEXT("sections"), CollectSectionNames(Montage));
-    Obj->SetBoolField(TEXT("changed"), true);
+    Obj->SetBoolField(TEXT("changed"), bHeld);
     Obj->SetStringField(TEXT("message"), AnimAuthoring_SaveMessage(bAlreadyExisted ? TEXT("Montage section moved") : TEXT("Montage section added"), bSaved, SaveError));
+    if (!bHeld)
+    {
+        return AnimAuthoring_NotHeldReply(Obj, FString::Printf(
+            TEXT("add_montage_section: section '%s' does not read back at %g s (it reads %s)."), *SectionName, StartTime,
+            Held ? *FString::Printf(TEXT("%g s"), HeldTime) : TEXT("missing")), bSaved, SaveError);
+    }
     return mcp_common::MakeSavedReply(Obj, bSaved, TEXT("add_montage_section"), SaveError);
 }
 
@@ -919,7 +948,8 @@ TSharedPtr<FJsonObject> HandleAddMontageSlot(const TSharedPtr<FJsonObject>& Para
         Obj->SetBoolField(TEXT("present"), true);
         Obj->SetBoolField(TEXT("already_existed"), true);
         Obj->SetBoolField(TEXT("added"), false);
-        return AnimAuthoring_NoChangeReply(Obj, TEXT("Montage slot track already exists; nothing changed, nothing saved"));
+        return AnimAuthoring_NoChangeReply(Obj, TEXT("UAnimMontage::SlotAnimTracks holds a track of that name"),
+            TEXT("Montage slot track already exists; nothing changed, nothing saved"));
     }
 
     {
@@ -945,7 +975,7 @@ TSharedPtr<FJsonObject> HandleAddMontageSlot(const TSharedPtr<FJsonObject>& Para
 // ---------------------------------------------------------------------------
 // add_montage_notify
 // ---------------------------------------------------------------------------
-// MCP:add_montage_notify - Append a name-only notify event (no UAnimNotify class) to a UAnimMontage at an absolute trigger time on notify track 0 and save the montage; every call appends another event. Returns trigger_time, notify_count and the notifies name list. Remove with remove_montage_notify. A failed save makes success false, with saved=false and save_error.
+// MCP:add_montage_notify - Append a name-only notify event (no UAnimNotify class) to a UAnimMontage at an absolute trigger time on notify track 0 and save the montage; every call appends another event. Returns trigger_time (read back), notify_count and the notifies name list; an event that does not read back at trigger_time (a time past the montage's length moves) makes added false and the call fail, the event kept. Remove with remove_montage_notify. A failed save makes success false, with saved=false and save_error.
 //   @param montage_path - Full asset path of the montage (e.g. '/Game/MyGame/AM_Example').
 //   @param notify_name - Name of the notify event (e.g. 'Footstep').
 //   @param trigger_time - Absolute notify trigger time in seconds (default 0)
@@ -980,17 +1010,29 @@ TSharedPtr<FJsonObject> HandleAddMontageNotify(const TSharedPtr<FJsonObject>& Pa
     Added.Link(Montage, static_cast<float>(TriggerTime), /*InSlotIndex=*/0);
     Added.SetTime(static_cast<float>(TriggerTime));
 
+    // Re-read the event: it carries the name and the trigger time asked for (linking to a montage shorter than
+    // the time moves it).
+    const float HeldTime = Added.GetTriggerTime();
+    const bool bAdded = Added.NotifyName == NotifyFName
+        && FMath::IsNearlyEqual(HeldTime, static_cast<float>(TriggerTime), KINDA_SMALL_NUMBER);
+
     FString SaveError;
     const bool bSaved = AnimAuthoring_SavePackageOf(Montage, SaveError);
 
     TSharedPtr<FJsonObject> Obj = MakeShared<FJsonObject>();
     Obj->SetStringField(TEXT("montage_path"), Montage->GetPathName());
     Obj->SetStringField(TEXT("notify_name"), NotifyName);
-    Obj->SetNumberField(TEXT("trigger_time"), Added.GetTriggerTime());
+    Obj->SetNumberField(TEXT("trigger_time"), HeldTime);
     Obj->SetNumberField(TEXT("notify_count"), Montage->Notifies.Num());
     Obj->SetArrayField(TEXT("notifies"), CollectNotifyNames(Montage));
-    Obj->SetBoolField(TEXT("added"), true);
+    Obj->SetBoolField(TEXT("added"), bAdded);
     Obj->SetStringField(TEXT("message"), AnimAuthoring_SaveMessage(TEXT("Montage notify added"), bSaved, SaveError));
+    if (!bAdded)
+    {
+        return AnimAuthoring_NotHeldReply(Obj, FString::Printf(
+            TEXT("add_montage_notify: the new notify '%s' reads back at %g s after asking for %g s (the montage is %g s long)."),
+            *NotifyName, HeldTime, TriggerTime, Montage->GetPlayLength()), bSaved, SaveError);
+    }
     return mcp_common::MakeSavedReply(Obj, bSaved, TEXT("add_montage_notify"), SaveError);
 }
 
@@ -1041,7 +1083,7 @@ TSharedPtr<FJsonObject> HandleGetMontageInfo(const TSharedPtr<FJsonObject>& Para
 // Idempotent: a missing section returns success with already_existed=false and the
 // current sections list (no fake removed=true). The caller can branch on the boolean.
 // ---------------------------------------------------------------------------
-// MCP:remove_montage_section - Delete the first composite section with that name (FName match, case ignored) from a UAnimMontage and save it; a missing name is a success with removed=false and nothing saved. Links from other sections (NextSectionName) are not updated. Returns removed_index, section_count and the remaining sections. A failed save makes success false, with saved=false and save_error.
+// MCP:remove_montage_section - Delete the first composite section with that name (FName match, case ignored) from a UAnimMontage and save it; a missing name is a success with removed=false and nothing saved. Links from other sections (NextSectionName) are not updated. removed is re-read as the section count dropping by one; if it does not, success is false. Returns removed_index, section_count and the remaining sections. A failed save makes success false, with saved=false and save_error.
 //   @param montage_path - Full asset path of the montage (e.g. '/Game/MyGame/AM_Example').
 //   @param section_name - Name of the FCompositeSection to remove; compared as an FName, so case is ignored.
 //   @returns { montage_path, section_name, removed_index?, already_existed, removed, section_count, sections[], saved, save_error, message }
@@ -1072,22 +1114,31 @@ TSharedPtr<FJsonObject> HandleDeleteMontageSection(const TSharedPtr<FJsonObject>
         Obj->SetNumberField(TEXT("section_count"), Montage->CompositeSections.Num());
         Obj->SetArrayField(TEXT("sections"), CollectSectionNames(Montage));
         Obj->SetStringField(TEXT("message"), TEXT("Section not present; nothing to remove"));
-        return mcp_common::MakeOkReply(Obj);
+        return mcp_common::MakeNoChangeReply(Obj, TEXT("UAnimMontage::GetSectionIndex found no section of that name"));
     }
 
+    const int32 CountBefore = Montage->CompositeSections.Num();
     const FScopedTransaction Transaction(LOCTEXT("DeleteMontageSection", "Delete Montage Section"));
     Montage->Modify();
     Montage->CompositeSections.RemoveAt(SectionIndex);
+    // Re-read: the montage holds one section fewer.
+    const bool bRemoved = Montage->CompositeSections.Num() == CountBefore - 1;
 
     FString SaveError;
     const bool bSaved = AnimAuthoring_SavePackageOf(Montage, SaveError);
 
     Obj->SetNumberField(TEXT("removed_index"), SectionIndex);
     Obj->SetBoolField(TEXT("already_existed"), true);
-    Obj->SetBoolField(TEXT("removed"), true);
+    Obj->SetBoolField(TEXT("removed"), bRemoved);
     Obj->SetNumberField(TEXT("section_count"), Montage->CompositeSections.Num());
     Obj->SetArrayField(TEXT("sections"), CollectSectionNames(Montage));
     Obj->SetStringField(TEXT("message"), AnimAuthoring_SaveMessage(TEXT("Montage section removed"), bSaved, SaveError));
+    if (!bRemoved)
+    {
+        return AnimAuthoring_NotHeldReply(Obj, FString::Printf(
+            TEXT("remove_montage_section: the montage still has %d section(s) after removing '%s'."),
+            Montage->CompositeSections.Num(), *SectionName), bSaved, SaveError);
+    }
     return mcp_common::MakeSavedReply(Obj, bSaved, TEXT("remove_montage_section"), SaveError);
 }
 
@@ -1099,10 +1150,10 @@ TSharedPtr<FJsonObject> HandleDeleteMontageSection(const TSharedPtr<FJsonObject>
 // for a full clear. By-index removal has no engine method — surgical TArray::RemoveAt is
 // the canonical path. Notifies are global to the montage (FAnimNotifyEvent has
 // TrackIndex, not SectionName), so there is no per-section grouping.
-// Idempotent: out-of-range index returns an error with notify_count for diagnostics
-// (caller can recover by re-listing). We do not fabricate a removed=true result.
+// Idempotent: an out-of-range index is a no-op success with removed=false and notify_count
+// for diagnostics (caller can recover by re-listing). We do not fabricate a removed=true result.
 // ---------------------------------------------------------------------------
-// MCP:remove_montage_notify - Remove the notify event at a zero-based index from the Notifies array of a UAnimMontage and save it; an index past the end changes nothing and still returns success with removed=false. Returns removed_notify_name, notify_count_before, notify_count and the remaining notify names. A failed save makes success false, with saved=false and save_error.
+// MCP:remove_montage_notify - Remove the notify event at a zero-based index from the Notifies array of a UAnimMontage and save it; an index past the end changes nothing and still returns success with removed=false. removed is re-read as the notify count dropping by one; if it does not, success is false. Returns removed_notify_name, notify_count_before, notify_count and the remaining notify names. A failed save makes success false, with saved=false and save_error.
 //   @param montage_path - Full asset path of the montage (e.g. '/Game/MyGame/AM_Example').
 //   @param notify_index - Zero-based index into the montage's Notifies array. Use get_montage_info first to list notifies.
 //   @returns { montage_path, notify_index, removed_notify_name?, notify_count_before, notify_count, notifies[], removed, saved, save_error, message }
@@ -1126,30 +1177,40 @@ TSharedPtr<FJsonObject> HandleRemoveMontageNotify(const TSharedPtr<FJsonObject>&
 
     if (Index >= Montage->Notifies.Num())
     {
-        // Out-of-range path: honest error with diagnostic state. No mutation, no save.
+        // Out-of-range path: no event at that index, so nothing to remove; the payload carries the diagnostic
+        // state. No mutation, no save.
         Obj->SetBoolField(TEXT("removed"), false);
         Obj->SetNumberField(TEXT("notify_count"), Montage->Notifies.Num());
         Obj->SetArrayField(TEXT("notifies"), CollectNotifyNames(Montage));
         Obj->SetStringField(TEXT("message"), FString::Printf(
             TEXT("notify_index %d out of range (notify_count=%d)"), Index, Montage->Notifies.Num()));
-        return mcp_common::MakeOkReply(Obj);
+        return mcp_common::MakeNoChangeReply(Obj, TEXT("UAnimMontage::Notifies holds no event at that index"));
     }
 
     // Capture the name of the notify being removed for the readback payload.
     const FString RemovedNotifyName = Montage->Notifies[Index].NotifyName.ToString();
 
+    const int32 CountBefore = Montage->Notifies.Num();
     const FScopedTransaction Transaction(LOCTEXT("RemoveMontageNotify", "Remove Montage Notify"));
     Montage->Modify();
     Montage->Notifies.RemoveAt(Index);
+    // Re-read: the montage holds one notify fewer.
+    const bool bRemoved = Montage->Notifies.Num() == CountBefore - 1;
 
     FString SaveError;
     const bool bSaved = AnimAuthoring_SavePackageOf(Montage, SaveError);
 
     Obj->SetStringField(TEXT("removed_notify_name"), RemovedNotifyName);
-    Obj->SetBoolField(TEXT("removed"), true);
+    Obj->SetBoolField(TEXT("removed"), bRemoved);
     Obj->SetNumberField(TEXT("notify_count"), Montage->Notifies.Num());
     Obj->SetArrayField(TEXT("notifies"), CollectNotifyNames(Montage));
     Obj->SetStringField(TEXT("message"), AnimAuthoring_SaveMessage(TEXT("Montage notify removed"), bSaved, SaveError));
+    if (!bRemoved)
+    {
+        return AnimAuthoring_NotHeldReply(Obj, FString::Printf(
+            TEXT("remove_montage_notify: the montage still has %d notify event(s) after removing index %d."),
+            Montage->Notifies.Num(), Index), bSaved, SaveError);
+    }
     return mcp_common::MakeSavedReply(Obj, bSaved, TEXT("remove_montage_notify"), SaveError);
 }
 
@@ -1166,7 +1227,7 @@ TSharedPtr<FJsonObject> HandleRemoveMontageNotify(const TSharedPtr<FJsonObject>&
 // Idempotent: a missing slot returns success with already_existed=false and the
 // current slots list (no fake removed=true), mirroring remove_montage_section.
 // ---------------------------------------------------------------------------
-// MCP:remove_montage_slot - Remove one slot animation track (the FSlotAnimationTrack and every segment on it) from a UAnimMontage, picked by slot_name or slot_index, in one undo step, and save the montage. List the slots first with get_montage_info; add_montage_slot is the inverse, and remove_montage_segment takes out a single segment instead of the whole track. A slot that is not there is a success with removed=false and already_existed=false, and nothing is changed or saved, so a repeat by slot_name is safe; a repeat by slot_index takes out whichever track moved into that index. A failed save makes success false, with saved=false and save_error.
+// MCP:remove_montage_slot - Remove one slot animation track (the FSlotAnimationTrack and every segment on it) from a UAnimMontage, picked by slot_name or slot_index, in one undo step, and save the montage. List the slots first with get_montage_info; add_montage_slot is the inverse, and remove_montage_segment takes out a single segment instead of the whole track. A slot that is not there is a success with removed=false and already_existed=false, and nothing is changed or saved, so a repeat by slot_name is safe; a repeat by slot_index takes out whichever track moved into that index. removed is re-read as the track count dropping by one; if it does not, success is false. A failed save makes success false, with saved=false and save_error.
 //   @param montage_path - Object path of the UAnimMontage, e.g. '/Game/MyGame/AM_Example'.
 //   @param slot_name - Slot name of the track to remove, as get_montage_info lists it, e.g. 'DefaultSlot'; the first track with that name goes. Wins over slot_index when both are given; one of the two is required.
 //   @param slot_index - Zero-based index into the montage's slot tracks, in get_montage_info order (used only without slot_name); an index past the last track is a no-op success with removed=false.
@@ -1237,15 +1298,18 @@ TSharedPtr<FJsonObject> HandleRemoveMontageSlot(const TSharedPtr<FJsonObject>& P
         Obj->SetNumberField(TEXT("slot_count"), Montage->SlotAnimTracks.Num());
         Obj->SetArrayField(TEXT("slots"), CollectSlotNames(Montage));
         Obj->SetStringField(TEXT("message"), TEXT("Slot track not present; nothing to remove"));
-        return mcp_common::MakeOkReply(Obj);
+        return mcp_common::MakeNoChangeReply(Obj, TEXT("UAnimMontage::SlotAnimTracks holds no track of that name or index"));
     }
 
     // Capture the resolved slot name (esp. useful when removing by index) for the readback.
     const FString RemovedSlotName = Montage->SlotAnimTracks[SlotIndex].SlotName.ToString();
 
+    const int32 CountBefore = Montage->SlotAnimTracks.Num();
     const FScopedTransaction Transaction(LOCTEXT("RemoveMontageSlot", "Remove Montage Slot"));
     Montage->Modify();
     Montage->SlotAnimTracks.RemoveAt(SlotIndex);
+    // Re-read: the montage holds one slot track fewer.
+    const bool bRemoved = Montage->SlotAnimTracks.Num() == CountBefore - 1;
 
     FString SaveError;
     const bool bSaved = AnimAuthoring_SavePackageOf(Montage, SaveError);
@@ -1253,10 +1317,16 @@ TSharedPtr<FJsonObject> HandleRemoveMontageSlot(const TSharedPtr<FJsonObject>& P
     Obj->SetNumberField(TEXT("removed_index"), SlotIndex);
     Obj->SetStringField(TEXT("removed_slot_name"), RemovedSlotName);
     Obj->SetBoolField(TEXT("already_existed"), true);
-    Obj->SetBoolField(TEXT("removed"), true);
+    Obj->SetBoolField(TEXT("removed"), bRemoved);
     Obj->SetNumberField(TEXT("slot_count"), Montage->SlotAnimTracks.Num());
     Obj->SetArrayField(TEXT("slots"), CollectSlotNames(Montage));
     Obj->SetStringField(TEXT("message"), AnimAuthoring_SaveMessage(TEXT("Montage slot track removed"), bSaved, SaveError));
+    if (!bRemoved)
+    {
+        return AnimAuthoring_NotHeldReply(Obj, FString::Printf(
+            TEXT("remove_montage_slot: the montage still has %d slot track(s) after removing '%s'."),
+            Montage->SlotAnimTracks.Num(), *RemovedSlotName), bSaved, SaveError);
+    }
     return mcp_common::MakeSavedReply(Obj, bSaved, TEXT("remove_montage_slot"), SaveError);
 }
 
@@ -1285,26 +1355,22 @@ TSharedPtr<FJsonObject> HandleCreateAnimComposite(const TSharedPtr<FJsonObject>&
 
     auto BuildPayload = [&](UAnimComposite* Composite, bool bCreated) -> TSharedPtr<FJsonObject>
     {
-        TSharedPtr<FJsonObject> Obj = MakeShared<FJsonObject>();
-        Obj->SetStringField(TEXT("name"), Name);
-        Obj->SetStringField(TEXT("package_path"), PackagePath);
-        Obj->SetStringField(TEXT("asset_path"), Composite->GetPathName());
-        Obj->SetStringField(TEXT("composite_path"), FullPath);
+        TSharedPtr<FJsonObject> Payload = MakeShared<FJsonObject>();
+        Payload->SetStringField(TEXT("name"), Name);
+        Payload->SetStringField(TEXT("package_path"), PackagePath);
+        Payload->SetStringField(TEXT("asset_path"), Composite->GetPathName());
+        Payload->SetStringField(TEXT("composite_path"), FullPath);
         const USkeleton* CompSkeleton = Composite->GetSkeleton();
-        Obj->SetStringField(TEXT("skeleton"), CompSkeleton ? CompSkeleton->GetPathName() : FString());
-        Obj->SetNumberField(TEXT("num_segments"), Composite->AnimationTrack.AnimSegments.Num());
-        Obj->SetBoolField(TEXT("created"), bCreated);
-        return Obj;
+        Payload->SetStringField(TEXT("skeleton"), CompSkeleton ? CompSkeleton->GetPathName() : FString());
+        Payload->SetNumberField(TEXT("num_segments"), Composite->AnimationTrack.AnimSegments.Num());
+        Payload->SetBoolField(TEXT("created"), bCreated);
+        return Payload;
     };
 
     // Idempotent: if it already exists, load + return a stable payload. Nothing changed, so nothing is saved.
     if (UAnimComposite* Existing = AnimAssetUtils::FindExisting<UAnimComposite>(FullPath))
     {
-        TSharedPtr<FJsonObject> Obj = BuildPayload(Existing, /*bCreated=*/false);
-        Obj->SetBoolField(TEXT("already_existed"), true);
-        Obj->SetBoolField(TEXT("saved"), false);
-        Obj->SetStringField(TEXT("message"), TEXT("AnimComposite already exists; loaded the existing asset unchanged, nothing saved"));
-        return mcp_common::MakeOkReply(Obj);
+        return AnimAuthoring_AlreadyExistsReply(BuildPayload(Existing, /*bCreated=*/false), TEXT("AnimComposite"));
     }
 
     // The AnimationTrack starts empty (adding FAnimSegment entries needs a source UAnimSequence,
@@ -1354,26 +1420,22 @@ TSharedPtr<FJsonObject> HandleCreatePoseAsset(const TSharedPtr<FJsonObject>& Par
 
     auto BuildPayload = [&](UPoseAsset* PoseAsset, bool bCreated) -> TSharedPtr<FJsonObject>
     {
-        TSharedPtr<FJsonObject> Obj = MakeShared<FJsonObject>();
-        Obj->SetStringField(TEXT("name"), Name);
-        Obj->SetStringField(TEXT("package_path"), PackagePath);
-        Obj->SetStringField(TEXT("asset_path"), PoseAsset->GetPathName());
-        Obj->SetStringField(TEXT("pose_asset_path"), FullPath);
+        TSharedPtr<FJsonObject> Payload = MakeShared<FJsonObject>();
+        Payload->SetStringField(TEXT("name"), Name);
+        Payload->SetStringField(TEXT("package_path"), PackagePath);
+        Payload->SetStringField(TEXT("asset_path"), PoseAsset->GetPathName());
+        Payload->SetStringField(TEXT("pose_asset_path"), FullPath);
         const USkeleton* PoseSkeleton = PoseAsset->GetSkeleton();
-        Obj->SetStringField(TEXT("skeleton"), PoseSkeleton ? PoseSkeleton->GetPathName() : FString());
-        Obj->SetNumberField(TEXT("num_poses"), PoseAsset->GetNumPoses());
-        Obj->SetBoolField(TEXT("created"), bCreated);
-        return Obj;
+        Payload->SetStringField(TEXT("skeleton"), PoseSkeleton ? PoseSkeleton->GetPathName() : FString());
+        Payload->SetNumberField(TEXT("num_poses"), PoseAsset->GetNumPoses());
+        Payload->SetBoolField(TEXT("created"), bCreated);
+        return Payload;
     };
 
     // Idempotent: if it already exists, load + return a stable payload. Nothing changed, so nothing is saved.
     if (UPoseAsset* Existing = AnimAssetUtils::FindExisting<UPoseAsset>(FullPath))
     {
-        TSharedPtr<FJsonObject> Obj = BuildPayload(Existing, /*bCreated=*/false);
-        Obj->SetBoolField(TEXT("already_existed"), true);
-        Obj->SetBoolField(TEXT("saved"), false);
-        Obj->SetStringField(TEXT("message"), TEXT("PoseAsset already exists; loaded the existing asset unchanged, nothing saved"));
-        return mcp_common::MakeOkReply(Obj);
+        return AnimAuthoring_AlreadyExistsReply(BuildPayload(Existing, /*bCreated=*/false), TEXT("PoseAsset"));
     }
 
     // The pose container starts empty; poses can be added later via add_pose_to_pose_asset
@@ -1529,7 +1591,8 @@ TSharedPtr<FJsonObject> HandleAddPoseToPoseAsset(const TSharedPtr<FJsonObject>& 
         Obj->SetBoolField(TEXT("present"), true);
         Obj->SetBoolField(TEXT("added"), false);
         Obj->SetBoolField(TEXT("already_existed"), true);
-        return AnimAuthoring_NoChangeReply(Obj, TEXT("The pose already holds the skeleton reference pose; nothing changed, nothing saved"));
+        return AnimAuthoring_NoChangeReply(Obj, TEXT("UPoseAsset pose compared with the skeleton reference pose"),
+            TEXT("The pose already holds the skeleton reference pose; nothing changed, nothing saved"));
     }
 
     const FScopedTransaction Transaction(LOCTEXT("AddPoseToPoseAsset", "Add Pose To Pose Asset"));
@@ -2098,7 +2161,8 @@ TSharedPtr<FJsonObject> HandleEditBlendspaceSample(const TSharedPtr<FJsonObject>
             Obj->SetBoolField(TEXT("animation_replaced"), false);
             Obj->SetNumberField(TEXT("num_samples"), BlendSpace->GetNumberOfBlendSamples());
             Obj->SetArrayField(TEXT("samples"), BuildBlendSampleArray(BlendSpace));
-            return AnimAuthoring_NoChangeReply(Obj, TEXT("The sample already has that blend value and animation; nothing changed, nothing saved"));
+            return AnimAuthoring_NoChangeReply(Obj, TEXT("UBlendSpace::GetBlendSample matches the requested value and animation"),
+                TEXT("The sample already has that blend value and animation; nothing changed, nothing saved"));
         }
     }
 
@@ -2252,7 +2316,7 @@ TSharedPtr<FJsonObject> HandleAddAnimNotify(const TSharedPtr<FJsonObject>& Param
 // is absent removes 0 and reports already_absent=true (no fabricated success,
 // no save). Addressing mirrors add_anim_notify (by animation path + notify name,
 // via the AnimationBlueprintLibrary — NOT remove_montage_notify's by-index path).
-// MCP:remove_anim_notify - Remove every notify event whose NotifyName matches notify_name from a UAnimSequence (UAnimationBlueprintLibrary::RemoveAnimationNotifyEventsByName) in an undo transaction and save it. A name no event has is a success with removed=false, already_absent=true and saved=false, and the sequence is neither dirtied nor saved; a failed save makes success false, with saved=false and save_error.
+// MCP:remove_anim_notify - Remove every notify event whose NotifyName matches notify_name from a UAnimSequence (UAnimationBlueprintLibrary::RemoveAnimationNotifyEventsByName) in an undo transaction and save it. A name no event has is a success with removed=false, already_absent=true and saved=false, and the sequence is neither dirtied nor saved. Otherwise removed is re-read (events removed and none left with that name); if not, success is false. A failed save makes success false, with saved=false and save_error.
 //   @param animation_path - Full asset path to the UAnimSequence.
 //   @param notify_name - Name of the notify to remove (matches FAnimNotifyEvent.NotifyName).
 //   @returns { animation_path, notify_name, removed, removed_count, already_absent, saved, save_error }
@@ -2287,23 +2351,32 @@ TSharedPtr<FJsonObject> HandleRemoveAnimNotify(const TSharedPtr<FJsonObject>& Pa
         AnimSeq->MarkPackageDirty();
         bSaved = AnimAuthoring_SavePackageOf(AnimSeq, SaveError);
     }
-    const bool bRemoved = Removed > 0;
+    // Re-read: removed means the library reported removals and no event with that name is left.
+    const bool bNoneLeft = !AnimSeq->Notifies.ContainsByPredicate(
+        [&NotifyFName](const FAnimNotifyEvent& Event) { return Event.NotifyName == NotifyFName; });
+    const bool bRemoved = Removed > 0 && bNoneLeft;
 
     UE_LOG(LogTemp, Verbose,
         TEXT("[remove_anim_notify] %s notify '%s' -> removed_count=%d (already_absent=%d, saved=%d)"),
-        *AnimSeq->GetPathName(), *NotifyName, Removed, bRemoved ? 0 : 1, bSaved ? 1 : 0);
+        *AnimSeq->GetPathName(), *NotifyName, Removed, bAnyMatch ? 0 : 1, bSaved ? 1 : 0);
 
     TSharedPtr<FJsonObject> Obj = MakeShared<FJsonObject>();
     Obj->SetStringField(TEXT("animation_path"), AnimSeq->GetPathName());
     Obj->SetStringField(TEXT("notify_name"), NotifyName);
     Obj->SetBoolField(TEXT("removed"), bRemoved);
     Obj->SetNumberField(TEXT("removed_count"), Removed);
-    Obj->SetBoolField(TEXT("already_absent"), !bRemoved);
+    Obj->SetBoolField(TEXT("already_absent"), !bAnyMatch);
+    if (!bAnyMatch)
+    {
+        // No event had the name (read above): nothing changed, so nothing was saved.
+        Obj->SetBoolField(TEXT("saved"), false);
+        return mcp_common::MakeNoChangeReply(Obj, TEXT("UAnimSequenceBase::Notifies holds no event of that name"));
+    }
     if (!bRemoved)
     {
-        // Nothing matched: nothing changed, so nothing was saved.
-        Obj->SetBoolField(TEXT("saved"), false);
-        return mcp_common::MakeOkReply(Obj);
+        return AnimAuthoring_NotHeldReply(Obj, FString::Printf(
+            TEXT("remove_anim_notify: removal reported %d event(s) and events named '%s' %s remain."),
+            Removed, *NotifyName, bNoneLeft ? TEXT("no longer") : TEXT("still")), bSaved, SaveError);
     }
     return mcp_common::MakeSavedReply(Obj, bSaved, TEXT("remove_anim_notify"), SaveError);
 }
@@ -2640,7 +2713,7 @@ namespace
 // ---------------------------------------------------------------------------
 // create_anim_sequence
 // ---------------------------------------------------------------------------
-// MCP:create_anim_sequence - Create a UAnimSequence at package_path/anim_name bound to the USkeleton at skeleton_path (default the engine SkeletalCube_Skeleton) and save it; its data model gets frame_rate rounded to whole fps and round(length_seconds * fps) frames, but no bone tracks or curves. Idempotent: a UAnimSequence already at that path is returned unchanged (already_existed=true, saved=false, length and rate not applied) and nothing is saved; another asset class there or an unknown skeleton is an error. A failed save makes success false, with saved=false and save_error, and the new asset stays in memory only. Fill it with set_anim_bone_track_keys (identity keys when keys is omitted) or add_anim_float_curve; inspect it with get_anim_sequence_info.
+// MCP:create_anim_sequence - Create a UAnimSequence at package_path/anim_name bound to the USkeleton at skeleton_path (default the engine SkeletalCube_Skeleton) and save it; its data model gets frame_rate rounded to whole fps and round(length_seconds * fps) frames, but no bone tracks or curves. Idempotent: a UAnimSequence already at that path is returned unchanged (already_existed=true, saved=false, length and rate not applied) and nothing is saved; another asset class there or an unknown skeleton is an error. A new asset whose data model does not read back the rate and frame count is a failure. A failed save makes success false, with saved=false and save_error, and the new asset stays in memory only. Fill it with set_anim_bone_track_keys (identity keys when keys is omitted) or add_anim_float_curve; inspect it with get_anim_sequence_info.
 //   @param anim_name - Asset name (no path).
 //   @param package_path - Target content package path where the asset is created (default /Game/MCP)
 //   @param length_seconds - Sequence length in seconds (default 1.0)
@@ -2680,7 +2753,6 @@ TSharedPtr<FJsonObject> HandleCreateAnimSequence(const TSharedPtr<FJsonObject>& 
         const USkeleton* SeqSkeleton = Seq->GetSkeleton();
         Obj->SetStringField(TEXT("skeleton"), SeqSkeleton ? SeqSkeleton->GetPathName() : FString());
         FillSequenceModelCounts(Seq, Obj);
-        Obj->SetBoolField(TEXT("success"), bSaved);
         Obj->SetBoolField(TEXT("saved"), bSaved);
         return Obj;
     };
@@ -2689,10 +2761,9 @@ TSharedPtr<FJsonObject> HandleCreateAnimSequence(const TSharedPtr<FJsonObject>& 
     if (UAnimSequence* Existing = AnimAssetUtils::FindExisting<UAnimSequence>(FullPath))
     {
         TSharedPtr<FJsonObject> Obj = BuildPayload(Existing, /*bSaved=*/false);
-        Obj->SetBoolField(TEXT("success"), true);
-        Obj->SetBoolField(TEXT("already_existed"), true);
-        Obj->SetStringField(TEXT("message"), TEXT("AnimSequence already exists; loaded the existing asset unchanged, nothing saved"));
-        return mcp_common::MakeOkReply(Obj);
+        // The class was checked by FindExisting and the payload re-reads the asset; nothing was asked of it.
+        Obj->SetBoolField(TEXT("success"), IsValid(Existing));
+        return AnimAuthoring_AlreadyExistsReply(Obj, TEXT("AnimSequence"));
     }
 
     FString CreateError;
@@ -2716,14 +2787,27 @@ TSharedPtr<FJsonObject> HandleCreateAnimSequence(const TSharedPtr<FJsonObject>& 
 
     FAssetRegistryModule::AssetCreated(Seq);
 
+    // Re-read the data model: it holds the requested rate and frame count.
+    const IAnimationDataModel* Model = Seq->GetDataModel();
+    const bool bModelHeld = Model
+        && Model->GetFrameRate() == FFrameRate(FrameRateInt, 1)
+        && Model->GetNumberOfFrames() == NumFrames;
+
     FString SaveError;
     const bool bSaved = mcp_common::SaveAssetPackage(Seq->GetPackage(), Seq, SaveError);
 
     TSharedPtr<FJsonObject> Obj = BuildPayload(Seq, bSaved);
+    Obj->SetBoolField(TEXT("success"), bModelHeld && bSaved);
     Obj->SetBoolField(TEXT("already_existed"), false);
     Obj->SetStringField(TEXT("message"), bSaved
         ? TEXT("AnimSequence created and saved to disk")
         : FString::Printf(TEXT("AnimSequence created but save failed: %s"), *SaveError));
+    if (!bModelHeld)
+    {
+        return AnimAuthoring_NotHeldReply(Obj, FString::Printf(
+            TEXT("create_anim_sequence: the data model does not read back %d frames at %d fps (see num_frames, frame_rate)."),
+            NumFrames, FrameRateInt), bSaved, SaveError);
+    }
     return mcp_common::MakeSavedReply(Obj, bSaved, TEXT("create_anim_sequence"), SaveError);
 }
 
@@ -2733,12 +2817,12 @@ TSharedPtr<FJsonObject> HandleCreateAnimSequence(const TSharedPtr<FJsonObject>& 
 // when no keys are given. IAnimationDataController::SetBoneTrackKeys, read back
 // from the data model.
 // ---------------------------------------------------------------------------
-// MCP:set_anim_bone_track_keys - Replace the keys of one bone track of a UAnimSequence with the given per-key transforms (translation, rotation, scale), or, without keys, with num_keys identity keys (zero translation, identity rotation, unit scale), adding the track when it is missing, through its data controller as one undo step, then save the package; num_keys_readback and first_key are read back from the data model. A track that already holds exactly these keys (the stored track data comes out unchanged, measured with the data model GUID; the engine stores a constant track as one value, whatever num_keys is) is a success with changed=false and saved=false, the package keeps the dirty state it had and nothing is saved. A bone_name the sequence's skeleton does not have is an error and nothing is written; an omitted bone_name targets the root bone. keys and num_keys together, an empty keys array or a num_keys below 1 are refused. A failed save makes success false, with saved=false and save_error.
+// MCP:set_anim_bone_track_keys - Replace the keys of one bone track of a UAnimSequence with the given per-key transforms (translation, rotation, scale), or, without keys, with num_keys identity keys (zero translation, identity rotation, unit scale), adding the track when it is missing, through its data controller as one undo step, then save the package; num_keys_readback and first_key are read back from the data model. A track that already holds exactly these keys (the stored track data comes out unchanged, measured with the data model GUID; the engine stores a constant track as one value, whatever num_keys is) is a success with changed=false and saved=false, the package keeps the dirty state it had and nothing is saved. keys_held re-reads frame 0 against the first key; if it does not match (the data model refused the keys), success is false. A bone_name the sequence's skeleton does not have is an error and nothing is written; an omitted bone_name targets the root bone. keys and num_keys together, an empty keys array or a num_keys below 1 are refused. A failed save makes success false, with saved=false and save_error.
 //   @param anim_sequence_path - Asset path of the UAnimSequence.
 //   @param bone_name - Name of a bone of the skeleton of the sequence; omitted or empty means the root bone.
 //   @param keys - Optional array of per-key transforms: { translation:[x,y,z], rotation:[pitch,yaw,roll] (deg), scale:[x,y,z] }. translation default [0,0,0], rotation default [0,0,0], scale default [1,1,1]. Omitted: num_keys identity keys are written.
 //   @param num_keys - Optional number of identity keys to write when keys is omitted, rounded, >= 1 (default 2); not checked against the frame count of the sequence.
-//   @returns { anim_sequence_path, bone_name, num_keys, num_keys_readback, num_bone_tracks, first_key:{translation,rotation_euler}, identity_keys, changed, success, saved, save_error, message }
+//   @returns { anim_sequence_path, bone_name, num_keys, num_keys_readback, num_bone_tracks, first_key:{translation,rotation_euler}, identity_keys, keys_held, changed, success, saved, save_error, message }
 TSharedPtr<FJsonObject> HandleSetAnimBoneTrackKeys(const TSharedPtr<FJsonObject>& Params)
 {
     FString AnimPath;
@@ -2840,6 +2924,7 @@ TSharedPtr<FJsonObject> HandleSetAnimBoneTrackKeys(const TSharedPtr<FJsonObject>
     int32 NumKeysReadback = 0;
     FVector3f FirstPos = FVector3f::ZeroVector;
     FVector3f FirstEuler = FVector3f::ZeroVector;
+    bool bKeysHeld = false;
     bool bSaved = false;
     FString SaveError;
 
@@ -2862,8 +2947,17 @@ TSharedPtr<FJsonObject> HandleSetAnimBoneTrackKeys(const TSharedPtr<FJsonObject>
         if (OutTransforms.Num() > 0)
         {
             FirstPos = static_cast<FVector3f>(OutTransforms[0].GetTranslation());
-            const FRotator R = OutTransforms[0].GetRotation().Rotator();
+            const FQuat FirstRot = OutTransforms[0].GetRotation();
+            const FRotator R = FirstRot.Rotator();
             FirstEuler = FVector3f(static_cast<float>(R.Pitch), static_cast<float>(R.Yaw), static_cast<float>(R.Roll));
+            // Frame 0 samples key 0: the track holds the first key that was written (FQuat4f::Equals accepts q and -q).
+            const FQuat4f FirstRot4f(static_cast<float>(FirstRot.X), static_cast<float>(FirstRot.Y),
+                                     static_cast<float>(FirstRot.Z), static_cast<float>(FirstRot.W));
+            const FVector3f FirstScale = static_cast<FVector3f>(OutTransforms[0].GetScale3D());
+            constexpr float KeyTolerance = 1.e-3f;
+            bKeysHeld = FirstPos.Equals(PosKeys[0], KeyTolerance)
+                && FirstRot4f.Equals(RotKeys[0], KeyTolerance)
+                && FirstScale.Equals(ScaleKeys[0], KeyTolerance);
         }
     }
 
@@ -2874,6 +2968,7 @@ TSharedPtr<FJsonObject> HandleSetAnimBoneTrackKeys(const TSharedPtr<FJsonObject>
     Obj->SetNumberField(TEXT("num_keys_readback"), NumKeysReadback);
     Obj->SetNumberField(TEXT("num_bone_tracks"), NumBoneTracks);
     Obj->SetBoolField(TEXT("identity_keys"), !bHasKeys);
+    Obj->SetBoolField(TEXT("keys_held"), bKeysHeld);
     {
         TSharedPtr<FJsonObject> First = MakeShared<FJsonObject>();
         TArray<TSharedPtr<FJsonValue>> T = mcp_common::VectorToJsonArray(FirstPos);
@@ -2883,21 +2978,38 @@ TSharedPtr<FJsonObject> HandleSetAnimBoneTrackKeys(const TSharedPtr<FJsonObject>
         Obj->SetObjectField(TEXT("first_key"), First);
     }
 
-    // A track that already held these keys is left as it was: nothing to save.
-    if (Probe.RestoreIfUnchanged())
+    const FString NotHeldError = FString::Printf(
+        TEXT("set_anim_bone_track_keys: bone track '%s' does not read back the first key at frame 0 (see first_key, num_keys_readback)."),
+        *BoneFName.ToString());
+
+    // Stored data unchanged: either the track already held these keys, or the controller refused them.
+    const bool bUnchanged = Probe.RestoreIfUnchanged();
+    if (bUnchanged)
     {
         // The controller's bracket still recorded a change, which would undo nothing.
         mcp_common::DiscardUndoStepOfThisCall();
         Obj->SetBoolField(TEXT("changed"), false);
-        Obj->SetBoolField(TEXT("success"), true);
-        return AnimAuthoring_NoChangeReply(Obj, TEXT("The bone track already holds exactly these keys; nothing changed, nothing saved"));
+        Obj->SetBoolField(TEXT("success"), bKeysHeld);
+        if (!bKeysHeld)
+        {
+            Obj->SetBoolField(TEXT("saved"), false);
+            Obj->SetStringField(TEXT("message"), TEXT("The data model refused the keys; nothing changed, nothing saved"));
+            return mcp_common::MakeOutcomeReply(Obj, false, NotHeldError);
+        }
+        return AnimAuthoring_NoChangeReply(Obj, TEXT("stored sequence data compared before and after the write"),
+            TEXT("The bone track already holds exactly these keys; nothing changed, nothing saved"));
     }
 
     bSaved = AnimAuthoring_SavePackageOf(Seq, SaveError);
 
-    Obj->SetBoolField(TEXT("changed"), true);
-    Obj->SetBoolField(TEXT("success"), bSaved);
+    // The probe measured a change to the stored data.
+    Obj->SetBoolField(TEXT("changed"), !bUnchanged);
+    Obj->SetBoolField(TEXT("success"), bKeysHeld && bSaved);
     Obj->SetStringField(TEXT("message"), AnimAuthoring_SaveMessage(TEXT("Bone track keys set"), bSaved, SaveError, TEXT("")));
+    if (!bKeysHeld)
+    {
+        return AnimAuthoring_NotHeldReply(Obj, NotHeldError, bSaved, SaveError);
+    }
     return mcp_common::MakeSavedReply(Obj, bSaved, TEXT("set_anim_bone_track_keys"), SaveError);
 }
 
@@ -2947,7 +3059,8 @@ TSharedPtr<FJsonObject> HandleRenamePoseInPoseAsset(const TSharedPtr<FJsonObject
     {
         Obj->SetBoolField(TEXT("renamed"), false);
         AddPoseState();
-        return AnimAuthoring_NoChangeReply(Obj, TEXT("The pose already has that name; nothing changed, nothing saved"));
+        return AnimAuthoring_NoChangeReply(Obj, TEXT("UPoseAsset::ContainsPose found the pose, and its new name equals the old"),
+            TEXT("The pose already has that name; nothing changed, nothing saved"));
     }
     // ModifyPoseName refuses a name another pose already has; refused here before Modify() would dirty the asset.
     if (PoseAsset->ContainsPose(NewFName))
@@ -3021,7 +3134,8 @@ TSharedPtr<FJsonObject> HandleRemovePoseFromPoseAsset(const TSharedPtr<FJsonObje
         Obj->SetBoolField(TEXT("contains_after"), false);
         Obj->SetNumberField(TEXT("num_poses"), PoseAsset->GetNumPoses());
         Obj->SetArrayField(TEXT("pose_names"), CollectPoseNames(PoseAsset));
-        return AnimAuthoring_NoChangeReply(Obj, TEXT("Pose not present; nothing changed, nothing saved"));
+        return AnimAuthoring_NoChangeReply(Obj, TEXT("UPoseAsset::ContainsPose does not find the pose"),
+            TEXT("Pose not present; nothing changed, nothing saved"));
     }
 
     // DeletePoses fixes BasePoseIndex, calls PostProcessData and broadcasts OnPoseListChanged.
@@ -3127,7 +3241,8 @@ TSharedPtr<FJsonObject> HandleSetPoseAssetBasePose(const TSharedPtr<FJsonObject>
     {
         Obj->SetBoolField(TEXT("applied"), false);
         AddBaseState();
-        return AnimAuthoring_NoChangeReply(Obj, TEXT("The PoseAsset already has that base pose; nothing changed, nothing saved"));
+        return AnimAuthoring_NoChangeReply(Obj, TEXT("UPoseAsset::GetBasePoseIndex equals the requested pose"),
+            TEXT("The PoseAsset already has that base pose; nothing changed, nothing saved"));
     }
 
     bool bApplied = false;
@@ -3157,7 +3272,7 @@ TSharedPtr<FJsonObject> HandleSetPoseAssetBasePose(const TSharedPtr<FJsonObject>
     FString SaveError;
     const bool bSaved = AnimAuthoring_SavePackageOf(PoseAsset, SaveError);
 
-    Obj->SetBoolField(TEXT("applied"), true);
+    Obj->SetBoolField(TEXT("applied"), bApplied);
     AddBaseState();
     Obj->SetStringField(TEXT("message"), AnimAuthoring_SaveMessage(TEXT("Base pose set"), bSaved, SaveError));
     return mcp_common::MakeSavedReply(Obj, bSaved, TEXT("set_pose_asset_base_pose"), SaveError);
@@ -3193,7 +3308,8 @@ TSharedPtr<FJsonObject> HandleRemovePoseCurve(const TSharedPtr<FJsonObject>& Par
         Obj->SetNumberField(TEXT("removed_count"), 0);
         Obj->SetBoolField(TEXT("removed"), false);
         Obj->SetNumberField(TEXT("num_curves"), PoseAsset->GetCurveFNames().Num());
-        return AnimAuthoring_NoChangeReply(Obj, TEXT("Curve not present; nothing changed, nothing saved"));
+        return AnimAuthoring_NoChangeReply(Obj, TEXT("UPoseAsset::GetCurveFNames does not contain the curve"),
+            TEXT("Curve not present; nothing changed, nothing saved"));
     }
 
     // DeleteCurves loops PoseContainer.DeleteCurve + broadcasts OnPoseListChanged and returns
@@ -3260,7 +3376,8 @@ TSharedPtr<FJsonObject> HandleSetAnimCurveColor(const TSharedPtr<FJsonObject>& P
         Obj->SetStringField(TEXT("curve_name"), CurveName);
         Obj->SetArrayField(TEXT("color"), mcp_common::ColorToJsonArray(Color));
         Obj->SetBoolField(TEXT("applied"), false);
-        return AnimAuthoring_NoChangeReply(Obj, TEXT("The curve already has that color; nothing changed, nothing saved"));
+        return AnimAuthoring_NoChangeReply(Obj, TEXT("FFloatCurve::Color equals the requested color"),
+            TEXT("The curve already has that color; nothing changed, nothing saved"));
     }
 
     // SetCurveColor self-manages undo via bShouldTransact; do NOT add an outer FScopedTransaction.
@@ -3331,7 +3448,8 @@ TSharedPtr<FJsonObject> HandleSetAnimCurveComment(const TSharedPtr<FJsonObject>&
         Obj->SetStringField(TEXT("curve_name"), CurveName);
         Obj->SetStringField(TEXT("comment"), Comment);
         Obj->SetBoolField(TEXT("applied"), false);
-        return AnimAuthoring_NoChangeReply(Obj, TEXT("The curve already has that comment; nothing changed, nothing saved"));
+        return AnimAuthoring_NoChangeReply(Obj, TEXT("FFloatCurve::Comment equals the requested comment"),
+            TEXT("The curve already has that comment; nothing changed, nothing saved"));
     }
 
     // FLOAT-CURVE ONLY: SetCurveComment Report(Warning)+returns false for non-float curves.
@@ -3413,7 +3531,8 @@ TSharedPtr<FJsonObject> HandleScaleAnimCurve(const TSharedPtr<FJsonObject>& Para
             Obj->SetNumberField(TEXT("factor"), Factor);
             Obj->SetNumberField(TEXT("num_keys"), ExistingCurve->FloatCurve.Keys.Num());
             Obj->SetBoolField(TEXT("applied"), false);
-            return AnimAuthoring_NoChangeReply(Obj, TEXT("The retime moves no key of the curve; nothing changed, nothing saved"));
+            return AnimAuthoring_NoChangeReply(Obj, TEXT("FFloatCurve keys re-timed on a copy, none moves"),
+                TEXT("The retime moves no key of the curve; nothing changed, nothing saved"));
         }
     }
 
@@ -3453,7 +3572,7 @@ TSharedPtr<FJsonObject> HandleScaleAnimCurve(const TSharedPtr<FJsonObject>& Para
 // ---------------------------------------------------------------------------
 // add_anim_float_curve
 // ---------------------------------------------------------------------------
-// MCP:add_anim_float_curve - Add a float curve (Editable flag) to a UAnimSequence, or rekey the one already there, through its data controller: its keys become the [time, value] pairs as linear keys with auto tangents, in one undo step, then the package is saved. An existing float curve of that name is kept and its keys are replaced (idempotent); one that already holds exactly those keys is a success with changed=false, applied=false and saved=false, and nothing is written or saved. curve_found confirms the curve and num_keys counts the keys sent. A missing sequence is an error, and so are keys the data controller rejects, with nothing saved; a failed save makes success false, with saved=false and save_error. curve_type=transform is refused before anything is loaded, since [time, value] keys only fit a float curve. Transform curves: add_anim_transform_curve; a skeleton-only name: add_anim_curve_name; read back: get_anim_curve_data.
+// MCP:add_anim_float_curve - Add a float curve (Editable flag) to a UAnimSequence, or rekey the one already there, through its data controller: its keys become the [time, value] pairs as linear keys with auto tangents, in one undo step, then the package is saved. An existing float curve of that name is kept and its keys are replaced (idempotent); one that already holds exactly those keys is a success with changed=false, applied=false and saved=false, and nothing is written or saved. curve_found confirms the curve and num_keys counts the keys sent; applied re-reads the curve's keys, and a curve that does not hold them makes success false. A missing sequence is an error, and so are keys the data controller rejects, with nothing saved; a failed save makes success false, with saved=false and save_error. curve_type=transform is refused before anything is loaded, since [time, value] keys only fit a float curve. Transform curves: add_anim_transform_curve; a skeleton-only name: add_anim_curve_name; read back: get_anim_curve_data.
 //   @param anim_sequence_path - Asset path of the UAnimSequence.
 //   @param curve_name - Float curve name to add or rekey.
 //   @param keys - JSON array of [time, value] pairs, time in seconds (default [[0,0],[1,1]]); entries that are not such a pair are skipped.
@@ -3511,7 +3630,8 @@ TSharedPtr<FJsonObject> HandleAddAnimFloatCurve(const TSharedPtr<FJsonObject>& P
     // controller transacts (AddCurve leaves an existing curve and its flags alone).
     if (const IAnimationDataModel* Model = Seq->GetDataModel())
     {
-        if (AnimAuthoring_FloatCurveHasKeys(Model->FindFloatCurve(CurveId), RichKeys))
+        const bool bAlreadyHeld = AnimAuthoring_FloatCurveHasKeys(Model->FindFloatCurve(CurveId), RichKeys);
+        if (bAlreadyHeld)
         {
             TSharedPtr<FJsonObject> Obj = MakeShared<FJsonObject>();
             Obj->SetStringField(TEXT("anim_sequence_path"), Seq->GetPathName());
@@ -3521,8 +3641,9 @@ TSharedPtr<FJsonObject> HandleAddAnimFloatCurve(const TSharedPtr<FJsonObject>& P
             Obj->SetBoolField(TEXT("curve_found"), true);
             Obj->SetBoolField(TEXT("changed"), false);
             Obj->SetBoolField(TEXT("applied"), false);
-            Obj->SetBoolField(TEXT("success"), true);
-            return AnimAuthoring_NoChangeReply(Obj, TEXT("The float curve already exists with those keys; nothing changed, nothing saved"));
+            Obj->SetBoolField(TEXT("success"), bAlreadyHeld);
+            return AnimAuthoring_NoChangeReply(Obj, TEXT("IAnimationDataModel::FindFloatCurve holds exactly those keys"),
+                TEXT("The float curve already exists with those keys; nothing changed, nothing saved"));
         }
     }
 
@@ -3542,10 +3663,14 @@ TSharedPtr<FJsonObject> HandleAddAnimFloatCurve(const TSharedPtr<FJsonObject>& P
             *CurveName));
     }
 
+    // Re-read: the curve holds exactly the keys sent.
+    bool bApplied = false;
     if (const IAnimationDataModel* Model = Seq->GetDataModel())
     {
         NumFloatCurves = Model->GetNumberOfFloatCurves();
-        bCurveFound = (Model->FindFloatCurve(CurveId) != nullptr);
+        const FFloatCurve* HeldCurve = Model->FindFloatCurve(CurveId);
+        bCurveFound = (HeldCurve != nullptr);
+        bApplied = AnimAuthoring_FloatCurveHasKeys(HeldCurve, RichKeys);
     }
 
     bSaved = AnimAuthoring_SavePackageOf(Seq, SaveError);
@@ -3556,17 +3681,23 @@ TSharedPtr<FJsonObject> HandleAddAnimFloatCurve(const TSharedPtr<FJsonObject>& P
     Obj->SetNumberField(TEXT("num_float_curves"), NumFloatCurves);
     Obj->SetNumberField(TEXT("num_keys"), RichKeys.Num());
     Obj->SetBoolField(TEXT("curve_found"), bCurveFound);
-    Obj->SetBoolField(TEXT("changed"), true);
-    Obj->SetBoolField(TEXT("applied"), true);
-    Obj->SetBoolField(TEXT("success"), true);
+    Obj->SetBoolField(TEXT("changed"), bApplied);
+    Obj->SetBoolField(TEXT("applied"), bApplied);
+    Obj->SetBoolField(TEXT("success"), bApplied && bSaved);
     Obj->SetStringField(TEXT("message"), AnimAuthoring_SaveMessage(TEXT("Float curve added"), bSaved, SaveError, TEXT("")));
+    if (!bApplied)
+    {
+        return AnimAuthoring_NotHeldReply(Obj, FString::Printf(
+            TEXT("add_anim_float_curve: float curve '%s' does not read back the %d key(s) sent (curve_found=%s)."),
+            *CurveName, RichKeys.Num(), bCurveFound ? TEXT("true") : TEXT("false")), bSaved, SaveError);
+    }
     return mcp_common::MakeSavedReply(Obj, bSaved, TEXT("add_anim_float_curve"), SaveError);
 }
 
 // ---------------------------------------------------------------------------
 // add_anim_sync_marker
 // ---------------------------------------------------------------------------
-// MCP:add_anim_sync_marker - Append an authored sync marker (name and time, on marker track 0) to a UAnimSequence in an undo transaction and save it; duplicates are not checked, nor is the time checked against the sequence length. Returns num_sync_markers. Remove with remove_anim_sync_marker. A failed save makes success false, with saved=false and save_error.
+// MCP:add_anim_sync_marker - Append an authored sync marker (name and time, on marker track 0) to a UAnimSequence in an undo transaction and save it; duplicates are not checked, nor is the time checked against the sequence length. Returns num_sync_markers; the new marker is re-read and one that does not read back makes success false. Remove with remove_anim_sync_marker. A failed save makes success false, with saved=false and save_error.
 //   @param anim_sequence_path - Asset path of the UAnimSequence.
 //   @param marker_name - Name of the sync marker (e.g. "LeftFootDown"); sequences in one sync group line up markers that share a name.
 //   @param time - Sync marker time in seconds (default 0.5)
@@ -3585,19 +3716,23 @@ TSharedPtr<FJsonObject> HandleAddAnimSyncMarker(const TSharedPtr<FJsonObject>& P
     UAnimSequence* Seq = nullptr;
     if (TSharedPtr<FJsonObject> Error = AnimAssetUtils::LoadOrError(AnimPath, TEXT("AnimSequence"), Seq)) { return Error; }
 
-    int32 NumSyncMarkers = 0;
     bool bSaved = false;
     FString SaveError;
 
     const FScopedTransaction Transaction(LOCTEXT("AddAnimSyncMarker", "Add Anim Sync Marker"));
     Seq->Modify();
 
+    const int32 CountBefore = Seq->AuthoredSyncMarkers.Num();
     FAnimSyncMarker Marker;
     Marker.MarkerName = FName(*MarkerName);
     Marker.Time = static_cast<float>(Time);
     Marker.TrackIndex = 0;
     Seq->AuthoredSyncMarkers.Add(Marker);
-    NumSyncMarkers = Seq->AuthoredSyncMarkers.Num();
+    const int32 NumSyncMarkers = Seq->AuthoredSyncMarkers.Num();
+    // Re-read: one marker more, and the last one is the marker asked for.
+    const bool bAdded = NumSyncMarkers == CountBefore + 1
+        && Seq->AuthoredSyncMarkers.Last().MarkerName == Marker.MarkerName
+        && FMath::IsNearlyEqual(Seq->AuthoredSyncMarkers.Last().Time, Marker.Time, KINDA_SMALL_NUMBER);
 
     bSaved = AnimAuthoring_SavePackageOf(Seq, SaveError);
 
@@ -3606,8 +3741,14 @@ TSharedPtr<FJsonObject> HandleAddAnimSyncMarker(const TSharedPtr<FJsonObject>& P
     Obj->SetStringField(TEXT("marker_name"), MarkerName);
     Obj->SetNumberField(TEXT("time"), Time);
     Obj->SetNumberField(TEXT("num_sync_markers"), NumSyncMarkers);
-    Obj->SetBoolField(TEXT("success"), true);
+    Obj->SetBoolField(TEXT("success"), bAdded && bSaved);
     Obj->SetStringField(TEXT("message"), AnimAuthoring_SaveMessage(TEXT("Sync marker added"), bSaved, SaveError, TEXT("")));
+    if (!bAdded)
+    {
+        return AnimAuthoring_NotHeldReply(Obj, FString::Printf(
+            TEXT("add_anim_sync_marker: marker '%s' at %g s does not read back as the last authored sync marker (count %d, was %d)."),
+            *MarkerName, Time, NumSyncMarkers, CountBefore), bSaved, SaveError);
+    }
     return mcp_common::MakeSavedReply(Obj, bSaved, TEXT("add_anim_sync_marker"), SaveError);
 }
 
@@ -3664,13 +3805,20 @@ TSharedPtr<FJsonObject> HandleSetAnimRootMotion(const TSharedPtr<FJsonObject>& P
     Obj->SetBoolField(TEXT("enable_root_motion"), bEnableRootMotion);
     Obj->SetStringField(TEXT("root_motion_root_lock"), RootLockStr);
     Obj->SetBoolField(TEXT("force_root_lock"), bForceRootLock);
-    Obj->SetBoolField(TEXT("success"), true);
+
+    auto SettingsHeld = [&]()
+    {
+        return Seq->bEnableRootMotion == bEnableRootMotion && Seq->RootMotionRootLock == Lock && Seq->bForceRootLock == bForceRootLock;
+    };
 
     // The three settings the sequence already has change nothing: answered before Modify() would dirty it.
-    if (Seq->bEnableRootMotion == bEnableRootMotion && Seq->RootMotionRootLock == Lock && Seq->bForceRootLock == bForceRootLock)
+    const bool bAlreadyHeld = SettingsHeld();
+    if (bAlreadyHeld)
     {
         Obj->SetBoolField(TEXT("changed"), false);
-        return AnimAuthoring_NoChangeReply(Obj, TEXT("The sequence already has those root motion settings; nothing changed, nothing saved"));
+        Obj->SetBoolField(TEXT("success"), bAlreadyHeld);
+        return AnimAuthoring_NoChangeReply(Obj, TEXT("UAnimSequence root motion fields equal the requested settings"),
+            TEXT("The sequence already has those root motion settings; nothing changed, nothing saved"));
     }
 
     {
@@ -3680,11 +3828,20 @@ TSharedPtr<FJsonObject> HandleSetAnimRootMotion(const TSharedPtr<FJsonObject>& P
         Seq->RootMotionRootLock = Lock;
         Seq->bForceRootLock = bForceRootLock;
     }
+    // Re-read the three settings.
+    const bool bApplied = SettingsHeld();
 
     bSaved = AnimAuthoring_SavePackageOf(Seq, SaveError);
 
-    Obj->SetBoolField(TEXT("changed"), true);
+    Obj->SetBoolField(TEXT("changed"), bApplied);
+    Obj->SetBoolField(TEXT("success"), bApplied && bSaved);
     Obj->SetStringField(TEXT("message"), AnimAuthoring_SaveMessage(TEXT("Root motion settings applied"), bSaved, SaveError, TEXT("")));
+    if (!bApplied)
+    {
+        return AnimAuthoring_NotHeldReply(Obj,
+            TEXT("set_anim_root_motion: the sequence does not read back the three root motion settings after the write."),
+            bSaved, SaveError);
+    }
     return mcp_common::MakeSavedReply(Obj, bSaved, TEXT("set_anim_root_motion"), SaveError);
 }
 
@@ -3801,7 +3958,7 @@ namespace
 // add_montage_segment — append an FAnimSegment referencing a real UAnimSequence
 // to a montage slot track, then recompute the montage length.
 // ---------------------------------------------------------------------------
-// MCP:add_montage_segment - Append an animation segment referencing a real UAnimSequence to a montage slot. A failed save makes success false, with saved=false and save_error. Inverse: remove_montage_segment; read: get_montage_info.
+// MCP:add_montage_segment - Append an animation segment referencing a real UAnimSequence to a montage slot. The slot is re-read (one segment more, playing that sequence); if not, success is false. A failed save makes success false, with saved=false and save_error. Inverse: remove_montage_segment; read: get_montage_info.
 //   @param montage_path - Object path of the UAnimMontage (e.g. "/Game/MyGame/AM_Example").
 //   @param anim_sequence_path - Object path of the UAnimSequence to reference.
 //   @param slot_name - Montage slot name (e.g. DefaultSlot)
@@ -3847,6 +4004,7 @@ TSharedPtr<FJsonObject> HandleAddMontageSegment(const TSharedPtr<FJsonObject>& P
         return mcp_common::MakeErrorReply(FString::Printf(TEXT("Failed to resolve slot track: %s"), *SlotName));
     }
 
+    const int32 CountBefore = SlotTrack->AnimTrack.AnimSegments.Num();
     FAnimSegment Segment;
     Segment.SetAnimReference(AnimSeq, /*bInitialize=*/true);   // sets AnimStartTime=0, AnimEndTime=anim length
     Segment.AnimPlayRate = static_cast<float>(PlayRate);
@@ -3856,6 +4014,11 @@ TSharedPtr<FJsonObject> HandleAddMontageSegment(const TSharedPtr<FJsonObject>& P
 
     // Recompute the montage length from the segments (ENGINE_API; updates SequenceLength).
     const float NewLength = Montage->CalculateSequenceLength();
+
+    // Re-read the slot (the sort may have moved the new segment): one segment more, and one plays the sequence.
+    const bool bAdded = SlotTrack->AnimTrack.AnimSegments.Num() == CountBefore + 1
+        && SlotTrack->AnimTrack.AnimSegments.ContainsByPredicate(
+            [AnimSeq](const FAnimSegment& Held) { return Held.GetAnimReference() == AnimSeq; });
 
     FString SaveError;
     const bool bSaved = AnimAuthoring_SavePackageOf(Montage, SaveError);
@@ -3868,11 +4031,17 @@ TSharedPtr<FJsonObject> HandleAddMontageSegment(const TSharedPtr<FJsonObject>& P
     Obj->SetNumberField(TEXT("montage_length"), NewLength);
     Obj->SetNumberField(TEXT("play_rate"), PlayRate);
     Obj->SetNumberField(TEXT("loop_count"), Segment.LoopingCount);
-    Obj->SetBoolField(TEXT("success"), true);
+    Obj->SetBoolField(TEXT("success"), bAdded && bSaved);
+    if (!bAdded)
+    {
+        return AnimAuthoring_NotHeldReply(Obj, FString::Printf(
+            TEXT("add_montage_segment: slot '%s' holds %d segment(s) after the add (was %d) and the new segment does not read back."),
+            *SlotName, SlotTrack->AnimTrack.AnimSegments.Num(), CountBefore), bSaved, SaveError);
+    }
     return mcp_common::MakeSavedReply(Obj, bSaved, TEXT("add_montage_segment"), SaveError);
 }
 
-// MCP:remove_montage_segment - Remove the segment at segment_index from a slot track of a UAnimMontage, in one undo step, recompute the montage length and save the montage. Inverse of add_montage_segment; the segments after it move down one index, and the gap it leaves on the track stays until collapse_montage_segments closes it. A montage that does not load, a slot it does not have, or an index out of range is an error and nothing changes. The reply re-reads the slot (segment_count, montage_length). A failed save makes success false, with saved=false and save_error. Read the montage: get_montage_info.
+// MCP:remove_montage_segment - Remove the segment at segment_index from a slot track of a UAnimMontage, in one undo step, recompute the montage length and save the montage. Inverse of add_montage_segment; the segments after it move down one index, and the gap it leaves on the track stays until collapse_montage_segments closes it. A montage that does not load, a slot it does not have, or an index out of range is an error and nothing changes. The reply re-reads the slot (segment_count, montage_length); removed is the segment count dropping by one, and success is false if it does not. A failed save makes success false, with saved=false and save_error. Read the montage: get_montage_info.
 //   @param montage_path - Object path of the UAnimMontage (e.g. "/Game/MyGame/AM_Example").
 //   @param slot_name - Montage slot name (e.g. DefaultSlot).
 //   @param segment_index [int] - Zero-based index of the segment in that slot's track.
@@ -3908,10 +4077,13 @@ TSharedPtr<FJsonObject> HandleRemoveMontageSegment(const TSharedPtr<FJsonObject>
     const UAnimSequenceBase* RemovedAnim = SlotTrack->AnimTrack.AnimSegments[SegmentIndex].GetAnimReference();
     const FString RemovedAnimPath = RemovedAnim ? RemovedAnim->GetPathName() : FString();
 
+    const int32 CountBefore = SlotTrack->AnimTrack.AnimSegments.Num();
     const FScopedTransaction Transaction(LOCTEXT("RemoveMontageSegment", "MCP: Remove Montage Segment"));
     Montage->Modify();
     SlotTrack->AnimTrack.AnimSegments.RemoveAt(SegmentIndex);
     const float NewLength = Montage->CalculateSequenceLength();
+    // Re-read: the slot holds one segment fewer.
+    const bool bRemoved = SlotTrack->AnimTrack.AnimSegments.Num() == CountBefore - 1;
 
     FString SaveError;
     const bool bSaved = AnimAuthoring_SavePackageOf(Montage, SaveError);
@@ -3921,10 +4093,16 @@ TSharedPtr<FJsonObject> HandleRemoveMontageSegment(const TSharedPtr<FJsonObject>
     Obj->SetStringField(TEXT("slot_name"), SlotName);
     Obj->SetNumberField(TEXT("segment_index"), SegmentIndex);
     Obj->SetStringField(TEXT("removed_anim_sequence_path"), RemovedAnimPath);
-    Obj->SetBoolField(TEXT("removed"), true);
+    Obj->SetBoolField(TEXT("removed"), bRemoved);
     Obj->SetNumberField(TEXT("segment_count"), SlotTrack->AnimTrack.AnimSegments.Num());
     Obj->SetNumberField(TEXT("montage_length"), NewLength);
-    Obj->SetBoolField(TEXT("success"), true);
+    Obj->SetBoolField(TEXT("success"), bRemoved && bSaved);
+    if (!bRemoved)
+    {
+        return AnimAuthoring_NotHeldReply(Obj, FString::Printf(
+            TEXT("remove_montage_segment: slot '%s' still holds %d segment(s) after removing index %d."),
+            *SlotName, SlotTrack->AnimTrack.AnimSegments.Num(), SegmentIndex), bSaved, SaveError);
+    }
     return mcp_common::MakeSavedReply(Obj, bSaved, TEXT("remove_montage_segment"), SaveError);
 }
 
@@ -3932,7 +4110,7 @@ TSharedPtr<FJsonObject> HandleRemoveMontageSegment(const TSharedPtr<FJsonObject>
 // add_anim_transform_curve — add a transform curve (RCT_Transform) to a
 // UAnimSequence via the data controller.
 // ---------------------------------------------------------------------------
-// MCP:add_anim_transform_curve - Add a transform curve (RCT_Transform) to a UAnimSequence via the data controller and set its keys as linear keys per axis, in one undo step, then save the package; the sampling rate of the sequence is left as it is. An existing transform curve of that name is kept and its keys are replaced; one that already holds exactly those keys is a success with changed=false, keys_set=false and saved=false, and nothing is written or saved. A failed save makes success false, with saved=false and save_error.
+// MCP:add_anim_transform_curve - Add a transform curve (RCT_Transform) to a UAnimSequence via the data controller and set its keys as linear keys per axis, in one undo step, then save the package; the sampling rate of the sequence is left as it is. An existing transform curve of that name is kept and its keys are replaced; one that already holds exactly those keys is a success with changed=false, keys_set=false and saved=false, and nothing is written or saved. After a write the curve's keys are re-read; keys that do not read back make success false. A failed save makes success false, with saved=false and save_error.
 //   @param anim_sequence_path - Object path of the UAnimSequence.
 //   @param curve_name - Name of the transform curve to add.
 //   @param keys - JSON array of {time, location:[x,y,z], rotation:[pitch,yaw,roll], scale:[x,y,z]} objects
@@ -3990,13 +4168,15 @@ TSharedPtr<FJsonObject> HandleAddAnimTransformCurve(const TSharedPtr<FJsonObject
     // transacts (AddCurve leaves an existing curve and its flags alone).
     if (const IAnimationDataModel* Model = Seq->GetDataModel())
     {
-        if (AnimAuthoring_TransformCurveHasKeys(Model->FindTransformCurve(CurveId), Transforms, Times))
+        const bool bAlreadyHeld = AnimAuthoring_TransformCurveHasKeys(Model->FindTransformCurve(CurveId), Transforms, Times);
+        if (bAlreadyHeld)
         {
             Obj->SetNumberField(TEXT("num_transform_curves"), Model->GetNumberOfTransformCurves());
             Obj->SetBoolField(TEXT("keys_set"), false);
             Obj->SetBoolField(TEXT("changed"), false);
-            Obj->SetBoolField(TEXT("success"), true);
-            return AnimAuthoring_NoChangeReply(Obj, TEXT("The transform curve already exists with those keys; nothing changed, nothing saved"));
+            Obj->SetBoolField(TEXT("success"), bAlreadyHeld);
+            return AnimAuthoring_NoChangeReply(Obj, TEXT("IAnimationDataModel::FindTransformCurve holds exactly those keys"),
+                TEXT("The transform curve already exists with those keys; nothing changed, nothing saved"));
         }
     }
 
@@ -4028,10 +4208,13 @@ TSharedPtr<FJsonObject> HandleAddAnimTransformCurve(const TSharedPtr<FJsonObject
             Times.Num(), *CurveName, bCurveExisted ? TEXT("") : TEXT(" and the curve it had added was removed")));
     }
 
+    // Re-read: the curve holds exactly the keys sent (it did not before, checked above).
     int32 NumTransformCurves = 0;
+    bool bHeld = false;
     if (const IAnimationDataModel* Model = Seq->GetDataModel())
     {
         NumTransformCurves = Model->GetNumberOfTransformCurves();
+        bHeld = AnimAuthoring_TransformCurveHasKeys(Model->FindTransformCurve(CurveId), Transforms, Times);
     }
 
     FString SaveError;
@@ -4039,15 +4222,21 @@ TSharedPtr<FJsonObject> HandleAddAnimTransformCurve(const TSharedPtr<FJsonObject
 
     Obj->SetNumberField(TEXT("num_transform_curves"), NumTransformCurves);
     Obj->SetBoolField(TEXT("keys_set"), bSet);
-    Obj->SetBoolField(TEXT("changed"), true);
-    Obj->SetBoolField(TEXT("success"), true);
+    Obj->SetBoolField(TEXT("changed"), bHeld);
+    Obj->SetBoolField(TEXT("success"), bHeld && bSaved);
+    if (!bHeld)
+    {
+        return AnimAuthoring_NotHeldReply(Obj, FString::Printf(
+            TEXT("add_anim_transform_curve: transform curve '%s' does not read back the %d key(s) sent."),
+            *CurveName, Times.Num()), bSaved, SaveError);
+    }
     return mcp_common::MakeSavedReply(Obj, bSaved, TEXT("add_anim_transform_curve"), SaveError);
 }
 
 // ---------------------------------------------------------------------------
 // set_anim_additive_settings — set the additive animation type + base pose on a UAnimSequence.
 // ---------------------------------------------------------------------------
-// MCP:set_anim_additive_settings - Set the additive-animation type and base pose on a UAnimSequence in an undo transaction and save it. Settings the sequence already has are a success with changed=false and saved=false, and the sequence is neither modified nor saved. A failed save makes success false, with saved=false and save_error.
+// MCP:set_anim_additive_settings - Set the additive-animation type and base pose on a UAnimSequence in an undo transaction and save it. A ref_pose_anim_path that does not load as an AnimSequence is an error and nothing changes; the settings are re-read after the write and a mismatch makes success false. Settings the sequence already has are a success with changed=false and saved=false, and the sequence is neither modified nor saved. A failed save makes success false, with saved=false and save_error.
 //   @retired set_properties - object_path=<anim sequence>, properties={"AdditiveAnimType":"AAT_LocalSpaceBase","RefPoseType":"ABPT_RefPose","RefFrameIndex":0,"RefPoseSeq":"/Game/..."}, save=true (PostEditChange recompresses the sequence)
 //   @param anim_sequence_path - Object path of the UAnimSequence.
 //   @param additive_anim_type - Additive type: LocalSpaceBase|RotationOffsetMeshSpace|None (default LocalSpaceBase)
@@ -4076,7 +4265,8 @@ TSharedPtr<FJsonObject> HandleSetAnimAdditiveSettings(const TSharedPtr<FJsonObje
     FString RefPosePath;
     if (Params->TryGetStringField(TEXT("ref_pose_anim_path"), RefPosePath) && !RefPosePath.IsEmpty())
     {
-        RefSeq = AnimAssetUtils::LoadAsset<UAnimSequence>(RefPosePath);
+        // A base pose that does not load is refused before anything changes, not silently skipped.
+        if (TSharedPtr<FJsonObject> Error = AnimAssetUtils::LoadOrError(RefPosePath, TEXT("AnimSequence"), RefSeq)) { return Error; }
     }
 
     TSharedPtr<FJsonObject> Obj = MakeShared<FJsonObject>();
@@ -4088,15 +4278,22 @@ TSharedPtr<FJsonObject> HandleSetAnimAdditiveSettings(const TSharedPtr<FJsonObje
         Obj->SetNumberField(TEXT("ref_frame_index"), Seq->RefFrameIndex);
     };
 
+    const auto SettingsHeld = [&]()
+    {
+        return Seq->AdditiveAnimType == AdditiveType && Seq->RefPoseType == BasePoseType && Seq->RefFrameIndex == RefFrameIndex
+            && (!RefSeq || Seq->RefPoseSeq == RefSeq);
+    };
+
     // Settings the sequence already has change nothing: answered before Modify() would dirty it.
-    if (Seq->AdditiveAnimType == AdditiveType && Seq->RefPoseType == BasePoseType && Seq->RefFrameIndex == RefFrameIndex
-        && (!RefSeq || Seq->RefPoseSeq == RefSeq))
+    const bool bAlreadyHeld = SettingsHeld();
+    if (bAlreadyHeld)
     {
         AddSettings();
         Obj->SetBoolField(TEXT("ref_pose_anim_set"), false);
         Obj->SetBoolField(TEXT("changed"), false);
-        Obj->SetBoolField(TEXT("success"), true);
-        return AnimAuthoring_NoChangeReply(Obj, TEXT("The sequence already has those additive settings; nothing changed, nothing saved"));
+        Obj->SetBoolField(TEXT("success"), bAlreadyHeld);
+        return AnimAuthoring_NoChangeReply(Obj, TEXT("UAnimSequence additive fields equal the requested settings"),
+            TEXT("The sequence already has those additive settings; nothing changed, nothing saved"));
     }
 
     {
@@ -4110,26 +4307,34 @@ TSharedPtr<FJsonObject> HandleSetAnimAdditiveSettings(const TSharedPtr<FJsonObje
             Seq->RefPoseSeq = RefSeq;
         }
     }
-    const bool bRefPoseSet = RefSeq != nullptr;
+    // Re-read the type, base pose, frame index and (when given) the base pose sequence.
+    const bool bApplied = SettingsHeld();
+    const bool bRefPoseSet = RefSeq != nullptr && Seq->RefPoseSeq == RefSeq;
 
     FString SaveError;
     const bool bSaved = AnimAuthoring_SavePackageOf(Seq, SaveError);
 
     AddSettings();
     Obj->SetBoolField(TEXT("ref_pose_anim_set"), bRefPoseSet);
-    Obj->SetBoolField(TEXT("changed"), true);
-    Obj->SetBoolField(TEXT("success"), true);
+    Obj->SetBoolField(TEXT("changed"), bApplied);
+    Obj->SetBoolField(TEXT("success"), bApplied && bSaved);
+    if (!bApplied)
+    {
+        return AnimAuthoring_NotHeldReply(Obj,
+            TEXT("set_anim_additive_settings: the sequence does not read back the additive settings after the write (see additive_anim_type, ref_pose_type, ref_frame_index)."),
+            bSaved, SaveError);
+    }
     return mcp_common::MakeSavedReply(Obj, bSaved, TEXT("set_anim_additive_settings"), SaveError);
 }
 
 // ---------------------------------------------------------------------------
 // create_pose_asset_from_anim_sequence — build a UPoseAsset from a real anim.
 // ---------------------------------------------------------------------------
-// MCP:create_pose_asset_from_anim_sequence - Create a UPoseAsset built from a real UAnimSequence's frames and save it. Idempotent: a UPoseAsset already at that path is returned unchanged with already_existed=true and saved=false, and nothing is saved. A failed save makes success false, with saved=false and save_error.
+// MCP:create_pose_asset_from_anim_sequence - Create a UPoseAsset built from a real UAnimSequence's frames and save it; a new asset that reads back no pose (num_poses=0) is a failure. Idempotent: a UPoseAsset already at that path is returned unchanged with already_existed=true and saved=false, and nothing is saved. A failed save makes success false, with saved=false and save_error.
 //   @param pose_asset_name - Name for the new UPoseAsset.
 //   @param anim_sequence_path - Object path of the source UAnimSequence.
 //   @param package_path - Target content package path where the asset is created (default /Game/Animation)
-//   @returns { pose_asset_path, pose_asset_name, source_anim, skeleton_path, num_poses, created, success, already_existed, saved, save_error }
+//   @returns { pose_asset_path, pose_asset_name, source_anim, skeleton_path, num_poses, created, success, already_existed, saved, save_error, message? }
 TSharedPtr<FJsonObject> HandleCreatePoseAssetFromAnimSequence(const TSharedPtr<FJsonObject>& Params)
 {
     FString Name;
@@ -4160,7 +4365,6 @@ TSharedPtr<FJsonObject> HandleCreatePoseAssetFromAnimSequence(const TSharedPtr<F
         Obj->SetStringField(TEXT("skeleton_path"), PoseSkeleton ? PoseSkeleton->GetPathName() : FString());
         Obj->SetNumberField(TEXT("num_poses"), Pose->GetNumPoses());
         Obj->SetBoolField(TEXT("created"), bCreated);
-        Obj->SetBoolField(TEXT("success"), true);
         return Obj;
     };
 
@@ -4168,9 +4372,9 @@ TSharedPtr<FJsonObject> HandleCreatePoseAssetFromAnimSequence(const TSharedPtr<F
     if (UPoseAsset* Existing = AnimAssetUtils::FindExisting<UPoseAsset>(FullPath))
     {
         TSharedPtr<FJsonObject> Obj = BuildPayload(Existing, /*bCreated=*/false);
-        Obj->SetBoolField(TEXT("already_existed"), true);
-        Obj->SetBoolField(TEXT("saved"), false);
-        return mcp_common::MakeOkReply(Obj);
+        // The class was checked by FindExisting and the payload re-reads the asset; nothing was asked of it.
+        Obj->SetBoolField(TEXT("success"), IsValid(Existing));
+        return AnimAuthoring_AlreadyExistsReply(Obj, TEXT("PoseAsset"));
     }
 
     FString CreateError;
@@ -4188,8 +4392,18 @@ TSharedPtr<FJsonObject> HandleCreatePoseAssetFromAnimSequence(const TSharedPtr<F
     FString SaveError;
     const bool bSaved = mcp_common::SaveAssetPackage(Pose->GetPackage(), Pose, SaveError);
 
+    // Re-read: the animation's frames became poses.
+    const bool bPosesBuilt = Pose->GetNumPoses() > 0;
+
     TSharedPtr<FJsonObject> Obj = BuildPayload(Pose, /*bCreated=*/true);
+    Obj->SetBoolField(TEXT("success"), bPosesBuilt && bSaved);
     Obj->SetBoolField(TEXT("already_existed"), false);
+    if (!bPosesBuilt)
+    {
+        return AnimAuthoring_NotHeldReply(Obj, FString::Printf(
+            TEXT("create_pose_asset_from_anim_sequence: the new pose asset holds no pose built from '%s'."),
+            *AnimSeq->GetPathName()), bSaved, SaveError);
+    }
     return mcp_common::MakeSavedReply(Obj, bSaved, TEXT("create_pose_asset_from_anim_sequence"), SaveError);
 }
 
@@ -4202,7 +4416,7 @@ TSharedPtr<FJsonObject> HandleCreatePoseAssetFromAnimSequence(const TSharedPtr<F
 //   set_anim_number_of_frames    -- IAnimationDataController::SetNumberOfFrames
 // ===========================================================================
 
-// MCP:remove_anim_bone_track - Remove the animation track of one bone from a UAnimSequence through its data controller (IAnimationDataController::RemoveBoneTrack, one undo step) and save the package. No track with that bone name is a success with removed=false and nothing saved; a failed save makes success false, with saved=false and save_error. List tracks with get_anim_sequence_info (bone_tracks).
+// MCP:remove_anim_bone_track - Remove the animation track of one bone from a UAnimSequence through its data controller (IAnimationDataController::RemoveBoneTrack, one undo step) and save the package. No track with that bone name is a success with removed=false and nothing saved; a track the data model still lists after the removal is a failure with nothing saved. A failed save makes success false, with saved=false and save_error. List tracks with get_anim_sequence_info (bone_tracks).
 //   @param sequence_path - Asset path of the UAnimSequence.
 //   @param bone_name - Name of the bone track to remove; a name no track has removes nothing.
 //   @returns { sequence_path, bone_name, removed, saved, save_error }
@@ -4213,24 +4427,43 @@ TSharedPtr<FJsonObject> HandleRemoveAnimBoneTrack(const TSharedPtr<FJsonObject>&
     if (TSharedPtr<FJsonObject> Missing = mcp_common::ReadRequiredString(Params, TEXT("bone_name"), BoneName)) { return Missing; }
     UAnimSequence* Sequence = nullptr;
     if (TSharedPtr<FJsonObject> Error = AnimAssetUtils::LoadOrError(SequencePath, TEXT("AnimSequence"), Sequence)) { return Error; }
-    IAnimationDataController& Controller = Sequence->GetController();
-    const bool bRemoved = Controller.RemoveBoneTrack(FName(*BoneName));
+    const FName BoneFName(*BoneName);
+    const auto HasTrack = [Sequence, &BoneFName]()
+    {
+        TArray<FName> TrackNames;
+        if (const IAnimationDataModel* Model = Sequence->GetDataModel())
+        {
+            Model->GetBoneTrackNames(TrackNames);
+        }
+        return TrackNames.Contains(BoneFName);
+    };
     TSharedPtr<FJsonObject> Data = MakeShared<FJsonObject>();
     Data->SetStringField(TEXT("sequence_path"), Sequence->GetPathName());
     Data->SetStringField(TEXT("bone_name"), BoneName);
+    if (!HasTrack())
+    {
+        // No track had that name (read from the data model): nothing changed, so nothing is saved.
+        Data->SetBoolField(TEXT("removed"), false);
+        Data->SetBoolField(TEXT("saved"), false);
+        return mcp_common::MakeNoChangeReply(Data, TEXT("IAnimationDataModel::GetBoneTrackNames does not contain the bone"));
+    }
+    IAnimationDataController& Controller = Sequence->GetController();
+    const bool bControllerRemoved = Controller.RemoveBoneTrack(BoneFName);
+    // Re-read: the data model no longer lists the track.
+    const bool bRemoved = bControllerRemoved && !HasTrack();
     Data->SetBoolField(TEXT("removed"), bRemoved);
     if (!bRemoved)
     {
-        // No track had that name: nothing changed, so nothing is saved.
         Data->SetBoolField(TEXT("saved"), false);
-        return mcp_common::MakeOkReply(Data);
+        return mcp_common::MakeOutcomeReply(Data, false, FString::Printf(
+            TEXT("remove_anim_bone_track: the data model still lists the track of bone '%s'; nothing was saved."), *BoneName));
     }
     FString SaveError;
     const bool bSaved = mcp_common::SaveAssetPackage(Sequence->GetPackage(), Sequence, SaveError);
     return mcp_common::MakeSavedReply(Data, bSaved, TEXT("remove_anim_bone_track"), SaveError);
 }
 
-// MCP:remove_anim_curve - Remove a float or transform curve by name from a UAnimSequence through its data controller (one undo step) and save the package. No such curve is a success with removed=false and nothing saved; a failed save makes success false, with saved=false and save_error. Any curve_type other than transform targets float curves.
+// MCP:remove_anim_curve - Remove a float or transform curve by name from a UAnimSequence through its data controller (one undo step) and save the package. No such curve is a success with removed=false and nothing saved; a curve the data model still has after the removal is a failure with nothing saved. A failed save makes success false, with saved=false and save_error. Any curve_type other than transform targets float curves.
 //   @param sequence_path - Asset path of the UAnimSequence.
 //   @param curve_name - Name of the curve to remove.
 //   @param curve_type - Curve type to target: float (default) or transform
@@ -4247,25 +4480,46 @@ TSharedPtr<FJsonObject> HandleRemoveAnimCurve(const TSharedPtr<FJsonObject>& Par
     UAnimSequence* Sequence = nullptr;
     if (TSharedPtr<FJsonObject> Error = AnimAssetUtils::LoadOrError(SequencePath, TEXT("AnimSequence"), Sequence)) { return Error; }
     const FAnimationCurveIdentifier Id(FName(*CurveName), TypeEnum);
-    IAnimationDataController& Controller = Sequence->GetController();
-    const bool bRemoved = Controller.RemoveCurve(Id);
+    // The finder of the curve's own type: the data model ensures on a mismatched identifier.
+    const auto HasCurve = [Sequence, &Id, TypeEnum]()
+    {
+        const IAnimationDataModel* Model = Sequence->GetDataModel();
+        if (!Model)
+        {
+            return false;
+        }
+        return TypeEnum == ERawCurveTrackTypes::RCT_Transform
+            ? Model->FindTransformCurve(Id) != nullptr
+            : Model->FindFloatCurve(Id) != nullptr;
+    };
     TSharedPtr<FJsonObject> Data = MakeShared<FJsonObject>();
     Data->SetStringField(TEXT("sequence_path"), Sequence->GetPathName());
     Data->SetStringField(TEXT("curve_name"), CurveName);
     Data->SetStringField(TEXT("curve_type"), CurveType.IsEmpty() ? TEXT("float") : CurveType);
+    if (!HasCurve())
+    {
+        // No curve of that name and type (read from the data model): nothing changed, so nothing is saved.
+        Data->SetBoolField(TEXT("removed"), false);
+        Data->SetBoolField(TEXT("saved"), false);
+        return mcp_common::MakeNoChangeReply(Data, TEXT("IAnimationDataModel finds no curve of that name and type"));
+    }
+    IAnimationDataController& Controller = Sequence->GetController();
+    const bool bControllerRemoved = Controller.RemoveCurve(Id);
+    // Re-read: the data model no longer has the curve.
+    const bool bRemoved = bControllerRemoved && !HasCurve();
     Data->SetBoolField(TEXT("removed"), bRemoved);
     if (!bRemoved)
     {
-        // No curve of that name and type: nothing changed, so nothing is saved.
         Data->SetBoolField(TEXT("saved"), false);
-        return mcp_common::MakeOkReply(Data);
+        return mcp_common::MakeOutcomeReply(Data, false, FString::Printf(
+            TEXT("remove_anim_curve: the data model still has the curve '%s'; nothing was saved."), *CurveName));
     }
     FString SaveError;
     const bool bSaved = mcp_common::SaveAssetPackage(Sequence->GetPackage(), Sequence, SaveError);
     return mcp_common::MakeSavedReply(Data, bSaved, TEXT("remove_anim_curve"), SaveError);
 }
 
-// MCP:remove_anim_sync_marker - Remove every authored sync marker with the given name from a UAnimSequence in an undo transaction and save the package. Returns markers_before, markers_after and removed; no marker with that name is a success with removed=false and nothing saved, and a failed save makes success false, with saved=false and save_error.
+// MCP:remove_anim_sync_marker - Remove every authored sync marker with the given name from a UAnimSequence in an undo transaction and save the package. Returns markers_before, markers_after and removed (re-read: no marker with that name left, or success is false); no marker with that name is a success with removed=false and nothing saved, and a failed save makes success false, with saved=false and save_error.
 //   @param sequence_path - Asset path of the UAnimSequence.
 //   @param marker_name - Name of the marker to remove.
 //   @returns { sequence_path, marker_name, markers_before, markers_after, removed, saved, save_error }
@@ -4288,20 +4542,28 @@ TSharedPtr<FJsonObject> HandleRemoveAnimSyncMarker(const TSharedPtr<FJsonObject>
         Sequence->AuthoredSyncMarkers.RemoveAll(HasMarkerName);
     }
     const int32 AfterCount = Sequence->AuthoredSyncMarkers.Num();
+    // Re-read: no marker with that name is left.
+    const bool bRemoved = bFound && !Sequence->AuthoredSyncMarkers.ContainsByPredicate(HasMarkerName);
     TSharedPtr<FJsonObject> Data = MakeShared<FJsonObject>();
     Data->SetStringField(TEXT("sequence_path"), Sequence->GetPathName());
     Data->SetStringField(TEXT("marker_name"), MarkerName);
     Data->SetNumberField(TEXT("markers_before"), BeforeCount);
     Data->SetNumberField(TEXT("markers_after"), AfterCount);
-    Data->SetBoolField(TEXT("removed"), AfterCount < BeforeCount);
+    Data->SetBoolField(TEXT("removed"), bRemoved);
     if (!bFound)
     {
         // No marker had that name: nothing changed, so nothing is saved.
         Data->SetBoolField(TEXT("saved"), false);
-        return mcp_common::MakeOkReply(Data);
+        return mcp_common::MakeNoChangeReply(Data, TEXT("UAnimSequence::AuthoredSyncMarkers holds no marker of that name"));
     }
     FString SaveError;
     const bool bSaved = mcp_common::SaveAssetPackage(Sequence->GetPackage(), Sequence, SaveError);
+    if (!bRemoved)
+    {
+        return AnimAuthoring_NotHeldReply(Data, FString::Printf(
+            TEXT("remove_anim_sync_marker: markers named '%s' are still authored after the removal."), *MarkerName),
+            bSaved, SaveError);
+    }
     return mcp_common::MakeSavedReply(Data, bSaved, TEXT("remove_anim_sync_marker"), SaveError);
 }
 
@@ -4354,7 +4616,8 @@ TSharedPtr<FJsonObject> HandleSetAnimFrameRate(const TSharedPtr<FJsonObject>& Pa
         Data->SetNumberField(TEXT("numerator"), OldRate.Numerator);
         Data->SetNumberField(TEXT("denominator"), OldRate.Denominator);
         Data->SetBoolField(TEXT("changed"), false);
-        return AnimAuthoring_NoChangeReply(Data, TEXT("The sequence already has that frame rate; nothing changed and nothing was saved."), TEXT("note"));
+        return AnimAuthoring_NoChangeReply(Data, TEXT("IAnimationDataModel::GetFrameRate equals the requested rate"),
+            TEXT("The sequence already has that frame rate; nothing changed and nothing was saved."), TEXT("note"));
     }
 
     // The data controller truncates a frame count that is not whole at the new rate (after an ensure),
@@ -4386,7 +4649,7 @@ TSharedPtr<FJsonObject> HandleSetAnimFrameRate(const TSharedPtr<FJsonObject>& Pa
     Data->SetNumberField(TEXT("fps"), ReadBack.AsDecimal());
     Data->SetNumberField(TEXT("numerator"), ReadBack.Numerator);
     Data->SetNumberField(TEXT("denominator"), ReadBack.Denominator);
-    Data->SetBoolField(TEXT("changed"), true);
+    Data->SetBoolField(TEXT("changed"), ReadBack != OldRate);
     return mcp_common::MakeSavedReply(Data, bSaved, TEXT("set_anim_frame_rate"), SaveError);
 }
 
@@ -4438,9 +4701,8 @@ TSharedPtr<FJsonObject> HandleSetAnimNumberOfFrames(const TSharedPtr<FJsonObject
     {
         // The data controller leaves an equal length alone: nothing changed, so nothing is saved.
         Data->SetNumberField(TEXT("frame_count"), FrameCount);
-        Data->SetBoolField(TEXT("saved"), false);
-        Data->SetStringField(TEXT("note"), TEXT("The sequence already has that number of frames; nothing changed and nothing was saved."));
-        return mcp_common::MakeOkReply(Data);
+        return AnimAuthoring_NoChangeReply(Data, TEXT("IAnimationDataModel::GetNumberOfFrames equals the requested count"),
+            TEXT("The sequence already has that number of frames; nothing changed and nothing was saved."), TEXT("note"));
     }
 
     // After a length change the sequence recounts its frames at its sampling (target) rate, which
@@ -4628,7 +4890,8 @@ TSharedPtr<FJsonObject> HandleSetAnimCurveInterpMode(const TSharedPtr<FJsonObjec
         Result->SetNumberField(TEXT("old_flags"), OldFlags);
         Result->SetNumberField(TEXT("new_flags"), OldFlags);
         Result->SetBoolField(TEXT("applied"), false);
-        return AnimAuthoring_NoChangeReply(Result, TEXT("The curve already has exactly those flags; nothing changed and nothing was saved."), TEXT("note"));
+        return AnimAuthoring_NoChangeReply(Result, TEXT("FAnimCurveBase::GetCurveTypeFlags equals the requested flags"),
+            TEXT("The curve already has exactly those flags; nothing changed and nothing was saved."), TEXT("note"));
     }
 
     const FScopedTransaction Transaction(LOCTEXT("SetAnimCurveInterpMode", "Set Anim Curve Interp Mode"));
@@ -4698,7 +4961,8 @@ TSharedPtr<FJsonObject> HandleRenameAnimCurve(const TSharedPtr<FJsonObject>& Par
         Result->SetStringField(TEXT("old_curve_name"), OldCurveName);
         Result->SetStringField(TEXT("new_curve_name"), NewCurveName);
         Result->SetBoolField(TEXT("renamed"), false);
-        return AnimAuthoring_NoChangeReply(Result, TEXT("The curve already has that name; nothing changed and nothing was saved."), TEXT("note"));
+        return AnimAuthoring_NoChangeReply(Result, TEXT("IAnimationDataModel finds the source curve, and its new name equals the old"),
+            TEXT("The curve already has that name; nothing changed and nothing was saved."), TEXT("note"));
     }
 
     const FScopedTransaction Transaction(LOCTEXT("RenameAnimCurve", "Rename Anim Curve"));
@@ -4846,13 +5110,13 @@ TSharedPtr<FJsonObject> HandleReimportAnimSequence(const TSharedPtr<FJsonObject>
     // step stopped it.
     auto NewResult = [&](const FString& SourceShown)
     {
-        TSharedPtr<FJsonObject> Result = MakeShared<FJsonObject>();
-        Result->SetStringField(TEXT("anim_sequence_path"), Asset->GetPathName());
-        Result->SetStringField(TEXT("source_file_path"), SourceShown);
-        Result->SetArrayField(TEXT("source_files"), mcp_common::StringsToJson(SourceFilenames));
-        Result->SetBoolField(TEXT("reimported"), false);
-        Result->SetBoolField(TEXT("source_validated"), false);
-        return Result;
+        TSharedPtr<FJsonObject> Payload = MakeShared<FJsonObject>();
+        Payload->SetStringField(TEXT("anim_sequence_path"), Asset->GetPathName());
+        Payload->SetStringField(TEXT("source_file_path"), SourceShown);
+        Payload->SetArrayField(TEXT("source_files"), mcp_common::StringsToJson(SourceFilenames));
+        Payload->SetBoolField(TEXT("reimported"), false);
+        Payload->SetBoolField(TEXT("source_validated"), false);
+        return Payload;
     };
     if (EffectiveSource.IsEmpty())
     {
@@ -4929,7 +5193,7 @@ TSharedPtr<FJsonObject> HandleReimportAnimSequence(const TSharedPtr<FJsonObject>
 // add_montage_section does not write). Pass
 // next_section_name = "" or "None" to clear the link.
 // ---------------------------------------------------------------------------
-// MCP:link_montage_sections - Chain one montage section to the next by setting its NextSectionName.  add_montage_section creates sections but never links them; this writes FCompositeSection::NextSectionName so playback flows section -> next. Pass next_section_name "" or "None" to clear the link. Done in an undo transaction, then saved. Idempotent: the link the section already has is a success with changed=false and saved=false, and the montage is neither modified nor saved. A failed save makes success false, with saved=false and save_error.
+// MCP:link_montage_sections - Chain one montage section to the next by setting its NextSectionName.  add_montage_section creates sections but never links them; this writes FCompositeSection::NextSectionName so playback flows section -> next. Pass next_section_name "" or "None" to clear the link. Done in an undo transaction, then saved. Idempotent: the link the section already has is a success with changed=false and saved=false, and the montage is neither modified nor saved. The link is re-read after the write; a mismatch makes success false. A failed save makes success false, with saved=false and save_error.
 //   @param montage_path - Full asset path of the montage (e.g. '/Game/MyGame/AM_Example').
 //   @param section_name - Name of the existing section whose link to set.
 //   @param next_section_name - Name of the existing section to play next (or "" / "None" to clear).
@@ -4980,7 +5244,8 @@ TSharedPtr<FJsonObject> HandleLinkMontageSections(const TSharedPtr<FJsonObject>&
         Obj->SetBoolField(TEXT("changed"), false);
         Obj->SetNumberField(TEXT("section_count"), Montage->CompositeSections.Num());
         Obj->SetArrayField(TEXT("sections"), CollectSectionNames(Montage));
-        return AnimAuthoring_NoChangeReply(Obj, TEXT("The section already has that link; nothing changed, nothing saved"));
+        return AnimAuthoring_NoChangeReply(Obj, TEXT("FCompositeSection::NextSectionName equals the requested link"),
+            TEXT("The section already has that link; nothing changed, nothing saved"));
     }
 
     {
@@ -4988,16 +5253,26 @@ TSharedPtr<FJsonObject> HandleLinkMontageSections(const TSharedPtr<FJsonObject>&
         Montage->Modify();
         Target->NextSectionName = NextFName;
     }
+    // Re-read the section by name: it now links to the requested section.
+    const FCompositeSection* Held = AnimAuthoring_FindSection(Montage, FName(*SectionName));
+    const FName HeldNext = Held ? Held->NextSectionName : NAME_None;
+    const bool bChanged = Held && HeldNext == NextFName;
 
     FString SaveError;
     const bool bSaved = AnimAuthoring_SavePackageOf(Montage, SaveError);
 
-    Obj->SetStringField(TEXT("next_section_name"), Target->NextSectionName.ToString());
-    Obj->SetBoolField(TEXT("linked"), Target->NextSectionName != NAME_None);
-    Obj->SetBoolField(TEXT("changed"), true);
+    Obj->SetStringField(TEXT("next_section_name"), HeldNext.ToString());
+    Obj->SetBoolField(TEXT("linked"), HeldNext != NAME_None);
+    Obj->SetBoolField(TEXT("changed"), bChanged);
     Obj->SetNumberField(TEXT("section_count"), Montage->CompositeSections.Num());
     Obj->SetArrayField(TEXT("sections"), CollectSectionNames(Montage));
     Obj->SetStringField(TEXT("message"), AnimAuthoring_SaveMessage(TEXT("Section link set"), bSaved, SaveError));
+    if (!bChanged)
+    {
+        return AnimAuthoring_NotHeldReply(Obj, FString::Printf(
+            TEXT("link_montage_sections: section '%s' reads back next section '%s' after asking for '%s'."),
+            *SectionName, *HeldNext.ToString(), *NextFName.ToString()), bSaved, SaveError);
+    }
     return mcp_common::MakeSavedReply(Obj, bSaved, TEXT("link_montage_sections"), SaveError);
 }
 
@@ -5144,7 +5419,8 @@ TSharedPtr<FJsonObject> HandleSetBlendSpaceProperties(const TSharedPtr<FJsonObje
     Obj->SetBoolField(TEXT("changed"), bAnyDiffers);
     if (!bAnyDiffers)
     {
-        return AnimAuthoring_NoChangeReply(Obj, TEXT("The blend space axes already have those values; nothing changed and nothing was saved."), TEXT("note"));
+        return AnimAuthoring_NoChangeReply(Obj, TEXT("UBlendSpace::GetBlendParameter axes equal the requested values"),
+            TEXT("The blend space axes already have those values; nothing changed and nothing was saved."), TEXT("note"));
     }
     return mcp_common::MakeSavedReply(Obj, bSaved, TEXT("set_blend_space_properties"), SaveError);
 }
@@ -5191,11 +5467,11 @@ namespace
 // ---------------------------------------------------------------------------
 // add_notify_track
 // ---------------------------------------------------------------------------
-// MCP:add_notify_track - Add a named notify TRACK to a UAnimSequence (the track itself, not events on it) in an undo transaction and save it. A track of that name already there is a success with already_existed=true and nothing saved; a failed save makes success false, with saved=false and save_error.
+// MCP:add_notify_track - Add a named notify TRACK to a UAnimSequence (the track itself, not events on it) in an undo transaction and save it. A track of that name already there is a success with already_existed=true and nothing saved. A new track is re-read (added); one that is not there makes success false. A failed save makes success false, with saved=false and save_error.
 //   @param animation_path - Full asset path to the UAnimSequence.
 //   @param track_name - Notify track name to add.
 //   @param color - Optional track color as an [r,g,b] or [r,g,b,a] float array (default white).
-//   @returns { animation_path, track_name, track_names, track_count, already_existed, saved, save_error, message }
+//   @returns { animation_path, track_name, track_names, track_count, already_existed, added?, saved, save_error, message }
 TSharedPtr<FJsonObject> HandleAddNotifyTrack(const TSharedPtr<FJsonObject>& Params)
 {
     FString AnimationPath;
@@ -5235,14 +5511,21 @@ TSharedPtr<FJsonObject> HandleAddNotifyTrack(const TSharedPtr<FJsonObject>& Para
 
     TSharedPtr<FJsonObject> Obj = AnimAuthoring_NotifyTrackPayload(AnimSeq, TrackNameStr);
     Obj->SetBoolField(TEXT("already_existed"), bAlreadyExisted);
-    Obj->SetStringField(TEXT("message"), bAlreadyExisted
-        ? TEXT("Notify track already existed; no change")
-        : AnimAuthoring_SaveMessage(TEXT("Notify track added"), bSaved, SaveError));
     if (bAlreadyExisted)
     {
-        // The track the caller asked for is there: nothing changed, so nothing was saved.
-        Obj->SetBoolField(TEXT("saved"), false);
-        return mcp_common::MakeOkReply(Obj);
+        // The track the caller asked for is there (read above): nothing changed, so nothing was saved.
+        return AnimAuthoring_NoChangeReply(Obj, TEXT("UAnimationBlueprintLibrary::IsValidAnimNotifyTrackName finds the track"),
+            TEXT("Notify track already existed; no change"));
+    }
+    Obj->SetStringField(TEXT("message"), AnimAuthoring_SaveMessage(TEXT("Notify track added"), bSaved, SaveError));
+    // Re-read: the sequence now has a track of that name.
+    const bool bAdded = UAnimationBlueprintLibrary::IsValidAnimNotifyTrackName(AnimSeq, TrackFName);
+    Obj->SetBoolField(TEXT("added"), bAdded);
+    if (!bAdded)
+    {
+        return AnimAuthoring_NotHeldReply(Obj, FString::Printf(
+            TEXT("add_notify_track: the sequence has no notify track '%s' after the add (see track_names)."), *TrackNameStr),
+            bSaved, SaveError);
     }
     return mcp_common::MakeSavedReply(Obj, bSaved, TEXT("add_notify_track"), SaveError);
 }
@@ -5250,10 +5533,10 @@ TSharedPtr<FJsonObject> HandleAddNotifyTrack(const TSharedPtr<FJsonObject>& Para
 // ---------------------------------------------------------------------------
 // remove_notify_track
 // ---------------------------------------------------------------------------
-// MCP:remove_notify_track - Remove one named notify track from a UAnimSequence in one undo step and save it: the notify events and sync markers on that track go with it and the tracks after it shift down one index. Idempotent by name: a track that is not there is a success with already_absent=true, and nothing is changed or saved. Removing the sequence's last remaining track is refused with an error and nothing changes. List the track names with get_anim_notifies; add_notify_track is the inverse, and remove_anim_notify takes out a single event instead of a whole track. A failed save makes success false, with saved=false and save_error.
+// MCP:remove_notify_track - Remove one named notify track from a UAnimSequence in one undo step and save it: the notify events and sync markers on that track go with it and the tracks after it shift down one index. Idempotent by name: a track that is not there is a success with already_absent=true, and nothing is changed or saved. Removing the sequence's last remaining track is refused with an error and nothing changes. After a removal the track is re-read (removed); one still there makes success false. List the track names with get_anim_notifies; add_notify_track is the inverse, and remove_anim_notify takes out a single event instead of a whole track. A failed save makes success false, with saved=false and save_error.
 //   @param animation_path - Object path of the UAnimSequence, e.g. '/Game/Animation/Run_Fwd'.
 //   @param track_name - Name of the notify track, as get_anim_notifies lists it in track_names (matched case-insensitively), e.g. '1' or 'Footsteps'.
-//   @returns { animation_path, track_name, track_names, track_count, already_absent, saved, save_error, message }
+//   @returns { animation_path, track_name, track_names, track_count, already_absent, removed?, saved, save_error, message }
 TSharedPtr<FJsonObject> HandleRemoveNotifyTrack(const TSharedPtr<FJsonObject>& Params)
 {
     FString AnimationPath;
@@ -5274,9 +5557,8 @@ TSharedPtr<FJsonObject> HandleRemoveNotifyTrack(const TSharedPtr<FJsonObject>& P
     {
         TSharedPtr<FJsonObject> Obj = AnimAuthoring_NotifyTrackPayload(AnimSeq, TrackNameStr);
         Obj->SetBoolField(TEXT("already_absent"), true);
-        Obj->SetBoolField(TEXT("saved"), false);
-        Obj->SetStringField(TEXT("message"), TEXT("Notify track was already absent; no change"));
-        return mcp_common::MakeOkReply(Obj);
+        return AnimAuthoring_NoChangeReply(Obj, TEXT("UAnimationBlueprintLibrary::IsValidAnimNotifyTrackName does not find the track"),
+            TEXT("Notify track was already absent; no change"));
     }
 
     // Empty-track guard: RemoveAnimationNotifyTrack does NOT floor at 1 and does
@@ -5299,9 +5581,19 @@ TSharedPtr<FJsonObject> HandleRemoveNotifyTrack(const TSharedPtr<FJsonObject>& P
     FString SaveError;
     const bool bSaved = AnimAuthoring_SavePackageOf(AnimSeq, SaveError);
 
+    // Re-read: the sequence no longer has a track of that name.
+    const bool bRemoved = !UAnimationBlueprintLibrary::IsValidAnimNotifyTrackName(AnimSeq, TrackFName);
+
     TSharedPtr<FJsonObject> Obj = AnimAuthoring_NotifyTrackPayload(AnimSeq, TrackNameStr);
     Obj->SetBoolField(TEXT("already_absent"), false);
+    Obj->SetBoolField(TEXT("removed"), bRemoved);
     Obj->SetStringField(TEXT("message"), AnimAuthoring_SaveMessage(TEXT("Notify track removed"), bSaved, SaveError));
+    if (!bRemoved)
+    {
+        return AnimAuthoring_NotHeldReply(Obj, FString::Printf(
+            TEXT("remove_notify_track: the sequence still has notify track '%s' after the removal (see track_names)."), *TrackNameStr),
+            bSaved, SaveError);
+    }
     return mcp_common::MakeSavedReply(Obj, bSaved, TEXT("remove_notify_track"), SaveError);
 }
 
@@ -5428,7 +5720,7 @@ TSharedPtr<FJsonObject> HandleAddAnimCompositeSegment(const TSharedPtr<FJsonObje
     return mcp_common::MakeSavedReply(Obj, bSaved, TEXT("add_anim_composite_segment"), SaveError);
 }
 
-// MCP:remove_anim_composite_segment - Remove one segment (an FAnimSegment) by zero-based index from a UAnimComposite's track in one undo step, re-stack the remaining segments end to end, recompute the composite length and save the asset. An index outside [0, num_segments) is an error and nothing changes. The later segments shift down one index, so a repeat with the same index removes a different segment: re-read segments from the reply before the next call. Count the segments with get_anim_asset_info; add_anim_composite_segment is the inverse. A failed save makes success false, with saved=false and save_error.
+// MCP:remove_anim_composite_segment - Remove one segment (an FAnimSegment) by zero-based index from a UAnimComposite's track in one undo step, re-stack the remaining segments end to end, recompute the composite length and save the asset. An index outside [0, num_segments) is an error and nothing changes. The later segments shift down one index, so a repeat with the same index removes a different segment: re-read segments from the reply before the next call. Count the segments with get_anim_asset_info; add_anim_composite_segment is the inverse. A segment count that does not drop by one makes success false. A failed save makes success false, with saved=false and save_error.
 //   @param composite_path - Object path of the UAnimComposite, e.g. '/Game/Animation/AC_Example' (create_anim_composite makes one).
 //   @param index - Zero-based index of the segment to remove, in [0, num_segments), in the order of the segments list that add_anim_composite_segment and this tool return.
 //   @returns { composite_path, index, num_segments, composite_length, segments, success, saved, save_error }
@@ -5458,6 +5750,8 @@ TSharedPtr<FJsonObject> HandleRemoveAnimCompositeSegment(const TSharedPtr<FJsonO
     Composite->AnimationTrack.SortAnimSegments();   // re-stacks StartPos contiguously + validates times
 
     Composite->SetCompositeLength(Composite->AnimationTrack.GetLength());
+    // Re-read: the track holds one segment fewer.
+    const bool bRemoved = Composite->AnimationTrack.AnimSegments.Num() == NumBefore - 1;
 
     UE_LOG(LogTemp, Verbose, TEXT("[remove_anim_composite_segment] %s -[%d] -> %d segs, length %.4f"),
         *Composite->GetPathName(), Index,
@@ -5472,7 +5766,13 @@ TSharedPtr<FJsonObject> HandleRemoveAnimCompositeSegment(const TSharedPtr<FJsonO
     Obj->SetNumberField(TEXT("num_segments"), Composite->AnimationTrack.AnimSegments.Num());
     Obj->SetNumberField(TEXT("composite_length"), Composite->AnimationTrack.GetLength());
     Obj->SetArrayField(TEXT("segments"), CompositeSegmentsJson(Composite));
-    Obj->SetBoolField(TEXT("success"), true);
+    Obj->SetBoolField(TEXT("success"), bRemoved && bSaved);
+    if (!bRemoved)
+    {
+        return AnimAuthoring_NotHeldReply(Obj, FString::Printf(
+            TEXT("remove_anim_composite_segment: the composite holds %d segment(s) after removing index %d (was %d)."),
+            Composite->AnimationTrack.AnimSegments.Num(), Index, NumBefore), bSaved, SaveError);
+    }
     return mcp_common::MakeSavedReply(Obj, bSaved, TEXT("remove_anim_composite_segment"), SaveError);
 }
 
@@ -5530,7 +5830,7 @@ namespace
     }
 }
 
-// MCP:set_anim_notify - Edit an existing FAnimNotifyEvent on a UAnimSequence (identified by name + occurrence) in an undo transaction and save it. No editable field is an error before anything changes; edits that leave the event as it is are a success with applied=false, applied_count 0 and saved=false, and the sequence is neither modified nor saved. A failed save makes success false, with saved=false and save_error.
+// MCP:set_anim_notify - Edit an existing FAnimNotifyEvent on a UAnimSequence (identified by name + occurrence) in an undo transaction and save it. No editable field is an error before anything changes; edits that leave the event as it is are a success with applied=false, applied_count 0 and saved=false, and the sequence is neither modified nor saved. applied is re-read (an event of that name equals the edited one); if not, success is false. A failed save makes success false, with saved=false and save_error.
 //   @renamed-from edit_anim_notify
 //   @param animation_path - Full asset path to the UAnimSequence.
 //   @param notify_name - NotifyName of the event to edit (FName). Names are not unique; see occurrence_index.
@@ -5633,23 +5933,22 @@ TSharedPtr<FJsonObject> HandleEditAnimNotify(const TSharedPtr<FJsonObject>& Para
         if (bHasTrackIndex) { Event.TrackIndex = FMath::Max(0, static_cast<int32>(TrackIndexD)); }
     };
 
-    // Edits that leave every property of the event as it is change nothing: measured on a copy, before
-    // Modify() would dirty the sequence.
+    // The event as the edits should leave it, built on a copy. Edits that leave every property as it is change
+    // nothing: measured before Modify() would dirty the sequence.
+    FAnimNotifyEvent Expected = AnimSeq->Notifies[TargetArrayIndex];
+    ApplyEdits(Expected);
+    if (FAnimNotifyEvent::StaticStruct()->CompareScriptStruct(&Expected, &AnimSeq->Notifies[TargetArrayIndex], PPF_None))
     {
-        FAnimNotifyEvent Edited = AnimSeq->Notifies[TargetArrayIndex];
-        ApplyEdits(Edited);
-        if (FAnimNotifyEvent::StaticStruct()->CompareScriptStruct(&Edited, &AnimSeq->Notifies[TargetArrayIndex], PPF_None))
-        {
-            TSharedPtr<FJsonObject> Obj = MakeShared<FJsonObject>();
-            Obj->SetStringField(TEXT("animation_path"), AnimSeq->GetPathName());
-            Obj->SetStringField(TEXT("notify_name"), NotifyName);
-            Obj->SetNumberField(TEXT("occurrence_index"), OccurrenceIndex);
-            Obj->SetNumberField(TEXT("matched_count"), MatchedCount);
-            Obj->SetNumberField(TEXT("applied_count"), 0);
-            Obj->SetObjectField(TEXT("notify"), AnimNotifyEventJson(AnimSeq->Notifies[TargetArrayIndex]));
-            Obj->SetBoolField(TEXT("applied"), false);
-            return AnimAuthoring_NoChangeReply(Obj, TEXT("The notify already has those values; nothing changed, nothing saved"));
-        }
+        TSharedPtr<FJsonObject> Obj = MakeShared<FJsonObject>();
+        Obj->SetStringField(TEXT("animation_path"), AnimSeq->GetPathName());
+        Obj->SetStringField(TEXT("notify_name"), NotifyName);
+        Obj->SetNumberField(TEXT("occurrence_index"), OccurrenceIndex);
+        Obj->SetNumberField(TEXT("matched_count"), MatchedCount);
+        Obj->SetNumberField(TEXT("applied_count"), 0);
+        Obj->SetObjectField(TEXT("notify"), AnimNotifyEventJson(AnimSeq->Notifies[TargetArrayIndex]));
+        Obj->SetBoolField(TEXT("applied"), false);
+        return AnimAuthoring_NoChangeReply(Obj, TEXT("FAnimNotifyEvent compared with the edited copy (CompareScriptStruct)"),
+            TEXT("The notify already has those values; nothing changed, nothing saved"));
     }
 
     {
@@ -5666,22 +5965,28 @@ TSharedPtr<FJsonObject> HandleEditAnimNotify(const TSharedPtr<FJsonObject>& Para
     UE_LOG(LogTemp, Verbose, TEXT("[set_anim_notify] %s notify '%s'[occ %d] -> %d field(s) applied (timing_changed=%d)"),
         *AnimSeq->GetPathName(), *NotifyName, OccurrenceIndex, AppliedCount, bTimingChanged ? 1 : 0);
 
-    FString SaveError;
-    const bool bSaved = AnimAuthoring_SavePackageOf(AnimSeq, SaveError);
-
-    // Re-find the (possibly re-sorted) event so the read-back reflects the real array.
+    // Re-find the (possibly re-sorted) event so the read-back reflects the real array: applied when an event
+    // of that name now equals the expected one (the sort can move it to another occurrence index).
     const FAnimNotifyEvent* Final = nullptr;
+    const FAnimNotifyEvent* OccurrenceEvent = nullptr;
     {
         int32 Seen = 0;
         for (const FAnimNotifyEvent& E : AnimSeq->Notifies)
         {
-            if (E.NotifyName == TargetName)
-            {
-                if (Seen == OccurrenceIndex) { Final = &E; break; }
-                ++Seen;
-            }
+            if (E.NotifyName != TargetName) { continue; }
+            if (Seen == OccurrenceIndex) { OccurrenceEvent = &E; }
+            if (!Final && FAnimNotifyEvent::StaticStruct()->CompareScriptStruct(&E, &Expected, PPF_None)) { Final = &E; }
+            ++Seen;
         }
     }
+    const bool bApplied = Final != nullptr;
+    if (!Final)
+    {
+        Final = OccurrenceEvent;
+    }
+
+    FString SaveError;
+    const bool bSaved = AnimAuthoring_SavePackageOf(AnimSeq, SaveError);
 
     TSharedPtr<FJsonObject> Obj = MakeShared<FJsonObject>();
     Obj->SetStringField(TEXT("animation_path"), AnimSeq->GetPathName());
@@ -5693,8 +5998,14 @@ TSharedPtr<FJsonObject> HandleEditAnimNotify(const TSharedPtr<FJsonObject>& Para
     {
         Obj->SetObjectField(TEXT("notify"), AnimNotifyEventJson(*Final));
     }
-    Obj->SetBoolField(TEXT("applied"), true);
+    Obj->SetBoolField(TEXT("applied"), bApplied);
     Obj->SetStringField(TEXT("message"), AnimAuthoring_SaveMessage(TEXT("Anim notify edited"), bSaved, SaveError));
+    if (!bApplied)
+    {
+        return AnimAuthoring_NotHeldReply(Obj, FString::Printf(
+            TEXT("set_anim_notify: no event named '%s' reads back with the edited values (see notify)."), *NotifyName),
+            bSaved, SaveError);
+    }
     return mcp_common::MakeSavedReply(Obj, bSaved, TEXT("set_anim_notify"), SaveError);
 }
 
@@ -5978,7 +6289,8 @@ TSharedPtr<FJsonObject> HandleSetMontageProperties(const TSharedPtr<FJsonObject>
     Obj->SetBoolField(TEXT("changed"), bChanged);
     if (!bChanged)
     {
-        return AnimAuthoring_NoChangeReply(Obj, TEXT("The montage already has those properties; nothing changed, nothing saved"));
+        return AnimAuthoring_NoChangeReply(Obj, TEXT("UAnimMontage properties equal the requested values"),
+            TEXT("The montage already has those properties; nothing changed, nothing saved"));
     }
     Obj->SetStringField(TEXT("message"), AnimAuthoring_SaveMessage(TEXT("Montage properties set"), bSaved, SaveError));
     return mcp_common::MakeSavedReply(Obj, bSaved, TEXT("set_montage_properties"), SaveError);
@@ -6158,7 +6470,8 @@ TSharedPtr<FJsonObject> HandleSetBlendSpaceInterpolation(const TSharedPtr<FJsonO
     Obj->SetBoolField(TEXT("changed"), bAnyDiffers);
     if (!bAnyDiffers)
     {
-        return AnimAuthoring_NoChangeReply(Obj, TEXT("The blend space smoothing already has those values; nothing changed and nothing was saved."), TEXT("note"));
+        return AnimAuthoring_NoChangeReply(Obj, TEXT("UBlendSpace::GetBlendParameter smoothing equals the requested values"),
+            TEXT("The blend space smoothing already has those values; nothing changed and nothing was saved."), TEXT("note"));
     }
     return mcp_common::MakeSavedReply(Obj, bSaved, TEXT("set_blend_space_interpolation"), SaveError);
 }
@@ -6176,7 +6489,7 @@ TSharedPtr<FJsonObject> HandleSetBlendSpaceInterpolation(const TSharedPtr<FJsonO
 // path and assign. Direct member assignment under Modify() (both are public).
 // Distinct from set_anim_additive_settings (additive TYPE vs retarget SOURCE).
 // ---------------------------------------------------------------------------
-// MCP:set_anim_retarget_source - Set a UAnimSequence's retarget source and/or its retarget reference-pose sequence (RefPoseSeq) in one undo step and save it; pass at least one of the two, and an empty or 'None' value clears that field. Read the current values first with get_anim_sequence_info. A ref_pose_seq_path that does not load is an error before anything changes; a retarget_source the skeleton does not define is still written, with a warning in notes. Values the sequence already has are a success with changed=false, applied_count 0, saved=false and a note, and nothing is modified or saved. A failed save makes success false, with saved=false and save_error.
+// MCP:set_anim_retarget_source - Set a UAnimSequence's retarget source and/or its retarget reference-pose sequence (RefPoseSeq) in one undo step and save it; pass at least one of the two, and an empty or 'None' value clears that field. Read the current values first with get_anim_sequence_info. A ref_pose_seq_path that does not load is an error before anything changes; a retarget_source the skeleton does not define is still written, with a warning in notes. Values the sequence already has are a success with changed=false, applied_count 0, saved=false and a note, and nothing is modified or saved. The supplied fields are re-read after the write; a mismatch makes success false. A failed save makes success false, with saved=false and save_error.
 //   @param anim_sequence_path - Object path of the UAnimSequence to change, e.g. '/Game/Animation/Run_Fwd'.
 //   @param retarget_source - Retarget-source name (FName). Must name an entry in the owning skeleton's retarget-source map to RESOLVE at runtime, but the property write persists regardless. Use 'None' (or empty) to clear.
 //   @param ref_pose_seq_path - Optional object path of a UAnimSequence used as the additive retarget reference pose (RefPoseSeq). Pass empty/'None' to clear it.
@@ -6298,11 +6611,18 @@ TSharedPtr<FJsonObject> HandleSetAnimRetargetSource(const TSharedPtr<FJsonObject
     Obj->SetNumberField(TEXT("applied_count"), AppliedCount);
     Obj->SetArrayField(TEXT("notes"), mcp_common::StringsToJson(Notes));
     Obj->SetBoolField(TEXT("changed"), AppliedCount > 0);
-    Obj->SetBoolField(TEXT("success"), true);
-    if (AppliedCount == 0)
+    // Both supplied values were read above as the ones the sequence already has.
+    const bool bAlreadyHeld = AppliedCount == 0;
+    if (bAlreadyHeld)
     {
-        return AnimAuthoring_NoChangeReply(Obj, TEXT("The sequence already has that retarget source and reference-pose sequence; nothing changed and nothing was saved."), TEXT("note"));
+        Obj->SetBoolField(TEXT("success"), bAlreadyHeld);
+        return AnimAuthoring_NoChangeReply(Obj, TEXT("UAnimSequence::RetargetSource and RefPoseSeq equal the requested values"),
+            TEXT("The sequence already has that retarget source and reference-pose sequence; nothing changed and nothing was saved."), TEXT("note"));
     }
+
+    // Re-read every supplied field.
+    const bool bApplied = (!bHasSource || Seq->RetargetSource == SourceName)
+        && (!bHasRefPose || Seq->RefPoseSeq == NewRefSeq);
 
     FString SaveError;
     const bool bSaved = AnimAuthoring_SavePackageOf(Seq, SaveError);
@@ -6310,6 +6630,13 @@ TSharedPtr<FJsonObject> HandleSetAnimRetargetSource(const TSharedPtr<FJsonObject
     UE_LOG(LogTemp, Verbose, TEXT("[set_anim_retarget_source] %s -> retarget_source='%s' ref_pose_set=%d cleared=%d (%d field(s))"),
         *Seq->GetPathName(), *Seq->RetargetSource.ToString(), bRefPoseSet ? 1 : 0, bRefPoseCleared ? 1 : 0, AppliedCount);
 
+    Obj->SetBoolField(TEXT("success"), bApplied && bSaved);
+    if (!bApplied)
+    {
+        return AnimAuthoring_NotHeldReply(Obj,
+            TEXT("set_anim_retarget_source: the sequence does not read back the supplied values (see retarget_source, ref_pose_seq)."),
+            bSaved, SaveError);
+    }
     return mcp_common::MakeSavedReply(Obj, bSaved, TEXT("set_anim_retarget_source"), SaveError);
 }
 
@@ -6346,7 +6673,7 @@ TSharedPtr<FJsonObject> HandleSetAnimRetargetSource(const TSharedPtr<FJsonObject
 // VirtualBone Guid / RequiredBones cache; it does NOT auto-save. We follow with
 // Modify + RefreshCacheData + SaveAssetPackage so the change persists.
 // ---------------------------------------------------------------------------
-// MCP:set_anim_montage_skeleton - Rebind a UAnimMontage to a different USkeleton (clears existing source link + recomputes bone caches) in an undo transaction and save it. The skeleton the montage already uses is a success with applied=false and saved=false, and the montage is neither modified nor saved. A failed save makes success false, with saved=false and save_error.
+// MCP:set_anim_montage_skeleton - Rebind a UAnimMontage to a different USkeleton (clears existing source link + recomputes bone caches) in an undo transaction and save it. The skeleton the montage already uses is a success with applied=false and saved=false, and the montage is neither modified nor saved. applied re-reads the montage's skeleton; a mismatch makes success false. A failed save makes success false, with saved=false and save_error.
 //   @param montage_path - Full asset path of the montage (e.g. '/Game/MyGame/AM_Example').
 //   @param skeleton_path - Asset path of the new Skeleton (e.g. '/Engine/EngineMeshes/SkeletalCube_Skeleton').
 //   @returns { montage_path, skeleton_path, prev_skeleton_path, applied, saved, save_error, message }
@@ -6373,7 +6700,8 @@ TSharedPtr<FJsonObject> HandleSetAnimMontageSkeleton(const TSharedPtr<FJsonObjec
     if (Montage->GetSkeleton() == NewSkeleton)
     {
         Obj->SetBoolField(TEXT("applied"), false);
-        return AnimAuthoring_NoChangeReply(Obj, TEXT("The montage already uses that skeleton; nothing changed, nothing saved"));
+        return AnimAuthoring_NoChangeReply(Obj, TEXT("UAnimMontage::GetSkeleton is the requested skeleton"),
+            TEXT("The montage already uses that skeleton; nothing changed, nothing saved"));
     }
 
     {
@@ -6382,12 +6710,21 @@ TSharedPtr<FJsonObject> HandleSetAnimMontageSkeleton(const TSharedPtr<FJsonObjec
         Montage->SetSkeleton(NewSkeleton);
         Montage->RefreshCacheData();
     }
+    // Re-read the montage's skeleton.
+    const USkeleton* HeldSkeleton = Montage->GetSkeleton();
+    const bool bApplied = HeldSkeleton == NewSkeleton;
 
     FString SaveError;
     const bool bSaved = AnimAuthoring_SavePackageOf(Montage, SaveError);
 
-    Obj->SetBoolField(TEXT("applied"), true);
+    Obj->SetBoolField(TEXT("applied"), bApplied);
     Obj->SetStringField(TEXT("message"), AnimAuthoring_SaveMessage(TEXT("Montage skeleton set"), bSaved, SaveError));
+    if (!bApplied)
+    {
+        return AnimAuthoring_NotHeldReply(Obj, FString::Printf(
+            TEXT("set_anim_montage_skeleton: the montage reads back skeleton '%s' after asking for '%s'."),
+            HeldSkeleton ? *HeldSkeleton->GetPathName() : TEXT("None"), *NewSkeleton->GetPathName()), bSaved, SaveError);
+    }
     return mcp_common::MakeSavedReply(Obj, bSaved, TEXT("set_anim_montage_skeleton"), SaveError);
 }
 
@@ -6398,7 +6735,7 @@ TSharedPtr<FJsonObject> HandleSetAnimMontageSkeleton(const TSharedPtr<FJsonObjec
 // to dirty-marking, but we still MarkPackageDirty explicitly so editor save flows
 // pick the change up the same way as the rest of this file.
 // ---------------------------------------------------------------------------
-// MCP:set_anim_montage_preview_mesh - Set the editor preview USkeletalMesh of a UAnimMontage (SetPreviewMesh, one undo step) and save the montage; it only changes what the asset editor shows, and the mesh skeleton is not checked against the montage. Returns mesh_path, prev_mesh_path and applied; the preview mesh the montage already has is a success with applied=false and saved=false, and the montage is neither modified nor saved. A failed save makes success false, with saved=false and save_error.
+// MCP:set_anim_montage_preview_mesh - Set the editor preview USkeletalMesh of a UAnimMontage (SetPreviewMesh, one undo step) and save the montage; it only changes what the asset editor shows, and the mesh skeleton is not checked against the montage. Returns mesh_path, prev_mesh_path and applied (re-read; a mismatch makes success false); the preview mesh the montage already has is a success with applied=false and saved=false, and the montage is neither modified nor saved. A failed save makes success false, with saved=false and save_error.
 //   @param montage_path - Full asset path of the montage (e.g. '/Game/MyGame/AM_Example').
 //   @param mesh_path - Asset path of the preview USkeletalMesh (e.g. '/Engine/EngineMeshes/SkeletalCube').
 //   @returns { montage_path, mesh_path, prev_mesh_path, applied, saved, save_error, message }
@@ -6426,7 +6763,8 @@ TSharedPtr<FJsonObject> HandleSetAnimMontagePreviewMesh(const TSharedPtr<FJsonOb
     if (PrevMesh == NewMesh)
     {
         Obj->SetBoolField(TEXT("applied"), false);
-        return AnimAuthoring_NoChangeReply(Obj, TEXT("The montage already has that preview mesh; nothing changed, nothing saved"));
+        return AnimAuthoring_NoChangeReply(Obj, TEXT("UAnimMontage::GetPreviewMesh is the requested mesh"),
+            TEXT("The montage already has that preview mesh; nothing changed, nothing saved"));
     }
 
     {
@@ -6434,12 +6772,21 @@ TSharedPtr<FJsonObject> HandleSetAnimMontagePreviewMesh(const TSharedPtr<FJsonOb
         Montage->Modify();
         Montage->SetPreviewMesh(NewMesh, /*bMarkAsDirty=*/true);
     }
+    // Re-read the montage's preview mesh.
+    const USkeletalMesh* HeldMesh = Montage->GetPreviewMesh();
+    const bool bApplied = HeldMesh == NewMesh;
 
     FString SaveError;
     const bool bSaved = AnimAuthoring_SavePackageOf(Montage, SaveError);
 
-    Obj->SetBoolField(TEXT("applied"), true);
+    Obj->SetBoolField(TEXT("applied"), bApplied);
     Obj->SetStringField(TEXT("message"), AnimAuthoring_SaveMessage(TEXT("Montage preview mesh set"), bSaved, SaveError));
+    if (!bApplied)
+    {
+        return AnimAuthoring_NotHeldReply(Obj, FString::Printf(
+            TEXT("set_anim_montage_preview_mesh: the montage reads back preview mesh '%s' after asking for '%s'."),
+            HeldMesh ? *HeldMesh->GetPathName() : TEXT("None"), *NewMesh->GetPathName()), bSaved, SaveError);
+    }
     return mcp_common::MakeSavedReply(Obj, bSaved, TEXT("set_anim_montage_preview_mesh"), SaveError);
 }
 
@@ -6533,7 +6880,8 @@ TSharedPtr<FJsonObject> HandleRefreshAnimMontageCache(const TSharedPtr<FJsonObje
             Package->SetDirtyFlag(bWasDirty);
         }
         Obj->SetBoolField(TEXT("refreshed"), false);
-        return AnimAuthoring_NoChangeReply(Obj, TEXT("The montage cache was already current; nothing changed, nothing saved"));
+        return AnimAuthoring_NoChangeReply(Obj, TEXT("UAnimMontage cache fields compared before and after RefreshCacheData"),
+            TEXT("The montage cache was already current; nothing changed, nothing saved"));
     }
 
     // Persist so the sorted notifies, their tracks and the branching point markers land on disk too.
@@ -6550,7 +6898,7 @@ TSharedPtr<FJsonObject> HandleRefreshAnimMontageCache(const TSharedPtr<FJsonObje
 // FCompositeSection::SectionName (AnimMontage.h) is a public UPROPERTY FName;
 // surgical write under Modify + RefreshCacheData keeps NotifyTracks in sync.
 // ---------------------------------------------------------------------------
-// MCP:rename_montage_section - Rename an existing FCompositeSection on a UAnimMontage by zero-based section_index, in an undo transaction, and save it. The name the section already has (FName match, case ignored) is a success with applied=false and saved=false, and the montage is neither modified nor saved. A failed save makes success false, with saved=false and save_error.
+// MCP:rename_montage_section - Rename an existing FCompositeSection on a UAnimMontage by zero-based section_index, in an undo transaction, and save it. The name the section already has (FName match, case ignored) is a success with applied=false and saved=false, and the montage is neither modified nor saved. applied re-reads the section's name; a mismatch makes success false. A failed save makes success false, with saved=false and save_error.
 //   @param montage_path - Full asset path of the montage (e.g. '/Game/MyGame/AM_Example').
 //   @param section_index - Zero-based index into CompositeSections (use get_montage_info first to list).
 //   @param new_name - New FName for the section.
@@ -6590,7 +6938,8 @@ TSharedPtr<FJsonObject> HandleRenameMontageSection(const TSharedPtr<FJsonObject>
         Obj->SetNumberField(TEXT("section_count"), Montage->CompositeSections.Num());
         Obj->SetArrayField(TEXT("sections"), CollectSectionNames(Montage));
         Obj->SetBoolField(TEXT("applied"), false);
-        return AnimAuthoring_NoChangeReply(Obj, TEXT("The section already has that name; nothing changed, nothing saved"));
+        return AnimAuthoring_NoChangeReply(Obj, TEXT("FCompositeSection::SectionName equals the requested name"),
+            TEXT("The section already has that name; nothing changed, nothing saved"));
     }
 
     {
@@ -6599,14 +6948,23 @@ TSharedPtr<FJsonObject> HandleRenameMontageSection(const TSharedPtr<FJsonObject>
         Montage->CompositeSections[Index].SectionName = NewFName;
         Montage->RefreshCacheData();
     }
+    // Re-read the section at that index.
+    const bool bApplied = Montage->CompositeSections.IsValidIndex(Index)
+        && Montage->CompositeSections[Index].SectionName == NewFName;
 
     FString SaveError;
     const bool bSaved = AnimAuthoring_SavePackageOf(Montage, SaveError);
 
     Obj->SetNumberField(TEXT("section_count"), Montage->CompositeSections.Num());
     Obj->SetArrayField(TEXT("sections"), CollectSectionNames(Montage));
-    Obj->SetBoolField(TEXT("applied"), true);
+    Obj->SetBoolField(TEXT("applied"), bApplied);
     Obj->SetStringField(TEXT("message"), AnimAuthoring_SaveMessage(TEXT("Montage section renamed"), bSaved, SaveError));
+    if (!bApplied)
+    {
+        return AnimAuthoring_NotHeldReply(Obj, FString::Printf(
+            TEXT("rename_montage_section: the section at index %d does not read back the name '%s' (see sections)."),
+            Index, *NewName), bSaved, SaveError);
+    }
     return mcp_common::MakeSavedReply(Obj, bSaved, TEXT("rename_montage_section"), SaveError);
 }
 
@@ -6615,7 +6973,7 @@ TSharedPtr<FJsonObject> HandleRenameMontageSection(const TSharedPtr<FJsonObject>
 // FCompositeSection::StartTime is a public UPROPERTY float (AnimMontage.h);
 // write + RefreshCacheData keeps the section's LinkValue / derived bookkeeping in sync.
 // ---------------------------------------------------------------------------
-// MCP:set_montage_section_start_time - Set the StartTime on an existing FCompositeSection by zero-based section_index, in an undo transaction, and save it. The start time the section already has is a success with applied=false and saved=false, and the montage is neither modified nor saved. A failed save makes success false, with saved=false and save_error.
+// MCP:set_montage_section_start_time - Set the StartTime on an existing FCompositeSection by zero-based section_index, in an undo transaction, and save it. The start time the section already has is a success with applied=false and saved=false, and the montage is neither modified nor saved. start_time is re-read; one that does not match makes success false. A failed save makes success false, with saved=false and save_error.
 //   @param montage_path - Full asset path of the montage (e.g. '/Game/MyGame/AM_Example').
 //   @param section_index - Zero-based index into CompositeSections.
 //   @param start_time - Absolute section start time in seconds.
@@ -6649,7 +7007,8 @@ TSharedPtr<FJsonObject> HandleSetMontageSectionStartTime(const TSharedPtr<FJsonO
     {
         Obj->SetNumberField(TEXT("start_time"), static_cast<double>(Montage->CompositeSections[Index].GetTime(EAnimLinkMethod::Absolute)));
         Obj->SetBoolField(TEXT("applied"), false);
-        return AnimAuthoring_NoChangeReply(Obj, TEXT("The section already starts at that time; nothing changed, nothing saved"));
+        return AnimAuthoring_NoChangeReply(Obj, TEXT("FCompositeSection::GetTime equals the requested start time"),
+            TEXT("The section already starts at that time; nothing changed, nothing saved"));
     }
 
     {
@@ -6660,13 +7019,22 @@ TSharedPtr<FJsonObject> HandleSetMontageSectionStartTime(const TSharedPtr<FJsonO
         Montage->CompositeSections[Index].SetTime(static_cast<float>(StartTime), EAnimLinkMethod::Absolute);
         Montage->RefreshCacheData();
     }
+    // Re-read the section's absolute start time.
+    const float HeldTime = Montage->CompositeSections[Index].GetTime(EAnimLinkMethod::Absolute);
+    const bool bApplied = FMath::IsNearlyEqual(HeldTime, static_cast<float>(StartTime), KINDA_SMALL_NUMBER);
 
     FString SaveError;
     const bool bSaved = AnimAuthoring_SavePackageOf(Montage, SaveError);
 
-    Obj->SetNumberField(TEXT("start_time"), static_cast<double>(Montage->CompositeSections[Index].GetTime(EAnimLinkMethod::Absolute)));
-    Obj->SetBoolField(TEXT("applied"), true);
+    Obj->SetNumberField(TEXT("start_time"), static_cast<double>(HeldTime));
+    Obj->SetBoolField(TEXT("applied"), bApplied);
     Obj->SetStringField(TEXT("message"), AnimAuthoring_SaveMessage(TEXT("Montage section start time set"), bSaved, SaveError));
+    if (!bApplied)
+    {
+        return AnimAuthoring_NotHeldReply(Obj, FString::Printf(
+            TEXT("set_montage_section_start_time: section %d reads back %g s after asking for %g s."),
+            Index, HeldTime, StartTime), bSaved, SaveError);
+    }
     return mcp_common::MakeSavedReply(Obj, bSaved, TEXT("set_montage_section_start_time"), SaveError);
 }
 
@@ -6722,7 +7090,7 @@ namespace
 // The raw AnimReference field is BlueprintReadOnly (AnimCompositeBase.h) — we go
 // through the public setter, which is the supported C++ write path.
 // ---------------------------------------------------------------------------
-// MCP:set_montage_segment_anim_sequence - Rebind an existing FAnimSegment on a slot track to a different UAnimSequence (resets segment start/end times to the new sequence's range, play rate and loop count to 1 and its start position to 0) in an undo transaction and save the montage. A segment that already references that sequence with those values is a success with applied=false and saved=false, and the montage is neither modified nor saved. A failed save makes success false, with saved=false and save_error.
+// MCP:set_montage_segment_anim_sequence - Rebind an existing FAnimSegment on a slot track to a different UAnimSequence (resets segment start/end times to the new sequence's range, play rate and loop count to 1 and its start position to 0) in an undo transaction and save the montage. A segment that already references that sequence with those values is a success with applied=false and saved=false, and the montage is neither modified nor saved. applied re-reads the segment's sequence and end time; a mismatch makes success false. A failed save makes success false, with saved=false and save_error.
 //   @param montage_path - Full asset path of the montage (e.g. '/Game/MyGame/AM_Example').
 //   @param slot_name - Name of the slot track containing the segment (e.g. 'DefaultSlot').
 //   @param segment_index - Zero-based index into the slot track's AnimSegments.
@@ -6775,7 +7143,8 @@ TSharedPtr<FJsonObject> HandleSetMontageSegmentAnimSequence(const TSharedPtr<FJs
         Obj->SetNumberField(TEXT("anim_start_time"), static_cast<double>(Segment->AnimStartTime));
         Obj->SetNumberField(TEXT("anim_end_time"), static_cast<double>(Segment->AnimEndTime));
         Obj->SetBoolField(TEXT("applied"), false);
-        return AnimAuthoring_NoChangeReply(Obj, TEXT("The segment already references that sequence over its full range; nothing changed, nothing saved"));
+        return AnimAuthoring_NoChangeReply(Obj, TEXT("FAnimSegment reference and range equal what SetAnimReference would write"),
+            TEXT("The segment already references that sequence over its full range; nothing changed, nothing saved"));
     }
 
     {
@@ -6786,14 +7155,23 @@ TSharedPtr<FJsonObject> HandleSetMontageSegmentAnimSequence(const TSharedPtr<FJs
         Segment->SetAnimReference(NewAnim, /*bInitialize=*/true);
         Montage->RefreshCacheData();
     }
+    // Re-read the segment: it plays the new sequence over its full length.
+    const bool bApplied = Segment->GetAnimReference() == NewAnim
+        && FMath::IsNearlyEqual(Segment->AnimEndTime, static_cast<float>(NewAnim->GetPlayLength()), KINDA_SMALL_NUMBER);
 
     FString SaveError;
     const bool bSaved = AnimAuthoring_SavePackageOf(Montage, SaveError);
 
     Obj->SetNumberField(TEXT("anim_start_time"), static_cast<double>(Segment->AnimStartTime));
     Obj->SetNumberField(TEXT("anim_end_time"), static_cast<double>(Segment->AnimEndTime));
-    Obj->SetBoolField(TEXT("applied"), true);
+    Obj->SetBoolField(TEXT("applied"), bApplied);
     Obj->SetStringField(TEXT("message"), AnimAuthoring_SaveMessage(TEXT("Montage segment anim reference set"), bSaved, SaveError));
+    if (!bApplied)
+    {
+        return AnimAuthoring_NotHeldReply(Obj, FString::Printf(
+            TEXT("set_montage_segment_anim_sequence: segment %d of slot '%s' does not read back '%s' over its full length."),
+            Index, *SlotName, *NewAnim->GetPathName()), bSaved, SaveError);
+    }
     return mcp_common::MakeSavedReply(Obj, bSaved, TEXT("set_montage_segment_anim_sequence"), SaveError);
 }
 
@@ -6805,7 +7183,7 @@ TSharedPtr<FJsonObject> HandleSetMontageSegmentAnimSequence(const TSharedPtr<FJs
 // AnimEndTime). Here we only move the START of an already-bound segment — the user keeps
 // AnimEndTime as-is to preserve the segment's play-length intent.
 // ---------------------------------------------------------------------------
-// MCP:set_montage_segment_start_time - Set the AnimStartTime on an existing FAnimSegment by (slot_name, segment_index), clamped to [0, AnimEndTime], in an undo transaction, and save the montage. AnimEndTime is left untouched. The (clamped) start time the segment already has is a success with applied=false and saved=false, and the montage is neither modified nor saved. A failed save makes success false, with saved=false and save_error.
+// MCP:set_montage_segment_start_time - Set the AnimStartTime on an existing FAnimSegment by (slot_name, segment_index), clamped to [0, AnimEndTime], in an undo transaction, and save the montage. AnimEndTime is left untouched. The (clamped) start time the segment already has is a success with applied=false and saved=false, and the montage is neither modified nor saved. start_time is re-read; one that does not match the clamped value makes success false. A failed save makes success false, with saved=false and save_error.
 //   @param montage_path - Full asset path of the montage (e.g. '/Game/MyGame/AM_Example').
 //   @param slot_name - Name of the slot track containing the segment.
 //   @param segment_index - Zero-based index into the slot track's AnimSegments.
@@ -6859,7 +7237,8 @@ TSharedPtr<FJsonObject> HandleSetMontageSegmentStartTime(const TSharedPtr<FJsonO
         Obj->SetNumberField(TEXT("start_time"), static_cast<double>(Segment->AnimStartTime));
         Obj->SetNumberField(TEXT("anim_end_time"), static_cast<double>(Segment->AnimEndTime));
         Obj->SetBoolField(TEXT("applied"), false);
-        return AnimAuthoring_NoChangeReply(Obj, TEXT("The segment already starts at that time; nothing changed, nothing saved"));
+        return AnimAuthoring_NoChangeReply(Obj, TEXT("FAnimSegment::AnimStartTime equals the clamped start time"),
+            TEXT("The segment already starts at that time; nothing changed, nothing saved"));
     }
 
     {
@@ -6868,14 +7247,22 @@ TSharedPtr<FJsonObject> HandleSetMontageSegmentStartTime(const TSharedPtr<FJsonO
         Segment->AnimStartTime = ClampedStart;
         Montage->RefreshCacheData();
     }
+    // Re-read the segment's start time against the (clamped) value written.
+    const bool bApplied = FMath::IsNearlyEqual(Segment->AnimStartTime, ClampedStart, KINDA_SMALL_NUMBER);
 
     FString SaveError;
     const bool bSaved = AnimAuthoring_SavePackageOf(Montage, SaveError);
 
     Obj->SetNumberField(TEXT("start_time"), static_cast<double>(Segment->AnimStartTime));
     Obj->SetNumberField(TEXT("anim_end_time"), static_cast<double>(Segment->AnimEndTime));
-    Obj->SetBoolField(TEXT("applied"), true);
+    Obj->SetBoolField(TEXT("applied"), bApplied);
     Obj->SetStringField(TEXT("message"), AnimAuthoring_SaveMessage(TEXT("Montage segment start time set"), bSaved, SaveError));
+    if (!bApplied)
+    {
+        return AnimAuthoring_NotHeldReply(Obj, FString::Printf(
+            TEXT("set_montage_segment_start_time: segment %d of slot '%s' reads back %g s after writing %g s."),
+            Index, *SlotName, Segment->AnimStartTime, ClampedStart), bSaved, SaveError);
+    }
     return mcp_common::MakeSavedReply(Obj, bSaved, TEXT("set_montage_segment_start_time"), SaveError);
 }
 
@@ -6884,7 +7271,7 @@ TSharedPtr<FJsonObject> HandleSetMontageSegmentStartTime(const TSharedPtr<FJsonO
 // AnimCompositeBase.h — moves AnimSegments so there are no gaps between one
 // finishing and the next starting (preserves order). WITH_EDITOR-only.
 // ---------------------------------------------------------------------------
-// MCP:collapse_montage_segments - Collapse a montage slot track's segments end-to-end (FAnimTrack::CollapseAnimSegments: no gaps, order preserved) in an undo transaction and save the montage. Segments already end-to-end are a success with applied=false and saved=false, and the montage is neither modified nor saved. An unknown slot is an error. A failed save makes success false, with saved=false and save_error.
+// MCP:collapse_montage_segments - Collapse a montage slot track's segments end-to-end (FAnimTrack::CollapseAnimSegments: no gaps, order preserved) in an undo transaction and save the montage. Segments already end-to-end are a success with applied=false and saved=false, and the montage is neither modified nor saved. The track is re-read against the collapse; a mismatch makes success false. An unknown slot is an error. A failed save makes success false, with saved=false and save_error.
 //   @param montage_path - Full asset path of the montage (e.g. '/Game/MyGame/AM_Example').
 //   @param slot_name - Name of the slot track to collapse.
 //   @returns { montage_path, slot_name, segment_count, applied, saved, save_error, message }
@@ -6916,7 +7303,8 @@ TSharedPtr<FJsonObject> HandleCollapseMontageSegments(const TSharedPtr<FJsonObje
     if (FAnimTrack::StaticStruct()->CompareScriptStruct(&Collapsed, &SlotTrack->AnimTrack, PPF_None))
     {
         Obj->SetBoolField(TEXT("applied"), false);
-        return AnimAuthoring_NoChangeReply(Obj, TEXT("The segments are already end-to-end; nothing changed, nothing saved"));
+        return AnimAuthoring_NoChangeReply(Obj, TEXT("FAnimTrack::CollapseAnimSegments on a copy leaves the track equal"),
+            TEXT("The segments are already end-to-end; nothing changed, nothing saved"));
     }
 
     {
@@ -6925,12 +7313,20 @@ TSharedPtr<FJsonObject> HandleCollapseMontageSegments(const TSharedPtr<FJsonObje
         SlotTrack->AnimTrack.CollapseAnimSegments();
         Montage->RefreshCacheData();
     }
+    // Re-read: the track now equals the collapse computed on the copy.
+    const bool bApplied = FAnimTrack::StaticStruct()->CompareScriptStruct(&Collapsed, &SlotTrack->AnimTrack, PPF_None);
 
     FString SaveError;
     const bool bSaved = AnimAuthoring_SavePackageOf(Montage, SaveError);
 
-    Obj->SetBoolField(TEXT("applied"), true);
+    Obj->SetBoolField(TEXT("applied"), bApplied);
     Obj->SetStringField(TEXT("message"), AnimAuthoring_SaveMessage(TEXT("Montage segments collapsed"), bSaved, SaveError));
+    if (!bApplied)
+    {
+        return AnimAuthoring_NotHeldReply(Obj, FString::Printf(
+            TEXT("collapse_montage_segments: slot '%s' does not read back the collapsed segments."), *SlotName),
+            bSaved, SaveError);
+    }
     return mcp_common::MakeSavedReply(Obj, bSaved, TEXT("collapse_montage_segments"), SaveError);
 }
 
@@ -6939,7 +7335,7 @@ TSharedPtr<FJsonObject> HandleCollapseMontageSegments(const TSharedPtr<FJsonObje
 // AnimCompositeBase.h — sorts AnimSegments by StartTime ascending.
 // WITH_EDITOR-only.
 // ---------------------------------------------------------------------------
-// MCP:sort_montage_segments - Sort the segments of one slot track of a UAnimMontage asset by their position on the track, ascending (FAnimTrack::SortAnimSegments), which then lays them end-to-end from 0 and clamps each segment's end time to its animation's length, in one undo step, and save the montage. Segment indices follow the new order, and the sort key is the track position, not the AnimStartTime that set_montage_segment_start_time edits. Idempotent: a track the sort leaves unchanged (already in order, end-to-end and within its animations) is a success with applied=false and saved=false, and nothing is modified or saved. An unknown montage or slot is an error; a failed save makes success false with saved=false and save_error. To close gaps but keep the array order: collapse_montage_segments; slot names: get_montage_info.
+// MCP:sort_montage_segments - Sort the segments of one slot track of a UAnimMontage asset by their position on the track, ascending (FAnimTrack::SortAnimSegments), which then lays them end-to-end from 0 and clamps each segment's end time to its animation's length, in one undo step, and save the montage. Segment indices follow the new order, and the sort key is the track position, not the AnimStartTime that set_montage_segment_start_time edits. Idempotent: a track the sort leaves unchanged (already in order, end-to-end and within its animations) is a success with applied=false and saved=false, and nothing is modified or saved. The track is re-read against the sort; a mismatch makes success false. An unknown montage or slot is an error; a failed save makes success false with saved=false and save_error. To close gaps but keep the array order: collapse_montage_segments; slot names: get_montage_info.
 //   @param montage_path - Full asset path of the montage (e.g. '/Game/MyGame/AM_Example').
 //   @param slot_name - Name of the slot track to sort, e.g. "DefaultSlot" (case-insensitive); an unknown slot is an error.
 //   @returns { montage_path, slot_name, segment_count, applied, saved, save_error, message }
@@ -6972,7 +7368,8 @@ TSharedPtr<FJsonObject> HandleSortMontageSegments(const TSharedPtr<FJsonObject>&
     if (FAnimTrack::StaticStruct()->CompareScriptStruct(&Sorted, &SlotTrack->AnimTrack, PPF_None))
     {
         Obj->SetBoolField(TEXT("applied"), false);
-        return AnimAuthoring_NoChangeReply(Obj, TEXT("The segments are already sorted and end-to-end; nothing changed, nothing saved"));
+        return AnimAuthoring_NoChangeReply(Obj, TEXT("FAnimTrack::SortAnimSegments on a copy leaves the track equal"),
+            TEXT("The segments are already sorted and end-to-end; nothing changed, nothing saved"));
     }
 
     {
@@ -6981,12 +7378,20 @@ TSharedPtr<FJsonObject> HandleSortMontageSegments(const TSharedPtr<FJsonObject>&
         SlotTrack->AnimTrack.SortAnimSegments();
         Montage->RefreshCacheData();
     }
+    // Re-read: the track now equals the sort computed on the copy.
+    const bool bApplied = FAnimTrack::StaticStruct()->CompareScriptStruct(&Sorted, &SlotTrack->AnimTrack, PPF_None);
 
     FString SaveError;
     const bool bSaved = AnimAuthoring_SavePackageOf(Montage, SaveError);
 
-    Obj->SetBoolField(TEXT("applied"), true);
+    Obj->SetBoolField(TEXT("applied"), bApplied);
     Obj->SetStringField(TEXT("message"), AnimAuthoring_SaveMessage(TEXT("Montage segments sorted"), bSaved, SaveError));
+    if (!bApplied)
+    {
+        return AnimAuthoring_NotHeldReply(Obj, FString::Printf(
+            TEXT("sort_montage_segments: slot '%s' does not read back the sorted segments."), *SlotName),
+            bSaved, SaveError);
+    }
     return mcp_common::MakeSavedReply(Obj, bSaved, TEXT("sort_montage_segments"), SaveError);
 }
 

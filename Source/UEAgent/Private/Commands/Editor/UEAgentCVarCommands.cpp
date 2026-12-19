@@ -508,20 +508,20 @@ TSharedPtr<FJsonObject> HandleSetScalabilityQuality(const TSharedPtr<FJsonObject
     const Scalability::FQualityLevels Verified = Scalability::GetQualityLevels();
     const TArray<FString> Mismatches = ScalabilityMismatches(Quality, Verified, AppliedCategory == TEXT("all"), AppliedCategory);
 
+    const bool bSet = Mismatches.Num() == 0;
     TSharedPtr<FJsonObject> Data = MakeShared<FJsonObject>();
-    Data->SetBoolField(TEXT("set"), Mismatches.Num() == 0);
+    Data->SetBoolField(TEXT("set"), bSet);
     Data->SetNumberField(TEXT("requested_level"), Level);
     Data->SetStringField(TEXT("category"), AppliedCategory);
     FillScalabilityLevels(Data, Verified);
-    if (Mismatches.Num() > 0)
+    if (!bSet)
     {
         Data->SetArrayField(TEXT("mismatches"), mcp_common::StringsToJson(Mismatches));
-        return mcp_common::MakeOutcomeReply(Data, false, FString::Printf(
-            TEXT("set_scalability_quality: the engine did not take the level for %s. A group last set at a higher priority than ")
-            TEXT("scalability (with set_cvar or the console on its sg.* variable, or by a device profile) keeps its value; get_cvar ")
-            TEXT("on that sg.* variable shows set_by."), *FString::Join(Mismatches, TEXT("; "))));
     }
-    return mcp_common::MakeOkReply(Data);
+    return mcp_common::MakeOutcomeReply(Data, bSet, bSet ? FString() : FString::Printf(
+        TEXT("set_scalability_quality: the engine did not take the level for %s. A group last set at a higher priority than ")
+        TEXT("scalability (with set_cvar or the console on its sg.* variable, or by a device profile) keeps its value; get_cvar ")
+        TEXT("on that sg.* variable shows set_by."), *FString::Join(Mismatches, TEXT("; "))));
 }
 
 // ---------------------------------------------------------------------------
@@ -616,13 +616,11 @@ TSharedPtr<FJsonObject> HandleSetCVarsFromJson(const TSharedPtr<FJsonObject>& Pa
     Data->SetNumberField(TEXT("requested"), JsonObj->Values.Num());
     Data->SetArrayField(TEXT("results"), ResultArr);
     Data->SetArrayField(TEXT("errors"), ErrArr);
-    if (ErrArr.Num() > 0)
-    {
-        return mcp_common::MakeOutcomeReply(Data, false, FString::Printf(
-            TEXT("set_cvars_from_json: %d of %d console variables were applied; errors says why each other one was not (the applied ones keep their new values)."),
-            Applied, JsonObj->Values.Num()));
-    }
-    return mcp_common::MakeOkReply(Data);
+    // Every requested cvar was found, took its value and reads it back.
+    const bool bAllApplied = ErrArr.Num() == 0;
+    return mcp_common::MakeOutcomeReply(Data, bAllApplied, bAllApplied ? FString() : FString::Printf(
+        TEXT("set_cvars_from_json: %d of %d console variables were applied; errors says why each other one was not (the applied ones keep their new values)."),
+        Applied, JsonObj->Values.Num()));
 }
 
 // MCP:list_engine_ini_sections - List the section names of one INI (Engine, Game, Input, Editor, Scalability...) without changing anything: by default as the running editor holds it in GConfig, the in-memory merge of every config layer (the engine's Base ini included); with include_base=false only the sections the project itself defines, read from disk in its Config/Default<name>.ini and its saved Saved/Config/<Platform>/<name>.ini (files_read lists the ones that exist). An INI GConfig does not know (a misspelt name, say) is a success with found=false. Use it to discover a section before reading one key with get_engine_ini_value or writing one with set_engine_ini_value; for UDeveloperSettings classes use get_project_settings_value. file_path is the saved-config path Saved/Config/<Platform>/<name>.ini built from the name.
@@ -729,7 +727,7 @@ TSharedPtr<FJsonObject> HandleGetEngineIniValue(const TSharedPtr<FJsonObject>& P
     return mcp_common::MakeOkReply(Data);
 }
 
-// MCP:set_engine_ini_value - Write one key into the GConfig copy of an INI (Engine by default), flush it to the saved config under Saved/Config/<Platform>/, and verify by reading it back (applied). It does not edit Config/Default*.ini, and objects that already loaded their config are not reloaded. The value may be text, a bool or a number; with plugin_name it writes a plugin's setting, the section defaulting to the plugin's /Script/<Plugin>.<Plugin>.
+// MCP:set_engine_ini_value - Write one key into the GConfig copy of an INI (Engine by default), flush it to the saved config under Saved/Config/<Platform>/, and verify by reading it back from GConfig (applied; a value that does not read back makes success false). It does not edit Config/Default*.ini, and objects that already loaded their config are not reloaded. The value may be text, a bool or a number; with plugin_name it writes a plugin's setting, the section defaulting to the plugin's /Script/<Plugin>.<Plugin>.
 //   @param section - INI section, e.g. "/Script/Engine.RendererSettings"; created when missing; surrounding brackets are dropped. Required unless plugin_name is given.
 //   @param key - Key inside the section, e.g. "r.DefaultFeature.AntiAliasing"; its current value is replaced.
 //   @param value [string|boolean|number] - Value to write: a string written verbatim (an empty string is allowed), a JSON bool written as GConfig writes one ("True"/"False"), or a JSON number written as its text (an integer without decimals).
@@ -828,7 +826,9 @@ TSharedPtr<FJsonObject> HandleSetEngineIniValue(const TSharedPtr<FJsonObject>& P
     // Where the flush writes: the saved (generated) config of this platform.
     Data->SetStringField(TEXT("config_file_path"),
         FConfigCacheIni::GetDestIniFilename(*ConfigFile, nullptr, *FPaths::GeneratedConfigDir()));
-    return mcp_common::MakeOkReply(Data);
+    return mcp_common::MakeOutcomeReply(Data, bApplied, bApplied ? FString() : FString::Printf(
+        TEXT("set_engine_ini_value: GConfig reads [%s] %s as '%s' in %s after writing '%s' (a config file GConfig does not know, ")
+        TEXT("such as a name with .ini, is not written)."), *Section, *Key, *ReadBackValue, *ConfigFile, *Value));
 }
 
 const McpCommandFamilies::FRegistrar Registration =

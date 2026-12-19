@@ -47,7 +47,7 @@ Checks whether a translator registered with this editor's Interchange framework 
 
 *Additive, idempotent.*
 
-Create an Interchange pipeline asset of a concrete pipeline class (the generic texture, mesh, material, animation, audio, scenes, groom or assets pipelines, glTF, sparse volume texture, MaterialX). Idempotent: an object of that name already in package_path is returned with already_existed:true.
+Create an Interchange pipeline asset of a concrete pipeline class (the generic texture, mesh, material, animation, audio, scenes, groom or assets pipelines, glTF, sparse volume texture, MaterialX). Idempotent: a pipeline of that class already at package_path/asset_name is returned with already_existed:true; an object of another class there is an error. A new pipeline is created in memory; either way the pipeline is found again at its path (save_interchange_pipeline writes it).
 
 | Parameter | Type | Required | Description |
 |---|---|---|---|
@@ -86,7 +86,7 @@ Report Interchange framework availability and list the file extensions supported
 
 *Destructive.*
 
-Import a source file synchronously through the Interchange manager: unattended, no dialogs, replacing existing assets unless replace_existing is false. When the InterchangeImport plugin is not loaded the note says so.
+Import a source file synchronously through the Interchange manager: unattended, no dialogs, replacing existing assets unless replace_existing is false. imported is the manager's verdict AND at least one object handed back; an import that brings nothing back fails the call. When the InterchangeImport plugin is not loaded the note says so.
 
 | Parameter | Type | Required | Description |
 |---|---|---|---|
@@ -106,13 +106,13 @@ Register a factory class -- the Interchange step that creates one kind of asset,
 |---|---|---|---|
 | `factory_class_path` | string | yes | Class path of the factory class, e.g. "/Script/InterchangeImport.InterchangeTextureFactory"; loaded with LoadClass. |
 
-**Returns:** `{ factory_class_path, class, asset_class, registered, already_registered }`
+**Returns:** `{ factory_class_path, class, asset_class, registered, already_registered, active_factory? } -- registered is the factory the manager resolves for asset_class, read back; on a refusal the payload names the active one`
 
 ## `register_interchange_translator`
 
 *Additive, idempotent.*
 
-Register a translator class -- the Interchange reader of one or more source file formats -- with the Interchange manager for this editor session, so imports and get_interchange_supported_formats pick up its formats. Nothing is written to disk and the registration ends when the editor closes; the engine registers its own translators on startup, so this is for a class whose plugin did not. The class must load and be a concrete UInterchangeTranslatorBase subclass: anything else is refused before it is registered, since the manager would assert on the next format query. A class already registered changes nothing and reports already_registered=true, so a repeat call is harmless (idempotent). A factory, which turns translated data into assets, registers with register_interchange_factory; whether a given file can be read: can_translate_interchange_source_data.
+Register a translator class -- the Interchange reader of one or more source file formats -- with the Interchange manager for this editor session, so imports and get_interchange_supported_formats pick up its formats. Nothing is written to disk and the registration ends when the editor closes; the engine registers its own translators on startup, so this is for a class whose plugin did not. The class must load and be a concrete UInterchangeTranslatorBase subclass: anything else is refused before it is registered, since the manager would assert on the next format query. A class already registered changes nothing and reports already_registered=true, so a repeat call is harmless (idempotent). registered is read back from the manager's translator set, and the call fails when the class is not in it. A factory, which turns translated data into assets, registers with register_interchange_factory; whether a given file can be read: can_translate_interchange_source_data.
 
 | Parameter | Type | Required | Description |
 |---|---|---|---|
@@ -136,13 +136,13 @@ Reimports an asset that was imported through Interchange, from the source file a
 
 *Destructive, idempotent.*
 
-Run an Interchange reset (UInterchangeEditorScriptLibrary::ResetActors) on the editor-world actors listed by object path or persistent-level object name; the library skips actors that fail CanResetActor, and the reply does not say which were reset. Returns count, resolved and unresolved_paths. Check first with can_reset_interchange_actor.
+Run an Interchange reset (UInterchangeEditorScriptLibrary::ResetActors) on the editor-world actors listed by object path or persistent-level object name. CanResetActor is read for each one first: those that pass are reset and listed in reset_actors, the others in not_resettable. The call fails when any actor asked for is unresolved or not resettable (the resettable ones are still reset). ResetActors returns nothing, so what it changed is not verifiable. Check first with can_reset_interchange_actor.
 
 | Parameter | Type | Required | Description |
 |---|---|---|---|
 | `actor_paths` | array | yes | Actors to reset, each a full object path (e.g. "/Game/Maps/MyMap.MyMap:PersistentLevel.ActorName_0") or an object name in the persistent level; labels are not matched, and empty or unknown entries land in unresolved_paths. |
 
-**Returns:** `{ count: number, resolved: number, unresolved_paths: [string], note: string }`
+**Returns:** `{ count: number, resolved: number, unresolved_paths: [string], reset_actors: [string], not_resettable: [string], cvar_enabled: bool, note: string }`
 
 ## `reset_interchange_level_asset`
 
@@ -184,7 +184,7 @@ Write the package of an Interchange pipeline asset (a UInterchangePipelineBase l
 
 *Destructive, idempotent.*
 
-Choose the named pipeline stack Interchange uses by default for content imports (assets) or scene imports (levels) -- the DefaultPipelineStack that Project Settings > Interchange shows -- and write it to the project's DefaultEngine.ini, so it outlives the editor session. The stack must already exist in that import path's pipeline stacks: an unknown name is refused with the list of the ones there, and so is a read-only DefaultEngine.ini, both before anything changes. The previous default is overwritten and returned in previous_stack_name; choosing the stack that is already the default changes nothing (changed=false), so a repeat call is harmless (idempotent). No undo step is recorded. The content stacks and both current defaults are read with get_properties on /Script/InterchangeEngine.Default__InterchangeProjectSettings; to choose the pipelines of one imported asset instead, use set_interchange_pipelines.
+Choose the named pipeline stack Interchange uses by default for content imports (assets) or scene imports (levels) -- the DefaultPipelineStack that Project Settings > Interchange shows -- and write it to the project's DefaultEngine.ini, so it outlives the editor session. The stack must already exist in that import path's pipeline stacks: an unknown name is refused with the list of the ones there, and so is a read-only DefaultEngine.ini, both before anything changes. The previous default is overwritten and returned in previous_stack_name; choosing the stack that is already the default changes nothing (changed=false), so a repeat call is harmless (idempotent). stack_name and applied are read back off the settings, and the call fails when the default is not the stack asked for. No undo step is recorded. The content stacks and both current defaults are read with get_properties on /Script/InterchangeEngine.Default__InterchangeProjectSettings; to choose the pipelines of one imported asset instead, use set_interchange_pipelines.
 
 | Parameter | Type | Required | Description |
 |---|---|---|---|
@@ -197,11 +197,11 @@ Choose the named pipeline stack Interchange uses by default for content imports 
 
 *Destructive, idempotent.*
 
-Replace the UInterchangePipelineBase stack on an asset's UInterchangeAssetImportData.  Loads the asset + its UInterchangeAssetImportData, resolves each path in ``pipeline_paths`` via LoadObject&lt;UObject>, then calls ID->SetPipelines(InPipelines) (InterchangeAssetImportData.h, INTERCHANGEENGINE_API). Idempotent: SetPipelines resets TransientPipelines before applying (impl InterchangeAssetImportData.cpp). Marks the package dirty so the change persists on save.
+Replace the UInterchangePipelineBase stack on an asset's UInterchangeAssetImportData.  Loads the asset + its UInterchangeAssetImportData, resolves each path in ``pipeline_paths`` via LoadObject&lt;UObject>, then calls ID->SetPipelines(InPipelines) (InterchangeAssetImportData.h, INTERCHANGEENGINE_API). Idempotent: SetPipelines resets TransientPipelines before applying (impl InterchangeAssetImportData.cpp). Marks the package dirty so the change persists on save. pipeline_count is read back off the import data, and the call fails when it differs from the number of resolved pipelines (requested_pipeline_count).
 
 | Parameter | Type | Required | Description |
 |---|---|---|---|
 | `asset_path` | string | yes | Asset path (e.g. "/Game/Foo/Foo") |
 | `pipeline_paths` | array | yes | Array of fully-qualified pipeline asset paths (UObject* resolved via LoadObject). Entries that fail to resolve are reported in ``unresolved_paths`` but do not abort the call. |
 
-**Returns:** `{ asset_path: string, present: bool, pipeline_count: number, unresolved_paths: [string] }`
+**Returns:** `{ asset_path: string, present: bool, pipeline_count: number, requested_pipeline_count: number, unresolved_paths: [string] }`

@@ -10,23 +10,23 @@ Back to the [index](README.md).
 
 *Additive, idempotent.*
 
-Register a custom Gameplay Debugger category that prints chosen properties of the selected debug actor, one line per spec (IGameplayDebugger::RegisterCategory); Blueprints cannot author debugger categories, so this is the only way from MCP. Idempotent: a repeat with the same name updates its specs to the new list (already_existed true) and registers nothing new. It lives in memory for this editor session only, nothing is saved; unregister_gameplay_debugger_category is the inverse. It draws only in PIE or a game with a debug actor selected: open the debugger with the apostrophe key or the console command gdt.Toggle; the category starts enabled. A missing name, empty specs or a spec without property_name is an error and nothing is registered, as is a build without the GameplayDebugger module.
+Register a custom Gameplay Debugger category that prints chosen properties of the selected debug actor, one line per spec (IGameplayDebugger::RegisterCategory); Blueprints cannot author debugger categories, so this is the only way from MCP. Idempotent: a repeat with the same name updates its specs to the new list (already_existed true) and registers nothing new. It lives in memory for this editor session only, nothing is saved; unregister_gameplay_debugger_category is the inverse. It draws only in PIE or a game with a debug actor selected: open the debugger with the apostrophe key or the console command gdt.Toggle; the category starts enabled. A missing name, empty specs or a spec without property_name is an error and nothing is registered, as is a build without the GameplayDebugger module or one where it is not loaded. registered is the re-read of this tool's registry (the name and every spec are recorded); the debugger has no getter for its categories, so verification says not_verifiable for the engine side: check it in PIE with gdt.Toggle.
 
 | Parameter | Type | Required | Description |
 |---|---|---|---|
 | `category_name` | string | yes | Name of the category as the debugger shows it, e.g. 'MyAI'; reusing a name this tool registered updates it. |
 | `specs` | array | yes | Non-empty array of {property_name, actor_class?, color?, label?}: property_name is a property of the debug actor's class (a missing one prints '&lt;property not found>'); actor_class limits the line to actors of that class by short class name, e.g. 'Character'; color is a debugger text color such as 'white', 'red', 'green', 'yellow' or 'cyan'; label replaces the property name in the line. e.g. [{"property_name": "Health", "color": "green"}] |
 
-**Returns:** `{ category_name: string, spec_count: int, registered: bool, already_existed: bool }`
+**Returns:** `{ category_name: string, spec_count: int, registered: bool, already_existed: bool, verification: { status: "not_verifiable", ... }, verification_checks }`
 
 ## `unregister_gameplay_debugger_category`
 
 *Destructive, idempotent.*
 
-Unregisters a named GameplayDebugger category created by register_gameplay_debugger_category (GameplayDebugger.h IGameplayDebugger::UnregisterCategory, the exact inverse of RegisterCategory). Also drops the category's stored specs. Idempotent: unregistering a category that register_gameplay_debugger_category did not create is an honest no-op reporting already_absent:true.
+Unregisters a named GameplayDebugger category created by register_gameplay_debugger_category (GameplayDebugger.h IGameplayDebugger::UnregisterCategory, the exact inverse of RegisterCategory). Also drops the category's stored specs. Idempotent: unregistering a category that register_gameplay_debugger_category did not create is an honest no-op reporting already_absent:true. The MCP registry is re-read afterwards (the name and its specs are gone, or the call fails); the debugger has no getter for its categories, so verification says not_verifiable for the engine side. A build where the GameplayDebugger module is not loaded is an error.
 
 | Parameter | Type | Required | Description |
 |---|---|---|---|
 | `category_name` | string | yes | Name of the debugger category to unregister (required) |
 
-**Returns:** `{ category_name: string, unregistered: bool, already_absent: bool }`
+**Returns:** `{ category_name: string, unregistered: bool, already_absent: bool, verification: { status: "not_verifiable", ... }, verification_checks }`

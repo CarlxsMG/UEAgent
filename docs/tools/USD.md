@@ -88,7 +88,7 @@ Author a new (empty) variant set on a prim at the requested list position; idemp
 
 *Destructive.*
 
-Apply a USD API schema (e.g. "MaterialBindingAPI") to an existing prim of a registered USD stage, on the current edit target. Checks CanApplyAPI first: a schema that cannot apply returns applied=false with the USD reason in why_not instead of an error. Not saved to disk. When ApplyAPI fails, or the prim does not then report the schema (HasAPI), applied=false fails the call.
+Apply a USD API schema (e.g. "MaterialBindingAPI") to an existing prim of a registered USD stage, on the current edit target. Checks CanApplyAPI first: a schema that cannot apply fails the call (applied=false) with the USD reason in why_not, unless the prim already has it (already_applied=true, a no-op). Not saved to disk. applied is the prim re-read with HasAPI after the call: when ApplyAPI fails, or the prim does not then report the schema, applied=false fails the call.
 
 | Parameter | Type | Required | Description |
 |---|---|---|---|
@@ -96,13 +96,13 @@ Apply a USD API schema (e.g. "MaterialBindingAPI") to an existing prim of a regi
 | `schema_name` | string | yes | Schema identifier (not the C++ class name), e.g. "MaterialBindingAPI", "GeomModelAPI" |
 | `stage_name` | string | no | Name the stage was registered under by create_usd_stage or open_usd_stage; a stage already in the USD cache also matches by the end of its root layer identifier. |
 
-**Returns:** `{ applied: bool, schema_name: string, why_not?: string }`
+**Returns:** `{ applied: bool, already_applied: bool, schema_name: string, why_not?: string }`
 
 ## `clear_usd_attribute`
 
 *Destructive, idempotent.*
 
-Clear authored values of a USD attribute on a prim of an open stage: with time, only the sample at that time code; without it, the default value and every time sample. Edits the stage in memory; save_usd_stage writes it. Returns present and cleared, present false when the attribute is missing.
+Clear authored values of a USD attribute on a prim of an open stage: with time, only the sample at that time code; without it, the default value and every time sample. Edits the stage in memory; save_usd_stage writes it. Returns present and cleared, present false when the attribute is missing (a no-op). cleared is USD's return: false makes success false. still_authored is the composed attribute read again where the clear landed: true (another layer holds an opinion) gives verification not_verifiable.
 
 | Parameter | Type | Required | Description |
 |---|---|---|---|
@@ -111,13 +111,13 @@ Clear authored values of a USD attribute on a prim of an open stage: with time, 
 | `attr_name` | string | yes | Name of the attribute to clear, e.g. "size". |
 | `time` | number | no | Time code of the single sample to clear (ClearAtTime); omit it to clear the default value and all samples (Clear). |
 
-**Returns:** `{ prim_path: string, attr_name: string, cleared: bool, present: bool, time: number? }`
+**Returns:** `{ prim_path: string, attr_name: string, cleared: bool, present: bool, still_authored?: bool, time: number?, note?: string, verification, verification_checks }`
 
 ## `clear_usd_payloads`
 
 *Destructive, idempotent.*
 
-Remove the payload arcs of a prim: every payload (UsdPayloads::ClearPayloads), or with asset_path the one payload to that layer and target prim (RemovePayload). Inverse of add_usd_payload, which clear_usd_references does not touch; the edit lands on the stage's current edit target layer, as the add did. Irreversible, like every USD composition edit here (no undo). had_payloads and has_payloads are the prim read before and after (UsdPrim::HasAuthoredPayloads). A stage or prim that does not resolve is an error; a prim with no payload is an honest no-op (cleared=false). Save the layer with save_usd_stage. A prim that had payloads and that the edit did not clear fails the call.
+Remove the payload arcs of a prim: every payload (UsdPayloads::ClearPayloads), or with asset_path the one payload to that layer and target prim (RemovePayload). Inverse of add_usd_payload, which clear_usd_references does not touch; the edit lands on the stage's current edit target layer, as the add did. Irreversible, like every USD composition edit here (no undo). had_payloads and has_payloads are the prim read before and after (UsdPrim::HasAuthoredPayloads). A stage or prim that does not resolve is an error; a prim with no payload is an honest no-op (cleared=false). Save the layer with save_usd_stage. A prim that had payloads and that the edit did not clear fails the call; USD messages come back in errors and do not decide the outcome.
 
 | Parameter | Type | Required | Description |
 |---|---|---|---|
@@ -159,7 +159,7 @@ Clear the selected variant of one variant set on a prim of a cached USD stage, s
 
 *Destructive, idempotent.*
 
-Close a USD stage by its LLM-facing stage_name.  Removes the stage from the LLM-facing UEAgent::UsdRegistry::GStageNameCache AND calls UnrealUSDWrapper::EraseStageFromCache on it — this is the ONLY way to release a memory stage (memory stages are never closed automatically, even on editor shutdown). If stage_name is not in the cache the call returns success with a note rather than an error (idempotent — closing an already-closed stage is a no-op). The 'removed_from_cache' field reports whether the stage was actually present in the UnrealUSDWrapper stage cache at close time.
+Close a USD stage by its LLM-facing stage_name.  Removes the stage from the LLM-facing UEAgent::UsdRegistry::GStageNameCache AND calls UnrealUSDWrapper::EraseStageFromCache on it — this is the ONLY way to release a memory stage (memory stages are never closed automatically, even on editor shutdown). If stage_name is not in the cache the call returns success with a note rather than an error (idempotent — closing an already-closed stage is a no-op). closed is read back: the name must be gone from the registry and the stage from the USD stage cache, else success is false. 'removed_from_cache' is true when the stage was in the UnrealUSDWrapper stage cache at close time and is not after it.
 
 | Parameter | Type | Required | Description |
 |---|---|---|---|
@@ -542,20 +542,20 @@ Remove an applied API schema (e.g. "MaterialBindingAPI") from an existing prim o
 
 *Destructive.*
 
-Remove a sublayer by index from the stage's root layer's composition stack.
+Remove a sublayer by index from the stage's root layer's composition stack, in memory (save_usd_stage writes it). removed is read back: the root layer's sublayer list must have lost that entry (one entry fewer, and one removed_path entry fewer), else success is false. An unregistered stage_name or an index outside the list is an error.
 
 | Parameter | Type | Required | Description |
 |---|---|---|---|
 | `stage_name` | string | yes | Name the stage was registered under. |
 | `sublayer_index` | integer | yes | 0-based index into GetSubLayerPaths() of the root layer. |
 
-**Returns:** `{ stage_name: string, sublayer_index: int, removed: bool, new_count: int, errors: [string]? }`
+**Returns:** `{ stage_name: string, sublayer_index: int, removed: bool, removed_path: string, new_count: int, errors: [string]? }`
 
 ## `remove_usd_variant`
 
 *Destructive.*
 
-Delete one variant from a variant set of a prim of a cached USD stage: on every spec of the prim in the stage's local layer stack the variant spec goes (with the opinions authored inside it), and a selection of that variant is cleared. Inverse of add_usd_variant. Opinions on a layer outside the local stack (a reference or payload) are left as they are and counted in specs_skipped. A set the prim does not have is an error; a variant the set does not have is an honest no-op (removed=false). Irreversible, like every USD composition edit here (no undo); save with save_usd_stage. Read: list_usd_variant_sets; the whole set: remove_usd_variant_set.
+Delete one variant from a variant set of a prim of a cached USD stage: on every spec of the prim in the stage's local layer stack the variant spec goes (with the opinions authored inside it), and a selection of that variant is cleared. Inverse of add_usd_variant. Opinions on a layer outside the local stack (a reference or payload) are left as they are and counted in specs_skipped; still_present (the set re-read) with no spec skipped, or no spec edited, fails the call. A set the prim does not have is an error; a variant the set does not have is an honest no-op (removed=false). Irreversible, like every USD composition edit here (no undo); save with save_usd_stage. Read: list_usd_variant_sets; the whole set: remove_usd_variant_set.
 
 | Parameter | Type | Required | Description |
 |---|---|---|---|
@@ -570,7 +570,7 @@ Delete one variant from a variant set of a prim of a cached USD stage: on every 
 
 *Destructive.*
 
-Delete a variant set from a prim of a cached USD stage, as the variant set editor does: on every spec of the prim in the stage's local layer stack (root, sublayers, session layer) the variant set with all its variants goes, with its name in the variant set list and its selection. Inverse of add_usd_variant_set; clear_usd_variant_selection only clears the selection. Opinions authored on a layer outside the local stack (one brought in by a reference or payload) are left as they are and counted in specs_skipped, so the set can still show (still_present). A prim that does not author the set is an honest no-op (removed=false); a missing stage or prim is an error. Irreversible, like every USD composition edit here (no undo); save with save_usd_stage. Read: list_usd_variant_sets.
+Delete a variant set from a prim of a cached USD stage, as the variant set editor does: on every spec of the prim in the stage's local layer stack (root, sublayers, session layer) the variant set with all its variants goes, with its name in the variant set list and its selection. Inverse of add_usd_variant_set; clear_usd_variant_selection only clears the selection. Opinions authored on a layer outside the local stack (one brought in by a reference or payload) are left as they are and counted in specs_skipped, so the set can still show (still_present); still_present with no spec skipped, or no spec edited, fails the call. A prim that does not author the set is an honest no-op (removed=false); a missing stage or prim is an error. Irreversible, like every USD composition edit here (no undo); save with save_usd_stage. Read: list_usd_variant_sets.
 
 | Parameter | Type | Required | Description |
 |---|---|---|---|
@@ -584,7 +584,7 @@ Delete a variant set from a prim of a cached USD stage, as the variant set edito
 
 *Destructive.*
 
-Save a USD stage's file layers to disk: the root layer and every sublayer of its stack (UE::FSdfLayer::Save on each), each one only when it is dirty unless force is set. layers reports every layer with was_dirty, saved, dirty after and, for one left alone, skipped ("clean", or "anonymous" for an in-memory layer, which has no file); layers_saved counts the writes. Session layers are never saved (they are in-memory by design); a memory-only stage is exported with flatten_usd_stage instead. When nothing needs saving (every layer clean) nothing is written and the call succeeds with layers_saved 0, saved false and a note. saved is true when at least one layer was written and every dirty layer was; a dirty layer left unsaved -- its Save returned false, or it is anonymous, with no file to write -- fails the call with saved false and a save_error naming it. Use force=true to re-write clean file layers (rare — typically only when a downstream tool requires a specific mtime). list_usd_stage_layers shows which layers are dirty first.
+Save a USD stage's file layers to disk: the root layer and every sublayer of its stack (UE::FSdfLayer::Save on each), each one only when it is dirty unless force is set. layers reports every layer with was_dirty, saved, dirty after and, for one left alone, skipped ("clean", or "anonymous" for an in-memory layer, which has no file); layers_saved counts the writes. Session layers are never saved (they are in-memory by design); a memory-only stage is exported with flatten_usd_stage instead. When nothing needs saving (every layer clean) nothing is written and the call succeeds with layers_saved 0, saved false and a note. saved is true when at least one layer was written and every dirty layer was; a dirty layer left unsaved -- its Save returned false or it still reads dirty after it, or it is anonymous, with no file to write -- fails the call with saved false and a save_error naming it. Use force=true to re-write clean file layers (rare — typically only when a downstream tool requires a specific mtime). list_usd_stage_layers shows which layers are dirty first.
 
 | Parameter | Type | Required | Description |
 |---|---|---|---|
@@ -597,7 +597,7 @@ Save a USD stage's file layers to disk: the root layer and every sublayer of its
 
 *Destructive, idempotent.*
 
-Author one attribute value on a prim of a registered USD stage, at the current edit target: a time sample at time, else the default; a missing attribute is created with type_name. The JSON value converts to the declared type: bool takes a boolean; integer types a whole number in range; half, float, double and timecode a number; string, token and asset a string; pathExpression the text of the expression; vectors, colors, points and texCoords an array of numbers; a quaternion [x, y, z, w]; a matrix an array of rows; an array type a JSON array of those. Another shape or range, a text that does not parse as a path expression (the error gives USD's parse message), opaque or group (valueless by design) or a new attribute without type_name fails, writing nothing. If USD refuses it, success is false and a created attribute is removed. In memory: save_usd_stage writes it; get_usd_attribute_value reads it back.
+Author one attribute value on a prim of a registered USD stage, at the current edit target: a time sample at time, else the default; a missing attribute is created with type_name. The JSON value converts to the declared type: bool takes a boolean; integer types a whole number in range; half, float, double and timecode a number; string, token and asset a string; pathExpression the text of the expression; vectors, colors, points and texCoords an array of numbers; a quaternion [x, y, z, w]; a matrix an array of rows; an array type a JSON array of those. Another shape or range, a text that does not parse as a path expression (the error gives USD's parse message), opaque or group (valueless by design) or a new attribute without type_name fails, writing nothing. If USD refuses it, success is false and a created attribute is removed. set is read back: an authored opinion (the time sample at time, or a value) must be found on the attribute afterwards, else success is false. In memory: save_usd_stage writes it; get_usd_attribute_value reads it back.
 
 | Parameter | Type | Required | Description |
 |---|---|---|---|
@@ -627,7 +627,7 @@ Choose the layer of a registered USD stage that later authoring writes to (its e
 
 *Destructive, idempotent.*
 
-Author one metadata field (e.g. "comment", "kind", "customData", "apiSchemas", or the well-known "active" (bool; false deactivates the prim and its subtree, the reversible alternative to remove_usd_prim), "instanceable" (bool, USD native instancing), "displayName" (string UI label; the prim name does not change) and "typeName" (token, written as given, not checked against the schema registry)) on an existing prim of a registered USD stage, at the current edit target. The value is converted to the field's type, read from its resolved value or, for a standard field resolving to nothing (kind, comment, hidden, customData, apiSchemas, references...), the type Sdf registers: scalars, vectors, matrices and arrays as set_usd_attribute_value converts them; a dictionary from an object of entries; a list op from {explicit} or {prepended, appended, deleted, ordered, added} arrays of item texts, or of whole numbers for an integer list op such as inactiveIds. Any other field takes the type value names, else its JSON type. A value that does not fit writes nothing; if USD refuses the write, success is false with set=false and its errors. In memory: save_usd_stage writes it; get_usd_prim_metadata reads it back as USD resolves it.
+Author one metadata field (e.g. "comment", "kind", "customData", "apiSchemas", or the well-known "active" (bool; false deactivates the prim and its subtree, the reversible alternative to remove_usd_prim), "instanceable" (bool, USD native instancing), "displayName" (string UI label; the prim name does not change) and "typeName" (token, written as given, not checked against the schema registry)) on an existing prim of a registered USD stage, at the current edit target. The value is converted to the field's type, read from its resolved value or, for a standard field resolving to nothing (kind, comment, hidden, customData, apiSchemas, references...), the type Sdf registers: scalars, vectors, matrices and arrays as set_usd_attribute_value converts them; a dictionary from an object of entries; a list op from {explicit} or {prepended, appended, deleted, ordered, added} arrays of item texts, or of whole numbers for an integer list op such as inactiveIds. Any other field takes the type value names, else its JSON type. A value that does not fit writes nothing; if USD refuses the write, or the prim does not resolve the field afterwards, success is false with set=false and its errors. In memory: save_usd_stage writes it; get_usd_prim_metadata reads it back as USD resolves it.
 
 | Parameter | Type | Required | Description |
 |---|---|---|---|

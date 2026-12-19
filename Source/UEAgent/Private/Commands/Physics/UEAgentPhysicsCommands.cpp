@@ -725,7 +725,7 @@ TSharedPtr<FJsonObject> HandleGetCollisionInfo(const TSharedPtr<FJsonObject>& Pa
 
 // Impulse + ISM CRUD
 
-// MCP:add_impulse_to_actor - Kick a physics body: apply an impulse (or, with vel_change, a mass-independent velocity change) to an actor's primitive component, optionally at a world location for torque via AddImpulseAtLocation, or on a named skeletal bone. An impulse moves only a body that simulates physics in a world that steps it: the editor world never steps physics, even for a component with Simulate Physics on, so there the reply says applied:false with a note. Call it with world:"pie" during Play-in-Editor on a body that simulates.
+// MCP:add_impulse_to_actor - Kick a physics body: apply an impulse (or, with vel_change, a mass-independent velocity change) to an actor's primitive component, optionally at a world location for torque via AddImpulseAtLocation, or on a named skeletal bone. An impulse moves only a body that simulates physics in a world that steps it: the editor world never steps physics, even for a component with Simulate Physics on, so there the reply says applied:false with a note and success is false. With applied:true the impulse is queued for the next physics step; the resulting velocity is not read back here (verification says not_verifiable). Call it with world:"pie" during Play-in-Editor on a body that simulates.
 //   @param actor_name - Display label or internal name of the target actor (required)
 //   @param component_name - Optional primitive component name (defaults to the actor's RootComponent)
 //   @param impulse - [x, y, z] impulse vector in world units (required)
@@ -816,14 +816,20 @@ TSharedPtr<FJsonObject> HandleAddImpulseToActor(const TSharedPtr<FJsonObject>& P
                 TEXT("Turn Simulate Physics on for the component (set_properties, BodyInstance.bSimulatePhysics = true) and call this with world:\"pie\" during Play-in-Editor."),
                 *BodyName, bPieWorld ? TEXT("pie") : TEXT("editor")));
     }
-    // The call ran and changed nothing when the body does not move: `applied` says which.
-    return mcp_common::MakeOkReply(Result);
+    // What is measured: whether the body simulates in a world that steps physics, i.e. whether the impulse can act at
+    // all. The velocity change itself is queued for the next physics step, so it cannot be read back in this call.
+    return mcp_common::MakeVerifiedReply(Result, bApplied,
+        bApplied ? mcp_common::EMcpVerification::NotVerifiable : mcp_common::EMcpVerification::Failed,
+        TEXT("UPrimitiveComponent::IsSimulatingPhysics + UWorld::IsGameWorld before the impulse"),
+        TEXT("The body simulates in a world that steps physics, so the impulse is queued; the velocity it produces is applied on the next physics step and is not read here -- read the actor's velocity or location afterwards."),
+        bApplied ? FString() : FString::Printf(TEXT("add_impulse_to_actor: nothing was applied to '%s': %s"),
+            *ActorName, *Result->GetStringField(TEXT("note"))));
 }
 
-// MCP:add_instanced_static_mesh_component - Attach an InstancedStaticMeshComponent (ISM) with an optional static mesh to a placed editor-world actor (name or label), in one undo step, to scatter copies of one mesh through it with add_instanced_static_mesh_instance. Over add_component_to_actor it only saves the separate mesh write, and it is idempotent: an existing ISM (a HISM counts) is returned with already_existed=true and its mesh left as it is (static_mesh in the reply says which). Without static_mesh_path the new ISM has no mesh; a path that does not load is an error and nothing is added. Not saved (save_level). The working alternative to the foliage scatter tools, which crash the editor in this build.
+// MCP:add_instanced_static_mesh_component - Attach an InstancedStaticMeshComponent (ISM) with an optional static mesh to a placed editor-world actor (name or label), in one undo step, to scatter copies of one mesh through it with add_instanced_static_mesh_instance. Over add_component_to_actor it only saves the separate mesh write, and it is idempotent: an existing ISM (a HISM counts) is returned with already_existed=true and its mesh left as it is (static_mesh in the reply says which). Without static_mesh_path the new ISM has no mesh; a path that does not load is an error and nothing is added. Not saved (save_level). A new ISM is read back (a registered instance component of the actor, holding the requested mesh); otherwise the call fails. The working alternative to the foliage scatter tools, which crash the editor in this build.
 //   @param actor_name - Display label or internal name of the target editor-world actor (required)
 //   @param static_mesh_path - Optional /Game/... path to a UStaticMesh asset; without it the ISM has no mesh. A path that does not load is an error and nothing is added; on an existing ISM it is not applied.
-//   @returns { actor_name: string, component_name: string, component_class: string, num_instances: int, static_mesh: string (the ISM's mesh path, empty when none), already_existed: bool }
+//   @returns { actor_name: string, component_name: string, component_class: string, num_instances: int, static_mesh: string (the ISM's mesh path, empty when none), already_existed: bool, added?: bool (a new ISM: registered and listed on the actor; false, or a mesh other than the one asked, makes success false) }
 TSharedPtr<FJsonObject> HandleAddInstancedStaticMeshComponent(const TSharedPtr<FJsonObject>& Params)
 {
     FString ActorName;
@@ -859,6 +865,7 @@ TSharedPtr<FJsonObject> HandleAddInstancedStaticMeshComponent(const TSharedPtr<F
     UInstancedStaticMeshComponent* Existing = Actor->FindComponentByClass<UInstancedStaticMeshComponent>();
     if (Existing)
     {
+        // An honest no-op: the actor was read and already carries an ISM, which is what was asked for.
         TSharedPtr<FJsonObject> Result = MakeShared<FJsonObject>();
         Result->SetStringField(TEXT("actor_name"), ActorName);
         Result->SetStringField(TEXT("component_name"), Existing->GetName());
@@ -866,7 +873,7 @@ TSharedPtr<FJsonObject> HandleAddInstancedStaticMeshComponent(const TSharedPtr<F
         Result->SetNumberField(TEXT("num_instances"), Existing->GetInstanceCount());
         Result->SetStringField(TEXT("static_mesh"), MeshPathOf(Existing));
         Result->SetBoolField(TEXT("already_existed"), true);
-        return mcp_common::MakeOkReply(Result);
+        return mcp_common::MakeNoChangeReply(Result, TEXT("AActor::FindComponentByClass<UInstancedStaticMeshComponent> found one on the actor"));
     }
 
     const FScopedTransaction Transaction(LOCTEXT("AddISMComponent", "MCP: Add InstancedStaticMeshComponent"));
@@ -885,6 +892,12 @@ TSharedPtr<FJsonObject> HandleAddInstancedStaticMeshComponent(const TSharedPtr<F
 
     PrimitiveComponentUtils::RegisterInstanceComponent(Actor, ISM);
 
+    // Read back: a registered instance component of the actor, holding the mesh that was asked for.
+    const bool bOnActor = IsValid(ISM) && ISM->GetOwner() == Actor && ISM->IsRegistered()
+        && Actor->GetInstanceComponents().Contains(ISM);
+    const bool bMeshHolds = ISM->GetStaticMesh() == Mesh;
+    const bool bAdded = bOnActor && bMeshHolds;
+
     TSharedPtr<FJsonObject> Result = MakeShared<FJsonObject>();
     Result->SetStringField(TEXT("actor_name"), ActorName);
     Result->SetStringField(TEXT("component_name"), ISM->GetName());
@@ -892,7 +905,10 @@ TSharedPtr<FJsonObject> HandleAddInstancedStaticMeshComponent(const TSharedPtr<F
     Result->SetNumberField(TEXT("num_instances"), ISM->GetInstanceCount());
     Result->SetStringField(TEXT("static_mesh"), MeshPathOf(ISM));
     Result->SetBoolField(TEXT("already_existed"), false);
-    return mcp_common::MakeOkReply(Result);
+    Result->SetBoolField(TEXT("added"), bOnActor);
+    return mcp_common::MakeOutcomeReply(Result, bAdded, bAdded ? FString() : FString::Printf(
+        TEXT("add_instanced_static_mesh_component: '%s' on '%s' reads back registered_on_actor=%s, mesh '%s' after asking for '%s'."),
+        *ISM->GetName(), *ActorName, bOnActor ? TEXT("true") : TEXT("false"), *MeshPathOf(ISM), *StaticMeshPath));
 }
 
 namespace
@@ -985,9 +1001,32 @@ namespace
         }
         return FTransform(Rotation, Location, Scale);
     }
+
+    /**
+     * Whether instance Index of ISM reads back Expected (in world or component space): location within 0.05 cm (or
+     * 2e-6 of its magnitude, the float storage of far instances), rotation with scale compared as one basis matrix so a
+     * negative scale the engine decomposes into another rotation still matches. False when the index is not valid.
+     */
+    bool Physics_InstanceTransformHolds(const UInstancedStaticMeshComponent* ISM, int32 Index, const FTransform& Expected,
+        bool bWorldSpace)
+    {
+        FTransform Read;
+        if (!ISM->GetInstanceTransform(Index, Read, bWorldSpace))
+        {
+            return false;
+        }
+        FMatrix ReadBasis = Read.ToMatrixWithScale();
+        FMatrix ExpectedBasis = Expected.ToMatrixWithScale();
+        ReadBasis.SetOrigin(FVector::ZeroVector);
+        ExpectedBasis.SetOrigin(FVector::ZeroVector);
+        const double LocationTolerance = FMath::Max(0.05, Expected.GetLocation().GetAbsMax() * 2e-6);
+        const double BasisTolerance = 1e-3 * FMath::Max(1.0, Expected.GetScale3D().GetAbsMax());
+        return Read.GetLocation().Equals(Expected.GetLocation(), LocationTolerance)
+            && ReadBasis.Equals(ExpectedBasis, BasisTolerance);
+    }
 }
 
-// MCP:add_instanced_static_mesh_instance - Place one more instance of an InstancedStaticMeshComponent's mesh at a world transform -- the cheap way to scatter many copies of a mesh (rocks, props, vegetation) without spawning an actor each. Pair it with add_instanced_static_mesh_component to create the component first. Prefer this route over the foliage tools: scatter_foliage_in_box and add_foliage_instances both CRASH the editor in this build, and an ISM is the same code path a foliage actor and PCG use anyway.
+// MCP:add_instanced_static_mesh_instance - Place one more instance of an InstancedStaticMeshComponent's mesh at a world transform -- the cheap way to scatter many copies of a mesh (rocks, props, vegetation) without spawning an actor each. Pair it with add_instanced_static_mesh_component to create the component first. Prefer this route over the foliage tools: scatter_foliage_in_box and add_foliage_instances both CRASH the editor in this build, and an ISM is the same code path a foliage actor and PCG use anyway. The instance count and the new instance's transform are read back; the call fails when no instance was added or it holds another transform.
 //   @param actor_name - Display label or internal name of the actor carrying the ISM component (required)
 //   @param component_name - Optional ISM component name (defaults to the first one on the actor)
 //   @param location - [x, y, z] world-space translation (required)
@@ -1011,16 +1050,22 @@ TSharedPtr<FJsonObject> HandleAddIsmInstance(const TSharedPtr<FJsonObject>& Para
     bool bWorldSpace = true;
     Params->TryGetBoolField(TEXT("world_space"), bWorldSpace);
 
+    const int32 CountBefore = ISM->GetInstanceCount();
     const int32 InstanceIndex = ISM->AddInstance(InstanceXform, bWorldSpace);
+    const int32 CountAfter = ISM->GetInstanceCount();
+    const bool bAdded = CountAfter == CountBefore + 1
+        && Physics_InstanceTransformHolds(ISM, InstanceIndex, InstanceXform, bWorldSpace);
 
     TSharedPtr<FJsonObject> Result = MakeShared<FJsonObject>();
     Result->SetNumberField(TEXT("instance_index"), InstanceIndex);
-    Result->SetNumberField(TEXT("num_instances"), ISM->GetInstanceCount());
+    Result->SetNumberField(TEXT("num_instances"), CountAfter);
     Result->SetStringField(TEXT("component_name"), ResolvedCompName);
-    return mcp_common::MakeOkReply(Result);
+    return mcp_common::MakeOutcomeReply(Result, bAdded, bAdded ? FString() : FString::Printf(
+        TEXT("add_instanced_static_mesh_instance: '%s' went from %d to %d instance(s) and instance %d does not read back the requested transform."),
+        *ResolvedCompName, CountBefore, CountAfter, InstanceIndex));
 }
 
-// MCP:remove_instanced_static_mesh_instance - Delete ONE instance from an InstancedStaticMeshComponent by index, or, with all=true, wipe every instance in one call (the component itself stays) -- e.g. to reset a scatter before re-running it. Indices shift after a removal, so remove from the highest index down when deleting several one by one. Re-read num_instances from the reply (or get_instanced_static_mesh_instance_info) as the oracle -- removed:true alone is not proof of the final count.
+// MCP:remove_instanced_static_mesh_instance - Delete ONE instance from an InstancedStaticMeshComponent by index, or, with all=true, wipe every instance in one call (the component itself stays) -- e.g. to reset a scatter before re-running it. Indices shift after a removal, so remove from the highest index down when deleting several one by one. The instance count is read back: the call fails when one removal did not drop it by exactly one (an index out of range included), or all=true left an instance.
 //   @param actor_name - Display label or internal name of the actor carrying the ISM component (required)
 //   @param component_name - Optional ISM component name
 //   @param instance_index - Index of the instance to remove (>=0); required unless all is true, ignored when it is
@@ -1059,25 +1104,33 @@ TSharedPtr<FJsonObject> HandleRemoveIsmInstance(const TSharedPtr<FJsonObject>& P
 
     TSharedPtr<FJsonObject> Result = MakeShared<FJsonObject>();
     Result->SetBoolField(TEXT("all"), bAll);
+    const int32 CountBefore = ISM->GetInstanceCount();
+    bool bRemoveOk = false;
     if (bAll)
     {
-        const int32 CountBefore = ISM->GetInstanceCount();
         ISM->ClearInstances();
         const int32 CountAfter = ISM->GetInstanceCount();
-        Result->SetBoolField(TEXT("cleared"), CountAfter == 0);
+        bRemoveOk = CountAfter == 0;
+        Result->SetBoolField(TEXT("cleared"), bRemoveOk);
         Result->SetBoolField(TEXT("removed"), CountAfter < CountBefore);
         Result->SetNumberField(TEXT("removed_count"), CountBefore - CountAfter);
     }
     else
     {
-        Result->SetBoolField(TEXT("removed"), ISM->RemoveInstance(InstanceIndex));
+        const bool bEngineRemoved = ISM->RemoveInstance(InstanceIndex);
+        bRemoveOk = bEngineRemoved && ISM->GetInstanceCount() == CountBefore - 1;
+        Result->SetBoolField(TEXT("removed"), bRemoveOk);
     }
-    Result->SetNumberField(TEXT("num_instances"), ISM->GetInstanceCount());
+    const int32 CountNow = ISM->GetInstanceCount();
+    Result->SetNumberField(TEXT("num_instances"), CountNow);
     Result->SetStringField(TEXT("component_name"), ResolvedCompName);
-    return mcp_common::MakeOkReply(Result);
+    return mcp_common::MakeOutcomeReply(Result, bRemoveOk, bRemoveOk ? FString() : (bAll
+        ? FString::Printf(TEXT("remove_instanced_static_mesh_instance: '%s' still has %d instance(s) after ClearInstances."), *ResolvedCompName, CountNow)
+        : FString::Printf(TEXT("remove_instanced_static_mesh_instance: '%s' went from %d to %d instance(s) when removing index %d (out of range, or the engine refused)."),
+            *ResolvedCompName, CountBefore, CountNow, InstanceIndex)));
 }
 
-// MCP:set_instanced_static_mesh_instance_transform - Move, rotate or rescale ONE existing instance of an InstancedStaticMeshComponent in place, by index -- cheaper than remove + re-add and it keeps the index stable. Leave mark_render_state_dirty at its default true or the viewport keeps drawing the old transform.
+// MCP:set_instanced_static_mesh_instance_transform - Move, rotate or rescale ONE existing instance of an InstancedStaticMeshComponent in place, by index -- cheaper than remove + re-add and it keeps the index stable. Leave mark_render_state_dirty at its default true or the viewport keeps drawing the old transform. The instance's transform is read back: the call fails when the engine refused the update (an index out of range) or the instance holds another transform.
 //   @renamed-from update_instanced_static_mesh_instance_transform
 //   @param actor_name - Display label or internal name of the actor carrying the ISM component (required)
 //   @param component_name - Optional ISM component name
@@ -1108,14 +1161,18 @@ TSharedPtr<FJsonObject> HandleUpdateIsmInstanceTransform(const TSharedPtr<FJsonO
     bool bTeleport = false;
     Params->TryGetBoolField(TEXT("teleport"), bTeleport);
 
-    const bool bUpdated = ISM->UpdateInstanceTransform(
+    const bool bEngineUpdated = ISM->UpdateInstanceTransform(
         InstanceIndex, NewXform, bWorldSpace, bMarkRenderStateDirty, bTeleport);
+    const bool bUpdated = bEngineUpdated && Physics_InstanceTransformHolds(ISM, InstanceIndex, NewXform, bWorldSpace);
 
     TSharedPtr<FJsonObject> Result = MakeShared<FJsonObject>();
     Result->SetBoolField(TEXT("updated"), bUpdated);
     Result->SetNumberField(TEXT("num_instances"), ISM->GetInstanceCount());
     Result->SetStringField(TEXT("component_name"), ResolvedCompName);
-    return mcp_common::MakeOkReply(Result);
+    return mcp_common::MakeOutcomeReply(Result, bUpdated, bUpdated ? FString() : FString::Printf(
+        TEXT("set_instanced_static_mesh_instance_transform: instance %d of '%s' (%d instance(s)) %s."),
+        InstanceIndex, *ResolvedCompName, ISM->GetInstanceCount(),
+        bEngineUpdated ? TEXT("does not read back the requested transform") : TEXT("was refused by UpdateInstanceTransform (index out of range?)")));
 }
 
 // MCP:get_instanced_static_mesh_instance_info - Count the instances in an InstancedStaticMeshComponent, or read one instance's transform (location / rotation / scale) and per-instance custom data floats. Two modes from one call: omit instance_index for COUNT mode (num_instances + num_custom_data_floats -- the oracle for "did my scatter actually place anything"), pass it for per-instance mode. Reads the component in the editor world, so it needs no PIE.

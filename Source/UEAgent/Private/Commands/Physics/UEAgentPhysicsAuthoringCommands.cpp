@@ -297,18 +297,70 @@ namespace UEAgentPhysicsAuthoringImpl
         Out->SetBoolField(TEXT("parent_dominates"), CI.IsParentDominatesEnabled());
         Out->SetBoolField(TEXT("disable_collision"), CI.IsCollisionDisabled());
     }
+
+    /**
+     * The params of Settings that CI does not read back as asked, by param name: empty when every given setting
+     * landed. Numbers compare as the float the setters store; the orientation target as a quaternion, since the
+     * instance keeps it as a rotator that may come back in another (equivalent) form.
+     */
+    TArray<FString> FindDriveMismatches(FConstraintInstance& CI, const PhysicsConstraintUtils::FDriveSettings& Settings)
+    {
+        TArray<FString> Mismatches;
+        const auto Check = [&Mismatches](bool bGiven, bool bMatches, const TCHAR* Param)
+        {
+            if (bGiven && !bMatches)
+            {
+                Mismatches.Add(Param);
+            }
+        };
+        const auto Near = [](double Wanted, float Read) { return FMath::IsNearlyEqual(static_cast<float>(Wanted), Read, KINDA_SMALL_NUMBER); };
+
+        float AngSpring = 0.0f, AngDamping = 0.0f, AngForce = 0.0f;
+        CI.GetAngularDriveParams(AngSpring, AngDamping, AngForce);
+        float LinSpring = 0.0f, LinDamping = 0.0f, LinForce = 0.0f;
+        CI.GetLinearDriveParams(LinSpring, LinDamping, LinForce);
+        float LinAlpha = 0.0f, AngAlpha = 0.0f, LinTol = 0.0f, AngTol = 0.0f;
+        CI.GetProjectionParams(LinAlpha, AngAlpha, LinTol, AngTol);
+
+        Check(Settings.AngularDriveMode.bGiven, CI.GetAngularDriveMode() == Settings.AngularDriveMode.Value, TEXT("angular_drive_mode"));
+        Check(Settings.AngularOrientationDrive.bGiven, CI.IsAngularOrientationDriveEnabled() == Settings.AngularOrientationDrive.Value, TEXT("angular_orientation_drive"));
+        Check(Settings.AngularVelocityDrive.bGiven, CI.IsAngularVelocityDriveEnabled() == Settings.AngularVelocityDrive.Value, TEXT("angular_velocity_drive"));
+        Check(Settings.AngularDriveSpring.bGiven, Near(Settings.AngularDriveSpring.Value, AngSpring), TEXT("angular_drive_spring"));
+        Check(Settings.AngularDriveDamping.bGiven, Near(Settings.AngularDriveDamping.Value, AngDamping), TEXT("angular_drive_damping"));
+        Check(Settings.AngularDriveForceLimit.bGiven, Near(Settings.AngularDriveForceLimit.Value, AngForce), TEXT("angular_drive_force_limit"));
+        Check(Settings.AngularOrientationTarget.bGiven,
+            FQuat(CI.GetAngularOrientationTarget()).Equals(FQuat(Settings.AngularOrientationTarget.Value), 1.e-4), TEXT("angular_orientation_target"));
+        Check(Settings.LinearPositionDrive.bGiven, CI.IsLinearPositionDriveEnabled() == Settings.LinearPositionDrive.Value, TEXT("linear_position_drive"));
+        Check(Settings.LinearVelocityDrive.bGiven, CI.IsLinearVelocityDriveEnabled() == Settings.LinearVelocityDrive.Value, TEXT("linear_velocity_drive"));
+        Check(Settings.LinearDriveSpring.bGiven, Near(Settings.LinearDriveSpring.Value, LinSpring), TEXT("linear_drive_spring"));
+        Check(Settings.LinearDriveDamping.bGiven, Near(Settings.LinearDriveDamping.Value, LinDamping), TEXT("linear_drive_damping"));
+        Check(Settings.LinearDriveForceLimit.bGiven, Near(Settings.LinearDriveForceLimit.Value, LinForce), TEXT("linear_drive_force_limit"));
+        Check(Settings.LinearPositionTarget.bGiven,
+            CI.GetLinearPositionTarget().Equals(Settings.LinearPositionTarget.Value, KINDA_SMALL_NUMBER), TEXT("linear_position_target"));
+        Check(Settings.LinearBreakable.bGiven, CI.IsLinearBreakable() == Settings.LinearBreakable.Value, TEXT("linear_breakable"));
+        Check(Settings.LinearBreakThreshold.bGiven, Near(Settings.LinearBreakThreshold.Value, CI.GetLinearBreakThreshold()), TEXT("linear_break_threshold"));
+        Check(Settings.AngularBreakable.bGiven, CI.IsAngularBreakable() == Settings.AngularBreakable.Value, TEXT("angular_breakable"));
+        Check(Settings.AngularBreakThreshold.bGiven, Near(Settings.AngularBreakThreshold.Value, CI.GetAngularBreakThreshold()), TEXT("angular_break_threshold"));
+        Check(Settings.ProjectionEnabled.bGiven, CI.IsProjectionEnabled() == Settings.ProjectionEnabled.Value, TEXT("projection_enabled"));
+        Check(Settings.ProjectionLinearAlpha.bGiven, Near(Settings.ProjectionLinearAlpha.Value, LinAlpha), TEXT("projection_linear_alpha"));
+        Check(Settings.ProjectionAngularAlpha.bGiven, Near(Settings.ProjectionAngularAlpha.Value, AngAlpha), TEXT("projection_angular_alpha"));
+        Check(Settings.ProjectionLinearTolerance.bGiven, Near(Settings.ProjectionLinearTolerance.Value, LinTol), TEXT("projection_linear_tolerance"));
+        Check(Settings.ProjectionAngularTolerance.bGiven, Near(Settings.ProjectionAngularTolerance.Value, AngTol), TEXT("projection_angular_tolerance"));
+        Check(Settings.ParentDominates.bGiven, CI.IsParentDominatesEnabled() == Settings.ParentDominates.Value, TEXT("parent_dominates"));
+        return Mismatches;
+    }
 }
 
 // --------------------------------------------------------------------------- //
 // create_physical_material
 // --------------------------------------------------------------------------- //
-// MCP:create_physical_material - Create and save a UPhysicalMaterial asset, optionally setting surface/object properties.  Idempotent: if the asset already exists it is loaded, any provided values are re-applied, and a stable payload is returned.
+// MCP:create_physical_material - Create and save a UPhysicalMaterial asset, optionally setting surface/object properties.  Idempotent: if the asset already exists it is loaded, any provided values are re-applied, and a stable payload is returned. The values are read back off the asset (applied) and the package file is looked up on disk after the save; a value that differs, or a failed save, makes success false with saved=false and save_error for the latter. created is true only for a new asset whose package reached disk.
 //   @param name - Asset name (e.g. 'PM_Rubber').
 //   @param package_path - Target /Game package path (optional, default "/Game/Physics")
 //   @param friction - Optional Friction value to set on creation
 //   @param restitution - Optional Restitution value to set on creation
 //   @param density - Optional Density value (g/cm^3) to set on creation
-//   @returns { name: string, asset_path: string, package_path: string, friction: number, restitution: number, density: number, already_existed: bool, created: bool }
+//   @returns { name: string, asset_path: string, package_path: string, friction: number, restitution: number, density: number, already_existed: bool, created: bool, applied: bool, saved: bool, save_error?: string }
 
 TSharedPtr<FJsonObject> HandleCreatePhysicalMaterial(const TSharedPtr<FJsonObject>& Params)
 {
@@ -373,28 +425,43 @@ TSharedPtr<FJsonObject> HandleCreatePhysicalMaterial(const TSharedPtr<FJsonObjec
     }
 
     FString SaveError;
-    if (!mcp_common::SaveAssetPackage(Package, PhysMat, SaveError))
+    bool bSaved = mcp_common::SaveAssetPackage(Package, PhysMat, SaveError);
+    // The package found again on disk is what makes the asset exist beyond this session.
+    FString PackageFile;
+    if (bSaved && !mcp_common::FindPackageFileOnDisk(FullPath, PackageFile))
     {
-        return mcp_common::MakeErrorReply(SaveError);
+        bSaved = false;
+        SaveError = FString::Printf(TEXT("the save reported success but no package file for %s is on disk"), *FullPath);
     }
+
+    // Read back the live values from the asset; each given value must hold as the float the asset stores.
+    const bool bApplied = (!bHasFriction || PhysMat->Friction == static_cast<float>(Friction))
+        && (!bHasRestitution || PhysMat->Restitution == static_cast<float>(Restitution))
+        && (!bHasDensity || PhysMat->Density == static_cast<float>(Density));
 
     TSharedPtr<FJsonObject> Result = MakeShared<FJsonObject>();
     Result->SetStringField(TEXT("name"), Name);
     Result->SetStringField(TEXT("asset_path"), FullPath);
     Result->SetStringField(TEXT("package_path"), PackagePath);
-    // Read back the live values from the asset.
     Result->SetNumberField(TEXT("friction"), PhysMat->Friction);
     Result->SetNumberField(TEXT("restitution"), PhysMat->Restitution);
     Result->SetNumberField(TEXT("density"), PhysMat->Density);
     Result->SetBoolField(TEXT("already_existed"), bAlreadyExisted);
-    Result->SetBoolField(TEXT("created"), true);
-    return mcp_common::MakeOkReply(Result);
+    Result->SetBoolField(TEXT("created"), !bAlreadyExisted && bSaved);
+    Result->SetBoolField(TEXT("applied"), bApplied);
+    if (!bApplied)
+    {
+        mcp_common::AddSaveOutcome(Result, bSaved, SaveError);
+        return mcp_common::MakeOutcomeReply(Result, false,
+            mcp_common::MeasuredOutcomeError(TEXT("create_physical_material"), TEXT("applied")));
+    }
+    return mcp_common::MakeSavedReply(Result, bSaved, TEXT("create_physical_material"), SaveError);
 }
 
 // --------------------------------------------------------------------------- //
 // set_physical_material_properties
 // --------------------------------------------------------------------------- //
-// MCP:set_physical_material_properties - Set friction, restitution, density, combine modes, surface type, mass power and sleep thresholds of a PhysicalMaterial asset as one undo step, then save it. Over set_properties: it clamps to the engine ranges, turns combine-mode overrides on, and saves; like a Details-panel edit it runs PostEditChange, so bodies using the material in this session see the new values. Bad enum names, or a call with no field, fail before writing. Values the material already has give changed=false and saved=false; a failed save makes success false, with saved=false and save_error, and still returns the values read back.
+// MCP:set_physical_material_properties - Set friction, restitution, density, combine modes, surface type, mass power and sleep thresholds of a PhysicalMaterial asset as one undo step, then save it. Over set_properties: it clamps to the engine ranges, turns combine-mode overrides on, and saves; like a Details-panel edit it runs PostEditChange, so bodies using the material in this session see the new values. Bad enum names, or a call with no field, fail before writing. Each *_applied is read back (the clamped value is on the material), and one that is not makes success false. Values the material already has give changed=false and saved=false; a failed save makes success false, with saved=false and save_error, and still returns the values read back.
 //   @retired set_properties - object_path=<physical material>, properties={"Friction":..,"Restitution":..,"Density":..,"bOverrideFrictionCombineMode":true,"FrictionCombineMode":"Max"}, clamp=true, save=true
 //   @param physical_material_path - /Game path to the physical material asset.
 //   @param friction - Optional new (kinetic) Friction value (>= 0)
@@ -478,17 +545,25 @@ TSharedPtr<FJsonObject> HandleSetPhysicalMaterialProperties(const TSharedPtr<FJs
     };
     const FString Before = Snapshot();
 
+    // Clamp to the engine's own UPROPERTY meta ranges so authored values are physically valid; these clamped
+    // values are what the re-read is compared with.
+    const float WantFriction       = FMath::Max(0.0f, static_cast<float>(Friction));                 // ClampMin=0
+    const float WantStaticFriction = FMath::Max(0.0f, static_cast<float>(StaticFriction));           // ClampMin=0
+    const float WantRestitution    = FMath::Clamp(static_cast<float>(Restitution), 0.0f, 1.0f);      // [0,1]
+    const float WantDensity        = FMath::Max(0.0f, static_cast<float>(Density));                  // ClampMin=0
+    const float WantRaiseMass      = FMath::Clamp(static_cast<float>(RaiseMass), 0.1f, 1.0f);        // [0.1,1]
+    const float WantSleepLin       = FMath::Max(0.0f, static_cast<float>(SleepLin));                 // ClampMin=0
+    const float WantSleepAng       = FMath::Max(0.0f, static_cast<float>(SleepAng));                 // ClampMin=0
     {
         const FScopedTransaction Transaction(LOCTEXT("SetPhysMatProps", "MCP: Set Physical Material Properties"));
         PhysMat->Modify();
-        // Clamp to the engine's own UPROPERTY meta ranges so authored values are physically valid.
-        if (bHasFriction)       { PhysMat->Friction       = FMath::Max(0.0f, static_cast<float>(Friction)); }                 // ClampMin=0
-        if (bHasStaticFriction) { PhysMat->StaticFriction = FMath::Max(0.0f, static_cast<float>(StaticFriction)); }           // ClampMin=0
-        if (bHasRestitution)    { PhysMat->Restitution    = FMath::Clamp(static_cast<float>(Restitution), 0.0f, 1.0f); }      // [0,1]
-        if (bHasDensity)        { PhysMat->Density        = FMath::Max(0.0f, static_cast<float>(Density)); }                  // ClampMin=0
-        if (bHasRaiseMass)      { PhysMat->RaiseMassToPower = FMath::Clamp(static_cast<float>(RaiseMass), 0.1f, 1.0f); }       // [0.1,1]
-        if (bHasSleepLin)       { PhysMat->SleepLinearVelocityThreshold  = FMath::Max(0.0f, static_cast<float>(SleepLin)); }  // ClampMin=0
-        if (bHasSleepAng)       { PhysMat->SleepAngularVelocityThreshold = FMath::Max(0.0f, static_cast<float>(SleepAng)); }  // ClampMin=0
+        if (bHasFriction)       { PhysMat->Friction       = WantFriction; }
+        if (bHasStaticFriction) { PhysMat->StaticFriction = WantStaticFriction; }
+        if (bHasRestitution)    { PhysMat->Restitution    = WantRestitution; }
+        if (bHasDensity)        { PhysMat->Density        = WantDensity; }
+        if (bHasRaiseMass)      { PhysMat->RaiseMassToPower = WantRaiseMass; }
+        if (bHasSleepLin)       { PhysMat->SleepLinearVelocityThreshold  = WantSleepLin; }
+        if (bHasSleepAng)       { PhysMat->SleepAngularVelocityThreshold = WantSleepAng; }
         if (bHasFrictionMode)
         {
             PhysMat->bOverrideFrictionCombineMode = true;   // editcondition gate — must be set for the mode to apply
@@ -504,6 +579,23 @@ TSharedPtr<FJsonObject> HandleSetPhysicalMaterialProperties(const TSharedPtr<FJs
         // physics engine's material, so bodies already using it in this session see them.
         PhysMat->PostEditChange();
     }
+
+    // Each *_applied is measured: the field was given and the material reads back the (clamped) value written.
+    const auto Landed = [](bool bGiven, float Wanted, float Read) { return bGiven && FMath::IsNearlyEqual(Wanted, Read, KINDA_SMALL_NUMBER); };
+    const bool bFrictionApplied       = Landed(bHasFriction, WantFriction, PhysMat->Friction);
+    const bool bStaticFrictionApplied = Landed(bHasStaticFriction, WantStaticFriction, PhysMat->StaticFriction);
+    const bool bRestitutionApplied    = Landed(bHasRestitution, WantRestitution, PhysMat->Restitution);
+    const bool bDensityApplied        = Landed(bHasDensity, WantDensity, PhysMat->Density);
+    const bool bRaiseMassApplied      = Landed(bHasRaiseMass, WantRaiseMass, PhysMat->RaiseMassToPower);
+    const bool bSleepLinApplied       = Landed(bHasSleepLin, WantSleepLin, PhysMat->SleepLinearVelocityThreshold);
+    const bool bSleepAngApplied       = Landed(bHasSleepAng, WantSleepAng, PhysMat->SleepAngularVelocityThreshold);
+    const bool bFrictionModeApplied   = bHasFrictionMode && PhysMat->bOverrideFrictionCombineMode && PhysMat->FrictionCombineMode == FrictionMode;
+    const bool bRestitutionModeApplied = bHasRestitutionMode && PhysMat->bOverrideRestitutionCombineMode && PhysMat->RestitutionCombineMode == RestitutionMode;
+    const bool bSurfaceApplied        = bHasSurface && PhysMat->SurfaceType == Surface;
+    const bool bAllApplied = bFrictionApplied == bHasFriction && bStaticFrictionApplied == bHasStaticFriction
+        && bRestitutionApplied == bHasRestitution && bDensityApplied == bHasDensity && bRaiseMassApplied == bHasRaiseMass
+        && bSleepLinApplied == bHasSleepLin && bSleepAngApplied == bHasSleepAng && bFrictionModeApplied == bHasFrictionMode
+        && bRestitutionModeApplied == bHasRestitutionMode && bSurfaceApplied == bHasSurface;
 
     // Values the material already had: nothing to save.
     const bool bChanged = Snapshot() != Before;
@@ -525,23 +617,34 @@ TSharedPtr<FJsonObject> HandleSetPhysicalMaterialProperties(const TSharedPtr<FJs
     Result->SetNumberField(TEXT("raise_mass_to_power"), PhysMat->RaiseMassToPower);
     Result->SetNumberField(TEXT("sleep_linear_velocity_threshold"), PhysMat->SleepLinearVelocityThreshold);
     Result->SetNumberField(TEXT("sleep_angular_velocity_threshold"), PhysMat->SleepAngularVelocityThreshold);
-    Result->SetBoolField(TEXT("friction_applied"), bHasFriction);
-    Result->SetBoolField(TEXT("static_friction_applied"), bHasStaticFriction);
-    Result->SetBoolField(TEXT("restitution_applied"), bHasRestitution);
-    Result->SetBoolField(TEXT("density_applied"), bHasDensity);
-    Result->SetBoolField(TEXT("friction_combine_mode_applied"), bHasFrictionMode);
-    Result->SetBoolField(TEXT("restitution_combine_mode_applied"), bHasRestitutionMode);
-    Result->SetBoolField(TEXT("surface_type_applied"), bHasSurface);
-    Result->SetBoolField(TEXT("raise_mass_to_power_applied"), bHasRaiseMass);
-    Result->SetBoolField(TEXT("sleep_linear_velocity_threshold_applied"), bHasSleepLin);
-    Result->SetBoolField(TEXT("sleep_angular_velocity_threshold_applied"), bHasSleepAng);
+    Result->SetBoolField(TEXT("friction_applied"), bFrictionApplied);
+    Result->SetBoolField(TEXT("static_friction_applied"), bStaticFrictionApplied);
+    Result->SetBoolField(TEXT("restitution_applied"), bRestitutionApplied);
+    Result->SetBoolField(TEXT("density_applied"), bDensityApplied);
+    Result->SetBoolField(TEXT("friction_combine_mode_applied"), bFrictionModeApplied);
+    Result->SetBoolField(TEXT("restitution_combine_mode_applied"), bRestitutionModeApplied);
+    Result->SetBoolField(TEXT("surface_type_applied"), bSurfaceApplied);
+    Result->SetBoolField(TEXT("raise_mass_to_power_applied"), bRaiseMassApplied);
+    Result->SetBoolField(TEXT("sleep_linear_velocity_threshold_applied"), bSleepLinApplied);
+    Result->SetBoolField(TEXT("sleep_angular_velocity_threshold_applied"), bSleepAngApplied);
     Result->SetBoolField(TEXT("updated"), bChanged);
     Result->SetBoolField(TEXT("changed"), bChanged);
+    if (!bAllApplied)
+    {
+        Result->SetBoolField(TEXT("saved"), bSaved);
+        if (!SaveError.IsEmpty())
+        {
+            Result->SetStringField(TEXT("save_error"), SaveError);
+        }
+        return mcp_common::MakeOutcomeReply(Result, false, FString::Printf(
+            TEXT("set_physical_material_properties: a given field did not read back as written (see the *_applied fields) on %s."), *MatPath));
+    }
     if (!bChanged)
     {
+        // Every given field reads back as asked and the snapshot did not move: the material already had them.
         Result->SetBoolField(TEXT("saved"), false);
         Result->SetStringField(TEXT("note"), TEXT("The material already had these values; nothing was saved."));
-        return mcp_common::MakeOkReply(Result);
+        return mcp_common::MakeNoChangeReply(Result, TEXT("every given field reads back as asked and the material's fields read the same as before the write"));
     }
     return mcp_common::MakeSavedReply(Result, bSaved, TEXT("set_physical_material_properties"), SaveError);
 }
@@ -549,7 +652,7 @@ TSharedPtr<FJsonObject> HandleSetPhysicalMaterialProperties(const TSharedPtr<FJs
 // --------------------------------------------------------------------------- //
 // spawn_physics_constraint
 // --------------------------------------------------------------------------- //
-// MCP:spawn_physics_constraint - Spawns an APhysicsConstraintActor in the editor world at location (zero rotation) in an undo transaction and optionally sets the two actors it constrains, found by object name or label (first match), then recomputes the joint frames; spawn_actor has no constraint type. A name that matches no actor is skipped, not an error: check actor1_wired and actor2_wired. Each call adds a new actor; the level is not saved. Tune it with set_physics_constraint_limits and set_physics_constraint_drives, read it with get_physics_constraint_info; for joints inside a Physics Asset use add_physics_asset_constraint.
+// MCP:spawn_physics_constraint - Spawns an APhysicsConstraintActor in the editor world at location (zero rotation) in an undo transaction and optionally sets the two actors it constrains, found by object name or label (first match), then recomputes the joint frames; spawn_actor has no constraint type. A name that matches no actor is skipped, not an error: check actor1_wired and actor2_wired. The spawned actor (alive in the editor world at location) and each wired actor are read back; a mismatch fails the call. Each call adds a new actor; the level is not saved. Tune it with set_physics_constraint_limits and set_physics_constraint_drives, read it with get_physics_constraint_info; for joints inside a Physics Asset use add_physics_asset_constraint.
 //   @param location - World [x, y, z] for the constraint actor (defaults to origin)
 //   @param actor1_name - Optional name/label of the first actor to constrain
 //   @param actor2_name - Optional name/label of the second actor to constrain
@@ -577,31 +680,39 @@ TSharedPtr<FJsonObject> HandleSpawnPhysicsConstraint(const TSharedPtr<FJsonObjec
 
     // Optionally wire the two constrained actors by label/name.
     FString Actor1Name, Actor2Name;
-    bool bWired1 = false, bWired2 = false;
+    AActor* A1 = nullptr;
+    AActor* A2 = nullptr;
     if (Params->TryGetStringField(TEXT("actor1_name"), Actor1Name) && !Actor1Name.IsEmpty())
     {
-        if (AActor* A1 = mcp_common::FindActorByName(World, Actor1Name))
+        A1 = mcp_common::FindActorByName(World, Actor1Name);
+        if (A1)
         {
             ConstraintComp->Modify();
             ConstraintComp->ConstraintActor1 = A1;
-            bWired1 = true;
         }
     }
     if (Params->TryGetStringField(TEXT("actor2_name"), Actor2Name) && !Actor2Name.IsEmpty())
     {
-        if (AActor* A2 = mcp_common::FindActorByName(World, Actor2Name))
+        A2 = mcp_common::FindActorByName(World, Actor2Name);
+        if (A2)
         {
             ConstraintComp->Modify();
             ConstraintComp->ConstraintActor2 = A2;
-            bWired2 = true;
         }
     }
 
-    if (bWired1 || bWired2)
+    if (A1 || A2)
     {
         // Re-evaluate the joint reference frames from the connected bodies.
         ConstraintComp->UpdateConstraintFrames();
     }
+
+    // Read back: the actor alive in the editor world where it was asked to be, and each resolved actor wired.
+    const bool bSpawned = IsValid(ConstraintActor) && !ConstraintActor->IsActorBeingDestroyed()
+        && ConstraintActor->GetWorld() == World && ConstraintActor->GetActorLocation().Equals(Location, 0.01);
+    const bool bWired1 = A1 != nullptr && ConstraintComp->ConstraintActor1 == A1;
+    const bool bWired2 = A2 != nullptr && ConstraintComp->ConstraintActor2 == A2;
+    const bool bOk = bSpawned && (A1 == nullptr || bWired1) && (A2 == nullptr || bWired2);
 
     TSharedPtr<FJsonObject> Result = MakeShared<FJsonObject>();
     Result->SetStringField(TEXT("actor_name"), ConstraintActor->GetActorLabel());
@@ -611,8 +722,12 @@ TSharedPtr<FJsonObject> HandleSpawnPhysicsConstraint(const TSharedPtr<FJsonObjec
     Result->SetBoolField(TEXT("actor1_wired"), bWired1);
     Result->SetBoolField(TEXT("actor2_wired"), bWired2);
     UEAgentPhysicsAuthoringImpl::AddConstrainedActorFields(Result, ConstraintComp);
-    Result->SetBoolField(TEXT("spawned"), true);
-    return mcp_common::MakeOkReply(Result);
+    Result->SetBoolField(TEXT("spawned"), bSpawned);
+    return mcp_common::MakeOutcomeReply(Result, bOk, bOk ? FString() : FString::Printf(
+        TEXT("spawn_physics_constraint: '%s' reads back spawned=%s (location %s, asked %s), actor1_wired=%s, actor2_wired=%s."),
+        *ConstraintActor->GetName(), bSpawned ? TEXT("true") : TEXT("false"),
+        *ConstraintActor->GetActorLocation().ToString(), *Location.ToString(),
+        bWired1 ? TEXT("true") : TEXT("false"), bWired2 ? TEXT("true") : TEXT("false")));
 }
 
 // --------------------------------------------------------------------------- //
@@ -689,7 +804,7 @@ TSharedPtr<FJsonObject> HandleSetConstraintLimits(const TSharedPtr<FJsonObject>&
 // --------------------------------------------------------------------------- //
 // set_physics_constraint_drives
 // --------------------------------------------------------------------------- //
-// MCP:set_physics_constraint_drives - Set linear/angular drives (motors), breakable thresholds, projection, and collision/dominance on a world APhysicsConstraintActor's UPhysicsConstraintComponent — the "behavior beyond limits" (read-modify-write; only provided fields change; idempotent set-to-fixed-value).  Authoring-only: the values are written into the component's serialized ConstraintInstance template and persist; the live motor torque is only applied while simulating (PIE).  Distinct from the UPhysicsAsset constraint drives (set_physics_asset_constraint_drives), which author a ragdoll joint inside an asset.
+// MCP:set_physics_constraint_drives - Set linear/angular drives (motors), breakable thresholds, projection, and collision/dominance on a world APhysicsConstraintActor's UPhysicsConstraintComponent — the "behavior beyond limits" (read-modify-write; only provided fields change; idempotent set-to-fixed-value).  Authoring-only: the values are written into the component's serialized ConstraintInstance template and persist; the live motor torque is only applied while simulating (PIE).  updated is read back: every given setting is compared with the constraint instance, and one that differs is listed in mismatched and makes success false; constraint_broken is read from the component (only a live joint breaks). Distinct from the UPhysicsAsset constraint drives (set_physics_asset_constraint_drives), which author a ragdoll joint inside an asset.
 //   @param constraint_actor_name - Label/name of the APhysicsConstraintActor (as spawned by spawn_physics_constraint).
 //   @param angular_drive_mode - Optional angular drive mode: SLERP|TwistAndSwing (dispatches the orientation/velocity enable path).
 //   @param angular_orientation_drive - Optional: enable the angular orientation (position) drive.
@@ -716,7 +831,7 @@ TSharedPtr<FJsonObject> HandleSetConstraintLimits(const TSharedPtr<FJsonObject>&
 //   @param parent_dominates - Optional: the parent body is unaffected by the child's motion.
 //   @param disable_collision - Optional: disable collision between the two constrained bodies.
 //   @param break_constraint - Optional: if true, immediately break the (live) constraint via BreakConstraint().
-//   @returns { constraint_actor_name: string, constraint_component: string, applied_count: int, angular_drive_mode: string, angular_orientation_drive: bool, angular_velocity_drive: bool, angular_drive_spring: number, angular_drive_damping: number, angular_drive_force_limit: number, angular_orientation_target: [number], linear_position_drive: bool, linear_velocity_drive: bool, linear_drive_spring: number, linear_drive_damping: number, linear_drive_force_limit: number, linear_position_target: [number], linear_breakable: bool, linear_break_threshold: number, angular_breakable: bool, angular_break_threshold: number, projection_enabled: bool, projection_linear_alpha: number, projection_angular_alpha: number, projection_linear_tolerance: number, projection_angular_tolerance: number, parent_dominates: bool, disable_collision: bool, constraint_broken: bool, note: string, updated: bool }
+//   @returns { constraint_actor_name: string, constraint_component: string, applied_count: int, angular_drive_mode: string, angular_orientation_drive: bool, angular_velocity_drive: bool, angular_drive_spring: number, angular_drive_damping: number, angular_drive_force_limit: number, angular_orientation_target: [number], linear_position_drive: bool, linear_velocity_drive: bool, linear_drive_spring: number, linear_drive_damping: number, linear_drive_force_limit: number, linear_position_target: [number], linear_breakable: bool, linear_break_threshold: number, angular_breakable: bool, angular_break_threshold: number, projection_enabled: bool, projection_linear_alpha: number, projection_angular_alpha: number, projection_linear_tolerance: number, projection_angular_tolerance: number, parent_dominates: bool, disable_collision: bool, constraint_broken: bool, note: string, updated: bool, mismatched?: [string] }
 
 TSharedPtr<FJsonObject> HandleSetPhysicsConstraintDrives(const TSharedPtr<FJsonObject>& Params)
 {
@@ -734,9 +849,12 @@ TSharedPtr<FJsonObject> HandleSetPhysicsConstraintDrives(const TSharedPtr<FJsonO
         return Error;
     }
 
-    int32 Applied = 0;
-    bool bBrokeConstraint = false;
+    bool bDisableCollision = false;
+    const bool bHasDisableCollision = Params->TryGetBoolField(TEXT("disable_collision"), bDisableCollision);
+    bool bBreakRequested = false;
+    Params->TryGetBoolField(TEXT("break_constraint"), bBreakRequested);
 
+    int32 Applied = 0;
     {
         const FScopedTransaction Transaction(LOCTEXT("SetConstraintDrives", "MCP: Set Physics Constraint Drives"));
         ConstraintComp->Modify();
@@ -746,39 +864,67 @@ TSharedPtr<FJsonObject> HandleSetPhysicsConstraintDrives(const TSharedPtr<FJsonO
         FConstraintInstance& CI = ConstraintComp->ConstraintInstance;
         Applied = PhysicsConstraintUtils::ApplyDriveSettings(CI, Drives);
 
-        bool Flag = false;
-        if (Params->TryGetBoolField(TEXT("disable_collision"), Flag))
+        if (bHasDisableCollision)
         {
-            CI.SetDisableCollision(Flag);
+            CI.SetDisableCollision(bDisableCollision);
             ++Applied;
         }
 
         // An explicit break of the live constraint (a component-level operation).
-        if (Params->TryGetBoolField(TEXT("break_constraint"), Flag) && Flag)
+        if (bBreakRequested)
         {
             ConstraintComp->BreakConstraint();
-            bBrokeConstraint = true;
             ++Applied;
         }
     }
 
+    // updated is measured: every given setting is read back from the component's ConstraintInstance.
+    FConstraintInstance& ReadCI = ConstraintComp->ConstraintInstance;
+    TArray<FString> Mismatches = UEAgentPhysicsAuthoringImpl::FindDriveMismatches(ReadCI, Drives);
+    if (bHasDisableCollision && ReadCI.IsCollisionDisabled() != bDisableCollision)
+    {
+        Mismatches.Add(TEXT("disable_collision"));
+    }
+    const bool bUpdated = Mismatches.IsEmpty();
+    // A break only acts on a live joint (one the physics scene created), so it is read, not assumed.
+    const bool bBroken = ConstraintComp->IsBroken();
+    const bool bBreakUnobserved = bBreakRequested && !bBroken;
+
     TSharedPtr<FJsonObject> Result = UEAgentPhysicsAuthoringImpl::StartConstraintReply(ConstraintActor, ConstraintComp);
     Result->SetNumberField(TEXT("applied_count"), Applied);
-    UEAgentPhysicsAuthoringImpl::AddDriveFields(Result, ConstraintComp->ConstraintInstance);
-    Result->SetBoolField(TEXT("constraint_broken"), bBrokeConstraint);
-    // HONEST: drives author the serialized template and persist headless; the actual motor torque
-    // is only produced while the physics sim runs (PIE). break_constraint also only affects a live joint.
+    UEAgentPhysicsAuthoringImpl::AddDriveFields(Result, ReadCI);
+    Result->SetBoolField(TEXT("constraint_broken"), bBroken);
     Result->SetStringField(TEXT("note"),
-        TEXT("Drive/breakable/projection values are authored into the constraint template and persist headless; "
-             "the live motor torque (and an effective BreakConstraint) only occur while simulating (PIE)."));
-    Result->SetBoolField(TEXT("updated"), true);
-    return mcp_common::MakeOkReply(Result);
+        TEXT("Drive/breakable/projection values are authored into the constraint template and read back from it; "
+             "the live motor torque only occurs while simulating (PIE), and break_constraint only breaks a live joint."));
+    Result->SetBoolField(TEXT("updated"), bUpdated);
+    if (!bUpdated)
+    {
+        Result->SetArrayField(TEXT("mismatched"), mcp_common::StringsToJson(Mismatches));
+    }
+
+    mcp_common::EMcpVerification Verification = mcp_common::EMcpVerification::Verified;
+    if (!bUpdated)
+    {
+        Verification = mcp_common::EMcpVerification::Failed;
+    }
+    else if (bBreakUnobserved)
+    {
+        Verification = mcp_common::EMcpVerification::NotVerifiable;
+    }
+    return mcp_common::MakeVerifiedReply(Result, bUpdated, Verification,
+        TEXT("re-read of the component's FConstraintInstance after the write"),
+        bBreakUnobserved
+            ? FString(TEXT("Every given setting reads back; break_constraint found no live joint to break (none exists outside simulation), so the break is not observed."))
+            : FString(TEXT("Every given setting is compared with what the constraint instance holds.")),
+        bUpdated ? FString() : FString::Printf(TEXT("set_physics_constraint_drives: these settings did not read back as asked: %s."),
+            *FString::Join(Mismatches, TEXT(", "))));
 }
 
 // --------------------------------------------------------------------------- //
 // set_actor_physical_material
 // --------------------------------------------------------------------------- //
-// MCP:set_actor_physical_material - Override the physical material (friction, restitution, surface type) of one placed actor's collision body in the editor world, through UPrimitiveComponent::SetPhysMaterialOverride on a single component: the StaticMeshComponent of a StaticMeshActor, otherwise the actor's first primitive component. One undo step; the level is marked dirty but not saved (save_level), and neither the mesh asset nor other actors change. verified is true when the override read back from the component's body is that material. Create the material with create_physical_material; for another component of the actor set its BodyInstance through set_component_property; read the actor's components with get_actor_components. Idempotent: the same material again changes nothing new. There is no way to clear the override here. A missing actor, an actor with no primitive component, or a path that does not load as a UPhysicalMaterial is an error and nothing changes.
+// MCP:set_actor_physical_material - Override the physical material (friction, restitution, surface type) of one placed actor's collision body in the editor world, through UPrimitiveComponent::SetPhysMaterialOverride on a single component: the StaticMeshComponent of a StaticMeshActor, otherwise the actor's first primitive component. One undo step; the level is marked dirty but not saved (save_level), and neither the mesh asset nor other actors change. verified (and applied) is true when the override read back from the component's body is that material; otherwise success is false. Create the material with create_physical_material; for another component of the actor set its BodyInstance through set_component_property; read the actor's components with get_actor_components. Idempotent: the same material again changes nothing new. There is no way to clear the override here. A missing actor, an actor with no primitive component, or a path that does not load as a UPhysicalMaterial is an error and nothing changes.
 //   @param actor_name - Editor label or object name of an actor in the editor world (not PIE), e.g. "Floor_01".
 //   @param physical_material_path - Asset path of the UPhysicalMaterial, e.g. "/Game/Physics/PM_Ice", as create_physical_material returns it (asset_path).
 //   @returns { actor_name: string, component_name: string, physical_material_path: string, physical_material_name: string, applied_material_name?: string, verified: bool, applied: bool }
@@ -831,8 +977,10 @@ TSharedPtr<FJsonObject> HandleSetActorPhysicalMaterial(const TSharedPtr<FJsonObj
         Result->SetStringField(TEXT("applied_material_name"), Applied->GetName());
     }
     Result->SetBoolField(TEXT("verified"), bVerified);
-    Result->SetBoolField(TEXT("applied"), true);
-    return mcp_common::MakeOkReply(Result);
+    Result->SetBoolField(TEXT("applied"), bVerified);
+    return mcp_common::MakeOutcomeReply(Result, bVerified, bVerified ? FString() : FString::Printf(
+        TEXT("set_actor_physical_material: the body of '%s' reads override %s after asking for %s."),
+        *Prim->GetName(), Applied ? *Applied->GetPathName() : TEXT("None"), *PhysMat->GetPathName()));
 }
 
 // --------------------------------------------------------------------------- //
@@ -866,13 +1014,13 @@ TSharedPtr<FJsonObject> HandleGetPhysicsConstraintInfo(const TSharedPtr<FJsonObj
     return mcp_common::MakeOkReply(Result);
 }
 
-// MCP:set_vehicle_wheel_setup - Configure ONE entry of a UChaosWheeledVehicleMovementComponent's WheelSetups array (wheel class, bone, offset) by index. USE THIS RATHER THAN the generic set_properties, which cannot reliably write the wheel class: it is a TSubclassOf nested in a struct nested in an array, and the generic path only FINDS an already-loaded class instead of loading it. This tool resolves the class explicitly and writes the whole struct element, growing the array to fit if wheel_index is past the end. READING them back needs no special tool -- the generic get_properties already resolves nested object refs correctly.
+// MCP:set_vehicle_wheel_setup - Configure ONE entry of a UChaosWheeledVehicleMovementComponent's WheelSetups array (wheel class, bone, offset) by index. USE THIS RATHER THAN the generic set_properties, which cannot reliably write the wheel class: it is a TSubclassOf nested in a struct nested in an array, and the generic path only FINDS an already-loaded class instead of loading it. This tool resolves the class explicitly and writes the whole struct element, growing the array to fit if wheel_index is past the end. READING them back needs no special tool -- the generic get_properties already resolves nested object refs correctly. The element is re-read after the write: applied is false, and the call fails, when the class, bone or offset given does not hold.
 //   @param actor_name [string!] - Editor-world actor with a UChaosWheeledVehicleMovementComponent
 //   @param wheel_index [number!] - Index into WheelSetups (>= 0). The array grows to fit if this is past the current end.
 //   @param wheel_class [string!] - Full class path of the UChaosVehicleWheel subclass, e.g. "/Script/ChaosVehicles.ChaosVehicleWheel"
 //   @param bone_name [string] - Skeletal bone this wheel is attached to. Optional.
 //   @param additional_offset [array] - [x, y, z] additional offset applied to the wheel. Optional.
-//   @returns { actor_name: string, wheel_index: int, wheel_class: string, bone_name: string, additional_offset: {x,y,z}, num_wheels: int }
+//   @returns { actor_name: string, wheel_index: int, wheel_class: string, bone_name: string, additional_offset: {x,y,z}, num_wheels: int, applied: bool }
 //   NOTE (impl): not a thin wrapper. The generic reflection layer (set_properties,
 //   mcp_common::SetObjectProperty) cannot write the wheel_class field reliably -- it's a
 //   TSubclassOf<UChaosVehicleWheel> nested inside a struct nested inside an array (FArrayProperty ->
@@ -938,28 +1086,40 @@ TSharedPtr<FJsonObject> HandleSetVehicleWheelSetup(const TSharedPtr<FJsonObject>
     Setup->WheelClass = WheelClass;
 
     FString BoneName;
-    if (Params->TryGetStringField(TEXT("bone_name"), BoneName) && !BoneName.IsEmpty())
+    const bool bHasBone = Params->TryGetStringField(TEXT("bone_name"), BoneName) && !BoneName.IsEmpty();
+    if (bHasBone)
     {
         Setup->BoneName = FName(*BoneName);
     }
-    if (Params->HasField(TEXT("additional_offset")))
+    const bool bHasOffset = Params->HasField(TEXT("additional_offset"));
+    const FVector RequestedOffset = bHasOffset ? mcp_common::ReadJsonVector(Params, TEXT("additional_offset")) : FVector::ZeroVector;
+    if (bHasOffset)
     {
-        Setup->AdditionalOffset = mcp_common::ReadJsonVector(Params, TEXT("additional_offset"));
+        Setup->AdditionalOffset = RequestedOffset;
     }
 
     Actor->Modify();
     MovementComp->MarkPackageDirty();
 
-    TSharedPtr<FJsonObject> OffsetObj = mcp_common::VectorToJsonObject(Setup->AdditionalOffset);
+    // Re-read the element through a fresh view of the component's array: the count it reached and the fields given.
+    FScriptArrayHelper ReadHelper(ArrProp, ArrProp->ContainerPtrToValuePtr<void>(MovementComp));
+    const FChaosWheelSetup* ReadSetup = ReadHelper.IsValidIndex(WheelIndex)
+        ? reinterpret_cast<const FChaosWheelSetup*>(ReadHelper.GetRawPtr(WheelIndex)) : nullptr;
+    const bool bApplied = ReadSetup != nullptr && ReadSetup->WheelClass.Get() == WheelClass
+        && (!bHasBone || ReadSetup->BoneName == FName(*BoneName))
+        && (!bHasOffset || ReadSetup->AdditionalOffset.Equals(RequestedOffset, 1e-3));
 
     TSharedPtr<FJsonObject> Result = MakeShared<FJsonObject>();
     Result->SetStringField(TEXT("actor_name"), ActorName);
     Result->SetNumberField(TEXT("wheel_index"), WheelIndex);
-    Result->SetStringField(TEXT("wheel_class"), WheelClass->GetPathName());
-    Result->SetStringField(TEXT("bone_name"), Setup->BoneName.ToString());
-    Result->SetObjectField(TEXT("additional_offset"), OffsetObj);
-    Result->SetNumberField(TEXT("num_wheels"), Helper.Num());
-    return mcp_common::MakeOkReply(Result);
+    Result->SetStringField(TEXT("wheel_class"), (ReadSetup && ReadSetup->WheelClass.Get()) ? ReadSetup->WheelClass.Get()->GetPathName() : FString());
+    Result->SetStringField(TEXT("bone_name"), ReadSetup ? ReadSetup->BoneName.ToString() : FString());
+    Result->SetObjectField(TEXT("additional_offset"), mcp_common::VectorToJsonObject(ReadSetup ? ReadSetup->AdditionalOffset : FVector::ZeroVector));
+    Result->SetNumberField(TEXT("num_wheels"), ReadHelper.Num());
+    Result->SetBoolField(TEXT("applied"), bApplied);
+    return mcp_common::MakeOutcomeReply(Result, bApplied, bApplied ? FString() : FString::Printf(
+        TEXT("set_vehicle_wheel_setup: WheelSetups[%d] of '%s' does not read back the class '%s'%s%s that was written."),
+        WheelIndex, *ActorName, *WheelClass->GetPathName(), bHasBone ? TEXT(", bone") : TEXT(""), bHasOffset ? TEXT(", offset") : TEXT("")));
 }
 
 const McpCommandFamilies::FRegistrar Registration =

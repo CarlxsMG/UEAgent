@@ -10,7 +10,7 @@ Back to the [index](README.md).
 
 *Additive.*
 
-Adds a USoundControlBus to a USoundControlBusMix asset as a new stage whose target value is default_value, and saves the mix. A bus already in the mix is left unchanged (already_in_mix true, not saved); edit a stage with set_control_bus_mix_stage_value. Returns mix_path, bus_path, bus_count, added, saved.
+Adds a USoundControlBus to a USoundControlBusMix asset as a new stage whose target value is default_value, and saves the mix. A bus already in the mix is left unchanged (added false, already_in_mix true, not saved); edit a stage with set_control_bus_mix_stage_value. Returns mix_path, bus_path, bus_count, added, saved; for a new stage added is read back (one more stage, holding the bus), and false or a failed save makes success false.
 
 | Parameter | Type | Required | Description |
 |---|---|---|---|
@@ -24,7 +24,7 @@ Adds a USoundControlBus to a USoundControlBusMix asset as a new stage whose targ
 
 *Additive.*
 
-Add a graph input of data_type (default Float) to an existing MetaSound Source through the MetaSound builder, inside an undo transaction, then save the asset. Optionally bakes a typed default into the new input; give at most one of default_value, int_value, bool_value or string_value (bool_value wins, then int_value, string_value, default_value). An unregistered data_type or a source that does not load is an error, and so is a default of the wrong JSON type or one data_type takes no literal of, with nothing written. A name already used by an input is left untouched: with the same data_type the call succeeds with added=false and already_exists=true, saves nothing and does not apply a supplied default (note says so; use set_metasound_graph_input_default); with another data_type it is an error. success is false, with save_error, when the save fails (during PIE, for one). Inverse: remove_metasound_graph_input.
+Add a graph input of data_type (default Float) to an existing MetaSound Source through the MetaSound builder, inside an undo transaction, then save the asset. Optionally bakes a typed default into the new input; give at most one of default_value, int_value, bool_value or string_value (bool_value wins, then int_value, string_value, default_value). An unregistered data_type or a source that does not load is an error, and so is a default of the wrong JSON type or one data_type takes no literal of, with nothing written. A name already used by an input is left untouched: with the same data_type the call succeeds with added=false and already_exists=true, saves nothing and does not apply a supplied default (note says so; use set_metasound_graph_input_default); with another data_type it is an error. added is reached only when the graph then has the input; a given default is read back (default_set), and one that does not read back makes success false. success is false, with save_error, when the save fails (during PIE, for one). Inverse: remove_metasound_graph_input.
 
 | Parameter | Type | Required | Description |
 |---|---|---|---|
@@ -36,13 +36,13 @@ Add a graph input of data_type (default Float) to an existing MetaSound Source t
 | `bool_value` | boolean | no | Bool default baked into the literal, JSON true or false (optional, mutually exclusive with other defaults) |
 | `string_value` | string | no | String default baked into the literal, a JSON string (optional, mutually exclusive with other defaults) |
 
-**Returns:** `{ asset_path: string, input_name: string, data_type: string, added: bool, already_exists?: bool, has_default: bool, note?: string, saved: bool, save_error: string? }`
+**Returns:** `{ asset_path: string, input_name: string, data_type: string, added: bool, already_exists?: bool, has_default: bool, default_set?: bool, note?: string, saved: bool, save_error: string?, changed?: bool }`
 
 ## `add_metasound_graph_output`
 
 *Additive.*
 
-Add a graph output of data_type (default Audio; others include Float, Int32, Bool, String and Trigger) to an existing MetaSound Source through the MetaSound builder, inside an undo transaction, then save the asset. An unregistered data_type or a source that does not load is an error. A name already used by an output is left untouched: with the same data_type the call succeeds with added=false and already_exists=true and saves nothing; with another data_type it is an error. success is false, with save_error, when the save fails (during PIE, for one). Inverse: remove_metasound_graph_output.
+Add a graph output of data_type (default Audio; others include Float, Int32, Bool, String and Trigger) to an existing MetaSound Source through the MetaSound builder, inside an undo transaction, then save the asset. An unregistered data_type or a source that does not load is an error. A name already used by an output is left untouched: with the same data_type the call succeeds with added=false and already_exists=true and saves nothing; with another data_type it is an error. added is reached only when the graph then has the output. success is false, with save_error, when the save fails (during PIE, for one). Inverse: remove_metasound_graph_output.
 
 | Parameter | Type | Required | Description |
 |---|---|---|---|
@@ -50,13 +50,13 @@ Add a graph output of data_type (default Audio; others include Float, Int32, Boo
 | `output_name` | string | yes | Name of the graph output node to add. |
 | `data_type` | string | no | Frontend data type for the output node (optional, default "Audio") |
 
-**Returns:** `{ asset_path: string, output_name: string, data_type: string, added: bool, already_exists?: bool, saved: bool, save_error: string? }`
+**Returns:** `{ asset_path: string, output_name: string, data_type: string, added: bool, already_exists?: bool, saved: bool, save_error: string?, changed?: bool }`
 
 ## `add_metasound_interface`
 
 *Additive.*
 
-Adds a registered interface to an existing MetaSound Source's graph.  Obtains a builder for the saved asset via the editor subsystem's FindOrBeginBuilding (the reliable headless path), validates the interface via IsInterfaceRegistered, then calls UMetaSoundBuilderBase::AddInterface (which adds the interface's input/output nodes). The asset is saved after the edit. Inverse: remove_metasound_interface.
+Adds a registered interface to an existing MetaSound Source's graph.  Obtains a builder for the saved asset via the editor subsystem's FindOrBeginBuilding (the reliable headless path), validates the interface via IsInterfaceRegistered, then calls UMetaSoundBuilderBase::AddInterface (which adds the interface's input/output nodes). added is reached only when the graph then declares the interface (InterfaceIsDeclared); otherwise it is an error and nothing is saved. The asset is saved after the edit. Inverse: remove_metasound_interface.
 
 | Parameter | Type | Required | Description |
 |---|---|---|---|
@@ -69,7 +69,7 @@ Adds a registered interface to an existing MetaSound Source's graph.  Obtains a 
 
 *Additive, idempotent.*
 
-Add a control bus as an input of a sound modulation patch asset, so the patch's output follows that bus, then save the patch. Use it after create_sound_modulation_patch and create_control_bus, which make the two assets; see the inputs with get_sound_modulation_patch_info, take one out with remove_modulation_input_from_patch, and set what the patch drives with set_modulation_patch_output_parameter. Idempotent per bus: a bus whose asset name is already an input is not added again (added false, already_present true) and nothing is saved. A patch or bus path that does not load is an error and nothing changes. One undo step that removes the input again; a failed save answers success false with the change kept in memory.
+Add a control bus as an input of a sound modulation patch asset, so the patch's output follows that bus, then save the patch. Use it after create_sound_modulation_patch and create_control_bus, which make the two assets; see the inputs with get_sound_modulation_patch_info, take one out with remove_modulation_input_from_patch, and set what the patch drives with set_modulation_patch_output_parameter. Idempotent per bus: a bus whose asset name is already an input is not added again (added false, already_present true) and nothing is saved. A patch or bus path that does not load is an error and nothing changes. One undo step that removes the input again; added is read back (one more input, holding the bus), and false or a failed save answers success false with the change kept in memory.
 
 | Parameter | Type | Required | Description |
 |---|---|---|---|
@@ -83,14 +83,14 @@ Add a control bus as an input of a sound modulation patch asset, so the patch's 
 
 *Additive.*
 
-Append a new effect of a concrete USoundfieldEffectBase class to a USoundfieldSubmix effect chain and save it; an addition succeeds only when the submix reaches disk. A class already in the chain is skipped (added false, already_present true, not saved). When no concrete subclass is loaded (stock UE 5.8 ships none) nothing changes and the call fails, with added false and a note.
+Append a new effect of a concrete USoundfieldEffectBase class to a USoundfieldSubmix effect chain and save it; an addition succeeds only when the chain reads the new effect back (added) and the submix reaches disk. A class already in the chain is skipped (added false, already_present true, not saved). When no concrete subclass is loaded (stock UE 5.8 ships none) nothing changes and the call fails, with added false and a note.
 
 | Parameter | Type | Required | Description |
 |---|---|---|---|
 | `submix_path` | string | yes | Full path to the USoundfieldSubmix (required). |
 | `effect_class_name` | string | yes | Full class path of a concrete USoundfieldEffectBase subclass, e.g. "/Script/MyAudioPlugin.MySoundfieldEffect"; it is looked up with no outer, so a bare class name does not resolve |
 
-**Returns:** `{ submix_path, effect_path, effect_class, chain_length, added, already_present, saved, note? }`
+**Returns:** `{ submix_path, effect_path, effect_class, chain_length, added, already_present, saved, save_error?, note? }`
 
 ## `add_submix_effect_to_chain`
 
@@ -110,7 +110,7 @@ Append one effect preset to the end of a USoundSubmix's effect chain and save th
 
 *Additive, idempotent.*
 
-Append one cue (text, start_offset, duration, duration_type, subtitle_type, priority, comment) to the Subtitles list of a USubtitleAssetUserData asset loaded by content path, in one undo step, then save it. Idempotent: a cue equal to it in text, duration_type, duration, start_offset, priority and subtitle_type -- comment is not compared -- is a success with already_existed=true, saved=false and that cue's cue_index, nothing added or saved. Defaults: start_offset 0, duration 3 s, duration_type use_duration_property, subtitle_type subtitle, priority 1. An unknown duration_type or subtitle_type, or an asset that does not load, is an error; so is a failed save, after which the cue is already in memory. Edit a cue (text or timing) with set_subtitle_cue and list them with list_subtitle_cues; the inverse is remove_subtitle_cue. Create the asset with create_subtitles_asset.
+Append one cue (text, start_offset, duration, duration_type, subtitle_type, priority, comment) to the Subtitles list of a USubtitleAssetUserData asset loaded by content path, in one undo step, then save it. Idempotent: a cue equal to it in text, duration_type, duration, start_offset, priority and subtitle_type -- comment is not compared -- is a success with already_existed=true, saved=false and that cue's cue_index, nothing added or saved. Defaults: start_offset 0, duration 3 s, duration_type use_duration_property, subtitle_type subtitle, priority 1. An unknown duration_type or subtitle_type, or an asset that does not load, is an error; so is a failed save, after which the cue is already in memory, and so is a new cue that does not read back at cue_index. Edit a cue (text or timing) with set_subtitle_cue and list them with list_subtitle_cues; the inverse is remove_subtitle_cue. Create the asset with create_subtitles_asset.
 
 | Parameter | Type | Required | Description |
 |---|---|---|---|
@@ -123,7 +123,7 @@ Append one cue (text, start_offset, duration, duration_type, subtitle_type, prio
 | `priority` | number | no | Subtitle priority; higher values play instead of lower (default 1). |
 | `comment` | string | no | Editor-only author comment (default ""). |
 
-**Returns:** `{ asset_path: string, cue_index: int, text: string, success: bool, already_existed: bool, cue_count: int, saved: bool, message: string? }`
+**Returns:** `{ asset_path: string, cue_index: int, text: string (read back), success: bool, already_existed: bool, cue_count: int, saved: bool, message: string? }`
 
 ## `create_audio_bus`
 
@@ -196,7 +196,7 @@ Create a UDialogueWave asset (idempotent). Populate ContextMappings afterwards v
 
 *Additive.*
 
-Creates a MetaSound preset from an existing source or patch asset.  Uses UMetaSoundBuilderSubsystem::CreateSourcePresetBuilder (or CreatePatchPresetBuilder) to create a transient preset builder referencing the source, then BuildToAsset to persist it as a new /Game asset. A preset of that type already at the path is returned unchanged with already_exists=true, saved=false and preset_type read from its class, nothing saved; an asset of another class there (a MetaSound of the other type included) is an error and nothing is created.
+Creates a MetaSound preset from an existing source or patch asset.  Uses UMetaSoundBuilderSubsystem::CreateSourcePresetBuilder (or CreatePatchPresetBuilder) to create a transient preset builder referencing the source, then BuildToAsset to persist it as a new /Game asset. A preset of that type already at the path is returned unchanged with already_exists=true, saved=false and preset_type read from its class, nothing saved; an asset of another class there (a MetaSound of the other type included) is an error and nothing is created. A built asset that is not of the requested class makes success false.
 
 | Parameter | Type | Required | Description |
 |---|---|---|---|
@@ -205,13 +205,13 @@ Creates a MetaSound preset from an existing source or patch asset.  Uses UMetaSo
 | `package_path` | string | no | Destination /Game folder (default /Game/MetaSounds). |
 | `preset_type` | string | no | "source" (default) or "patch". |
 
-**Returns:** `{ preset_path: string, preset_type: string, success: bool, saved: bool, already_exists: bool, message: string? }`
+**Returns:** `{ preset_path: string, preset_type: string, success: bool, saved: bool, already_exists: bool, message: string?, changed?: bool }`
 
 ## `create_metasound_source`
 
 *Additive, idempotent.*
 
-Create a UMetaSoundSource asset at package_path/name (default folder /Game/MetaSounds): a one-shot source graph pre-wired with the source interface (OnPlay input, OnFinished output, one audio output per channel), built by the MetaSound builder subsystem and written with BuildToAsset, then saved; no dialog, no undo step. Idempotent: a MetaSound Source already there is returned unchanged with already_exists=true, created=false and saved=false, nothing saved. output_format is mono, stereo, quad, 5.1 or 7.1; anything else is an error and nothing is created. The reply's output_format is read from the source, also for an existing one, whose own format is reported and left as it is. An invalid package name or a failed build is an error; a failed save gives success false with save_error. Next: add_graph_node, add_metasound_interface; inspect: get_metasound_info; inverse: delete_asset.
+Create a UMetaSoundSource asset at package_path/name (default folder /Game/MetaSounds): a one-shot source graph pre-wired with the source interface (OnPlay input, OnFinished output, one audio output per channel), built by the MetaSound builder subsystem and written with BuildToAsset, then saved; no dialog, no undo step. Idempotent: a MetaSound Source already there is returned unchanged with already_exists=true, created=false and saved=false, nothing saved. output_format is mono, stereo, quad, 5.1 or 7.1; anything else is an error and nothing is created. The reply's output_format is read from the source, also for an existing one, whose own format is reported and left as it is. An invalid package name or a failed build is an error; created is read back (the requested path loads as the built source), and a failed read-back or save gives success false with save_error. Next: add_graph_node, add_metasound_interface; inspect: get_metasound_info; inverse: delete_asset.
 
 | Parameter | Type | Required | Description |
 |---|---|---|---|
@@ -302,7 +302,7 @@ Creates a Sound Concurrency asset (USoundConcurrency, the rule that caps how man
 
 *Additive, idempotent.*
 
-Create an empty USoundCue asset (no nodes and no first node, so it plays nothing yet) at package_path/name and save it. Idempotent: a sound cue already at that path is returned unchanged with created=false and already_existed=true, and nothing is saved; an asset of another class there is an error and nothing is written. Not an undo step. Build the graph next with add_graph_node and connect_pins (to @output for the first node), and read it back with get_graph_nodes; cue_path is their asset_path. A failed save makes success false, with saved=false and the new cue left in memory.
+Create an empty USoundCue asset (no nodes and no first node, so it plays nothing yet) at package_path/name and save it. Idempotent: a sound cue already at that path is returned unchanged with created=false and already_existed=true, and nothing is saved; an asset of another class there is an error and nothing is written. Not an undo step. Build the graph next with add_graph_node and connect_pins (to @output for the first node), and read it back with get_graph_nodes; cue_path is their asset_path. created is read back from the asset registry, and false makes success false. A failed save makes success false, with saved=false and the new cue left in memory.
 
 | Parameter | Type | Required | Description |
 |---|---|---|---|
@@ -372,13 +372,13 @@ Create an empty USoundSubmix asset at package_path/name, or load the one already
 
 *Additive.*
 
-Create a USoundfieldSubmix asset at submix_path and save it, with its default encoding format and an empty effect chain; a new one succeeds only when it reaches disk. An existing one there is returned unchanged and not re-saved (already_existed true, saved false). Returns soundfield_encoding_format, effect_chain_length and saved; inspect it with get_soundfield_submix_info.
+Create a USoundfieldSubmix asset at submix_path and save it, with its default encoding format and an empty effect chain; a new one succeeds only when submix_path resolves to it (created) and it reaches disk. An existing one there is returned unchanged and not re-saved (already_existed true, saved false). Returns soundfield_encoding_format, effect_chain_length and saved; inspect it with get_soundfield_submix_info.
 
 | Parameter | Type | Required | Description |
 |---|---|---|---|
 | `submix_path` | string | yes | Full asset path like "/Game/Audio/MySFSubmix" (required). |
 
-**Returns:** `{ submix_path, asset_path, soundfield_encoding_format, encoding_settings_class, created, already_existed, saved }`
+**Returns:** `{ submix_path, asset_path, soundfield_encoding_format, encoding_settings_class, created, already_existed, saved, save_error? }`
 
 ## `create_subtitles_asset`
 
@@ -626,27 +626,27 @@ Removes every stage that uses a USoundControlBus from a USoundControlBusMix asse
 
 *Destructive, idempotent.*
 
-Removes a graph INPUT (and its node) from a MetaSound Source by name (inverse of add_metasound_graph_input).  Queries GetGraphInputNames first: if the input is already absent it returns already_absent without error (idempotent), otherwise it calls UMetaSoundBuilderBase::RemoveGraphInput and reports the result. Saves the asset.
+Removes a graph INPUT (and its node) from a MetaSound Source by name (inverse of add_metasound_graph_input).  Queries GetGraphInputNames first (a failed read is an error, nothing removed): if the input is already absent it returns already_absent without error (idempotent), otherwise it calls UMetaSoundBuilderBase::RemoveGraphInput and reads GetGraphInputNames back: an input still declared is an error. Saves the asset.
 
 | Parameter | Type | Required | Description |
 |---|---|---|---|
 | `metasound_path` | string | yes | Asset path of the MetaSound Source. |
 | `input_name` | string | yes | Name of the graph input to remove. |
 
-**Returns:** `{ asset_path: string, input_name: string, removed: bool, already_absent: bool, saved: bool, save_error: string?, note: string? }`
+**Returns:** `{ asset_path: string, input_name: string, removed: bool, already_absent: bool, saved: bool, save_error: string?, note: string?, changed?: bool }`
 
 ## `remove_metasound_graph_output`
 
 *Destructive, idempotent.*
 
-Removes a graph OUTPUT (and its node) from a MetaSound Source by name (inverse of add_metasound_graph_output).  Queries GetGraphOutputNames first: if the output is already absent it returns already_absent without error (idempotent), otherwise it calls UMetaSoundBuilderBase::RemoveGraphOutput and reports the result. Saves the asset.
+Removes a graph OUTPUT (and its node) from a MetaSound Source by name (inverse of add_metasound_graph_output).  Queries GetGraphOutputNames first (a failed read is an error, nothing removed): if the output is already absent it returns already_absent without error (idempotent), otherwise it calls UMetaSoundBuilderBase::RemoveGraphOutput and reads GetGraphOutputNames back: an output still declared is an error. Saves the asset.
 
 | Parameter | Type | Required | Description |
 |---|---|---|---|
 | `metasound_path` | string | yes | Asset path of the MetaSound Source. |
 | `output_name` | string | yes | Name of the graph output to remove. |
 
-**Returns:** `{ asset_path: string, output_name: string, removed: bool, already_absent: bool, saved: bool, save_error: string?, note: string? }`
+**Returns:** `{ asset_path: string, output_name: string, removed: bool, already_absent: bool, saved: bool, save_error: string?, note: string?, changed?: bool }`
 
 ## `remove_metasound_interface`
 
@@ -659,7 +659,7 @@ Remove an interface from a MetaSound Source graph, with the graph inputs and out
 | `metasound_path` | string | yes | Asset path of the MetaSound Source. |
 | `interface_name` | string | yes | Name of the declared interface to remove, as add_metasound_interface took it. |
 
-**Returns:** `{ asset_path: string, interface_name: string, removed: bool, still_declared: bool, interface_count: int, saved: bool, save_error: string?, note: string? }`
+**Returns:** `{ asset_path: string, interface_name: string, removed: bool, still_declared: bool, interface_count: int, saved: bool, save_error: string?, note: string?, changed?: bool }`
 
 ## `remove_modulation_input_from_patch`
 
@@ -685,26 +685,26 @@ Remove the sound class adjuster for one sound class from a USoundMix, in one und
 | `sound_mix_path` | string | yes | Content path of the USoundMix asset. |
 | `sound_class_path` | string | yes | Content path of the USoundClass whose adjuster to remove. |
 
-**Returns:** `{ sound_mix_path: string, sound_class_path: string, removed: bool, removed_count: int, total_adjusters: int, remaining_classes: [string], saved: bool, save_error?: string }`
+**Returns:** `{ sound_mix_path: string, sound_class_path: string, removed: bool, removed_count: int, total_adjusters: int, remaining_classes: [string], saved: bool, save_error?: string, changed?: bool }`
 
 ## `remove_soundfield_effect`
 
 *Destructive.*
 
-Detach the effect at effect_index from the effect chain of a soundfield submix asset, in one undo step, then save the submix; later effects shift down one index and the effect object itself stays in the package. The inverse of add_soundfield_effect_to_submix; find the index with get_soundfield_submix_info. The same index again removes the next effect, and an index past the end of the chain is an error with nothing changed. Success needs the save: a failed save makes success false, with saved false, save_error and the change only in memory. It works whether or not a concrete soundfield effect class is loaded (stock Unreal ships none; a spatial audio plugin adds them): any entry of the chain, a null slot included, is detached. A path that does not load as a soundfield submix is an error. For an ordinary submix use remove_submix_effect_from_chain.
+Detach the effect at effect_index from the effect chain of a soundfield submix asset, in one undo step, then save the submix; later effects shift down one index and the effect object itself stays in the package. The inverse of add_soundfield_effect_to_submix; find the index with get_soundfield_submix_info. The same index again removes the next effect, and an index past the end of the chain is an error with nothing changed. Success needs the save: a failed save makes success false, with saved false, save_error and the change only in memory; so does a chain that does not read back one entry shorter (removed false). It works whether or not a concrete soundfield effect class is loaded (stock Unreal ships none; a spatial audio plugin adds them): any entry of the chain, a null slot included, is detached. A path that does not load as a soundfield submix is an error. For an ordinary submix use remove_submix_effect_from_chain.
 
 | Parameter | Type | Required | Description |
 |---|---|---|---|
 | `submix_path` | string | yes | Asset path of the soundfield submix, e.g. "/Game/Audio/SFS_Ambisonics", as create_soundfield_submix returns it (submix_path). |
 | `effect_index` | number | yes | 0-based position in the effect chain, as get_soundfield_submix_info returns it (effect_chain[].index); a negative value is an error. |
 
-**Returns:** `{ submix_path, effect_index, removed_effect_class, removed_effect_path, removed: true, already_absent: false, chain_length, saved, save_error? } -- success only when saved; removed_effect_class and removed_effect_path are empty for a null slot.`
+**Returns:** `{ submix_path, effect_index, removed_effect_class, removed_effect_path, removed: bool, already_absent: false, chain_length, saved, save_error? } -- success only when removed and saved; removed_effect_class and removed_effect_path are empty for a null slot.`
 
 ## `remove_submix_effect_from_chain`
 
 *Destructive.*
 
-Remove the entry at effect_index from a USoundSubmix's effect chain, in one undo step, notify the submix of the edit (as the Details panel does, so a running audio device rebuilds the chain) and save the submix. Inverse of add_submix_effect_to_chain; the later entries move up one index. The preset itself is not deleted: a preset add_submix_effect_to_chain made inside the submix package stays in it unreferenced, one appended by path stays where it was. An index out of range or a submix that does not load is an error and nothing changes; a failed save makes success false with save_error. Read the chain first with get_submix_effect_chain; a soundfield submix's effects: remove_soundfield_effect.
+Remove the entry at effect_index from a USoundSubmix's effect chain, in one undo step, notify the submix of the edit (as the Details panel does, so a running audio device rebuilds the chain) and save the submix. Inverse of add_submix_effect_to_chain; the later entries move up one index. The preset itself is not deleted: a preset add_submix_effect_to_chain made inside the submix package stays in it unreferenced, one appended by path stays where it was. An index out of range or a submix that does not load is an error and nothing changes; removed is read back (the chain one entry shorter), and false or a failed save makes success false with save_error. Read the chain first with get_submix_effect_chain; a soundfield submix's effects: remove_soundfield_effect.
 
 | Parameter | Type | Required | Description |
 |---|---|---|---|
@@ -717,14 +717,14 @@ Remove the entry at effect_index from a USoundSubmix's effect chain, in one undo
 
 *Destructive, idempotent.*
 
-Remove a single FSubtitleAssetData cue by index. Inverse of add_subtitle_cue; use delete_asset to destroy the whole asset instead. Idempotent: an out-of-range index returns removed:false + note, not an error.
+Remove a single FSubtitleAssetData cue by index. Inverse of add_subtitle_cue; use delete_asset to destroy the whole asset instead. Idempotent: an out-of-range index returns removed:false + note, not an error. Otherwise the call fails when the asset does not read back one cue fewer (removed false) or the save fails (saved false, save_error).
 
 | Parameter | Type | Required | Description |
 |---|---|---|---|
 | `asset_path` | string | yes | /Game path to the USubtitleAssetUserData. |
 | `cue_index` | integer | yes | 0-based index into Subtitles[]. |
 
-**Returns:** `{ asset_path, cue_index, removed, previous_count, new_count }`
+**Returns:** `{ asset_path, cue_index, removed, previous_count, new_count, saved?, save_error?, note? }`
 
 ## `set_audio_bus_channels`
 
@@ -743,7 +743,7 @@ Change the channel layout (AudioBusChannels) of an existing UAudioBus asset and 
 
 *Destructive, idempotent.*
 
-Sets the sound asset of an audio component of the editor world, found by object name (case-insensitive) among EVERY audio component of every actor, so an actor's second or third audio component is reached too; a name that components of several actors carry is an error listing the owners unless actor_name (object name, not label) picks one. Components in a running PIE world are not reached. A component that is playing restarts with the new sound unless it allows multiple instances. The change is not saved, marked dirty or undoable. A missing component or a sound that does not load is an error. previous_sound_name names the sound it replaced (None when there was none); audio_component_path and audio_owner_name name the component changed. Start playback with play_sound.
+Sets the sound asset of an audio component of the editor world, found by object name (case-insensitive) among EVERY audio component of every actor, so an actor's second or third audio component is reached too; a name that components of several actors carry is an error listing the owners unless actor_name (object name, not label) picks one. Components in a running PIE world are not reached. A component that is playing restarts with the new sound unless it allows multiple instances. The change is not saved, marked dirty or undoable. A missing component or a sound that does not load is an error. previous_sound_name names the sound it replaced (None when there was none); sound_name is read back from the component, and the call fails when it holds another sound; audio_component_path and audio_owner_name name the component changed. Start playback with play_sound.
 
 | Parameter | Type | Required | Description |
 |---|---|---|---|
@@ -751,7 +751,7 @@ Sets the sound asset of an audio component of the editor world, found by object 
 | `sound_path` | string | yes | Full asset path to the sound (e.g. '/Game/Audio/MySound.MySound') |
 | `actor_name` | string | no | Optional object name (not label) of the actor that owns the component, compared without case. Needed when several actors own an audio component of that name (every AmbientSound's is AudioComponent0); an empty one, one that names no actor, or one whose actor has no such component is an error. |
 
-**Returns:** `{ audio_component_name: string, audio_component_path: string, audio_owner_name: string, sound_path: string, sound_name: string, previous_sound_name: string, sound_duration: number, success: bool }`
+**Returns:** `{ audio_component_name: string, audio_component_path: string, audio_owner_name: string, sound_path: string, sound_name: string, previous_sound_name: string, sound_duration: number, success: bool, error?: string }`
 
 ## `set_audio_volume`
 
@@ -771,7 +771,7 @@ Sets the VolumeMultiplier of one audio component placed in the editor world (not
 
 *Destructive, idempotent.*
 
-Sets the stored target value, and optionally the attack and release fade times in seconds, of the stage a USoundControlBus has in a USoundControlBusMix asset, then saves the mix; success requires the save. Only that bus's first stage is edited, inside an undo transaction; a bus that is not in the mix is an error (add it with add_bus_to_mix). It edits the asset, not a live value: push a runtime value with set_control_bus_value. Read the stages with get_control_bus_mix_info.
+Sets the stored target value, and optionally the attack and release fade times in seconds, of the stage a USoundControlBus has in a USoundControlBusMix asset, then saves the mix; success requires the save and every given value read back from the stage (updated; mismatched_settings names any that differ). Only that bus's first stage is edited, inside an undo transaction; a bus that is not in the mix is an error (add it with add_bus_to_mix). It edits the asset, not a live value: push a runtime value with set_control_bus_value. Read the stages with get_control_bus_mix_info.
 
 | Parameter | Type | Required | Description |
 |---|---|---|---|
@@ -781,7 +781,7 @@ Sets the stored target value, and optionally the attack and release fade times i
 | `attack_time` | number | no | Optional attack interpolation time in seconds |
 | `release_time` | number | no | Optional release interpolation time in seconds |
 
-**Returns:** `{ mix_path, bus_path, target_value, attack_time, release_time, updated, saved }`
+**Returns:** `{ mix_path, bus_path, target_value, attack_time, release_time, mismatched_settings, updated, saved }`
 
 ## `set_control_bus_value`
 
@@ -821,14 +821,14 @@ Set the default value of one graph input of a MetaSound Source asset (a preset i
 
 *Destructive, idempotent.*
 
-Write one field of a MetaSound Source node's Configuration struct, node found by GUID, by reflection directly in the frontend document (not through the MetaSound builder), then save the asset. set_properties cannot reach it: frontend nodes are document data, not UObjects. No undo step. Re-applying a value returns value_changed false but still saves. Succeeds only when the asset reaches disk; a failed save leaves the value in memory only (saved false, save_error). Read: get_metasound_node_property; GUIDs: get_graph_nodes.
+Write one field of a MetaSound Source node's Configuration struct, node found by GUID, by reflection directly in the frontend document (not through the MetaSound builder), then save the asset. set_properties cannot reach it: frontend nodes are document data, not UObjects. No undo step. Re-applying a value returns value_changed false but still saves. set is read back: the stored field must hold value (numbers to float precision, a number or bool also as text, an enum by entry name or integer, an object on the fields given), else success is false. Succeeds only when the asset reaches disk; a failed save leaves the value in memory only (saved false, save_error). Read: get_metasound_node_property; GUIDs: get_graph_nodes.
 
 | Parameter | Type | Required | Description |
 |---|---|---|---|
 | `metasound_path` | string | yes | MetaSound Source asset path, e.g. "/Game/Audio/MS_Rain"; MetaSound Patches are not accepted. |
 | `node_id` | string | yes | Node GUID, as get_graph_nodes returns it in node_id; a value that is not a GUID is refused. |
 | `property` | string | yes | FProperty name on the Configuration struct. |
-| `value` | any | yes | New value for the field as JSON, converted by FJsonObjectConverter: a number, bool, string, array or object (for a struct field); numbers and booleans can also be passed as strings ("0.5", "true"). |
+| `value` | any | yes | New value for the field as JSON, converted by FJsonObjectConverter: a number, bool, string, array or object (for a struct field); numbers and booleans can also be passed as strings ("0.5", "true"); an enum field takes its entry name or its integer value. |
 
 **Returns:** `{ metasound_path, node_id, property, set, value_changed, new_value?, saved, save_error? }`
 
@@ -836,7 +836,7 @@ Write one field of a MetaSound Source node's Configuration struct, node found by
 
 *Destructive, idempotent.*
 
-Set the bBypass flag of a USoundModulationPatch asset, in one undo step (undo restores the old value), and save it. A bypassed patch stays active but outputs the default value of its output parameter, so a patch made by create_sound_modulation_patch (which starts bypassed) does nothing until this sets bypass false. Typical order: add_modulation_input_to_patch, set_modulation_patch_output_parameter, then this; read the result with get_sound_modulation_patch_info. It always writes and saves, even when the flag already had that value (updated is always true); bBypass is read back after the write. A patch that does not load or a missing bypass is an error and nothing changes; a failed save (for example while PIE runs) makes success false with the change only in memory.
+Set the bBypass flag of a USoundModulationPatch asset, in one undo step (undo restores the old value), and save it. A bypassed patch stays active but outputs the default value of its output parameter, so a patch made by create_sound_modulation_patch (which starts bypassed) does nothing until this sets bypass false. Typical order: add_modulation_input_to_patch, set_modulation_patch_output_parameter, then this; read the result with get_sound_modulation_patch_info. It always writes and saves, even when the flag already had that value; bBypass is read back after the write, and updated (false makes success false) says it holds the requested value. A patch that does not load or a missing bypass is an error and nothing changes; a failed save (for example while PIE runs) makes success false with the change only in memory.
 
 | Parameter | Type | Required | Description |
 |---|---|---|---|
@@ -849,7 +849,7 @@ Set the bBypass flag of a USoundModulationPatch asset, in one undo step (undo re
 
 *Destructive, idempotent.*
 
-Sets the output USoundModulationParameter of a USoundModulationPatch asset, or clears it when parameter_path is an empty string, in one undo step (undo restores the previous one), and saves the patch. Returns patch_path, parameter_path and parameter_class as stored (empty after a clear), updated, cleared, saved. Create a parameter with create_modulation_parameter.
+Sets the output USoundModulationParameter of a USoundModulationPatch asset, or clears it when parameter_path is an empty string, in one undo step (undo restores the previous one), and saves the patch. Returns patch_path, parameter_path and parameter_class as stored (empty after a clear), updated, cleared, saved; updated says the stored parameter is the one asked for, and false or a failed save makes success false. Create a parameter with create_modulation_parameter.
 
 | Parameter | Type | Required | Description |
 |---|---|---|---|
@@ -862,20 +862,20 @@ Sets the output USoundModulationParameter of a USoundModulationPatch asset, or c
 
 *Destructive, idempotent.*
 
-Make one USoundClass the child of another, wiring ParentClass and ChildClasses, and save both packages. A previous parent loses the child in memory but is not saved; only self-parenting is refused, not cycles. Returns child_count, saved_parent and saved_child, succeeding even when a save fails.
+Make one USoundClass the child of another, wiring ParentClass and ChildClasses, and save both packages. A previous parent loses the child in memory but is not saved; only self-parenting is refused, not cycles. Returns child_count, linked (the child's ParentClass read back) and saved_parent / saved_child; the call fails when linked is false or either save fails, the change then staying in memory.
 
 | Parameter | Type | Required | Description |
 |---|---|---|---|
 | `child_sound_class_path` | string | yes | Asset path of the USoundClass to re-parent, e.g. "/Game/Audio/SC_Footsteps.SC_Footsteps". |
 | `parent_sound_class_path` | string | yes | Asset path of the USoundClass that becomes its parent, e.g. "/Game/Audio/SC_SFX.SC_SFX". |
 
-**Returns:** `{ child: string, parent: string, child_path: string, parent_path: string, child_count: int, saved_parent: bool, saved_child: bool }`
+**Returns:** `{ child: string, parent: string, child_path: string, parent_path: string, child_count: int, linked: bool, saved_parent: bool, saved_child: bool, save_error_parent?: string, save_error_child?: string }`
 
 ## `set_sound_mix_class_override`
 
 *Destructive, idempotent.*
 
-Sets a sound class adjuster override in a USoundMix.  Loads the USoundMix and USoundClass, adds or updates an FSoundClassAdjuster in the mix's SoundClassEffects array, then saves. Inverse: remove_sound_mix_class_override.
+Sets a sound class adjuster override in a USoundMix.  Loads the USoundMix and USoundClass, adds or updates an FSoundClassAdjuster in the mix's SoundClassEffects array, then saves. The adjuster values are read back from the mix; the call fails when they differ from the request or the save fails. Inverse: remove_sound_mix_class_override.
 
 | Parameter | Type | Required | Description |
 |---|---|---|---|
@@ -885,7 +885,7 @@ Sets a sound class adjuster override in a USoundMix.  Loads the USoundMix and US
 | `pitch_adjuster` | number | no | Adjuster.PitchAdjuster (default 1.0). |
 | `apply_to_children` | boolean | no | Adjuster.bApplyToChildren (default false). |
 
-**Returns:** `{ sound_mix_path: string, sound_class_path: string, success: bool, volume_adjuster: float, pitch_adjuster: float, apply_to_children: bool, total_adjusters: int, saved: bool }`
+**Returns:** `{ sound_mix_path: string, sound_class_path: string, success: bool, volume_adjuster?: float, pitch_adjuster?: float, apply_to_children?: bool, total_adjusters: int, saved: bool, save_error?: string }`
 
 ## `set_sound_source_bus_audio_bus`
 
@@ -932,7 +932,7 @@ Merge a FRuntimeFloatCurve JSON into BusSends[send_index].CustomSendLevelCurve o
 
 *Destructive, idempotent.*
 
-Updates the text and timing fields on an existing subtitle cue.  Loads the USubtitleAssetUserData, applies any combination of text / start_offset / duration / duration_type to Subtitles[cue_index], and saves. Fields not provided are left untouched.
+Updates the text and timing fields on an existing subtitle cue.  Loads the USubtitleAssetUserData, applies any combination of text / start_offset / duration / duration_type to Subtitles[cue_index], and saves. Fields not provided are left untouched. The cue is read back: the call fails when a written field does not hold the requested value, or when the save fails.
 
 | Parameter | Type | Required | Description |
 |---|---|---|---|
@@ -949,11 +949,11 @@ Updates the text and timing fields on an existing subtitle cue.  Loads the USubt
 
 *Destructive.*
 
-Stop playback on an audio component of the editor world (UAudioComponent::Stop), found by object name (case-insensitive) among EVERY audio component of every actor, so an actor's second or third audio component is reached too; a name that components of several actors carry is an error listing the owners unless actor_name (object name, not label) picks one. Components in a running PIE world are not reached. Returns was_playing and playing, and audio_component_path and audio_owner_name naming the component stopped; success is always true once the component is found. Start playback with play_sound.
+Stop playback on an audio component of the editor world (UAudioComponent::Stop), found by object name (case-insensitive) among EVERY audio component of every actor, so an actor's second or third audio component is reached too; a name that components of several actors carry is an error listing the owners unless actor_name (object name, not label) picks one. Components in a running PIE world are not reached. Returns was_playing and playing, and audio_component_path and audio_owner_name naming the component stopped. success is read back: playing must be false and the audio device must hold no active sound of the component that is not already stopping (active_sounds_after, counted on the audio thread); otherwise success is false with an error. Stopping a component that was not playing is a success. Start playback with play_sound.
 
 | Parameter | Type | Required | Description |
 |---|---|---|---|
 | `audio_component_name` | string | yes | Object name of the audio component to stop (e.g. "AudioComponent0"), compared without case against every audio component of every actor in the editor world. |
 | `actor_name` | string | no | Optional object name (not label) of the actor that owns the component, compared without case. Needed when several actors own an audio component of that name (every AmbientSound's is AudioComponent0); an empty one, one that names no actor, or one whose actor has no such component is an error. |
 
-**Returns:** `{ audio_component_name: string, audio_component_path: string, audio_owner_name: string, playing: bool, was_playing: bool, success: bool }`
+**Returns:** `{ audio_component_name: string, audio_component_path: string, audio_owner_name: string, playing: bool, was_playing: bool, active_sounds_after: int, success: bool, error?: string }`
